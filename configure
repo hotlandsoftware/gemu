@@ -26,14 +26,14 @@ Options:
                        with PKG_CONFIG_LIBDIR pointing at the target's .pc files
 """
 
-import sys, os, argparse, subprocess, shutil, glob
+import sys, os, argparse, subprocess, shutil, glob, re
 import xml.etree.ElementTree as ET
 
 # ── Source file lists per family ───────────────────────────────────────────────
 
 CORE_SRC = [
-    'core/src/memory.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
-    'core/src/monitor_cmds.c', 'core/src/monitor_qmp.c',
+    'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
+    'core/src/monitor_cmds.c', 'core/src/monitor_dev.c', 'core/src/monitor_qmp.c',
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c',
     'core/third_party/cjson/cJSON.c',
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
@@ -52,9 +52,18 @@ CORE_SRC_GTK = [
     'core/src/machine_manager_gtk.c',
 ]
 
+# GEMU's 86Box layer (compat/86box) and its ports of 86Box v6.0 drivers
+# (third_party/86box/v6.0, compiled inside the ports).
+COMPAT_86BOX = ['compat/86box/device.c', 'compat/86box/io.c', 'compat/86box/timer.c',
+                'compat/86box/pic.c', 'compat/86box/sound.c', 'compat/86box/fm.c',
+                'compat/86box/dma.c', 'compat/86box/absent.c', 'compat/86box/mem.c']
+COMPAT_86BOX_PORTS = ['compat/86box/ports/novell_cardkey.c', 'compat/86box/ports/snd_adlib.c',
+                      'compat/86box/ports/snd_opl2_nuked.c', 'compat/86box/ports/snd_cms.c',
+                      'compat/86box/ports/snd_sb.c', 'compat/86box/ports/snd_sb_dsp.c',
+                      'compat/86box/ports/fifo.c', 'compat/86box/ports/isarom.c']
 FAMILY_SRC = {
     'chip8': [
-        'cpu/chip8/chip8_cpu.c', 'cpu/chip8/octo.c',
+        'cpu/chip8/chip8_cpu.c', 'cpu/chip8/octo.c', 'cpu/chip8/chip8_dev.c',
         'hardware/machine/chip8/machine_chip8.c',
         'vga/multi/input_menu.c',
         'src/chip8_setup.c',
@@ -65,34 +74,64 @@ FAMILY_SRC = {
         'cpu/ia64/merced_fp.c',
         'cpu/ia64/merced_msr.c',
         'cpu/ia64/merced_ia32.c',
+        'cpu/ia64/merced_state.c',
         'hardware/machine/ia64/machine_i2000.c',
         'hardware/machine/ia64/machine_generic_ia64.c',
         'hardware/device/audio/pci_audio.c',
+        'hardware/device/audio/pci_audio_mon.c',
+        'hardware/device/audio/pci_audio_state.c',
         'hardware/device/audio/cs4281.c',
         'hardware/device/audio/ich_ac97.c',
         'hardware/device/chipset/i460gx.c',
         'hardware/device/chipset/i460gx_fwh.c',
         'hardware/device/chipset/i460gx_pci.c',
         'hardware/device/chipset/i460gx_pm.c',
+        'hardware/device/bus/pci.c',
         'hardware/device/chipset/i460gx_smbus.c',
+        'hardware/device/chipset/i460gx_mon.c',
+        'hardware/device/chipset/i460gx_state.c',
+        'hardware/device/controller/i8259.c',
+        'hardware/device/controller/i8259_state.c',
+        'hardware/device/controller/pc_sysctl.c',
+        'hardware/device/controller/pc_sysctl_state.c',
+        'hardware/device/i2c/i2c_state.c',
         'hardware/device/i2c/at24.c',
         'hardware/device/i2c/i2c.c',
         'hardware/device/i2c/itanium_cart.c',
         'hardware/device/i2c/lm87.c',
+        'hardware/device/input/i8042.c',
+        'hardware/device/input/i8042_mon.c',
         'hardware/device/input/ps2_keyboard.c',
+        'hardware/device/input/ps2_mouse.c',
+        'hardware/device/input/ps2_state.c',
         'hardware/device/network/e100.c',
+        'hardware/device/network/e100_state.c',
         'hardware/device/network/pci_rom.c',
+        'hardware/device/serial/ins8250.c',
+        'hardware/device/serial/ins8250_state.c',
+        'hardware/device/storage/ata_disk.c',
+        'hardware/device/storage/atapi_cdrom.c',
+        'hardware/device/storage/atapi_cdrom_mon.c',
+        'hardware/device/storage/cmd649.c',
         'hardware/device/storage/fwh82802.c',
+        'hardware/device/storage/ide.c',
+        'hardware/device/storage/ide_state.c',
         'hardware/device/timer/i8253.c',
+        'hardware/device/timer/i8253_mon.c',
+        'hardware/device/timer/i8253_state.c',
+        'hardware/device/timer/clock_div_state.c',
         'hardware/device/timer/mc146818.c',
+        'hardware/device/timer/mc146818_state.c',
         'hardware/romdb.c',
         'vga/multi/input_menu.c',
         'vga/multi/rage128.c',
+        'vga/multi/rage128_state.c',
         'vga/multi/rage128_gui.c',
         'vga/multi/rage128_cce.c',
         'vga/multi/rage128_regs.c',
         'vga/multi/vga.c',
-        'vga/multi/vga_ibm.c',
+        'vga/multi/vga_mon.c',
+        'vga/multi/vga_ibm.c', 'vga/multi/vga_ibm_state.c',
         'vga/multi/vgafont16.c',
         'src/ia64_setup.c',
         'src/ia64_selftest.c',
@@ -102,27 +141,40 @@ FAMILY_SRC = {
         'src/mitsu_setup.c',
     ],
     'other': [
-        'cpu/other/ssem.c',
+        'cpu/other/ssem.c', 'cpu/other/ssem_dev.c',
         'hardware/machine/other/machine_baby.c',
         'src/other_setup.c',
     ],
     'mos': [
-        'cpu/mos/mos6502.c', 'cpu/mos/mos6502_dis.c',
-        'vga/mos/rp2c02.c', 'vga/mos/ppu_sh6578.c', 'vga/multi/input_menu.c',
-        'audio/apu2a03.c', 'audio/okim6295.c',
+        'cpu/mos/mos6502.c', 'cpu/mos/mos6502_dis.c', 'cpu/mos/mos6502_state.c',
+        'cpu/mos/mos6502_dev.c',
+        'vga/mos/rp2c02.c', 'vga/mos/rp2c02_state.c', 'vga/mos/ppu_sh6578.c', 'vga/mos/ppu_sh6578_state.c', 'vga/multi/input_menu.c',
+        'audio/apu2a03.c', 'audio/apu2a03_state.c', 'audio/okim6295.c', 'audio/okim6295_state.c',
         'hardware/machine/mos/machine_mos.c', 'hardware/machine/mos/machine_apple1.c',
-        'hardware/machine/mos/machine_nes.c', 'hardware/machine/mos/nes_boards.c',
+        'hardware/machine/mos/machine_nes.c', 'hardware/machine/mos/nes/nes_frontend.c',
+        'hardware/machine/mos/nes/nes_netplay.c',
+        'hardware/device/cart/nes_cart.c', 'hardware/device/cart/nes_boards.c',
+        'hardware/device/cart/nes_simple.c', 'hardware/device/cart/nes_mmc1.c',
+        'hardware/device/cart/nes_mmc2.c', 'hardware/device/cart/nes_mmc3.c',
+        'hardware/device/cart/nes_mmc5.c', 'hardware/device/cart/nes_vrc6.c',
+        'hardware/device/cart/nes_cart_state.c',
         'hardware/machine/mos/machine_kim1.c',
-        'hardware/machine/mos/machine_5clown.c', 'hardware/device/controller/pia6821.c',
+        'hardware/machine/mos/machine_5clown.c', 'hardware/device/controller/pia6821.c', 'hardware/device/controller/m6530.c',
+        'hardware/device/controller/pia6821_dev.c', 'hardware/device/controller/m6530_dev.c',
+        'hardware/device/controller/m6530_state.c',
         'hardware/machine/mos/machine_magicfly.c',
         'hardware/machine/mos/machine_um6578.c',
         'hardware/machine/mos/machine_atari400.c',
-        'hardware/machine/mos/machine_atari2600.c', 'hardware/machine/mos/a2600_cart.c',
-        'hardware/machine/mos/a2600_debug.c', 'hardware/machine/mos/a2600_bus.c',
-        'vga/mos/tia.c', 'audio/tia_sound.c', 'hardware/device/controller/m6532.c',
-        'vga/mos/antic.c', 'audio/pokey.c',
+        'hardware/machine/mos/machine_atari2600.c', 'hardware/machine/mos/a2600/a2600_cart.c',
+        'hardware/machine/mos/a2600/a2600_debug.c', 'hardware/machine/mos/a2600/a2600_bus.c',
+        'hardware/machine/mos/a2600/a2600_cart_state.c',
+        'vga/mos/tia.c', 'vga/mos/tia_state.c', 'audio/tia_sound.c',
+        'hardware/device/controller/m6532.c', 'hardware/device/controller/m6532_state.c',
+        'hardware/device/controller/pia6821_state.c',
+        'vga/mos/antic.c', 'vga/mos/antic_state.c', 'audio/pokey.c', 'audio/pokey_state.c',
         'crt/ntsc_decode.c', 'crt/nes_ntsc_encode.c', 'crt/crt_tube.c',
         'hardware/device/storage/fds.c', 'hardware/device/storage/fds_hle.c',
+        'hardware/device/storage/fds_state.c',
         'hardware/device/terminal/vt100.c', 'hardware/romdb.c',
         # Hex editors, chosen by display at run time (hex_editor_select.c):
         # the native Win32 one is empty off Windows, the SDL one on it; the
@@ -130,15 +182,15 @@ FAMILY_SRC = {
         'window/hex_editor_select.c',
         'window/hex_editor_win32.c',
         'window/hex_editor_sdl.c',
-        'hardware/machine/mos/nes_cheats.c', 'window/cheat_dialog_sdl.c',
-        'hardware/machine/mos/nes_pins.c', 'window/nes_pin_panel.c',
+        'hardware/machine/mos/nes/nes_cheats.c', 'window/cheat_dialog_sdl.c',
+        'hardware/machine/mos/nes/nes_pins.c', 'window/nes_pin_panel.c',
         'window/nes_pin_window_sdl.c',
         'src/mos_setup.c',
     ],
     'rca': [
-        'cpu/rca/cdp1802.c',
+        'cpu/rca/cdp1802.c', 'cpu/rca/cdp1802_state.c', 'cpu/rca/cdp1802_dev.c',
+        'vga/rca/cdp1861_dev.c', 'vga/rca/cdp1869_dev.c', 'hardware/device/audio/tone.c',
         'vga/rca/cdp1861.c', 'vga/rca/cdp1869.c', 'vga/multi/input_menu.c',
-        'audio/pcspk.c',
         'hardware/machine/rca/machine_vip.c', 'hardware/machine/rca/machine_destroyer.c',
         'hardware/machine/rca/machine_studio2.c', 'hardware/machine/rca/machine_pecom.c',
         'hardware/device/input/rca_keyboard.c', 'hardware/device/storage/tape.c', 'hardware/romdb.c',
@@ -149,14 +201,24 @@ FAMILY_SRC = {
         'hardware/device/controller/i8237.c', 'hardware/device/controller/i8259.c', 'hardware/device/storage/upd765.c',
         'hardware/device/timer/i8253.c', 'hardware/device/controller/i8255.c', 'hardware/device/storage/ibm_hdc.c',
         'hardware/device/serial/ins8250.c', 'hardware/device/input/msmouse.c',
+        # the same chips as core devices (stage D1), the display adapters (D4)
+        'vga/x86/pc_video_dev.c', 'hardware/device/audio/pc_speaker.c',
+        'hardware/device/controller/i8237_dev.c', 'hardware/device/controller/i8259_dev.c',
+        'hardware/device/controller/i8259_state.c', 'hardware/device/timer/i8253_state.c',
+        'hardware/device/serial/ins8250_state.c',
+        'hardware/device/storage/upd765_dev.c', 'hardware/device/timer/i8253_dev.c',
+        'hardware/device/controller/i8255_dev.c', 'hardware/device/storage/ibm_hdc_dev.c',
+        'hardware/device/serial/ins8250_dev.c',
         'hardware/machine/x86/machine_ibm5150.c', 'audio/pcspk.c',
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
         'vga/multi/input_menu.c',
         'hardware/romdb.c',
         'src/x86_setup.c',
-    ],
+    ] + COMPAT_86BOX + COMPAT_86BOX_PORTS,
     'z80': [
-        'cpu/z80/z80.c', 'cpu/z80/z80_dis.c',
+        'cpu/z80/z80.c', 'cpu/z80/z80_dis.c', 'cpu/z80/z80_state.c', 'cpu/z80/z80_dev.c',
+        'vga/multi/tms9918_dev.c', 'audio/msm5205_dev.c', 'hardware/device/timer/mm58167_dev.c',
+        'hardware/device/controller/adc0809_dev.c', 'hardware/device/controller/ppi8255_dev.c',
         'hardware/machine/z80/machine_z80.c',
         'hardware/machine/z80/machine_lagonda.c',
         'vga/multi/tms9918.c', 'audio/msm5205.c',
@@ -184,7 +246,7 @@ FAMILY_SRC_ROB = {
 }
 
 FAMILY_SRC_LUA = {
-    'mos': ['hardware/machine/mos/nes_lua.c'],
+    'mos': ['hardware/machine/mos/nes/nes_lua.c'],
 }
 
 # ── Unit tests (ninja tests / ninja check) ────────────────────────────────────
@@ -204,11 +266,107 @@ I460GX_TEST_LINKS = [
     'hardware/device/i2c/i2c.c', 'hardware/device/i2c/itanium_cart.c',
     'hardware/device/i2c/lm87.c', 'hardware/device/storage/fwh82802.c',
 ]
+# the core device framework (core/src/dev/): one machine needs all of it
+DEV_CORE_LINKS = ['core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c',
+                  'core/src/dev/scheduler.c', 'core/src/dev/line.c',
+                  'core/src/dev/option.c', 'core/src/dev/state.c',
+                  'core/src/dev/screen.c', 'core/src/dev/stream.c',
+                  'core/src/dev/bench.c']
 TESTS = [
     dict(name='audio_out', family=None, kind='device', src='tests/audio_out.c',
          links=[], cflags='-Werror', needs=['sdl']),
     dict(name='e100', family='ia64', kind='device', src='tests/e100.c',
          links=['hardware/device/network/e100.c', 'hardware/device/network/pci_rom.c']),
+    dict(name='cmd649', family=None, kind='device', src='tests/cmd649.c',
+         links=['hardware/device/storage/cmd649.c', 'hardware/device/storage/ide.c'],
+         cflags='-Werror'),
+    dict(name='m6530', family=None, kind='device', src='tests/m6530.c',
+         links=['hardware/device/controller/m6530.c'], cflags='-Werror'),
+    dict(name='nes_cart', family='mos', kind='device', src='tests/nes_cart.c',
+         links=['hardware/device/cart/nes_cart.c', 'hardware/device/cart/nes_boards.c',
+                'hardware/device/cart/nes_simple.c', 'hardware/device/cart/nes_mmc1.c',
+                'hardware/device/cart/nes_mmc2.c', 'hardware/device/cart/nes_mmc3.c',
+                'hardware/device/cart/nes_mmc5.c', 'hardware/device/cart/nes_vrc6.c'],
+         cflags='-Werror'),
+    dict(name='pia6821', family=None, kind='device', src='tests/pia6821.c',
+         links=['hardware/device/controller/pia6821.c'], cflags='-Werror'),
+    dict(name='rca_devices', family='rca', kind='device', src='tests/rca_devices.c',
+         links=DEV_CORE_LINKS + ['cpu/rca/cdp1802.c', 'cpu/rca/cdp1802_state.c',
+                                 'cpu/rca/cdp1802_dev.c', 'vga/rca/cdp1861.c',
+                                 'vga/rca/cdp1861_dev.c', 'vga/rca/cdp1869.c',
+                                 'vga/rca/cdp1869_dev.c', 'hardware/device/audio/tone.c'],
+         cflags='-Werror'),
+    dict(name='z80_devices', family='z80', kind='device', src='tests/z80_devices.c',
+         links=DEV_CORE_LINKS + ['cpu/z80/z80.c', 'cpu/z80/z80_state.c', 'cpu/z80/z80_dev.c',
+                                 'vga/multi/tms9918.c', 'vga/multi/tms9918_dev.c',
+                                 'audio/msm5205.c', 'audio/msm5205_dev.c',
+                                 'hardware/device/timer/mm58167.c',
+                                 'hardware/device/timer/mm58167_dev.c',
+                                 'hardware/device/controller/adc0809.c',
+                                 'hardware/device/controller/adc0809_dev.c',
+                                 'hardware/device/controller/ppi8255.c',
+                                 'hardware/device/controller/ppi8255_dev.c'],
+         cflags='-Werror'),
+    dict(name='mos_devices', family='mos', kind='device', src='tests/mos_devices.c',
+         links=DEV_CORE_LINKS + ['cpu/mos/mos6502.c', 'cpu/mos/mos6502_state.c',
+                                 'cpu/mos/mos6502_dev.c',
+                                 'hardware/device/controller/pia6821.c',
+                                 'hardware/device/controller/pia6821_state.c',
+                                 'hardware/device/controller/pia6821_dev.c',
+                                 'hardware/device/controller/m6530.c',
+                                 'hardware/device/controller/m6530_state.c',
+                                 'hardware/device/controller/m6530_dev.c'],
+         cflags='-Werror'),
+    dict(name='pc_sysctl', family=None, kind='device', src='tests/pc_sysctl.c',
+         links=['hardware/device/controller/pc_sysctl.c', 'hardware/device/timer/i8253.c'],
+         cflags='-Werror'),
+    dict(name='pci', family=None, kind='device', src='tests/pci.c',
+         links=['hardware/device/bus/pci.c'] + DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='i8042', family=None, kind='device', src='tests/i8042.c',
+         links=['hardware/device/input/i8042.c', 'hardware/device/input/ps2_keyboard.c',
+                'hardware/device/input/ps2_mouse.c'], cflags='-Werror'),
+    dict(name='device', family=None, kind='device', src='tests/device.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='space', family=None, kind='device', src='tests/space.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='scheduler', family=None, kind='device', src='tests/scheduler.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='line', family=None, kind='device', src='tests/line.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='stream', family=None, kind='device', src='tests/stream.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='screen', family=None, kind='device', src='tests/screen.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='option', family=None, kind='device', src='tests/option.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='state', family=None, kind='device', src='tests/state.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='bench', family=None, kind='device', src='tests/bench.c',
+         links=DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='86box', family=None, kind='device', src='tests/86box.c',
+         links=DEV_CORE_LINKS + COMPAT_86BOX + COMPAT_86BOX_PORTS + [
+             'hardware/device/controller/i8259.c', 'hardware/device/controller/i8259_dev.c',
+             'hardware/device/controller/i8259_state.c',
+             'hardware/device/controller/i8237.c', 'hardware/device/controller/i8237_dev.c',
+             'core/src/util.c'],
+         cflags='-Werror'),
+    dict(name='pc_devices', family=None, kind='device', src='tests/pc_devices.c',
+         links=DEV_CORE_LINKS + [
+             'core/src/drive.c',
+             'hardware/device/controller/i8237.c', 'hardware/device/controller/i8237_dev.c',
+             'hardware/device/controller/i8259.c', 'hardware/device/controller/i8259_dev.c',
+             'hardware/device/timer/i8253.c', 'hardware/device/timer/i8253_dev.c',
+             'hardware/device/controller/i8255.c', 'hardware/device/controller/i8255_dev.c',
+             'hardware/device/storage/upd765.c', 'hardware/device/storage/upd765_dev.c',
+             'hardware/device/storage/ibm_hdc.c', 'hardware/device/storage/ibm_hdc_dev.c',
+             'hardware/device/serial/ins8250.c', 'hardware/device/serial/ins8250_dev.c',
+             'hardware/device/controller/i8259_state.c', 'hardware/device/timer/i8253_state.c',
+             'hardware/device/serial/ins8250_state.c'],
+         cflags='-Werror'),
+    dict(name='i8259', family=None, kind='device', src='tests/i8259.c',
+         links=['hardware/device/controller/i8259.c'], cflags='-Werror'),
+    dict(name='ins8250', family=None, kind='device', src='tests/ins8250.c',
+         links=['hardware/device/serial/ins8250.c'], cflags='-Werror'),
     dict(name='i460gx', family='ia64', kind='device', src='tests/i460gx.c',
          links=I460GX_TEST_LINKS),
     dict(name='pci_audio', family='ia64', kind='device', src='tests/pci_audio.c',
@@ -224,9 +382,43 @@ TESTS = [
     dict(name='i2000_interrupts', family='ia64', kind='program',
          src='tests/i2000_interrupts.c',
          replaces=['hardware/machine/ia64/machine_i2000.c']),
+    dict(name='monitor_dev', family=None, kind='program', src='tests/monitor_dev.c',
+         cflags='-Werror'),
     dict(name='i2000_memory', family='ia64', kind='program', src='tests/i2000_memory.c'),
     dict(name='merced_jit', family='ia64', kind='program', src='tests/merced_jit.c'),
     dict(name='merced_msr', family='ia64', kind='program', src='tests/merced_msr.c'),
+    dict(name='nes_core', family='mos', kind='program', src='tests/nes_core.c',
+         replaces=['hardware/machine/mos/machine_nes.c']),
+    dict(name='atari2600_core', family='mos', kind='program', src='tests/atari2600_core.c',
+         replaces=['hardware/machine/mos/machine_atari2600.c']),
+    dict(name='atari400_core', family='mos', kind='program', src='tests/atari400_core.c',
+         replaces=['hardware/machine/mos/machine_atari400.c']),
+    dict(name='fiveclown_core', family='mos', kind='program', src='tests/fiveclown_core.c',
+         replaces=['hardware/machine/mos/machine_5clown.c']),
+    dict(name='magicfly_core', family='mos', kind='program', src='tests/magicfly_core.c',
+         replaces=['hardware/machine/mos/machine_magicfly.c']),
+    dict(name='um6578_core', family='mos', kind='program', src='tests/um6578_core.c',
+         replaces=['hardware/machine/mos/machine_um6578.c']),
+    dict(name='vip_core', family='rca', kind='program', src='tests/vip_core.c',
+         replaces=['hardware/machine/rca/machine_vip.c']),
+    dict(name='studio2_core', family='rca', kind='program', src='tests/studio2_core.c',
+         replaces=['hardware/machine/rca/machine_studio2.c']),
+    dict(name='pecom_core', family='rca', kind='program', src='tests/pecom_core.c',
+         replaces=['hardware/machine/rca/machine_pecom.c']),
+    dict(name='generic_ia64_core', family='ia64', kind='program', src='tests/generic_ia64_core.c',
+         replaces=['hardware/machine/ia64/machine_generic_ia64.c']),
+    dict(name='z80gen_core', family='z80', kind='program', src='tests/z80gen_core.c',
+         replaces=['hardware/machine/z80/machine_z80.c']),
+    dict(name='lagonda_core', family='z80', kind='program', src='tests/lagonda_core.c',
+         replaces=['hardware/machine/z80/machine_lagonda.c']),
+    dict(name='chip8_core', family='chip8', kind='program', src='tests/chip8_core.c',
+         replaces=['hardware/machine/chip8/machine_chip8.c']),
+    dict(name='baby_core', family='other', kind='program', src='tests/baby_core.c',
+         replaces=['hardware/machine/other/machine_baby.c']),
+    dict(name='tvgame6_core', family='mitsu', kind='program', src='tests/tvgame6_core.c',
+         replaces=['hardware/machine/other/machine_tvgame6.c']),
+    dict(name='destroyer_core', family='rca', kind='program', src='tests/destroyer_core.c',
+         replaces=['hardware/machine/rca/machine_destroyer.c']),
 ]
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -276,6 +468,100 @@ def _status(path, root):
 
 def _with_status(desc, status):
     return f'{desc} [{status}]' if status else desc
+
+# Device type registry (core/src/dev/device.c): a <type symbol="..."
+# source="..."/> element in a data/device XML says which C symbol is the
+# GemuDeviceType of that device and which source defines it.  Each binary's
+# table lists the types whose source it links, so a device test gets just
+# the types it links.  Tests may add their own XML (tests/data/device/).
+DEVICE_TYPE_XML = ['data/device/**/*.xml']
+TEST_DEVICE_TYPE_XML = ['tests/data/device/*.xml']
+
+def device_types(patterns):
+    """[(name, symbol, source)] from the <type> elements, sorted by name."""
+    types, seen = [], {}
+    for path in _xml_files(*patterns):
+        root = ET.parse(path).getroot()
+        for t in root.findall('type'):
+            name, sym, src = root.get('name'), t.get('symbol'), t.get('source')
+            if not name or not sym or not src:
+                die(f'{path}: <type> needs symbol= and source=, and the <device> a name=')
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', sym):
+                die(f'{path}: type symbol "{sym}" is not a C identifier')
+            if not os.path.exists(src):
+                die(f'{path}: type source {src} not found')
+            if name in seen:
+                die(f'{path}: device type "{name}" is also in {seen[name]}')
+            seen[name] = path
+            types.append((name, sym, src))
+    types.sort(key=lambda t: t[0].encode())   # strcmp order, for bsearch
+    return types
+
+def machine_parts(active):
+    """[(machine, path, type, options, flags)] from the <part> elements in
+    data/machine XML, for the active families, grouped by machine in
+    declaration order; an alias without <part>s gets its main machine's."""
+    own, alias_of, family = {}, {}, {}
+    for path in _xml_files('data/machine/**/*.xml'):
+        root = ET.parse(path).getroot()
+        name = root.get('name')
+        family[name] = root.get('family')
+        if root.get('alias'):
+            alias_of[name] = root.get('alias')
+        rows, seen = [], set()
+        for p in root.findall('part'):
+            pname, ptype = p.get('name'), p.get('type')
+            if not pname or not ptype:
+                die(f'{path}: <part> needs name= and type=')
+            if pname in seen:
+                die(f'{path}: part "{pname}" is declared twice')
+            seen.add(pname)
+            flags = 0
+            for attr, bit in (('optional', 1), ('settings', 2), ('bus', 4)):
+                v = p.get(attr)
+                if v not in (None, 'yes', 'no'):
+                    die(f'{path}: <part {attr}="{v}">: yes or no')
+                if v == 'yes':
+                    flags |= bit
+            rows.append((name, pname, ptype, p.get('options'), flags))
+        if rows:
+            own[name] = rows
+    out = []
+    for name in sorted(family):
+        if family[name] not in active:
+            continue
+        rows = own.get(name)
+        if rows is None and name in alias_of:
+            rows = [(name,) + r[1:] for r in own.get(alias_of[name], [])]
+        out.extend(rows or [])
+    return out
+
+def write_device_types(out_path, types, linked, parts=()):
+    """Write the registry .c for a binary that links the sources `linked`,
+    with the machines' declared parts (none for a device test)."""
+    use = [t for t in types if t[2] in linked]
+    lines = ['// Auto-generated by configure from <type> elements in data/device XML\n',
+             '// - do not edit\n',
+             '#include "gemu/dev/registry.h"\n\n']
+    for name, sym, src in use:
+        lines.append(f'extern const GemuDeviceType {sym};   /* {src} */\n')
+    lines.append('\nconst GemuDeviceTypeEntry gemu_device_type_table[] = {\n')
+    for name, sym, src in use:
+        lines.append(f'    {{ "{name}", &{sym} }},\n')
+    lines.append('    { 0, 0 }\n};\n')
+    def cs(s):
+        return 'NULL' if s is None else '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    lines.append('\nconst GemuMachinePart gemu_machine_part_table[] = {\n')
+    for machine, path, ptype, opts, flags in parts:
+        lines.append(f'    {{ "{machine}", "{path}", "{ptype}", {cs(opts)}, {flags} }},\n')
+    lines.append('    { 0 }\n};\n')
+    text = ''.join(lines)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    # unchanged content keeps its timestamp, so ninja doesn't rebuild it
+    if os.path.exists(out_path) and open(out_path, encoding='utf-8').read() == text:
+        return
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write(text)
 
 def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
     gen_dir = os.path.join(build_dir, 'generated')
@@ -352,12 +638,8 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
     # are the manager's: cartridge, tape, fda, fdb, hda, hdb, cdrom, rom,
     # cpm, program); ":device" is the -device the drive needs.  An alias
     # without its own media/ram-min/ram-max/chipset/<feature>s has its
-    # canonical machine's.
-    #
-    # manager_features.inc - the -M NAME,OPTS feature switches: <feature
-    # name= description= [values="a,b"]/>.  Without values it is on/off,
-    # on by default, and off is passed as "-NAME"; with values the choice
-    # is passed as NAME=VALUE (left out: the machine works it out).
+    # canonical machine's.  (The -M settings the Manager offers come from
+    # the machines' settings="yes" <part>s and the device registry.)
     def cesc(s):
         return (s.replace('\\', '\\\\').replace('"', '\\"')
                  .replace('\r', '').replace('\n', '\\n'))
@@ -372,16 +654,16 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             'ram-min':  root.get('ram-min'),
             'ram-max':  root.get('ram-max'),
             'chipset':  root.get('chipset'),
-            'features': [(f.get('name', ''), f.get('description', ''), f.get('values', ''))
-                         for f in root.findall('feature')],
         }
+        if root.find('feature') is not None:
+            die(f'{path}: <feature> is gone: -M settings are the options of '
+                f'settings="yes" <part>s (stage H1)')
     def mgr_get(m, key, default=''):
         own = mgr.get(m['name'], {}).get(key)
         if own is None and m['alias']:
             own = mgr.get(m['alias'], {}).get(key)
         return default if own is None else own
     mlines = ['// Auto-generated from data/machine/*.xml - do not edit\n']
-    flines = ['// Auto-generated from data/machine/*.xml - do not edit\n']
     for m in machines:
         if m['family'] not in active:
             continue
@@ -392,14 +674,8 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             f'"{m["devices"]}", "{m["cpu"]}", "{ram}", "{mgr_get(m, "ram-min")}", '
             f'"{mgr_get(m, "ram-max")}", "{m["soundhw"]}", "{cesc(mgr_get(m, "chipset"))}", '
             f'"{mgr_get(m, "media")}" }},\n')
-        feats = mgr.get(m['name'], {}).get('features') or \
-                (mgr.get(m['alias'], {}).get('features', []) if m['alias'] else [])
-        for fname, fdesc, fvalues in feats:
-            flines.append(f'    {{ "{m["name"]}", "{cesc(fname)}", "{cesc(fdesc)}", "{cesc(fvalues)}" }},\n')
     with open(os.path.join(gen_dir, 'manager_machines.inc'), 'w', encoding='utf-8') as f:
         f.writelines(mlines)
-    with open(os.path.join(gen_dir, 'manager_features.inc'), 'w', encoding='utf-8') as f:
-        f.writelines(flines)
 
     # machines_<family>.inc - GemuDevDesc {name, desc} rows for each family's
     # -M validation/listing table (keeps setup .c files free of hand-copied
@@ -545,7 +821,7 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
 
     return _xml_files('data/machine/**/*.xml', 'data/device/**/*.xml',
                       'data/soundhw/*.xml', 'data/chargen/*.xml',
-                      'data/vga/*.xml')
+                      'data/vga/*.xml', *TEST_DEVICE_TYPE_XML)
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
@@ -782,13 +1058,16 @@ def main():
     inc_dirs = ['core/include', 'core/third_party/cjson', 'cpu', 'jit', 'vga', 'audio', 'crt',
                 'hardware', 'hardware/machine', 'hardware/device', 'window',
                 'hardware/chip8', 'hardware/ia64', 'hardware/mos',
+                'hardware/mos/nes', 'hardware/mos/a2600',
                 'hardware/other', 'hardware/rca', 'hardware/x86', 'hardware/z80',
                 'hardware/machine/chip8', 'hardware/machine/ia64',
-                'hardware/machine/mos', 'hardware/machine/other',
+                'hardware/machine/mos', 'hardware/machine/mos/nes',
+                'hardware/machine/mos/a2600', 'hardware/machine/other',
                 'hardware/machine/rca', 'hardware/machine/x86', 'hardware/machine/z80',
                 'vga/ia64', 'vga/mos', 'vga/rca', 'vga/multi', 'vga/x86',
                 'cpu/chip8', 'cpu/ia64', 'cpu/mos', 'cpu/other', 'cpu/rca', 'cpu/x86', 'cpu/z80',
-                'src', build_dir]
+                'src', 'compat/86box', 'compat/86box/include',
+                'third_party/86box/v6.0/src/include', build_dir]
     inc_flags = ' '.join(f'-I{d}' for d in inc_dirs)
 
     defs_list = [f'HAVE_{t.upper()}' for t in targets]
@@ -925,6 +1204,22 @@ def main():
         lines.append(f'build {obj}: cc {src}')
         lines.append(f'  CFLAGS = {unified_cflags}')
         all_objs.append(obj)
+    # the device type registry: the types whose sources are linked
+    dev_types = device_types(DEVICE_TYPE_XML)
+    types_src = f'{build_dir}/generated/device_types.c'
+    parts = machine_parts(set(targets))
+    known = {n for n, _, _ in dev_types}
+    for machine, path, ptype, opts, flags in parts:
+        # a settings part's type must be in the registry: the Machine
+        # Manager finds its options there
+        if flags & 2 and ptype not in known:
+            die(f'machine {machine}: settings part "{path}" has type "{ptype}", '
+                f'which has no <type> in data/device XML')
+    write_device_types(types_src, dev_types, set(srcs), parts)
+    lines.append(f'build {build_dir}/generated/device_types.o: cc {types_src}')
+    lines.append(f'  CFLAGS = {unified_cflags}')
+    all_objs.append(f'{build_dir}/generated/device_types.o')
+    test_dev_types = device_types(DEVICE_TYPE_XML + TEST_DEVICE_TYPE_XML)
 
     lines.append('')
     # a Windows linker writes gemu.exe whatever it is told; name it so, or
@@ -976,15 +1271,33 @@ def main():
         if not all(features.get(n, False) for n in t.get('needs', [])):
             continue
         name = t['name']
+        if t['kind'] == 'device':
+            # A source that doesn't exist is a mistake in this table; one that
+            # exists but isn't configured belongs to a family left out
+            # (--target-list): the test just isn't built.
+            absent = [s for s in t['links'] if not os.path.exists(s)]
+            if absent:
+                die(f'test {name}: {", ".join(absent)} not found')
+            unconfigured = [s for s in t['links'] if s not in obj_of]
+            if unconfigured:
+                print(f'configure: test {name} skipped ({", ".join(unconfigured)} not configured)')
+                continue
         test_obj = f'{build_dir}/tests/{name}.o'
         exe = f'{build_dir}/tests/{name}{exe_suffix}'
         lines.append(f'build {test_obj}: cc {t["src"]}')
         lines.append(f'  CFLAGS = {unified_cflags}{test_cflags} {t.get("cflags", "")}'.rstrip())
         if t['kind'] == 'device':
-            missing = [s for s in t['links'] if s not in obj_of]
-            if missing:
-                die(f'test {name}: {", ".join(missing)} not in the configured sources')
             objs = [test_obj] + [obj_of[s] for s in t['links']]
+            if 'core/src/dev/device.c' in t['links'] and 'core/src/dev/parts.c' not in t['links']:
+                objs.append(obj_of['core/src/dev/parts.c'])
+            if 'core/src/dev/device.c' in t['links']:
+                # its own type registry: the types it links (and its own)
+                reg_src = f'{build_dir}/tests/{name}_types.c'
+                write_device_types(reg_src, test_dev_types, set(t['links']) | {t['src']})
+                reg_obj = f'{build_dir}/tests/{name}_types.o'
+                lines.append(f'build {reg_obj}: cc {reg_src}')
+                lines.append(f'  CFLAGS = {unified_cflags}')
+                objs.append(reg_obj)
         else:
             drop = {main_obj} | {obj_of[s] for s in t.get('replaces', [])}
             objs = [test_obj] + [o for o in all_objs if o not in drop]

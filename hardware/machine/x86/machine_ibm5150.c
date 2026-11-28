@@ -1,11 +1,22 @@
 #include "ibm5150.h"
+#include "controller/i8237_dev.h"
+#include "controller/i8255_dev.h"
+#include "controller/i8259_dev.h"
+#include "serial/ins8250_dev.h"
+#include "storage/ibm_hdc_dev.h"
+#include "storage/upd765_dev.h"
+#include "timer/i8253_dev.h"
+#include "pc_video_dev.h"
+#include "gemu/dev/option.h"
+#include "gemu/dev/state.h"
+#include "gemu/dev/stream.h"
+#include "audio/pc_speaker.h"
 #include "cgafont8x8.h"
 #include "mdafont8x14.h"
 #include "gemu/util.h"
 #include "gemu/screendump.h"
 #include "gemu/sha256.h"
 #include <ctype.h>
-#include <SDL2/SDL.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -34,20 +45,20 @@
  * writes reach both, and the CGA's reads are what comes back. */
 static bool herc_mem(const Ibm5150State *s, uint32_t addr) {
     return s->has_herc && addr >= IBM5150_MDA_BASE &&
-           hercules_mem_decoded(&s->herc, addr - IBM5150_MDA_BASE);
+           hercules_mem_decoded(s->herc, addr - IBM5150_MDA_BASE);
 }
 
 static bool video_mem_read(const Ibm5150State *s, uint32_t addr, uint8_t *val) {
     if (herc_mem(s, addr) && !(s->has_cga && addr >= IBM5150_CGA_BASE && addr < IBM5150_CGA_END)) {
-        *val = hercules_mem_read(&s->herc, addr - IBM5150_MDA_BASE);
+        *val = hercules_mem_read(s->herc, addr - IBM5150_MDA_BASE);
         return true;
     }
     if (s->has_mda && addr >= IBM5150_MDA_BASE && addr < IBM5150_MDA_END) {
-        *val = mda_mem_read(&s->mda, addr - IBM5150_MDA_BASE);
+        *val = mda_mem_read(s->mda, addr - IBM5150_MDA_BASE);
         return true;
     }
     if (s->has_cga && addr >= IBM5150_CGA_BASE && addr < IBM5150_CGA_END) {
-        *val = cga_mem_read(&s->cga, addr - IBM5150_CGA_BASE);
+        *val = cga_mem_read(s->cga, addr - IBM5150_CGA_BASE);
         return true;
     }
     return false;
@@ -55,68 +66,32 @@ static bool video_mem_read(const Ibm5150State *s, uint32_t addr, uint8_t *val) {
 
 static bool video_mem_write(Ibm5150State *s, uint32_t addr, uint8_t val) {
     if (herc_mem(s, addr)) {
-        hercules_mem_write(&s->herc, addr - IBM5150_MDA_BASE, val);
+        hercules_mem_write(s->herc, addr - IBM5150_MDA_BASE, val);
         if (!(s->has_cga && addr >= IBM5150_CGA_BASE && addr < IBM5150_CGA_END)) return true;
     }
     if (s->has_mda && addr >= IBM5150_MDA_BASE && addr < IBM5150_MDA_END) {
-        mda_mem_write(&s->mda, addr - IBM5150_MDA_BASE, val);
+        mda_mem_write(s->mda, addr - IBM5150_MDA_BASE, val);
         return true;
     }
     if (s->has_cga && addr >= IBM5150_CGA_BASE && addr < IBM5150_CGA_END) {
-        cga_mem_write(&s->cga, addr - IBM5150_CGA_BASE, val);
+        cga_mem_write(s->cga, addr - IBM5150_CGA_BASE, val);
         return true;
     }
     return false;
 }
 
-/* Registers: MDA at 0x3B0-0x3BB (0x3BC- is its printer port), CGA at
- * 0x3D0-0x3DF. */
-static bool mda_port(const Ibm5150State *s, uint16_t port) {
-    return s->has_mda && port >= 0x3B0 && port <= 0x3BB;
-}
-
-/* Hercules: the MDA's, and its configuration switch at 0x3BF. */
-static bool herc_port(const Ibm5150State *s, uint16_t port) {
-    return s->has_herc && ((port >= 0x3B0 && port <= 0x3BB) || port == 0x3BF);
-}
-
-static bool cga_port(const Ibm5150State *s, uint16_t port) {
-    return s->has_cga && port >= 0x3D0 && port <= 0x3DF;
-}
-
 /* Both cards run; the primary's frames pace the machine. */
 static bool video_tick(Ibm5150State *s, uint32_t clocks) {
-    bool mda_frame = s->has_mda && mda_tick(&s->mda, clocks);
-    bool herc_frame = s->has_herc && hercules_tick(&s->herc, clocks, IBM5150_CPU_HZ);
-    bool cga_frame = s->has_cga && cga_tick(&s->cga, clocks);
+    bool mda_frame = s->has_mda && gemu_mda_tick(s->dev_mda, clocks);
+    bool herc_frame = s->has_herc && gemu_hercules_tick(s->dev_herc, clocks, IBM5150_CPU_HZ);
+    bool cga_frame = s->has_cga && gemu_cga_tick(s->dev_cga, clocks);
     return s->vga == X86_VGA_MDA ? mda_frame : s->vga == X86_VGA_HERCULES ? herc_frame : cga_frame;
 }
 
-/* The card on the monitor the window shows (View menu). */
-static X86VgaType shown_card(const Ibm5150State *s) {
+/* The screen on the monitor the window shows (View menu). */
+static GemuScreen *shown_screen(const Ibm5150State *s) {
     int head = s->display ? gemu_display_head(s->display) : 0;
-    return s->head_card[head < s->n_heads ? head : 0];
-}
-
-static void render_card(Ibm5150State *s, X86VgaType card) {
-    if (card == X86_VGA_MDA) {
-        s->fb_w = MDA_WIDTH;
-        s->fb_h = MDA_HEIGHT;
-        mda_render(&s->mda, s->fb, mdafont8x14);
-    } else if (card == X86_VGA_HERCULES) {
-        s->fb_w = HERCULES_WIDTH;
-        s->fb_h = HERCULES_HEIGHT;
-        hercules_render(&s->herc, s->fb, mdafont8x14);
-    } else {
-        s->fb_w = IBM5150_CGA_FB_W;
-        s->fb_h = IBM5150_CGA_FB_H;
-        cga_render(&s->cga, s->fb, s->fb_w, s->fb_h, cgafont8x8);
-    }
-}
-
-/* The main window's monitor (screendump). */
-static void video_render(Ibm5150State *s) {
-    render_card(s, shown_card(s));
+    return s->head_screen[head < s->n_heads ? head : 0];
 }
 
 /* Every monitor that's on screen: the main window's, and any detached into
@@ -124,8 +99,8 @@ static void video_render(Ibm5150State *s) {
 static void video_present(Ibm5150State *s) {
     for (int i = 0; i < s->n_heads; i++) {
         if (!gemu_display_head_shown(s->display, i)) continue;
-        render_card(s, s->head_card[i]);
-        gemu_display_render_head(s->display, i, s->fb, s->fb_w, s->fb_h);
+        const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
+        gemu_display_render_head(s->display, i, b->pix, b->width, b->height);
     }
 }
 
@@ -150,13 +125,16 @@ static uint8_t bus_read8(uint32_t addr, void *ud) {
         return s->bios[addr - IBM5150_BIOS_BASE];
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped)
         return s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
-    return 0xFF;
+    /* a card's memory, or open bus (FFh) - the space only when a card
+     * has mapped some (the boot reads unclaimed memory often) */
+    return gemu_space_mappings(s->isa_mem) ? gemu_space_read8(s->isa_mem, addr) : 0xFF;
 }
 static void bus_write8(uint32_t addr, uint8_t val, void *ud) {
     Ibm5150State *s = ud;
     if (addr < s->ram_size) { s->ram[addr] = val; return; }
     if (video_mem_write(s, addr, val)) return;
-    /* ROM regions: writes silently ignored, matching real hardware */
+    /* the board's ROMs ignore writes, matching real hardware; a card may not */
+    if (gemu_space_mappings(s->isa_mem)) gemu_space_write8(s->isa_mem, addr, val);
 }
 
 /* Monitor memory view (20-bit physical): RAM, video RAM and the ROMs are
@@ -179,7 +157,7 @@ static bool ibm5150_mon_read(void *ud, uint64_t addr, uint8_t *val) {
         *val = s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
         return true;
     }
-    return false;
+    return addr <= 0xFFFFF && gemu_space_peek8(s->isa_mem, addr, val);   /* a card's ROM */
 }
 
 static bool ibm5150_mon_write(void *ud, uint64_t addr, uint8_t val) {
@@ -209,31 +187,28 @@ static void iolog(Ibm5150State *s, uint16_t port, bool is_write, uint8_t val) {
     }
 }
 
-/* ── Speaker ─────────────────────────────────────────────────────────────── *
+/* ── Speaker and sound ───────────────────────────────────────────────────── *
  *
- * The speaker sounds PIT channel 2's square wave when PB0 (gate) and PB1
- * (data) are both set; the tone generator is retuned whenever either the
- * port or the channel changes. */
+ * The speaker is a device (board/speaker, a pc-speaker): PIT channel 2's
+ * output and PPI port B bit 1 drive it, and its stream goes through the
+ * machine's mixer to the audio output - in emulated time, edge by edge. */
 
-static void update_speaker(Ibm5150State *s) {
-    if (!s->speaker) return;
-    const I8253Channel *c = &s->pit.ch[2];
-    bool on = (s->ppi.port_b & 0x03) == 0x03 && c->mode == 3 && c->counting;
-    if (on) {
-        unsigned div = c->reload ? c->reload : 0x10000u;
-        rca_pcspk_set_freq(s->speaker, PIT_HZ / div);
-    }
-    rca_pcspk_set_gate(s->speaker, on);
+#define IBM5150_AUDIO_HZ 48000
+/* bytes of float samples to keep queued: 50 ms */
+#define IBM5150_AUDIO_QUEUE_MAX (IBM5150_AUDIO_HZ / 20 * sizeof(float))
+
+static void audio_sink(void *ud, const float *samples, size_t frames) {
+    gemu_audio_queue(ud, samples, frames);
 }
 
 /* ── Keyboard ────────────────────────────────────────────────────────────── */
 
 static bool kb_enabled(const Ibm5150State *s) {
-    return !(s->ppi.port_b & 0x80) && (s->ppi.port_b & 0x40);
+    return !(s->ppi->port_b & 0x80) && (s->ppi->port_b & 0x40);
 }
 
 static void kb_update_irq(Ibm5150State *s) {
-    i8259_set_irq(&s->pic, 1, s->kb_full && !(s->ppi.port_b & 0x80));
+    gemu_line_set(s->kb_irq, s->kb_full && !(s->ppi->port_b & 0x80));
 }
 
 /* Shift the next byte into the PPI if the keyboard may send one. */
@@ -242,9 +217,9 @@ static void kb_service(Ibm5150State *s) {
     if (s->kb_reset_at) {
         if (s->cycles < s->kb_reset_at) return;
         s->kb_reset_at = 0;
-        s->ppi.kb_data = 0xAA;
+        s->ppi->kb_data = 0xAA;
     } else if (s->kbq_len > 0) {
-        s->ppi.kb_data = s->kbq[0];
+        s->ppi->kb_data = s->kbq[0];
         memmove(s->kbq, s->kbq + 1, (size_t)(s->kbq_len - 1));
         s->kbq_len--;
     } else {
@@ -265,151 +240,187 @@ static void kb_port_b_changed(Ibm5150State *s, uint8_t old, uint8_t val) {
     }
     if (val & 0x80) {                            /* clear: empty the shift register */
         s->kb_full = false;
-        s->ppi.kb_data = 0;
+        s->ppi->kb_data = 0;
     }
     kb_update_irq(s);
 }
 
-/* ── I/O ports ───────────────────────────────────────────────────────────── */
+/* ── I/O ports ───────────────────────────────────────────────────────────── *
+ *
+ * The PC decodes A0-A9 only: the "io" space mirrors 0-3FFh across all 64K.
+ * ibm5150_io_map() lists what this configuration has there, in priority
+ * order (the first range to claim a port for reads, or for writes, gets
+ * it); io_build() maps each range at a priority that keeps that order.
+ * The chips' ranges use their devices' handlers; the display adapters,
+ * the NMI mask and the empty slots are the machine's.  Ports nobody claims
+ * read $FF (the bus floats high) and are logged once (iolog). */
 
-/* Standard adapters this machine doesn't have.  POST probes all of them,
- * so accesses are expected and not worth logging; the bus floats high. */
-static bool empty_slot(uint16_t port) {
-    return (port >= 0x200 && port <= 0x20F) ||   /* game port */
-           (port >= 0x210 && port <= 0x217) ||   /* 5161 expansion unit */
-           (port >= 0x320 && port <= 0x32F) ||   /* fixed disk adapters (when absent) */
-           (port >= 0x278 && port <= 0x27F) ||   /* LPT2 */
-           (port >= 0x2F8 && port <= 0x2FF) ||   /* COM2 */
-           (port >= 0x378 && port <= 0x37F) ||   /* LPT1 */
-           (port >= 0x3B0 && port <= 0x3BF) ||   /* MDA + its printer port (when absent) */
-           (port >= 0x3D0 && port <= 0x3DF) ||   /* CGA (when absent) */
-           (port >= 0x3F0 && port <= 0x3F7) ||   /* diskette adapter (when absent) */
-           (port >= 0x3F8 && port <= 0x3FF);     /* COM1 */
+#define MS(ud) ((Ibm5150State *)(ud))
+static void    nmi_w(void *ud, uint64_t o, uint8_t v)  { (void)o; MS(ud)->nmi_mask = v; }
+/* Standard adapters this machine doesn't have: POST probes them all, so
+ * the accesses are expected and not worth logging; the bus floats high. */
+static uint8_t empty_r(void *ud, uint64_t o)           { (void)ud; (void)o; return 0xFF; }
+static void    empty_w(void *ud, uint64_t o, uint8_t v) { (void)ud; (void)o; (void)v; }
+static bool    empty_peek(void *ud, uint64_t o, uint8_t *v) { (void)ud; (void)o; *v = 0xFF; return true; }
+
+static const GemuHandlers nmi_io   = { .w8 = nmi_w };
+static const GemuHandlers empty_io = { .r8 = empty_r, .w8 = empty_w, .peek8 = empty_peek };
+
+/* What follows a write on the board, stacked (shared) after the chip's own
+ * handler so it sees the chip already updated: the keyboard clock/clear
+ * after port B.  (PB0's gate for PIT channel 2 and PB1's speaker data are
+ * lines.) */
+static void port_b_written(void *ud, uint64_t o, uint8_t v) {
+    Ibm5150State *s = ud;
+    (void)o;
+    uint8_t old = s->port_b;
+    s->port_b = v;
+    kb_port_b_changed(s, old, v);
+}
+static const GemuHandlers ppib_after = { .w8 = port_b_written };
+
+static void io_unmapped_read(void *ud, uint64_t addr, unsigned n) {
+    (void)n;
+    iolog(ud, (uint16_t)(addr & 0x3FF), false, 0);
+}
+static void io_unmapped_write(void *ud, uint64_t addr, unsigned n, uint64_t v) {
+    (void)n;
+    iolog(ud, (uint16_t)(addr & 0x3FF), true, (uint8_t)v);
+}
+
+typedef struct {
+    uint16_t            lo, hi;
+    const GemuHandlers *h;
+    void               *ud;
+    const char         *name;
+} IoRange;
+
+#define IO_MAX_RANGES 32
+
+/* This configuration's ports, highest priority first. */
+static int ibm5150_io_map(const Ibm5150State *s, IoRange *r) {
+    int n = 0;
+    void *m = (void *)s;
+#define RANGE(l, h, hd, u, nm) (r[n++] = (IoRange){ (l), (h), (hd), (u), (nm) })
+    RANGE(0x000, 0x00F, &gemu_i8237_io,      s->dev_dma, "8237 DMA");
+    RANGE(0x020, 0x021, &gemu_i8259_io,      s->dev_pic, "8259 PIC");
+    RANGE(0x040, 0x043, &gemu_i8253_io,      s->dev_pit, "8253 PIT");
+    RANGE(0x060, 0x063, &gemu_i8255_io,      s->dev_ppi, "8255 PPI");
+    RANGE(0x080, 0x083, &gemu_i8237_page_io, s->dev_dma, "DMA page registers");
+    RANGE(0x0A0, 0x0AF, &nmi_io,             m,          "NMI mask");
+    /* MDA 3B0-3BB (3BC- is its printer port); Hercules adds 3BF */
+    if (s->has_mda)    RANGE(0x3B0, 0x3BB, &gemu_mda_io,          s->dev_mda,  "MDA");
+    if (s->has_herc) { RANGE(0x3B0, 0x3BB, &gemu_hercules_io,     s->dev_herc, "Hercules");
+                       RANGE(0x3BF, 0x3BF, &gemu_hercules_cfg_io, s->dev_herc, "Hercules configuration"); }
+    if (s->has_cga)    RANGE(0x3D0, 0x3DF, &gemu_cga_io,          s->dev_cga,  "CGA");
+    if (s->has_fdc)    RANGE(0x3F0, 0x3F7, &gemu_upd765_io,  s->dev_fdc, "diskette adapter (765)");
+    if (s->has_hdc)    RANGE(0x320, 0x323, &gemu_ibm_hdc_io, s->dev_hdc, "fixed disk adapter");
+    if (s->has_com[0]) RANGE(0x3F8, 0x3FF, &gemu_ins8250_io, s->dev_com[0], "COM1 (8250)");
+    if (s->has_com[1]) RANGE(0x2F8, 0x2FF, &gemu_ins8250_io, s->dev_com[1], "COM2 (8250)");
+    RANGE(0x200, 0x20F, &empty_io, m, "game port (empty)");
+    RANGE(0x210, 0x217, &empty_io, m, "expansion unit (empty)");
+    RANGE(0x320, 0x32F, &empty_io, m, "fixed disk adapters (empty)");
+    RANGE(0x278, 0x27F, &empty_io, m, "LPT2 (empty)");
+    RANGE(0x2F8, 0x2FF, &empty_io, m, "COM2 (empty)");
+    RANGE(0x378, 0x37F, &empty_io, m, "LPT1 (empty)");
+    RANGE(0x3B0, 0x3BF, &empty_io, m, "MDA and its printer port (empty)");
+    RANGE(0x3D0, 0x3DF, &empty_io, m, "CGA (empty)");
+    RANGE(0x3F0, 0x3F7, &empty_io, m, "diskette adapter (empty)");
+    RANGE(0x3F8, 0x3FF, &empty_io, m, "COM1 (empty)");
+#undef RANGE
+    return n;
+}
+
+static bool reads(const GemuHandlers *h)  { return h->r8 != NULL; }
+static bool writes(const GemuHandlers *h) { return h->w8 != NULL; }
+
+/* Map every range: earlier ranges get higher priorities, so they win. */
+static bool io_build(Ibm5150State *s) {
+    IoRange r[IO_MAX_RANGES];
+    int n = ibm5150_io_map(s, r);
+    for (int i = 0; i < n; i++) {
+        GemuMapping *mp = gemu_space_map(s->io, r[i].lo, (uint64_t)(r[i].hi - r[i].lo + 1),
+                                         r[i].h, r[i].ud, n - i, 0);
+        if (!mp) return false;
+        gemu_mapping_set_name(mp, r[i].name);
+        /* the board's reaction, at the chip's priority, after it */
+        if (r[i].h == &gemu_i8255_io) {
+            GemuMapping *after = gemu_space_map(s->io, 0x061, 1, &ppib_after, s, n - i,
+                                                GEMU_MAP_SHARED);
+            if (!after) return false;
+            gemu_mapping_set_name(after, "keyboard (after port B)");
+        }
+    }
+    gemu_space_set_unmapped(s->io, 0xFF, io_unmapped_read, io_unmapped_write, s);
+    return gemu_space_mirror(s->io, 0, 0x10000, 0x3FF);
 }
 
 static uint8_t io_read8(uint16_t port, void *ud) {
-    Ibm5150State *s = ud;
-    port &= 0x3FF;   /* the PC decodes only A0-A9 */
-    if (port <= 0x0F) return i8237_io_read(&s->dma, port);
-    if (port >= 0x20 && port <= 0x21) return i8259_io_read(&s->pic, port);
-    if (port >= 0x40 && port <= 0x43) return i8253_io_read(&s->pit, port);
-    if (port >= 0x60 && port <= 0x63) return i8255_io_read(&s->ppi, port);
-    if (port >= 0x80 && port <= 0x83) return i8237_page_read(&s->dma, port);
-    if (mda_port(s, port)) return mda_io_read(&s->mda, port);
-    if (herc_port(s, port)) return hercules_io_read(&s->herc, port);
-    if (cga_port(s, port)) return cga_io_read(&s->cga, port);
-    if (s->has_fdc && port >= 0x3F0 && port <= 0x3F7) return upd765_read(&s->fdc, port);
-    if (s->has_hdc && port >= 0x320 && port <= 0x323) return ibm_hdc_read(&s->hdc, port - 0x320);
-    if (s->has_com[0] && port >= 0x3F8 && port <= 0x3FF) return ins8250_read(&s->com[0], port & 7);
-    if (s->has_com[1] && port >= 0x2F8 && port <= 0x2FF) return ins8250_read(&s->com[1], port & 7);
-    if (empty_slot(port)) return 0xFF;
-    iolog(s, port, false, 0);
-    return 0xFF;
+    return gemu_space_read8(((Ibm5150State *)ud)->io, port);
 }
+
 static void io_write8(uint16_t port, uint8_t val, void *ud) {
-    Ibm5150State *s = ud;
-    port &= 0x3FF;
-    if (port <= 0x0F) { i8237_io_write(&s->dma, port, val); return; }
-    if (port >= 0x20 && port <= 0x21) { i8259_io_write(&s->pic, port, val); return; }
-    if (port >= 0x40 && port <= 0x43) {
-        i8253_io_write(&s->pit, port, val);
-        update_speaker(s);
-        return;
-    }
-    if (port >= 0x60 && port <= 0x63) {
-        uint8_t old = s->ppi.port_b;
-        i8255_io_write(&s->ppi, port, val);
-        if ((port & 3) == 1) {
-            i8253_set_gate(&s->pit, 2, val & 0x01);
-            kb_port_b_changed(s, old, val);
-            update_speaker(s);
+    gemu_space_write8(((Ibm5150State *)ud)->io, port, val);
+}
+
+/* The range that gets port p's reads (or writes): the first that has it. */
+static int io_owner(const IoRange *r, int n, unsigned p, bool write) {
+    for (int i = 0; i < n; i++)
+        if (p >= r[i].lo && p <= r[i].hi && (write ? writes(r[i].h) : reads(r[i].h)))
+            return i;
+    return -1;
+}
+
+/* ioports: the port map, as the CPU sees it now - each range's ports that
+ * it actually owns (earlier ranges shadow later ones), in port order. */
+static GemuMonCmd ibm5150_cmd_ioports(GemuMonitor *mon, const char *args, void *ud) {
+    const Ibm5150State *s = ud;
+    (void)args;
+    IoRange r[IO_MAX_RANGES];
+    int n = ibm5150_io_map(s, r);
+    struct { uint16_t lo, hi; int range; } span[0x400];
+    int n_span = 0;
+    for (int i = 0; i < n; i++) {
+        int start = -1;
+        for (unsigned p = r[i].lo; p <= (unsigned)r[i].hi + 1u; p++) {
+            bool owned = p <= r[i].hi &&
+                         ((reads(r[i].h) && io_owner(r, n, p, false) == i) ||
+                          (writes(r[i].h) && io_owner(r, n, p, true) == i));
+            if (owned && start < 0) start = (int)p;
+            if (!owned && start >= 0) {
+                span[n_span++] = (typeof(span[0])){ (uint16_t)start, (uint16_t)(p - 1u), i };
+                start = -1;
+            }
         }
-        return;
     }
-    if (port >= 0x80 && port <= 0x83) { i8237_page_write(&s->dma, port, val); return; }
-    if (port >= 0xA0 && port <= 0xAF) { s->nmi_mask = val; return; }
-    if (mda_port(s, port)) { mda_io_write(&s->mda, port, val); return; }
-    if (herc_port(s, port)) { hercules_io_write(&s->herc, port, val); return; }
-    if (cga_port(s, port)) { cga_io_write(&s->cga, port, val); return; }
-    if (s->has_fdc && port >= 0x3F0 && port <= 0x3F7) { upd765_write(&s->fdc, port, val); return; }
-    if (s->has_hdc && port >= 0x320 && port <= 0x323) { ibm_hdc_write(&s->hdc, port - 0x320, val); return; }
-    if (s->has_com[0] && port >= 0x3F8 && port <= 0x3FF) { ins8250_write(&s->com[0], port & 7, val); return; }
-    if (s->has_com[1] && port >= 0x2F8 && port <= 0x2FF) { ins8250_write(&s->com[1], port & 7, val); return; }
-    if (empty_slot(port)) return;
-    iolog(s, port, true, val);
+    for (int i = 1; i < n_span; i++)          /* insertion sort by port */
+        for (int j = i; j > 0 && span[j - 1].lo > span[j].lo; j--) {
+            typeof(span[0]) t = span[j]; span[j] = span[j - 1]; span[j - 1] = t;
+        }
+    for (int i = 0; i < n_span; i++) {
+        const IoRange *q = &r[span[i].range];
+        gemu_monitor_printf(mon, "  %03X-%03X  %s%s\n", span[i].lo, span[i].hi, q->name,
+                            !reads(q->h) ? " (write only)" : "");
+    }
+    gemu_monitor_printf(mon, "  (anything else reads FF and is logged as unhandled)\n");
+    return GEMU_MON_NONE;
 }
 
-/* ── Diskette adapter wiring: IRQ6, DMA channel 2 ────────────────────────── */
-
-static void fdc_set_irq(void *ud, bool level) {
-    Ibm5150State *s = ud;
-    i8259_set_irq(&s->pic, 6, level);
-}
-
-static bool fdc_dma_from_mem(void *ud, uint8_t *val, bool *tc) {
-    Ibm5150State *s = ud;
-    uint32_t phys;
-    if (!i8237_transfer(&s->dma, 2, &phys, tc)) return false;
-    *val = bus_read8(phys, s);
-    return true;
-}
-
-static bool fdc_dma_to_mem(void *ud, uint8_t val, bool *tc) {
-    Ibm5150State *s = ud;
-    uint32_t phys;
-    if (!i8237_transfer(&s->dma, 2, &phys, tc)) return false;
-    bus_write8(phys, val, s);
-    return true;
-}
-
-/* ── Fixed disk adapter wiring: IRQ5, DMA channel 3 ──────────────────────── */
-
-static void hdc_set_irq(void *ud, bool level) {
-    Ibm5150State *s = ud;
-    i8259_set_irq(&s->pic, s->hdc_irq, level);
-}
-
-static bool hdc_dma_from_mem(void *ud, uint8_t *val, bool *tc) {
-    Ibm5150State *s = ud;
-    uint32_t phys;
-    if (!i8237_transfer(&s->dma, 3, &phys, tc)) return false;
-    *val = bus_read8(phys, s);
-    return true;
-}
-
-static bool hdc_dma_to_mem(void *ud, uint8_t val, bool *tc) {
-    Ibm5150State *s = ud;
-    uint32_t phys;
-    if (!i8237_transfer(&s->dma, 3, &phys, tc)) return false;
-    bus_write8(phys, val, s);
-    return true;
-}
-
-/* ── Asynchronous communications adapters: COM1 on IRQ4, COM2 on IRQ3 ───── */
-
-static void com1_set_irq(void *ud, bool level) {
-    Ibm5150State *s = ud;
-    i8259_set_irq(&s->pic, 4, level);
-}
-
-static void com2_set_irq(void *ud, bool level) {
-    Ibm5150State *s = ud;
-    i8259_set_irq(&s->pic, 3, level);
-}
+/* ── Adapters' wiring ─────────────────────────────────────────────────────── *
+ *
+ * The diskette adapter is IRQ 6 / DMA 2, the fixed disk adapter IRQ 5 (or 2)
+ * / DMA 3, COM1 IRQ 4 and COM2 IRQ 3: lines and DMA channels set up in
+ * build_board().  Here only which adapters there are. */
 
 static void attach_com(Ibm5150State *s, int n) {
-    Ins8250 *u = &s->com[n];
-    u->clock_hz = IBM5150_CPU_HZ;
-    u->set_irq = n == 0 ? com1_set_irq : com2_set_irq;
-    u->ud = s;
     s->has_com[n] = true;
 }
 
-/* -device msmouse: the mouse and the serial adapter it plugs into. */
+/* -device msmouse: the mouse and the serial adapter it plugs into (once
+ * the adapter's device exists: see build_board()). */
 static void attach_mouse(Ibm5150State *s, int com) {
-    attach_com(s, com - 1);
     msmouse_init(&s->mouse, IBM5150_CPU_HZ);
-    Ins8250 *u = &s->com[com - 1];
+    Ins8250 *u = s->com[com - 1];
     u->dev = &s->mouse;
     u->dev_lines = msmouse_lines;
     u->dev_rx = msmouse_rx;
@@ -442,23 +453,12 @@ static GemuMonCmd ibm5150_cmd_mouse_button(GemuMonitor *mon, const char *args, v
 
 static bool cpu_intr_pending(void *ud) {
     Ibm5150State *s = ud;
-    return i8259_intr(&s->pic);
+    return i8259_intr(s->pic);
 }
 
 static uint8_t cpu_intr_ack(void *ud) {
     Ibm5150State *s = ud;
-    return i8259_ack(&s->pic);
-}
-
-/* PIT outputs: channel 0 is IRQ0, channel 1 requests a DRAM refresh cycle
- * on DMA channel 0, channel 2 feeds the speaker and PPI port C bit 5. */
-static void pit_out_changed(void *ud, unsigned ch, bool level) {
-    Ibm5150State *s = ud;
-    switch (ch) {
-    case 0: i8259_set_irq(&s->pic, 0, level); break;
-    case 1: if (level) i8237_refresh(&s->dma); break;
-    case 2: s->ppi.timer2_out = level; break;
-    }
+    return gemu_i8259_ack(s->dev_pic);
 }
 
 static void on_unknown_opcode(X86Cpu *cpu, uint8_t opcode, void *ud) {
@@ -481,20 +481,70 @@ static bool advance(Ibm5150State *s, unsigned clocks) {
     s->cycles += clocks;
     s->pit_phase += clocks;
     if (s->pit_phase >= 4) {
-        i8253_tick(&s->pit, s->pit_phase / 4);
+        i8253_tick(s->pit, s->pit_phase / 4);
         s->pit_phase %= 4;
     }
     kb_service(s);
-    if (s->has_fdc) upd765_tick(&s->fdc, clocks);
-    if (s->has_hdc) ibm_hdc_tick(&s->hdc, clocks);
+    if (s->has_fdc) upd765_tick(s->fdc, clocks);
+    if (s->has_hdc) ibm_hdc_tick(s->hdc, clocks);
     if (s->has_mouse) msmouse_tick(&s->mouse, clocks);
     for (int i = 0; i < 2; i++)
-        if (s->has_com[i]) ins8250_tick(&s->com[i], clocks);
+        if (s->has_com[i]) ins8250_tick(s->com[i], clocks);
     return video_tick(s, clocks);
 }
 
-static bool step_cpu(Ibm5150State *s) {
-    return advance(s, x86_step(&s->cpu));
+/* ── The 8088 on the scheduler ────────────────────────────────────────────── *
+ *
+ * The CPU is the machine's executor: the scheduler gives it a budget of
+ * CPU clocks, it runs instructions and clocks the board's chips after each
+ * one (advance()), as the machine always has.  A run also ends at the
+ * instruction where the display adapter starts a frame (the front end then
+ * shows it), at an exec breakpoint, or when a monitor "step N" has run its
+ * N instructions - each by stopping the machine, which leaves its time
+ * exactly where the CPU got. */
+
+static uint64_t cpu_run(void *ud, uint64_t budget) {
+    Ibm5150State *s = ud;
+    (void)budget;                      /* gemu_executor_budget() can shrink mid-run */
+    s->run_done = 0;
+    while (s->run_done < gemu_executor_budget(s->cpu_exec)) {
+        if (s->steps_left) {           /* stepping: no breakpoints, frames don't stop it */
+            unsigned c = x86_step(&s->cpu);
+            s->run_done += c;
+            advance(s, c);
+            if (--s->steps_left == 0) gemu_machine_stop(s->machine);
+            continue;
+        }
+        if (s->check_bp && !s->cpu.halted &&
+            gemu_monitor_check_exec(s->monitor, x86_linear(s->cpu.cs, s->cpu.ip))) {
+            gemu_machine_stop(s->machine);
+            break;
+        }
+        unsigned c = x86_step(&s->cpu);
+        s->run_done += c;
+        if (advance(s, c)) gemu_machine_stop(s->machine);   /* a new frame */
+    }
+    return s->run_done;
+}
+
+static uint64_t cpu_elapsed(void *ud) { return ((Ibm5150State *)ud)->run_done; }
+
+static const GemuExecutorOps cpu_ops = { cpu_run, cpu_elapsed };
+
+/* Run to the next frame (or breakpoint). */
+static void run_frame(Ibm5150State *s) {
+    s->check_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
+    gemu_machine_run_until(s->machine, gemu_machine_time(s->machine) + GEMU_SEC(1));
+    gemu_mixer_run(s->machine);
+}
+
+/* Exactly n instructions. */
+static void run_steps(Ibm5150State *s, uint64_t n) {
+    s->steps_left = n;
+    while (s->steps_left) {   /* mixing as it goes, as frames would (wavcapture) */
+        gemu_machine_run_until(s->machine, gemu_machine_time(s->machine) + GEMU_MSEC(20));
+        gemu_mixer_run(s->machine);
+    }
 }
 
 /* ── Keyboard: XT scan code set 1, polled via gemu_display_is_key_held()
@@ -554,8 +604,8 @@ static void scan_keyboard(Ibm5150State *s) {
 
 static bool ibm5150_screendump(void *ud, const char *path) {
     Ibm5150State *s = ud;
-    video_render(s);
-    return gemu_screendump_argb(path, s->fb, s->fb_w, s->fb_h);
+    const GemuBitmap *b = gemu_screen_render(shown_screen(s));
+    return gemu_screendump_argb(path, b->pix, b->width, b->height);
 }
 
 static void kb_queue(Ibm5150State *s, uint8_t code) {
@@ -656,14 +706,15 @@ static uint32_t configure_switches(Ibm5150State *s, uint32_t ram) {
     uint32_t planar = kb >= 64 ? 64 : (kb < 16 ? 16 : kb / 16 * 16);
     uint32_t blocks = kb > 64 ? (kb - 64) / 32 : 0;
     if (blocks > 15) blocks = 15;
-    s->ppi.sw1 = (uint8_t)(((planar / 16 - 1) << 2) |
-                           (x86_vga_mono(s->vga) ? 0x30 : 0x20));   /* mono / 80x25 color */
-    s->ppi.sw2 = (uint8_t)blocks;
+    s->sw1 = (uint8_t)(((planar / 16 - 1) << 2) |
+                       (x86_vga_mono(s->vga) ? 0x30 : 0x20));   /* mono / 80x25 color */
+    s->sw2 = (uint8_t)blocks;
     return (planar + blocks * 32) << 10;
 }
 
 /* -M ibm5150,OPTS: DIP switch settings that override the ones worked out
- * from the configuration.  -1 = not given. */
+ * from the configuration: the options of the board's "switches" part
+ * (ibm5150-switches, a settings part in ibm5150.xml).  -1 = not given. */
 typedef struct {
     int floppy;      /* SW1-1: diskette drives installed (0/1) */
     int floppies;    /* SW1-7/8: how many (1-4) */
@@ -671,48 +722,67 @@ typedef struct {
     long ram_kb;     /* SW1-3/4 + SW2: memory the switches claim */
 } Switches;
 
-static bool parse_switches(const char *opts, Switches *sw) {
+static const char *const switch_onoff[] = { "auto", "on", "off", NULL };
+static const char *const switch_display[] = { "auto", "none", "cga40", "cga80", "mono", NULL };
+static const GemuOptionDef switch_opts[] = {
+    { "floppy", "Diskette drives installed (SW1-1)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_onoff },
+    { "floppies", "Number of diskette drives, 0 = as the drives given (SW1-7/8)",
+      GEMU_OPT_INT, "0", 0, 4, NULL },
+    { "display", "Display type (SW1-5/6)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_display },
+    { "ram-switch", "Memory the switches claim, 16K-544K, 0 = as fitted (SW1-3/4, SW2)",
+      GEMU_OPT_SIZE, "0", 0, 544 * 1024, NULL },
+    { NULL, NULL, 0, NULL, 0, 0, NULL },
+};
+
+/* The switch blocks as a part: their settings are the machine's -M ones. */
+const GemuDeviceType ibm5150_switches_type = {
+    .name = "ibm5150-switches", .desc = "IBM 5150 DIP switches SW1 and SW2",
+    .stateless = true, .options = switch_opts,
+};
+
+static bool switches_from(GemuDevice *d, Switches *sw) {
     *sw = (Switches){ -1, -1, -1, -1 };
-    if (!opts) return true;
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s", opts);
-    for (char *o = strtok(buf, ","); o; o = strtok(NULL, ",")) {
-        char *v = strchr(o, '=');
-        if (v) *v++ = '\0';
-        if (!v) {
-            fprintf(stderr, "gemu: -M ibm5150,%s: expected KEY=VALUE\n", o);
+    int f = gemu_opt_choice(d, "floppy");
+    if (f) sw->floppy = f == 1;
+    if (gemu_opt_int(d, "floppies")) sw->floppies = (int)gemu_opt_int(d, "floppies");
+    int disp = gemu_opt_choice(d, "display");
+    if (disp) sw->display = disp - 1;
+    uint64_t ram = gemu_opt_size(d, "ram-switch");
+    if (ram) {
+        if (ram < 16 * 1024) {
+            fprintf(stderr, "gemu: -M ibm5150: ram-switch=16K-544K (what the switches can say)\n");
             return false;
         }
-        if (strcmp(o, "floppy") == 0 && (!strcmp(v, "on") || !strcmp(v, "off"))) {
-            sw->floppy = strcmp(v, "on") == 0;
-        } else if (strcmp(o, "floppies") == 0 && v[0] >= '1' && v[0] <= '4' && !v[1]) {
-            sw->floppies = v[0] - '0';
-        } else if (strcmp(o, "display") == 0) {
-            static const char *const names[] = { "none", "cga40", "cga80", "mono" };
-            for (int i = 0; i < 4; i++) if (strcmp(v, names[i]) == 0) sw->display = i;
-            if (sw->display < 0) {
-                fprintf(stderr, "gemu: -M ibm5150: display=none|cga40|cga80|mono\n");
-                return false;
-            }
-        } else if (strcmp(o, "ram-switch") == 0) {
-            char *end;
-            sw->ram_kb = strtol(v, &end, 10);
-            if (*end == 'K' || *end == 'k') end++;
-            if (*end || sw->ram_kb < 16 || sw->ram_kb > 544) {
-                fprintf(stderr, "gemu: -M ibm5150: ram-switch=16K-544K (what the switches can say)\n");
-                return false;
-            }
-        } else if (strcmp(o, "fpu") == 0) {
+        sw->ram_kb = (long)(ram >> 10);
+    }
+    return true;
+}
+
+/* The switches before the machine is built (the RAM's size follows them):
+ * read through the same part on a machine of its own. */
+static bool parse_switches(const char *opts, Switches *sw) {
+    static const GemuDeviceType *const types[] = { &ibm5150_switches_type };
+    char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
+    /* SW1-2, the 8087's socket: not a setting while there's no 8087 */
+    for (const char *o = opts; o && *o; o += strcspn(o, ","), o += *o == ',') {
+        const char *n = *o == '-' || *o == '+' ? o + 1 : o;
+        if (!strncmp(n, "fpu", 3) && (n[3] == '=' || n[3] == ',' || !n[3])) {
             fprintf(stderr, "gemu: -M ibm5150: fpu= isn't available yet: GEMU doesn't emulate "
                             "the 8087, and software trusting the switch would crash\n");
             return false;
-        } else {
-            fprintf(stderr, "gemu: -M ibm5150: unknown switch '%s=%s' (floppy=on|off, "
-                            "floppies=1-4, display=none|cga40|cga80|mono, ram-switch=SIZE)\n", o, v);
-            return false;
         }
     }
-    return true;
+    if (!gemu_opts_route(opts, types, 1, set, why, sizeof why)) {
+        fprintf(stderr, "gemu: -M ibm5150: %s\n", why);
+        return false;
+    }
+    GemuMachine *m = gemu_machine_new("ibm5150-switches");
+    GemuDevice *d = m ? gemu_device_add(m, &ibm5150_switches_type, "switches", NULL,
+                                        set[0][0] ? set[0] : NULL) : NULL;
+    bool ok = d && switches_from(d, sw);
+    if (m && !d) fprintf(stderr, "gemu: -M ibm5150: %s\n", gemu_machine_error(m));
+    gemu_machine_free(m);
+    return ok;
 }
 
 /* Floppy drives come from -drive if=floppy / -fda / -fdb, with as many
@@ -724,24 +794,20 @@ static bool parse_switches(const char *opts, Switches *sw) {
 static void attach_floppies(Ibm5150State *s, int want) {
     int count = 0;
     for (int u = 0; u < 4; u++) {
-        s->fdc.drive[u] = gemu_drive_get(GEMU_DRIVE_IF_FLOPPY, 0, u);
+        s->floppy[u] = gemu_drive_get(GEMU_DRIVE_IF_FLOPPY, 0, u);
         /* floppies=N: the drives it counts are there, empty if not given */
-        if (!s->fdc.drive[u] && u < want) {
+        if (!s->floppy[u] && u < want) {
             char opts[32];
             snprintf(opts, sizeof(opts), "if=floppy,index=%d", u);
-            if (gemu_drive_add(opts)) s->fdc.drive[u] = gemu_drive_get(GEMU_DRIVE_IF_FLOPPY, 0, u);
+            if (gemu_drive_add(opts)) s->floppy[u] = gemu_drive_get(GEMU_DRIVE_IF_FLOPPY, 0, u);
         }
-        if (s->fdc.drive[u]) count = u + 1;
+        if (s->floppy[u]) count = u + 1;
     }
-    if (!count && (s->fdc.drive[0] = gemu_drive_add_default(GEMU_DRIVE_IF_FLOPPY, 0)))
+    if (!count && (s->floppy[0] = gemu_drive_add_default(GEMU_DRIVE_IF_FLOPPY, 0)))
         count = 1;
     if (!count) return;
     s->has_fdc = true;
-    s->fdc.set_irq = fdc_set_irq;
-    s->fdc.dma_from_mem = fdc_dma_from_mem;
-    s->fdc.dma_to_mem = fdc_dma_to_mem;
-    s->fdc.ud = s;
-    s->ppi.sw1 = (uint8_t)(s->ppi.sw1 | 0x01 | ((count - 1) << 6));
+    s->sw1 = (uint8_t)(s->sw1 | 0x01 | ((count - 1) << 6));
 }
 
 /* BIOSes from before 10/27/82 don't look for adapter ROMs, so the fixed
@@ -832,7 +898,7 @@ static bool attach_fixed_disk(Ibm5150State *s, const X86Config *cfg, const char 
         return false;
     }
 
-    IbmHdc *h = &s->hdc;
+    IbmHdc *h = s->hdc;
     for (int u = 0; u < 2; u++) {
         GemuDrive *d = gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, u);
         if (!d) continue;
@@ -872,38 +938,296 @@ static bool attach_fixed_disk(Ibm5150State *s, const X86Config *cfg, const char 
      * ROM's table - they're what the drive jumpers select. */
     s->hdc_rom_mapped = rom_on ? s->hdc_rom_size : 0;
     h->clock_hz = IBM5150_CPU_HZ;
-    h->set_irq = hdc_set_irq;
-    h->dma_to_mem = hdc_dma_to_mem;
-    h->dma_from_mem = hdc_dma_from_mem;
-    h->ud = s;
-    s->has_hdc = true;
     warn_old_bios(s);
     return true;
 }
 
-static void ibm5150_reset(Ibm5150State *s) {
-    x86_reset(&s->cpu);
-    i8237_reset(&s->dma);
-    i8259_reset(&s->pic);
-    i8253_reset(&s->pit);
-    i8255_reset(&s->ppi);
-    cga_reset(&s->cga);
-    mda_reset(&s->mda);
-    hercules_reset(&s->herc);
-    if (s->has_fdc) { s->fdc.dor = 0; upd765_reset(&s->fdc); }
-    if (s->has_hdc) ibm_hdc_reset(&s->hdc);
-    for (int i = 0; i < 2; i++)
-        if (s->has_com[i]) ins8250_reset(&s->com[i]);
-    /* The PIT's outputs start high without a change callback; the PPI's
-     * copy of timer 2 must match or POST's cassette test misses an edge. */
-    s->ppi.timer2_out = i8253_out(&s->pit, 2);
+/* ── The board as core devices ───────────────────────────────────────────── *
+ *
+ *   board            the motherboard: CPU clock bookkeeping, the NMI mask
+ *     cpu            the 8088 (its executor runs the machine)
+ *     dma pic pit ppi   the chips (i8237, i8259, i8253, i8255-pc)
+ *     kbd            the keyboard interface: the scan code queue, IRQ 1
+ *     speaker        the speaker (PIT 2 AND PB1), a sound stream
+ *   isa              the expansion slots
+ *     fdc hdc com1 com2 the adapters this configuration has
+ *     cga mda hercules  the display adapters, each with its screen
+ *
+ * Wired as the 5150 is: PIT 0 -> IRQ 0, PIT 1 -> DMA refresh, PIT 2 -> PPI
+ * PC5, PPI PB0 -> PIT gate 2; keyboard IRQ 1, COM2 3, COM1 4, fixed disk 5
+ * (or 2), diskette 6; DMA 2 diskette, 3 fixed disk.  Device resets run in
+ * that order: the chips, then the adapters, as the machine always did. */
+
+static Ibm5150State *machine_of(GemuDevice *d) { return *(Ibm5150State **)d->priv; }
+
+/* The 8088: its registers, and its executor. */
+static bool cpu_init(GemuDevice *d) {
+    Ibm5150State *s = machine_of(d);
+    X86Cpu *c = &s->cpu;
+    if (!(s->cpu_exec = gemu_executor_new(d, IBM5150_CPU_HZ, &cpu_ops, s))) return false;
+    GEMU_STATE_VAR(d, "ax", c->ax.x);
+    GEMU_STATE_VAR(d, "bx", c->bx.x);
+    GEMU_STATE_VAR(d, "cx", c->cx.x);
+    GEMU_STATE_VAR(d, "dx", c->dx.x);
+    GEMU_STATE_VAR(d, "sp", c->sp);
+    GEMU_STATE_VAR(d, "bp", c->bp);
+    GEMU_STATE_VAR(d, "si", c->si);
+    GEMU_STATE_VAR(d, "di", c->di);
+    GEMU_STATE_VAR(d, "cs", c->cs);
+    GEMU_STATE_VAR(d, "ds", c->ds);
+    GEMU_STATE_VAR(d, "es", c->es);
+    GEMU_STATE_VAR(d, "ss", c->ss);
+    GEMU_STATE_VAR(d, "ip", c->ip);
+    GEMU_STATE_VAR(d, "flags", c->flags);
+    GEMU_STATE_VAR(d, "halted", c->halted);
+    GEMU_STATE_VAR(d, "irq_pending", c->irq_pending);
+    GEMU_STATE_VAR(d, "irq_vector", c->irq_vector);
+    GEMU_STATE_VAR(d, "int_inhibit", c->int_inhibit);
+    GEMU_STATE_VAR(d, "insn_count", c->insn_count);
+    return true;
+}
+static void cpu_reset(GemuDevice *d, GemuResetKind kind) {
+    (void)kind;
+    x86_reset(&machine_of(d)->cpu);
+}
+static void cpu_describe(GemuDevice *d, char *buf, size_t len) {
+    x86_format_state(&machine_of(d)->cpu, buf, len);
+}
+static const GemuDeviceType cpu_type = {
+    .name = "i8088", .desc = "Intel 8088 CPU", .size = sizeof(Ibm5150State *),
+    .init = cpu_init, .reset = cpu_reset, .describe = cpu_describe,
+};
+
+/* The board's state: its clocks, the RAM, the NMI mask; and the serial
+ * mouse's (it isn't a device of its own: it hangs off a COM port's lines). */
+static bool board_init(GemuDevice *d) {
+    Ibm5150State *s = machine_of(d);
+    GEMU_STATE_VAR(d, "cycles", s->cycles);
+    GEMU_STATE_VAR(d, "pit_phase", s->pit_phase);
+    GEMU_STATE_VAR(d, "nmi_mask", s->nmi_mask);
+    gemu_state_add(d, "ram", s->ram, 1, s->ram_size);
+    if (s->has_mouse) {
+        MsMouse *mo = &s->mouse;
+        GEMU_STATE_VAR(d, "mouse.powered", mo->powered);
+        GEMU_STATE_VAR(d, "mouse.start_wait", mo->start_wait);
+        GEMU_STATE_ARRAY(d, "mouse.q", mo->q);
+        GEMU_STATE_VAR(d, "mouse.qn", mo->qn);
+        GEMU_STATE_VAR(d, "mouse.qpos", mo->qpos);
+        GEMU_STATE_VAR(d, "mouse.dx", mo->dx);
+        GEMU_STATE_VAR(d, "mouse.dy", mo->dy);
+        GEMU_STATE_VAR(d, "mouse.left", mo->left);
+        GEMU_STATE_VAR(d, "mouse.right", mo->right);
+        GEMU_STATE_VAR(d, "mouse.sent_left", mo->sent_left);
+        GEMU_STATE_VAR(d, "mouse.sent_right", mo->sent_right);
+    }
+    return true;
+}
+/* A machine parked on an unimplemented opcode runs again from a good state. */
+static void board_post_load(GemuDevice *d) {
+    machine_of(d)->halted_for_debug = false;
+}
+static void board_reset(GemuDevice *d, GemuResetKind kind) {
+    (void)kind;
+    Ibm5150State *s = machine_of(d);
     s->nmi_mask = 0;
     s->pit_phase = 0;
+}
+static void board_describe(GemuDevice *d, char *buf, size_t len) {
+    Ibm5150State *s = machine_of(d);
+    GemuTime t = gemu_machine_time(s->machine);
+    snprintf(buf, len, "%llu CPU clocks since power-on; machine time %llu.%06llu s\n"
+             "NMI mask %02X; %d unhandled port%s logged",
+             (unsigned long long)s->cycles, (unsigned long long)(t / GEMU_PS_PER_SEC),
+             (unsigned long long)(t % GEMU_PS_PER_SEC / 1000000u), s->nmi_mask,
+             s->iolog_n, s->iolog_n == 1 ? "" : "s");
+}
+static const GemuDeviceType board_type = {
+    .name = "ibm5150-board", .desc = "IBM 5150 system board", .size = sizeof(Ibm5150State *),
+    .init = board_init, .reset = board_reset, .post_load = board_post_load,
+    .describe = board_describe,
+};
+
+static bool kbd_init(GemuDevice *d) {
+    Ibm5150State *s = machine_of(d);
+    if (!(s->kb_irq = gemu_line_out(d, "irq"))) return false;
+    GEMU_STATE_ARRAY(d, "queue", s->kbq);
+    GEMU_STATE_VAR(d, "queued", s->kbq_len);
+    GEMU_STATE_VAR(d, "full", s->kb_full);
+    GEMU_STATE_VAR(d, "clock_low_at", s->kb_clock_low_at);
+    GEMU_STATE_VAR(d, "reset_at", s->kb_reset_at);
+    GEMU_STATE_VAR(d, "next_at", s->kb_next_at);
+    GEMU_STATE_VAR(d, "port_b", s->port_b);
+    return true;
+}
+/* After the PPI's reset (it's later in the tree): port B is 0 again. */
+static void kbd_reset(GemuDevice *d, GemuResetKind kind) {
+    (void)kind;
+    Ibm5150State *s = machine_of(d);
     s->kbq_len = 0;
     s->kb_full = false;
     s->kb_reset_at = s->kb_next_at = 0;
+    s->port_b = s->ppi->port_b;
+    kb_update_irq(s);
+}
+static const GemuDeviceType kbd_type = {
+    .name = "ibm5150-keyboard", .desc = "IBM 5150 keyboard interface (scan codes into the PPI, IRQ 1)",
+    .size = sizeof(Ibm5150State *), .init = kbd_init, .reset = kbd_reset,
+};
+
+static const GemuDeviceType isa_type = {
+    .name = "isa", .desc = "ISA expansion slots", .stateless = true,
+};
+
+/* DMA sees the CPU's memory bus. */
+static uint8_t bus_r(void *ud, uint64_t a)            { return bus_read8((uint32_t)a, ud); }
+static void    bus_w(void *ud, uint64_t a, uint8_t v) { bus_write8((uint32_t)a, v, ud); }
+static bool    bus_peek(void *ud, uint64_t a, uint8_t *v) { return ibm5150_mon_read(ud, a, v); }
+static const GemuHandlers bus_io = { .r8 = bus_r, .w8 = bus_w, .peek8 = bus_peek };
+
+static GemuDevice *add_dev(Ibm5150State *s, const char *type, const char *name,
+                           GemuDevice *parent, const char *opts) {
+    GemuDevice *d = gemu_device_add_type(s->machine, type, name, parent, opts);
+    if (!d) fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(s->machine));
+    return d;
+}
+
+static GemuDevice *add_own(Ibm5150State *s, const GemuDeviceType *t, const char *name,
+                           GemuDevice *parent) {
+    GemuDevice *d = gemu_device_add(s->machine, t, name, parent, NULL);
+    if (!d) fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(s->machine));
+    else if (t->size) *(Ibm5150State **)d->priv = s;
+    return d;
+}
+
+/* The devices and spaces for this configuration, up to the point where the
+ * adapters can be given their drives (then wire_board()). */
+static bool build_board(Ibm5150State *s) {
+    GemuMachine *m = s->machine = gemu_machine_new("ibm5150");
+    if (!m) return false;
+    s->io = gemu_space_new(m, "io", 16, 8, GEMU_LITTLE_ENDIAN);
+    s->bus = gemu_space_new(m, "program", 20, 8, GEMU_LITTLE_ENDIAN);
+    /* the cards' memory (option ROMs, ...): what the board doesn't decode */
+    s->isa_mem = gemu_space_new(m, "isa-memory", 20, 8, GEMU_LITTLE_ENDIAN);
+    if (!s->io || !s->bus || !s->isa_mem || !gemu_space_map(s->bus, 0, 0x100000, &bus_io, s, 0, 0))
+        return false;
+
+    char sw[48], clock[32];
+    snprintf(sw, sizeof(sw), "sw1=%u,sw2=%u", s->sw1, s->sw2);
+    snprintf(clock, sizeof(clock), "clock=%u", IBM5150_CPU_HZ);
+    /* -M settings: the switches part (a settings part in ibm5150.xml) */
+    if (!gemu_machine_set_settings(m, s->machine_opts)) return false;
+    GemuDevice *board = add_own(s, &board_type, "board", NULL);
+    if (!board || !add_own(s, &ibm5150_switches_type, "switches", board) ||
+        !(s->dev_cpu = add_own(s, &cpu_type, "cpu", board)) ||
+        !(s->dev_dma = add_dev(s, "i8237", "dma", board, "space=program")) ||
+        !(s->dev_pic = add_dev(s, "i8259", "pic", board, NULL)) ||
+        !(s->dev_pit = add_dev(s, "i8253", "pit", board, NULL)) ||
+        !(s->dev_ppi = add_dev(s, "i8255-pc", "ppi", board, sw)) ||
+        !(s->dev_kbd = add_own(s, &kbd_type, "kbd", board)) ||
+        !(s->dev_speaker = add_dev(s, "pc-speaker", "speaker", board, NULL)))
+        return false;
+    gemu_device_set_clock(board, IBM5150_CPU_HZ);
+    gemu_device_set_clock(s->dev_pit, PIT_HZ);
+    GemuDevice *isa = add_own(s, &isa_type, "isa", NULL);
+    if (!isa) return false;
+    gemu_device_set_clock(isa, IBM5150_CPU_HZ);   /* the bus runs at the CPU's clock */
+    if (s->has_fdc && !(s->dev_fdc = add_dev(s, "upd765", "fdc", isa, NULL))) return false;
+    if (s->has_hdc && !(s->dev_hdc = add_dev(s, "ibm-fixed-disk", "hdc", isa, NULL))) return false;
+    for (int i = 0; i < 2; i++)
+        if (s->has_com[i] &&
+            !(s->dev_com[i] = add_dev(s, "ins8250", i == 0 ? "com1" : "com2", isa, clock)))
+            return false;
+    /* the display adapters, each with the monitor it drives (a screen) */
+    for (int i = 0; i < s->n_heads; i++) {
+        X86VgaType t = s->head_card[i];
+        const char *type = t == X86_VGA_CGA ? "cga" : t == X86_VGA_HERCULES ? "hercules" : "mda";
+        GemuDevice **slot = t == X86_VGA_CGA ? &s->dev_cga : t == X86_VGA_HERCULES ? &s->dev_herc
+                                                                                 : &s->dev_mda;
+        if (!(*slot = add_dev(s, type, type, isa, t == X86_VGA_CGA ? NULL : s->head_opts[i])))
+            return false;
+    }
+    /* other cards in the slots (-device adlib, ...) */
+    for (int i = 0; i < s->n_isa_cards; i++) {
+        char type[64];
+        const char *opts = NULL;
+        if (!gemu_device_spec_split(s->isa_cards[i], type, sizeof type, &opts) ||
+            !add_dev(s, type, type, isa, opts))
+            return false;
+    }
+    if (!gemu_machine_init(m)) {
+        fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(m));
+        return false;
+    }
+    s->dma = gemu_i8237(s->dev_dma);
+    s->pic = gemu_i8259(s->dev_pic);
+    s->pit = gemu_i8253(s->dev_pit);
+    s->ppi = gemu_i8255(s->dev_ppi);
+    if (s->has_fdc) {
+        s->fdc = gemu_upd765(s->dev_fdc);
+        for (int u = 0; u < 4; u++) s->fdc->drive[u] = s->floppy[u];
+    }
+    if (s->has_hdc) s->hdc = gemu_ibm_hdc(s->dev_hdc);
+    for (int i = 0; i < 2; i++)
+        if (s->has_com[i]) s->com[i] = gemu_ins8250(s->dev_com[i]);
+    if (s->dev_cga)  s->cga = gemu_cga(s->dev_cga);
+    if (s->dev_mda)  s->mda = gemu_mda(s->dev_mda);
+    if (s->dev_herc) s->herc = gemu_hercules(s->dev_herc);
+    for (int i = 0; i < s->n_heads; i++)
+        s->head_screen[i] = gemu_pc_video_screen(s->head_card[i] == X86_VGA_CGA ? s->dev_cga
+                                                 : s->head_card[i] == X86_VGA_HERCULES ? s->dev_herc
+                                                                                      : s->dev_mda);
+    return true;
+}
+
+/* Ports, lines and DMA channels; then the power-on reset. */
+static bool wire_board(Ibm5150State *s) {
+    GemuMachine *m = s->machine;
+    if (!io_build(s)) return false;
+    char hdc_irq[32];
+    snprintf(hdc_irq, sizeof(hdc_irq), "board/pic:ir%u", s->hdc_irq);
+    struct { const char *out, *in; bool want; } w[] = {
+        { "board/pit:out0", "board/pic:ir0",   true },
+        { "board/pit:out1", "board/dma:dreq0", true },
+        { "board/pit:out2", "board/ppi:pc5",   true },
+        { "board/ppi:pb0",  "board/pit:gate2", true },
+        { "board/pit:out2", "board/speaker:timer", true },
+        { "board/ppi:pb1",  "board/speaker:data",  true },
+        { "board/kbd:irq",  "board/pic:ir1",   true },
+        { "isa/com2:int",   "board/pic:ir3",   s->has_com[1] },
+        { "isa/com1:int",   "board/pic:ir4",   s->has_com[0] },
+        { "isa/hdc:int",    hdc_irq,           s->has_hdc },
+        { "isa/fdc:int",    "board/pic:ir6",   s->has_fdc },
+    };
+    for (size_t i = 0; i < sizeof(w) / sizeof(w[0]); i++)
+        if (w[i].want && !gemu_lines_connect(m, w[i].out, w[i].in, 0)) {
+            fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(m));
+            return false;
+        }
+    /* a card's IRQ lines irq2..irq7 (the XT slot's) to the PIC */
+    for (GemuDevice *d = gemu_device_find(m, "isa")->first_child; d; d = d->next_sibling)
+        for (int n = 2; n < 8; n++) {
+            char out[16], from[GEMU_DEVICE_PATH_MAX + 16], to[32];
+            snprintf(out, sizeof out, "irq%d", n);
+            if (!gemu_line_find_out(d, out)) continue;
+            snprintf(from, sizeof from, "%s:%s", d->path, out);
+            snprintf(to, sizeof to, "board/pic:ir%d", n);
+            if (!gemu_lines_connect(m, from, to, 0)) {
+                fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(m));
+                return false;
+            }
+        }
+    if (s->has_fdc) gemu_upd765_set_dma(s->dev_fdc, s->dev_dma, 2);
+    if (s->has_hdc) gemu_ibm_hdc_set_dma(s->dev_hdc, s->dev_dma, 3);
+    if (!gemu_machine_start(m)) {
+        fprintf(stderr, "gemu: ibm5150: %s\n", gemu_machine_error(m));
+        return false;
+    }
+    return true;
+}
+
+static void ibm5150_reset(Ibm5150State *s) {
+    gemu_machine_reset(s->machine, GEMU_RESET_HARD);   /* the CPU, chips and adapters */
     s->halted_for_debug = false;
-    update_speaker(s);
 }
 
 Ibm5150State *ibm5150_create(const X86Config *cfg) {
@@ -924,15 +1248,9 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         bool herc = s->head_card[i] == X86_VGA_HERCULES;
         if (herc) s->has_herc = true;
         else      s->has_mda = true;
-        const char *opts = i == 0 ? cfg->vga_opts : cfg->vga2_opts;
-        char err[160];
-        if (herc ? !hercules_set_options(&s->herc, opts, err, sizeof(err))
-                 : !mda_set_options(&s->mda, opts, err, sizeof(err))) {
-            fprintf(stderr, "gemu: %s: %s\n", i == 0 ? "-vga" : "-device", err);
-            free(s);
-            return NULL;
-        }
+        s->head_opts[i] = i == 0 ? cfg->vga_opts : cfg->vga2_opts;   /* checked by the device */
     }
+    s->machine_opts = cfg->machine_opts;
     Switches sw;
     if (!parse_switches(cfg->machine_opts, &sw)) { free(s); return NULL; }
     s->ram_size = configure_switches(s, ram);
@@ -979,14 +1297,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     s->cpu.intr_ack = cpu_intr_ack;
     s->cpu.bus_ud = s;
     s->cpu.on_unknown_opcode = on_unknown_opcode;
-    s->pit.out_changed = pit_out_changed;
-    s->pit.ud = s;
 
-    s->fb_w = x86_vga_mono(s->vga) ? MDA_WIDTH  : IBM5150_CGA_FB_W;   /* Hercules: the same */
-    s->fb_h = x86_vga_mono(s->vga) ? MDA_HEIGHT : IBM5150_CGA_FB_H;
-    /* big enough for either card's picture */
-    s->fb = calloc((size_t)MDA_WIDTH * IBM5150_CGA_FB_H, sizeof(uint32_t));
-    if (!s->fb) { free(s->ram); free(s); return NULL; }
 
     s->monitor = gemu_monitor_create();
     gemu_monitor_set_memory(s->monitor, &(GemuMonMemory){
@@ -996,47 +1307,61 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     gemu_monitor_set_screendump_cb(s->monitor, ibm5150_screendump, s);
     gemu_monitor_bind(s->monitor, "sendkey", ibm5150_cmd_sendkey, s);
     if (cfg->mouse_com) {
-        attach_mouse(s, cfg->mouse_com);
+        attach_com(s, cfg->mouse_com - 1);
+        s->has_mouse = true;
         gemu_monitor_bind(s->monitor, "mouse_move", ibm5150_cmd_mouse_move, s);
         gemu_monitor_bind(s->monitor, "mouse_button", ibm5150_cmd_mouse_button, s);
     }
     attach_floppies(s, sw.floppies);
-    if (sw.floppy >= 0)   s->ppi.sw1 = (uint8_t)((s->ppi.sw1 & ~0x01) | sw.floppy);
-    if (sw.floppies > 0)  s->ppi.sw1 = (uint8_t)((s->ppi.sw1 & ~0xC0) | (sw.floppies - 1) << 6);
-    if (sw.display >= 0)  s->ppi.sw1 = (uint8_t)((s->ppi.sw1 & ~0x30) | sw.display << 4);
+    if (sw.floppy >= 0)   s->sw1 = (uint8_t)((s->sw1 & ~0x01) | sw.floppy);
+    if (sw.floppies > 0)  s->sw1 = (uint8_t)((s->sw1 & ~0xC0) | (sw.floppies - 1) << 6);
+    if (sw.display >= 0)  s->sw1 = (uint8_t)((s->sw1 & ~0x30) | sw.display << 4);
     if (cfg->machine_opts) {
         static const char *const disp[] = { "none", "CGA 40x25", "CGA 80x25", "monochrome" };
         printf("gemu: DIP switches: diskettes %s, %d drive(s), display %s, %u K\n",
-               s->ppi.sw1 & 1 ? "on" : "off", ((s->ppi.sw1 >> 6) & 3) + 1,
-               disp[(s->ppi.sw1 >> 4) & 3],
-               (((s->ppi.sw1 >> 2) & 3) + 1) * 16 + (s->ppi.sw2 & 0x1F) * 32);
+               s->sw1 & 1 ? "on" : "off", ((s->sw1 >> 6) & 3) + 1,
+               disp[(s->sw1 >> 4) & 3],
+               (((s->sw1 >> 2) & 3) + 1) * 16 + (s->sw2 & 0x1F) * 32);
     }
     for (int u = 0; u < 4; u++)
-        if (s->fdc.drive[u]) gemu_drive_attach_monitor(s->fdc.drive[u], s->monitor);
+        if (s->floppy[u]) gemu_drive_attach_monitor(s->floppy[u], s->monitor);
     if (cfg->hdc == X86_HDC_NONE &&
         (gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, 0) || gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, 1))) {
         fprintf(stderr, "gemu: the 5150 needs a hard disk adapter for -hda/-hdb: "
                         "add -device ibm-fixed-disk\n");
-        gemu_monitor_destroy(s->monitor);
-        free(s->fb); free(s->ram); free(s);
+        ibm5150_destroy(s);
         return NULL;
     }
-    if (cfg->hdc == X86_HDC_IBM && !attach_fixed_disk(s, cfg, hdc_rom)) {
-        gemu_monitor_destroy(s->monitor);
-        free(s->fb); free(s->ram); free(s);
+    s->has_hdc = cfg->hdc == X86_HDC_IBM;
+    s->n_isa_cards = cfg->n_isa_cards;
+    for (int i = 0; i < cfg->n_isa_cards; i++) s->isa_cards[i] = cfg->isa_cards[i];
+    s->hdc_irq = 5;
+    /* the device tree, then what needs its devices: drives, the mouse, wiring */
+    if (!build_board(s) || (s->has_hdc && !attach_fixed_disk(s, cfg, hdc_rom))) {
+        ibm5150_destroy(s);
+        return NULL;
+    }
+    if (s->has_mouse) attach_mouse(s, cfg->mouse_com);
+    if (!wire_board(s)) {
+        ibm5150_destroy(s);
         return NULL;
     }
     for (int u = 0; u < 2; u++)
-        if (s->hdc.drive[u]) gemu_drive_attach_monitor(s->hdc.drive[u], s->monitor);
+        if (s->hdc && s->hdc->drive[u]) gemu_drive_attach_monitor(s->hdc->drive[u], s->monitor);
+    gemu_monitor_bind(s->monitor, "ioports", ibm5150_cmd_ioports, s);
+    gemu_monitor_attach_machine(s->monitor, s->machine, NULL);
 
     if (gemu_display_wanted(cfg->display_type)) {
+        /* each monitor shows its card's screen, at the screen's size and shape
+         * (the MDA's 720x350 filled a 4:3 monitor; CGA's 640x400 is drawn
+         * with doubled scanlines and already has its shape) */
+        const GemuBitmap *b0 = gemu_screen_render(s->head_screen[0]);
+        int aw0, ah0;
+        gemu_screen_get_aspect(s->head_screen[0], &aw0, &ah0);
         GemuDisplayConfig dc = {
-            .fb_width = s->fb_w, .fb_height = s->fb_h,
+            .fb_width = b0->width, .fb_height = b0->height,
             .monitor = s->monitor,
-            /* The MDA's 720x350 filled a 4:3 monitor; CGA's 640x400 is drawn
-             * with doubled scanlines and already has its shape. */
-            .aspect_w = x86_vga_mono(s->vga) ? 4 : 0,
-            .aspect_h = x86_vga_mono(s->vga) ? 3 : 0,
+            .aspect_w = aw0, .aspect_h = ah0,
             .scale = cfg->display_scale > 0 ? cfg->display_scale : 1, /* 640x400 is big enough at 1x */
             .no_menu = true, /* full keyboard machine - no gamepad-style input menu */
             .capture_pointer = s->has_mouse,
@@ -1049,17 +1374,20 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
                 static char names[2][32];
                 snprintf(names[i], sizeof(names[i]), "Monitor %d (%s)", i + 1,
                          s->head_card[i] == X86_VGA_HERCULES ? "Hercules" : mda ? "MDA" : "CGA");
+                const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
+                int aw, ah;
+                gemu_screen_get_aspect(s->head_screen[i], &aw, &ah);
                 heads[i] = (GemuDisplayHead){
-                    .name = names[i],
-                    .width = mda ? MDA_WIDTH : IBM5150_CGA_FB_W,
-                    .height = mda ? MDA_HEIGHT : IBM5150_CGA_FB_H,
-                    .aspect_w = mda ? 4 : 0, .aspect_h = mda ? 3 : 0,
+                    .name = names[i], .width = b->width, .height = b->height,
+                    .aspect_w = aw, .aspect_h = ah,
                 };
             }
             gemu_display_set_heads(s->display, heads, 2);
         }
-        s->speaker = rca_pcspk_create(440);
+        s->audio = gemu_audio_open("ibm5150", IBM5150_AUDIO_HZ);
     }
+    /* the mixer runs headless too: wavcapture records without a sound card */
+    gemu_mixer_set_output(s->machine, IBM5150_AUDIO_HZ, 1, s->audio ? audio_sink : NULL, s->audio);
 
     ibm5150_reset(s);
     return s;
@@ -1067,10 +1395,10 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
 
 void ibm5150_destroy(Ibm5150State *s) {
     if (!s) return;
-    if (s->speaker) rca_pcspk_destroy(s->speaker);
+    if (s->audio) gemu_audio_close(s->audio);
     if (s->display) gemu_display_destroy(s->display);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
-    free(s->fb);
+    gemu_machine_free(s->machine);
     free(s->ram);
     free(s);
 }
@@ -1098,10 +1426,10 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
            video_desc(s),
            s->has_basic ? "Cassette BASIC present" : "(none loaded)");
     for (int u = 0; u < 4; u++)
-        if (s->fdc.drive[u])
-            printf("  %s: %s\n", gemu_drive_name(s->fdc.drive[u]),
-                   gemu_drive_inserted(s->fdc.drive[u]) ? gemu_drive_filename(s->fdc.drive[u])
-                                                        : "(empty)");
+        if (s->floppy[u])
+            printf("  %s: %s\n", gemu_drive_name(s->floppy[u]),
+                   gemu_drive_inserted(s->floppy[u]) ? gemu_drive_filename(s->floppy[u])
+                                                     : "(empty)");
     if (s->has_mouse)
         printf("  Mouse : Microsoft serial mouse on COM%d (click the window to capture, "
                "Ctrl+Alt+G to release)\n", s->has_com[0] ? 1 : 2);
@@ -1109,31 +1437,22 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
         printf("  Fixed disk adapter: IBM, %s, IRQ %u, DMA 3\n",
                s->hdc_rom_mapped ? "ROM at C8000h" : "ROM disabled", s->hdc_irq);
         for (int u = 0; u < 2; u++)
-            if (s->hdc.drive[u])
+            if (s->hdc->drive[u])
                 printf("  %s: %s (%u cylinders, %u heads, drive type %u)\n",
-                       gemu_drive_name(s->hdc.drive[u]), gemu_drive_filename(s->hdc.drive[u]),
-                       s->hdc.geom[u].cyls, s->hdc.geom[u].heads,
-                       (s->hdc.jumpers >> (u == 0 ? 2 : 0)) & 3u);
+                       gemu_drive_name(s->hdc->drive[u]), gemu_drive_filename(s->hdc->drive[u]),
+                       s->hdc->geom[u].cyls, s->hdc->geom[u].heads,
+                       (s->hdc->jumpers >> (u == 0 ? 2 : 0)) & 3u);
     }
 
     gemu_monitor_start(s->monitor);
 
-    const uint64_t perf_hz = SDL_GetPerformanceFrequency();
-    uint64_t next_frame = SDL_GetPerformanceCounter();
     bool running = true;
     bool reported_halt = false;
     while (running) {
         /* Run until the display adapter starts its next frame (1/60 s of PC
          * time on the CGA, 1/50 s on the MDA). */
-        if (!gemu_monitor_is_paused(s->monitor) && !s->halted_for_debug) {
-            bool check_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
-            for (;;) {
-                if (check_bp && !s->cpu.halted &&
-                    gemu_monitor_check_exec(s->monitor, x86_linear(s->cpu.cs, s->cpu.ip)))
-                    break;
-                if (step_cpu(s)) break;
-            }
-        }
+        bool idle = gemu_monitor_is_paused(s->monitor) || s->halted_for_debug;
+        if (!idle) run_frame(s);
 
         /* HLT with interrupts off never resumes: POST does this on failure. */
         bool dead = s->cpu.halted && !(s->cpu.flags & X86_FLAG_IF);
@@ -1160,24 +1479,22 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
                 ibm5150_reset(s);
                 gemu_display_clear_flags(s->display);
             }
-
-            /* Pace to the adapter's frame rate (CGA 59.92 Hz, MDA 49.8 Hz). */
-            uint32_t frame_clocks = s->vga == X86_VGA_HERCULES
-                                    ? hercules_clocks_per_frame(&s->herc, IBM5150_CPU_HZ)
-                                  : s->vga == X86_VGA_MDA ? MDA_CLOCKS_PER_FRAME
-                                                         : CGA_CLOCKS_PER_FRAME;
-            next_frame += perf_hz * frame_clocks / IBM5150_CPU_HZ;
-            uint64_t now = SDL_GetPerformanceCounter();
-            if (next_frame > now) {
-                uint64_t ms = (next_frame - now) * 1000 / perf_hz;
-                if (ms) gemu_sleep_ms((unsigned)ms);
-            } else if (now - next_frame > perf_hz / 4) {
-                next_frame = now;   /* fell far behind (e.g. paused): resync */
+            /* Real time.  With sound, the audio clock: keep ~3 frames of it
+             * queued (the sound card never runs dry, and nothing drifts);
+             * without, the scheduler paces the machine to the host clock. */
+            if (idle) {
+                gemu_sleep_ms(16);
+                gemu_machine_pace_reset(s->machine);
+            } else if (s->audio) {
+                while (gemu_audio_queued(s->audio) > IBM5150_AUDIO_QUEUE_MAX)
+                    gemu_sleep_ms(1);
+            } else {
+                gemu_machine_pace(s->machine, 0);
             }
         }
         /* headless (-display none): deliberately unthrottled while running -
          * see machine_i2000.c's Sleep(0) history before adding a sleep. */
-        else if (gemu_monitor_is_paused(s->monitor) || s->halted_for_debug || dead)
+        else if (idle || dead)
             gemu_sleep_ms(1);
 
         GemuMonCmd cmd;
@@ -1189,7 +1506,7 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
                 break;
             case GEMU_MON_RESET: ibm5150_reset(s); break;
             case GEMU_MON_STEP:
-                for (uint32_t k = gemu_monitor_step_count(s->monitor); k; k--) step_cpu(s);
+                run_steps(s, gemu_monitor_step_count(s->monitor));
                 break;
             default: break;
             }

@@ -2,4 +2,9 @@
 <machine name="pecom32" family="rca" description="Pecom 32 (1985)"
          cpu="cdp1802" vga="cdp1869" soundhw="pcspk" tv="pal">
     <rom name="090786.bin" addr="0x0000" sha256="a8104b9bf317828bd480874d8c434bdbf6eb3990a81f45fc7ac4010a1aa70f36"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="pecom-board"/>
+    <part name="cpu" type="cdp1802"/>
+    <part name="vis" type="cdp1869"/>
+    <part name="tone" type="tone" optional="yes"/>
 </machine>

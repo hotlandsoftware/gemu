@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A machine's own part, in the registry for its settings (stage H1/H2):
+     not a -device option (no <machine>). -->
+<device name="rp2c02" description="Ricoh 2C02/2C07 PPU" status="working">
+    <type symbol="nes_ppu_type" source="hardware/machine/mos/machine_nes.c"/>
+</device>

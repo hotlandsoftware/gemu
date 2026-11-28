@@ -1,5 +1,12 @@
 #include "generic.h"
 #include "merced.h"
+#include "merced_state.h"
+#include "vga_ibm_state.h"
+#include "serial/ins8250_state.h"
+#include "storage/ide_state.h"
+#include "gemu/dev/device.h"
+#include "gemu/dev/scheduler.h"
+#include "gemu/dev/state.h"
 #include "vga_ibm.h"
 #include "vgafont16.h"
 #include "gemu/gemu_display.h"
@@ -7,6 +14,9 @@
 #include "gemu/monitor.h"
 #include "gemu/screendump.h"
 #include "gemu/util.h"
+#include "serial/ins8250.h"
+#include "storage/atapi_cdrom.h"
+#include "storage/ide.h"
 #include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -39,27 +49,10 @@ typedef int generic_sock_t;
 #define FB_W 640
 #define FB_H 400
 #define INSTR_PER_FRAME 500000
-#define GENERIC_IA64_ITC_TICK_NS 5
 #define GENERIC_ACPI_PM_HZ UINT64_C(3579545)
 #define GENERIC_QEMU_RTC_BASE UINT64_C(0x00000000ffef0000)
 #define GENERIC_QEMU_RTC_SIZE UINT64_C(0x0000000000002000)
 
-static uint64_t generic_monotonic_ns(void) {
-#ifdef _WIN32
-    LARGE_INTEGER counter, frequency;
-    QueryPerformanceCounter(&counter);
-    QueryPerformanceFrequency(&frequency);
-    uint64_t count = (uint64_t)counter.QuadPart;
-    uint64_t freq = (uint64_t)frequency.QuadPart;
-    return count / freq * UINT64_C(1000000000) +
-           count % freq * UINT64_C(1000000000) / freq;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
-           (uint64_t)ts.tv_nsec;
-#endif
-}
 #define HALT_TRACE_LINES 32
 #define HALT_CALL_LINES 32
 #define GENERIC_COM1_PORT 0x3F8u
@@ -70,18 +63,12 @@ typedef enum {
     GENERIC_SERIAL_TCP,
 } GenericSerialBackend;
 
-#define KBD_ACTION_UP    GEMU_ACTION(0)
-#define KBD_ACTION_DOWN  GEMU_ACTION(1)
-#define KBD_ACTION_ENTER GEMU_ACTION(2)
-#define KBD_FIFO_SIZE 16
-
-static const GemuActionDef generic_kbd_actions[] = {
-    { "Up",    KBD_ACTION_UP,    "Up"     },
-    { "Down",  KBD_ACTION_DOWN,  "Down"   },
-    { "Enter", KBD_ACTION_ENTER, "Return" },
-};
+struct GenericCore;
+static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s);
+static uint64_t generic_rtc_seconds(Ia64GenericState *s);
 
 struct Ia64GenericState {
+    struct GenericCore *core;   /* the core machine (stage I1) */
     GemuMonitor   *monitor;
     GemuDisplay   *display;
     Merced        *cpu;
@@ -100,8 +87,6 @@ struct Ia64GenericState {
     VgaIbm    vga;
     uint32_t  fb[FB_W * FB_H];
 
-    uint8_t  kbd_fifo[KBD_FIFO_SIZE];
-    int      kbd_head, kbd_tail;
 
     uint32_t iosapic_select;
     uint32_t iosapic_redir[48];      /* 24 redirection entries, low/high */
@@ -112,35 +97,12 @@ struct Ia64GenericState {
     uint8_t  qemu_vga_cfg[256];
     uint8_t  qemu_nvram[GENERIC_QEMU_NVRAM_SIZE];
 
-    uint8_t   atapi_error, atapi_features, atapi_count;
-    uint8_t   atapi_lba_low, atapi_lba_mid, atapi_lba_high, atapi_device;
-    uint8_t   atapi_status, atapi_packet[12];
-    /* ATA IRQ14 is a level, not a fire-and-forget edge.  Keep the line
-     * asserted until the guest reads the command/status register so an
-     * interrupt raised while the I/O SAPIC entry is masked is not lost. */
-    uint8_t   ide_irq_asserted;
-    unsigned  atapi_packet_pos;
-    uint8_t  *atapi_data;
-    size_t    atapi_data_len, atapi_data_pos;
-    /* ATAPI PIO transfers larger than the driver's declared "byte count
-     * limit" (written to 1F4/1F5 before the PACKET command) must be split
-     * across multiple DRQ blocks, each announced by its own byte count in
-     * 1F4/1F5 and its own BSY->DRQ/interrupt handshake - a real firmware
-     * ISO9660 driver (as opposed to our own, which never requests more
-     * than one block's worth) depends on this. atapi_byte_limit is
-     * captured when the PACKET command is issued; atapi_block_end is the
-     * data offset the *current* DRQ block ends at. */
-    uint32_t  atapi_byte_limit;
-    size_t    atapi_block_end;
-
-    /* ide0-hd0 (-hda) from the drive table: a raw disk image behind the
-     * custom sector window (see GENERIC_HDD_IO_BASE). */
-    GemuDrive *hdd;
-    char     hdd_file[512];
-    uint64_t hdd_sectors;
-    uint32_t hdd_lba;
-    uint8_t  hdd_result;
-    uint8_t  hdd_buf[GENERIC_HDD_SECTOR_SIZE];
+    /* The primary IDE channel: the -cdrom drive as device 0 (when there is
+     * one), on IRQ14.  ide_irq_delivered is the CD's interrupt epoch last
+     * raised (generic_ide_update()). */
+    IdeChannel ide;
+    AtapiCdrom cd;
+    uint32_t  ide_irq_delivered;
 
     /* ide1-cd0 (-cdrom) from the drive table.  NULL = no CD-ROM device
      * (no IDE controller either); present but !gemu_drive_inserted() =
@@ -149,33 +111,6 @@ struct Ia64GenericState {
     GemuDrive *cdrom;
     char     cdrom_file[512];
     uint64_t cdrom_size;
-    uint32_t cdrom_lba;
-    uint8_t  cdrom_result;
-    uint8_t  cdrom_buf[GENERIC_CDROM_BUF_SIZE];
-    char     cdrom_path_buf[GENERIC_CDROM_PATH_SIZE];
-
-    /* El Torito boot image / embedded FAT12 volume, mounted lazily on the
-     * first file-open command (see cdrom_open_file() below). */
-    bool     fat12_valid;
-    uint32_t fat12_vol_off;           /* byte offset of FAT12 sector 0 */
-    uint32_t fat12_bytes_per_cluster;
-    uint32_t fat12_fat_off;           /* byte offset of first FAT copy */
-    uint32_t fat12_root_dir_off;
-    uint32_t fat12_root_entries;
-    uint32_t fat12_data_area_off;     /* byte offset where cluster 2 begins */
-
-    /* Currently open file (opened by GENERIC_CDROM_CMD_OPEN). */
-    bool     file_open;
-    uint32_t file_size;
-    uint32_t file_remaining;
-    uint32_t file_cur_cluster;
-    uint32_t chunk_size;              /* valid bytes in cdrom_buf after READ_NEXT */
-
-    /* PE32+/IA-64 image loading (GENERIC_CDROM_CMD_LOAD_PE). */
-    uint32_t pe_src, pe_dst;
-    uint32_t pe_entry_rva;             /* valid after a successful CMD 4 */
-    uint32_t cdrom_dma_dst;
-    uint32_t cdrom_dma_size;
 
     /* -serial: a 16550-style UART at COM1 (port 0x3F8, inside the legacy
      * I/O window). Register semantics ported from i2000's COM1
@@ -196,7 +131,9 @@ struct Ia64GenericState {
      *    backend uses). */
     bool     serial_enabled;
     GenericSerialBackend serial_backend;
-    uint8_t  uart_ier, uart_lcr, uart_mcr, uart_scr, uart_dll, uart_dlm;
+    Ins8250  uart;            /* COM1, a 16450 */
+    /* The terminal's side: bytes from the backend (or the monitor's key
+     * command) waiting for the UART's receiver. */
     uint8_t  uart_rx[256];
     uint8_t  uart_rx_head, uart_rx_tail;
 #ifndef _WIN32
@@ -214,13 +151,6 @@ struct Ia64GenericState {
 static bool path_ends_with(const char *path, const char *suffix) {
     size_t n = strlen(path), m = strlen(suffix);
     return n >= m && strcmp(path + n - m, suffix) == 0;
-}
-
-static uint32_t generic_acpi_pm_ticks(void) {
-    uint64_t ns = generic_monotonic_ns();
-    return (uint32_t)((ns / UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ +
-                      (ns % UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ /
-                          UINT64_C(1000000000));
 }
 
 static void generic_qemu_firmware_reset(Ia64GenericState *s) {
@@ -255,38 +185,6 @@ static void generic_write_qemu_handoff(Ia64GenericState *s) {
     memcpy(s->ram + QEMU_IA64_HANDOFF_BASE, words, sizeof(words));
 }
 
-/* Read/write one 512-byte sector between the image and the buffer window.
- * A short read past a sparse image's end yields zeroes rather than an error:
- * `qemu-img create -f raw` leaves the file sparse, so the tail of a freshly
- * created disk legitimately has nothing stored yet. */
-static void hdd_do_read(Ia64GenericState *s) {
-    s->hdd_result = 1;
-    memset(s->hdd_buf, 0, sizeof(s->hdd_buf));
-    if (!s->hdd || s->hdd_lba >= s->hdd_sectors) return;
-    if (!gemu_drive_read(s->hdd, (uint64_t)s->hdd_lba * GENERIC_HDD_SECTOR_SIZE,
-                         s->hdd_buf, sizeof(s->hdd_buf)))
-        return;
-    s->hdd_result = 0;
-}
-
-static void hdd_do_write(Ia64GenericState *s) {
-    s->hdd_result = 1;
-    if (!s->hdd || s->hdd_lba >= s->hdd_sectors) return;
-    if (!gemu_drive_write(s->hdd, (uint64_t)s->hdd_lba * GENERIC_HDD_SECTOR_SIZE,
-                          s->hdd_buf, sizeof(s->hdd_buf)))
-        return;
-    s->hdd_result = 0;
-}
-
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t rd64(const uint8_t *p) {
-    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
-}
-
 static uint64_t size_mask(unsigned size) {
     return size >= 8 ? ~0ull : (UINT64_C(1) << (size * 8)) - 1;
 }
@@ -300,112 +198,47 @@ static void generic_raise_irq(Ia64GenericState *s, unsigned irq) {
         merced_raise_external(s->cpu, vector);
 }
 
-static void generic_set_ide_irq(Ia64GenericState *s, bool asserted) {
-    s->ide_irq_asserted = asserted;
-    if (asserted)
+static uint64_t generic_now(void *ctx) {
+    return ((Ia64GenericState *)ctx)->cpu->ninsts;
+}
+
+/* IRQ14 follows the CD's INTRQ: each new interrupt is raised once, as soon
+ * as it is visible (the drive has no latency here). */
+static void generic_ide_update(Ia64GenericState *s) {
+    atapi_cdrom_poll(&s->cd);
+    if (!ide_intrq(&s->ide))
+        return;
+    uint32_t epoch = atapi_cdrom_irq_epoch(&s->cd);
+    if (epoch != s->ide_irq_delivered) {
+        s->ide_irq_delivered = epoch;
         generic_raise_irq(s, 14);
-}
-
-static void atapi_set_data(Ia64GenericState *s, const void *data, size_t len) {
-    free(s->atapi_data);
-    s->atapi_data = NULL;
-    s->atapi_data_len = s->atapi_data_pos = 0;
-    if (len) {
-        s->atapi_data = malloc(len);
-        if (!s->atapi_data) {
-            s->atapi_error = 0x04;
-            s->atapi_status = 0x41;
-            return;
-        }
-        memcpy(s->atapi_data, data, len);
-        s->atapi_data_len = len;
-    }
-    /* First DRQ block: capped at the driver's declared byte-count limit
-     * (0 = no limit set, i.e. the native-ATA IDENTIFY path). */
-    size_t block_len = len;
-    if (s->atapi_byte_limit != 0 && (size_t)s->atapi_byte_limit < block_len)
-        block_len = s->atapi_byte_limit;
-    s->atapi_block_end = block_len;
-    s->atapi_count = 0x02;
-    s->atapi_lba_mid = (uint8_t)block_len;
-    s->atapi_lba_high = (uint8_t)(block_len >> 8);
-    s->atapi_status = len ? 0x48 : 0x40;
-    generic_set_ide_irq(s, true);
-}
-
-static void atapi_reply(Ia64GenericState *s) {
-    const uint8_t *p = s->atapi_packet;
-    uint8_t reply[64] = {0};
-    uint32_t blocks = (uint32_t)(gemu_drive_size(s->cdrom) / GENERIC_CDROM_SECTOR_SIZE);
-    bool medium = gemu_drive_inserted(s->cdrom);
-    switch (p[0]) {
-    case 0x00: /* TEST UNIT READY */
-        atapi_set_data(s, NULL, 0);
-        if (!medium) {           /* empty tray: CHECK CONDITION, NOT READY */
-            s->atapi_error = 0x20;
-            s->atapi_status = 0x41;
-        }
-        break;
-    case 0x1B: case 0x1E:
-        atapi_set_data(s, NULL, 0);
-        break;
-    case 0x03:
-        reply[0] = 0x70; reply[7] = 10;
-        if (!medium) {
-            reply[2] = 0x02;     /* NOT READY */
-            reply[12] = 0x3a;    /* medium not present */
-        }
-        atapi_set_data(s, reply, p[4] < 18 ? p[4] : 18);
-        break;
-    case 0x12: {
-        reply[0] = 0x05; reply[1] = 0x80; reply[3] = 0x21; reply[4] = 31;
-        memcpy(reply + 8, "GEMU    ", 8);
-        memcpy(reply + 16, "ATAPI CD-ROM    ", 16);
-        memcpy(reply + 32, "1.0 ", 4);
-        atapi_set_data(s, reply, p[4] < 36 ? p[4] : 36);
-        break;
-    }
-    case 0x25:
-        if (blocks) blocks--;
-        reply[0] = blocks >> 24; reply[1] = blocks >> 16;
-        reply[2] = blocks >> 8; reply[3] = blocks; reply[6] = 8;
-        atapi_set_data(s, reply, 8);
-        break;
-    case 0x43: {
-        reply[1] = 0x12; reply[2] = 1; reply[3] = 1;
-        reply[5] = 0x14; reply[6] = 1; reply[13] = 0x14; reply[14] = 0xAA;
-        reply[16] = blocks >> 24; reply[17] = blocks >> 16;
-        reply[18] = blocks >> 8; reply[19] = blocks;
-        size_t alloc = ((size_t)p[7] << 8) | p[8];
-        atapi_set_data(s, reply, alloc < 20 ? alloc : 20);
-        break;
-    }
-    case 0x28: case 0xA8: {
-        uint32_t lba = ((uint32_t)p[2] << 24) | ((uint32_t)p[3] << 16) |
-                       ((uint32_t)p[4] << 8) | p[5];
-        uint32_t count = p[0] == 0x28 ? ((uint32_t)p[7] << 8) | p[8] :
-                         ((uint32_t)p[6] << 24) | ((uint32_t)p[7] << 16) |
-                         ((uint32_t)p[8] << 8) | p[9];
-        size_t len = (size_t)count * GENERIC_CDROM_SECTOR_SIZE;
-        uint8_t *buf = len ? malloc(len) : NULL;
-        if ((len && !buf) || lba >= blocks || count > blocks - lba ||
-            (len && !gemu_drive_read(s->cdrom, (uint64_t)lba * GENERIC_CDROM_SECTOR_SIZE,
-                                     buf, len))) {
-            free(buf); s->atapi_error = 0x50; s->atapi_status = 0x41;
-        } else {
-            atapi_set_data(s, buf, len);
-            free(buf);
-        }
-        break;
-    }
-    default:
-        fprintf(stderr, "generic: ATAPI unsupported packet command %02X\n", p[0]);
-        s->atapi_error = 0x50; s->atapi_status = 0x41;
-        break;
     }
 }
 
 static void generic_serial_tx(Ia64GenericState *s, uint8_t byte);
+
+/* COM1's terminal: output to the -serial backend; input from uart_rx,
+ * offered only while the receive register is empty so nothing typed or
+ * sent is overrun.  With clock_hz 0 a character takes one tick, and the
+ * UART is ticked at every register access and serial poll. */
+static void generic_uart_tx(void *dev, uint8_t b) {
+    generic_serial_tx(dev, b);
+}
+static bool generic_uart_rx(void *dev, uint8_t *b) {
+    Ia64GenericState *s = dev;
+    if ((s->uart.lsr & 0x01) || s->uart_rx_head == s->uart_rx_tail)
+        return false;
+    *b = s->uart_rx[s->uart_rx_head++];
+    return true;
+}
+static void generic_uart_init(Ia64GenericState *s) {
+    s->uart = (Ins8250){
+        .model = INS8250_16450, .clock_hz = 0,
+        .dev_tx = generic_uart_tx, .dev_rx = generic_uart_rx, .dev = s,
+        .modem_in = 0xB0,                      /* CTS, DSR, DCD */
+    };
+    ins8250_reset(&s->uart);
+}
 
 /* IA-64 HAL never uses IN/OUT; it reaches "legacy" I/O ports by computing a
  * memory address within a platform-supplied I/O-space window using the
@@ -526,96 +359,13 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         return size_mask(size);
     }
     if (s->cdrom && ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)) {
-        unsigned reg = port == 0x3F6 ? 7 : port - 0x1F0;
-        if (reg == 0) {
-            uint64_t v = 0;
-            for (unsigned i = 0; i < size; i++)
-                if (s->atapi_data_pos < s->atapi_block_end)
-                    v |= (uint64_t)s->atapi_data[s->atapi_data_pos++] << (i * 8);
-            if (s->atapi_data_pos >= s->atapi_block_end && (s->atapi_status & 8)) {
-                if (s->atapi_data_pos < s->atapi_data_len) {
-                    /* More data than fit in one DRQ block: announce the next
-                     * block's size and re-arm, instead of ending the
-                     * transfer - real ATAPI PIO delivers large responses
-                     * (e.g. a multi-sector CD-ROM READ) as a sequence of
-                     * driver-bounded blocks, each with its own interrupt. */
-                    size_t remaining = s->atapi_data_len - s->atapi_data_pos;
-                    size_t block_len = s->atapi_byte_limit != 0 &&
-                                        (size_t)s->atapi_byte_limit < remaining
-                                            ? s->atapi_byte_limit : remaining;
-                    s->atapi_block_end = s->atapi_data_pos + block_len;
-                    s->atapi_lba_mid = (uint8_t)block_len;
-                    s->atapi_lba_high = (uint8_t)(block_len >> 8);
-                } else {
-                    s->atapi_status = 0x40; s->atapi_count = 3;
-                }
-                generic_set_ide_irq(s, true);
-            }
-            return v;
-        }
-        switch (reg) {
-        case 1: return s->atapi_error; case 2: return s->atapi_count;
-        case 3: return s->atapi_lba_low; case 4: return s->atapi_lba_mid;
-        case 5: return s->atapi_lba_high; case 6: return s->atapi_device;
-        case 7: {
-            uint8_t status = s->atapi_status;
-            /* Reading the primary status register acknowledges INTRQ.
-             * The alternate-status register (3f6) deliberately does not. */
-            if (port == 0x1F7)
-                generic_set_ide_irq(s, false);
-            return status;
-        }
-        }
+        uint64_t v = ide_read(&s->ide, port == 0x3F6 ? 8 : port - 0x1F0, size);
+        generic_ide_update(s);
+        return v;
     }
     if (s->serial_enabled && port >= GENERIC_COM1_PORT && port < GENERIC_COM1_PORT + 8) {
-        switch (port - GENERIC_COM1_PORT) {
-        case 0:
-            if (s->uart_lcr & 0x80) return s->uart_dll;
-            if (s->uart_rx_head != s->uart_rx_tail) {
-                uint8_t byte = s->uart_rx[s->uart_rx_head++];
-                if (getenv("GENERIC_DEBUG_UARTRX")) {
-                    fprintf(stderr,
-                            "generic: uart RBR consume byte=0x%02x ip=%016"
-                            PRIx64 " ninsts=%" PRIu64 "\n",
-                            byte, s->cpu->ip, s->cpu->ninsts);
-                    merced_dump_trace(s->cpu, 64, stderr);
-                }
-                return byte;
-            }
-            return 0;
-        case 1: return (s->uart_lcr & 0x80) ? s->uart_dlm : s->uart_ier;
-        case 2: return ((s->uart_ier & 1) && s->uart_rx_head != s->uart_rx_tail)
-                     ? 0x04 : 0x01;                /* RX data / no interrupt */
-        case 3: return s->uart_lcr;
-        case 4: return s->uart_mcr;
-        case 5: {
-            uint8_t lsr = 0x60 | (s->uart_rx_head != s->uart_rx_tail ? 1 : 0);
-            if (getenv("GENERIC_DEBUG_UARTRX")) {
-                static uint8_t last_head = 0xFF, last_tail = 0xFF;
-                static unsigned n;
-                if ((s->uart_rx_head != last_head ||
-                     s->uart_rx_tail != last_tail) && n++ < 200) {
-                    fprintf(stderr, "generic: uart LSR read -> 0x%02x "
-                            "head=%u tail=%u (edge)\n", lsr, s->uart_rx_head,
-                            s->uart_rx_tail);
-                    last_head = s->uart_rx_head;
-                    last_tail = s->uart_rx_tail;
-                }
-            }
-            return lsr;
-        }
-        case 6:
-            if (s->uart_mcr & 0x10) {
-                /* Loopback: modem status mirrors the control bits (RTS->CTS,
-                 * DTR->DSR, OUT1->RI, OUT2->DCD) - the standard 16550 wiring
-                 * a UART presence/self-test probe checks */
-                return (uint8_t)(((s->uart_mcr & 0x0C) << 4) |
-                                 ((s->uart_mcr & 0x02) << 3) |
-                                 ((s->uart_mcr & 0x01) << 5));
-            }
-            return 0xB0;                             /* MSR: CTS|DSR|DCD */
-        case 7: return s->uart_scr;
-        }
+        ins8250_tick(&s->uart, 1);
+        return ins8250_read(&s->uart, port - GENERIC_COM1_PORT);
     }
     if (port == 0x1F7 || port == 0x3F6) return 0;
     return size_mask(size);
@@ -653,86 +403,15 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         return;
     }
     if (s->cdrom && ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)) {
-        unsigned reg = port == 0x3F6 ? 8 : port - 0x1F0;
-        if (reg == 0) {
-            for (unsigned i = 0; i < size && s->atapi_packet_pos < 12; i++)
-                s->atapi_packet[s->atapi_packet_pos++] = (uint8_t)(val >> (i * 8));
-            if (s->atapi_packet_pos == 12) atapi_reply(s);
-            return;
-        }
-        switch (reg) {
-        case 1: s->atapi_features = (uint8_t)val; return;
-        case 2: s->atapi_count = (uint8_t)val; return;
-        case 3: s->atapi_lba_low = (uint8_t)val; return;
-        case 4: s->atapi_lba_mid = (uint8_t)val; return;
-        case 5: s->atapi_lba_high = (uint8_t)val; return;
-        case 6: s->atapi_device = (uint8_t)val; return;
-        case 7:
-            generic_set_ide_irq(s, false);
-            s->atapi_error = 0;
-            if ((uint8_t)val == 0xA0) {
-                /* 1F4/1F5 hold the driver's declared max DRQ block size for
-                 * this command - capture it now, before atapi_set_data()
-                 * (called once the 12-byte CDB finishes arriving) overwrites
-                 * those same registers with the response's own byte count. */
-                s->atapi_byte_limit = ((uint32_t)s->atapi_lba_high << 8) | s->atapi_lba_mid;
-                s->atapi_packet_pos = 0; memset(s->atapi_packet, 0, 12);
-                s->atapi_count = 1; s->atapi_status = 0x48;
-            } else if ((uint8_t)val == 0xA1) {
-                uint8_t id[512] = {0}; id[0] = 0xC0; id[1] = 0x85;
-                id[98] = 0; id[99] = 2;
-                const char model[40] = "GEMU ATAPI CD-ROM                       ";
-                for (unsigned i = 0; i < 40; i += 2) { id[54+i] = model[i+1]; id[55+i] = model[i]; }
-                s->atapi_byte_limit = 0;   /* native ATA IDENTIFY: fixed 512B, one block */
-                atapi_set_data(s, id, sizeof(id));
-            } else if ((uint8_t)val == 8) {
-                s->atapi_status = 0x40; s->atapi_count = 1;
-                s->atapi_lba_mid = 0x14; s->atapi_lba_high = 0xEB;
-            } else { s->atapi_error = 4; s->atapi_status = 0x41; }
-            return;
-        case 8:
-            if (val & 4) s->atapi_status = 0x80;
-            else { s->atapi_status = 0x40; s->atapi_count = 1;
-                   s->atapi_lba_mid = 0x14; s->atapi_lba_high = 0xEB; }
-            return;
-        }
+        ide_write(&s->ide, port == 0x3F6 ? 8 : port - 0x1F0, val, size);
+        generic_ide_update(s);
+        return;
     }
     if (s->serial_enabled && port >= GENERIC_COM1_PORT && port < GENERIC_COM1_PORT + 8) {
-        switch (port - GENERIC_COM1_PORT) {
-        case 0:
-            if (s->uart_lcr & 0x80) { s->uart_dll = (uint8_t)val; return; }
-            if (s->uart_mcr & 0x10) {
-                /* Loopback: the transmitted byte becomes the next received
-                 * byte instead of going out the real transport - the UART
-                 * presence self-test a serial detection routine runs before
-                 * trusting a port exists. Matches qemu's serial_xmit(): it
-                 * calls serial_receive1() here instead of writing the chr
-                 * backend when MCR_LOOP is set. */
-                uint8_t next = (uint8_t)(s->uart_rx_tail + 1);
-                if (next != s->uart_rx_head)
-                    s->uart_rx[s->uart_rx_tail++] = (uint8_t)val;
-                return;
-            }
-            generic_serial_tx(s, (uint8_t)val);
-            return;
-        case 1:
-            if (s->uart_lcr & 0x80) s->uart_dlm = (uint8_t)val;
-            else s->uart_ier = (uint8_t)val;
-            return;
-        case 3: s->uart_lcr = (uint8_t)val; return;
-        case 4: s->uart_mcr = (uint8_t)val; return;
-        case 7: s->uart_scr = (uint8_t)val; return;
-        default: return;                            /* FCR etc. */
-        }
+        ins8250_tick(&s->uart, 1);
+        ins8250_write(&s->uart, port - GENERIC_COM1_PORT, (uint8_t)val);
+        return;
     }
-}
-
-static void kbd_push(Ia64GenericState *s, uint8_t code) {
-    int next = (s->kbd_tail + 1) % KBD_FIFO_SIZE;
-    if (next == s->kbd_head)
-        return;   /* drop if full */
-    s->kbd_fifo[s->kbd_tail] = code;
-    s->kbd_tail = next;
 }
 
 static void uart_rx_push(Ia64GenericState *s, uint8_t byte) {
@@ -742,14 +421,6 @@ static void uart_rx_push(Ia64GenericState *s, uint8_t byte) {
     if (getenv("GENERIC_DEBUG_UARTRX"))
         fprintf(stderr, "generic: uart_rx_push byte=0x%02x head=%u tail=%u\n",
                 byte, s->uart_rx_head, s->uart_rx_tail);
-}
-
-static uint8_t kbd_pop(Ia64GenericState *s) {
-    if (s->kbd_head == s->kbd_tail)
-        return 0;
-    uint8_t code = s->kbd_fifo[s->kbd_head];
-    s->kbd_head = (s->kbd_head + 1) % KBD_FIFO_SIZE;
-    return code;
 }
 
 static void generic_sock_set_nonblocking(generic_sock_t fd) {
@@ -844,7 +515,7 @@ static bool generic_serial_open_tcp(Ia64GenericState *s, const char *host, int p
 /* Parses "stdio" or "tcp:HOST:PORT" and brings the corresponding backend
  * up. Returns false (with a message already printed) on a bad spec. */
 static bool generic_serial_configure(Ia64GenericState *s, const char *spec) {
-    s->uart_lcr = 0x03;   /* 8N1, matches real BIOS/HAL COM1 defaults */
+    s->uart.lcr = 0x03;   /* 8N1, matches real BIOS/HAL COM1 defaults */
     if (strcmp(spec, "stdio") == 0) {
         s->serial_backend = GENERIC_SERIAL_STDIO;
         s->serial_enabled = generic_serial_open_stdio(s);
@@ -897,10 +568,11 @@ static void generic_serial_disable(Ia64GenericState *s) {
 static void generic_serial_poll(Ia64GenericState *s) {
     if (!s->serial_enabled)
         return;
+    ins8250_tick(&s->uart, 1);
     /* While in loopback self-test, RX must reflect only looped-back TX
      * bytes - draining the real transport here too would corrupt the test
      * with whatever the debugger/host happens to send during it. */
-    if (s->uart_mcr & 0x10)
+    if (s->uart.mcr & 0x10)
         return;
     uint8_t buf[64];
     if (s->serial_backend == GENERIC_SERIAL_STDIO) {
@@ -979,321 +651,21 @@ static void generic_cdrom_changed(void *ud, bool inserted) {
     snprintf(s->cdrom_file, sizeof(s->cdrom_file), "%s",
              gemu_drive_filename(s->cdrom));
     s->cdrom_size = gemu_drive_size(s->cdrom);
-    /* The El Torito FAT12 mount and any file opened through it describe
-     * the old disc: remount lazily from the new one on the next OPEN. */
-    s->fat12_valid = false;
-    s->file_open = false;
-    s->file_remaining = 0;
     (void)inserted;
 }
 
 static bool generic_claim_drives(Ia64GenericState *s) {
-    s->hdd = gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, 0);
     s->cdrom = gemu_drive_get(GEMU_DRIVE_IF_IDE, 1, 0);
-    if (s->hdd && gemu_drive_media(s->hdd) != GEMU_DRIVE_MEDIA_DISK) {
-        fprintf(stderr, "gemu: generic-ia64: %s: index 0 is the hard disk, "
-                "not a CD-ROM (use -cdrom or index=2)\n", gemu_drive_name(s->hdd));
-        return false;
-    }
     if (s->cdrom && gemu_drive_media(s->cdrom) != GEMU_DRIVE_MEDIA_CDROM) {
         fprintf(stderr, "gemu: generic-ia64: %s: index 2 is the CD-ROM, "
-                "not a hard disk (use -hda or index=0)\n", gemu_drive_name(s->cdrom));
+                "not a hard disk\n", gemu_drive_name(s->cdrom));
         return false;
-    }
-    if (s->hdd) {
-        s->hdd_sectors = gemu_drive_size(s->hdd) / GENERIC_HDD_SECTOR_SIZE;
-        snprintf(s->hdd_file, sizeof(s->hdd_file), "%s", gemu_drive_filename(s->hdd));
-        fprintf(stderr, "gemu: disk %s '%s': %" PRIu64 " sectors (%" PRIu64
-                " MiB)\n", gemu_drive_name(s->hdd), s->hdd_file, s->hdd_sectors,
-                (s->hdd_sectors * GENERIC_HDD_SECTOR_SIZE) >> 20);
     }
     if (s->cdrom) {
         gemu_drive_set_change_cb(s->cdrom, generic_cdrom_changed, s);
         generic_cdrom_changed(s, gemu_drive_inserted(s->cdrom));
     }
     return true;
-}
-
-static void cdrom_do_read(Ia64GenericState *s) {
-    uint64_t off = (uint64_t)s->cdrom_lba * GENERIC_CDROM_SECTOR_SIZE;
-    if (!gemu_drive_read(s->cdrom, off, s->cdrom_buf, GENERIC_CDROM_SECTOR_SIZE)) {
-        s->cdrom_result = 1;
-        return;
-    }
-    s->cdrom_result = 0;
-}
-
-static void cdrom_do_read_dma(Ia64GenericState *s) {
-    s->cdrom_result = 1;
-    if (s->cdrom_dma_size == 0 ||
-        s->cdrom_dma_size % GENERIC_CDROM_SECTOR_SIZE != 0 ||
-        (uint64_t)s->cdrom_dma_dst + s->cdrom_dma_size > s->ram_size)
-        return;
-    uint64_t off = (uint64_t)s->cdrom_lba * GENERIC_CDROM_SECTOR_SIZE;
-    if (!gemu_drive_read(s->cdrom, off, s->ram + s->cdrom_dma_dst, s->cdrom_dma_size))
-        return;
-    s->cdrom_result = 0;
-}
-
-/* ── El Torito / FAT12 (embedded EFI boot image) ─────────────────────────
- *
- * Microsoft's IA-64 EFI install media of this era package their EFI boot
- * loader inside an El Torito "no emulation" boot image that is itself a
- * plain 1.44 MiB FAT12 floppy image - real EFI firmware mounts it as a
- * filesystem and opens the loader by name, rather than executing it as
- * x86 boot-sector code (its FAT12 boot sector looks like one, but that's
- * just the on-disk format's provenance, not how this actually boots).
- * All of that lives here on the host side, in ordinary tested C - see the
- * comment on the CD-ROM controller in hardware/ia64/generic.h for why. */
-
-static bool cdrom_find_eltorito_boot_lba(Ia64GenericState *s, uint32_t *out_lba) {
-    uint8_t sec[2048];
-    for (uint32_t lba = 16; lba < 16 + 32; lba++) {
-        if (!gemu_drive_read(s->cdrom, (uint64_t)lba * 2048, sec, 2048))
-            return false;
-        if (sec[0] == 255)   /* volume descriptor set terminator */
-            return false;
-        if (sec[0] == 0 && memcmp(sec + 7, "EL TORITO SPECIFICATION", 23) == 0) {
-            uint32_t catalog_lba = rd32(sec + 71);
-            uint8_t cat[64];
-            if (!gemu_drive_read(s->cdrom, (uint64_t)catalog_lba * 2048,
-                                 cat, sizeof(cat)))
-                return false;
-            *out_lba = rd32(cat + 40);
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool fat12_mount(Ia64GenericState *s) {
-    if (s->fat12_valid)
-        return true;
-    if (!gemu_drive_inserted(s->cdrom))
-        return false;
-    uint32_t boot_lba;
-    if (!cdrom_find_eltorito_boot_lba(s, &boot_lba))
-        return false;
-    uint32_t vol_off = boot_lba * 2048u;
-    uint8_t bs[512];
-    if (!gemu_drive_read(s->cdrom, vol_off, bs, sizeof(bs)))
-        return false;
-
-    uint32_t bytes_per_sector = rd16(bs + 11);
-    uint32_t sectors_per_cluster = bs[13];
-    uint32_t reserved = rd16(bs + 14);
-    uint32_t num_fats = bs[16];
-    uint32_t root_entries = rd16(bs + 17);
-    uint32_t sectors_per_fat = rd16(bs + 22);
-    if (bytes_per_sector == 0 || sectors_per_cluster == 0 || num_fats == 0)
-        return false;
-
-    s->fat12_vol_off = vol_off;
-    s->fat12_bytes_per_cluster = sectors_per_cluster * bytes_per_sector;
-    s->fat12_fat_off = vol_off + reserved * bytes_per_sector;
-    s->fat12_root_dir_off = s->fat12_fat_off + num_fats * sectors_per_fat * bytes_per_sector;
-    s->fat12_root_entries = root_entries;
-    s->fat12_data_area_off = s->fat12_root_dir_off + root_entries * 32u;
-    s->fat12_valid = true;
-    return true;
-}
-
-/* Converts "SETUPLDR.EFI" style names to space-padded 8.3 directory-entry
- * form. No support for subdirectory paths - not needed, everything this
- * loader cares about lives in the floppy image's root directory. */
-static void fat12_to_83(const char *name, uint8_t out[11]) {
-    memset(out, ' ', 11);
-    int i = 0, j = 0;
-    for (; name[i] && name[i] != '.' && j < 8; i++, j++)
-        out[j] = (uint8_t)toupper((unsigned char)name[i]);
-    if (name[i] == '.') {
-        i++;
-        for (int k = 0; name[i] && k < 3; i++, k++)
-            out[8 + k] = (uint8_t)toupper((unsigned char)name[i]);
-    }
-}
-
-static void cdrom_open_file(Ia64GenericState *s, const char *path) {
-    s->file_open = false;
-    if (!fat12_mount(s)) {
-        s->cdrom_result = 1;
-        return;
-    }
-    uint8_t want[11];
-    fat12_to_83(path, want);
-
-    size_t dir_bytes = (size_t)s->fat12_root_entries * 32u;
-    uint8_t *dirbuf = malloc(dir_bytes);
-    if (!dirbuf) {
-        s->cdrom_result = 1;
-        return;
-    }
-    bool found = false;
-    uint32_t start_cluster = 0, file_size = 0;
-    if (gemu_drive_read(s->cdrom, s->fat12_root_dir_off, dirbuf, dir_bytes)) {
-        for (uint32_t i = 0; i < s->fat12_root_entries; i++) {
-            uint8_t *e = dirbuf + i * 32;
-            if (e[0] == 0x00)
-                break;
-            if (e[0] == 0xE5 || (e[11] & 0x18))   /* deleted, dir, or volume label */
-                continue;
-            if (memcmp(e, want, 11) == 0) {
-                start_cluster = rd16(e + 26);
-                file_size = rd32(e + 28);
-                found = true;
-                break;
-            }
-        }
-    }
-    free(dirbuf);
-    if (!found) {
-        s->cdrom_result = 1;
-        return;
-    }
-    s->file_open = true;
-    s->file_size = file_size;
-    s->file_remaining = file_size;
-    s->file_cur_cluster = start_cluster;
-    s->cdrom_result = 0;
-}
-
-static uint32_t fat12_next_cluster(Ia64GenericState *s, uint32_t cluster) {
-    uint32_t fat_byte_off = cluster + cluster / 2;   /* == cluster*3/2 */
-    uint8_t buf[2];
-    if (!gemu_drive_read(s->cdrom, (uint64_t)s->fat12_fat_off + fat_byte_off, buf, 2))
-        return 0xFFF;
-    uint16_t word = rd16(buf);
-    return (cluster & 1) ? (word >> 4) : (word & 0x0FFF);
-}
-
-/* Fills cdrom_buf with up to GENERIC_CDROM_BUF_SIZE more bytes of the
- * file opened by cdrom_open_file(), walking the FAT12 cluster chain.
- * Assumes the cluster size evenly divides the buffer size (true for the
- * standard 1.44 MiB floppy layout these images use: 512-byte clusters
- * into a 2048-byte buffer) - a cluster is always fully consumed or is
- * the file's last, never split across two READ_NEXT calls. */
-static void cdrom_read_next_chunk(Ia64GenericState *s) {
-    if (!s->file_open || s->file_remaining == 0) {
-        s->chunk_size = 0;
-        s->cdrom_result = 1;
-        return;
-    }
-    uint32_t cluster_bytes = s->fat12_bytes_per_cluster;
-    uint32_t produced = 0;
-    while (produced < GENERIC_CDROM_BUF_SIZE && s->file_remaining > 0 &&
-           s->file_cur_cluster >= 2 && s->file_cur_cluster < 0xFF8) {
-        uint32_t cluster_off = s->fat12_data_area_off +
-            (s->file_cur_cluster - 2) * cluster_bytes;
-        uint32_t want = cluster_bytes;
-        if (want > s->file_remaining)
-            want = s->file_remaining;
-        if (!gemu_drive_read(s->cdrom, cluster_off, s->cdrom_buf + produced, want))
-            break;
-        produced += want;
-        s->file_remaining -= want;
-        if (want == cluster_bytes)
-            s->file_cur_cluster = fat12_next_cluster(s, s->file_cur_cluster);
-    }
-    s->chunk_size = produced;
-    s->cdrom_result = (produced > 0) ? 0 : 1;
-}
-
-/* ── PE32+/IA-64 image loading ────────────────────────────────────────────
- *
- * Copies each section of an already-loaded raw PE file (at `src`, placed
- * there earlier via the OPEN/READ_NEXT streaming above) to its virtual
- * address relative to `dst`, zero-padding out to VirtualSize - the file's
- * on-disk layout does not match its in-memory layout (alignment gaps,
- * BSS), so this can't just be a flat copy. Only PE32+ (64-bit) IA-64
- * images are handled - that's what SETUPLDR.EFI and every other IA-64 EFI
- * binary of this era actually is.
- *
- * `dst` is expected to be the image's own preferred ImageBase (firmware
- * reads that from the optional header itself before issuing this
- * command), which sidesteps PE base relocations entirely: relocations
- * only patch addresses that assumed a different load address, and if
- * dst == ImageBase the adjustment is always zero. */
-static void cdrom_load_pe_image(Ia64GenericState *s, uint32_t src, uint32_t dst) {
-    s->cdrom_result = 1;
-    s->pe_entry_rva = 0;
-
-    if ((uint64_t)src + 0x40 > s->ram_size || dst >= s->ram_size)
-        return;
-    const uint8_t *raw = s->ram + src;
-    uint64_t src_remaining = s->ram_size - src;
-
-    if (raw[0] != 'M' || raw[1] != 'Z')
-        return;
-    uint32_t e_lfanew = rd32(raw + 0x3C);
-    if ((uint64_t)e_lfanew + 24 > src_remaining)
-        return;
-    const uint8_t *pe = raw + e_lfanew;
-    if (memcmp(pe, "PE\0\0", 4) != 0)
-        return;
-
-    const uint8_t *coff = pe + 4;
-    uint16_t machine = rd16(coff + 0);
-    uint16_t num_sections = rd16(coff + 2);
-    uint16_t size_opt_hdr = rd16(coff + 16);
-    if (machine != 0x200)
-        return;
-
-    const uint8_t *opt = coff + 20;
-    if ((uint64_t)(opt - raw) + size_opt_hdr > src_remaining || size_opt_hdr < 112)
-        return;
-    if (rd16(opt) != 0x20B)   /* PE32+ only */
-        return;
-
-    uint32_t entry_rva = rd32(opt + 16);
-    uint64_t image_base = rd64(opt + 24);
-    uint32_t size_of_image = rd32(opt + 56);
-    if (image_base != dst)
-        return;   /* only the no-relocation-needed case is supported */
-    if ((uint64_t)dst + size_of_image > s->ram_size)
-        return;
-
-    const uint8_t *sec_table = opt + size_opt_hdr;
-    uint64_t sec_table_bytes = (uint64_t)num_sections * 40u;
-    if ((uint64_t)(sec_table - raw) + sec_table_bytes > src_remaining)
-        return;
-
-    uint32_t size_of_headers = rd32(opt + 60);
-
-    memset(s->ram + dst, 0, size_of_image);
-    /* Copy the raw headers (DOS/PE/COFF/Optional header, Data
-     * Directories, section table) to the image base too, not just the
-     * sections - PE images routinely read their own loaded headers at
-     * runtime (e.g. to find the resource directory), and since the
-     * first section is typically well past the header region (.text
-     * often starts at RVA 0x2000), that gap would otherwise stay
-     * zeroed forever. Matches what a real loader does (see
-     * reference/qemu-system-ia64/roms/ia64-firmware/firmware.c's
-     * fw_copy_mem(...,size_of_headers) step). */
-    if (size_of_headers > 0 && size_of_headers <= src_remaining &&
-        size_of_headers <= size_of_image)
-        memcpy(s->ram + dst, raw, size_of_headers);
-
-    for (unsigned i = 0; i < num_sections; i++) {
-        const uint8_t *sh = sec_table + i * 40u;
-        uint32_t vsize = rd32(sh + 8);
-        uint32_t vaddr = rd32(sh + 12);
-        uint32_t rawsize = rd32(sh + 16);
-        uint32_t rawptr = rd32(sh + 20);
-        uint32_t copy_size = (vsize != 0 && vsize < rawsize) ? vsize : rawsize;
-
-        if (copy_size == 0)
-            continue;
-        if ((uint64_t)rawptr + copy_size > src_remaining)
-            return;
-        if ((uint64_t)vaddr + copy_size > size_of_image)
-            return;
-        memcpy(s->ram + dst + vaddr, s->ram + src + rawptr, copy_size);
-    }
-
-    if (entry_rva >= size_of_image)
-        return;
-    s->pe_entry_rva = entry_rva;
-    s->cdrom_result = 0;
 }
 
 /* ── Physical address space ─────────────────────────────────────────────── */
@@ -1353,10 +725,8 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
          * taken over; returning open-bus all-ones makes its elapsed-time
          * loops permanent.
          */
-        if (addr == GENERIC_QEMU_RTC_BASE && size == sizeof(uint64_t)) {
-            time_t now = time(NULL);
-            return now < 0 ? 0 : (uint64_t)now;
-        }
+        if (addr == GENERIC_QEMU_RTC_BASE && size == sizeof(uint64_t))
+            return generic_rtc_seconds(s);
         return 0;
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
@@ -1381,7 +751,7 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         if (off < 6)
             return s->acpi_pm1_control | 1u; /* SCI_EN: ACPI mode active */
         if (off >= 8 && off < 12)
-            return generic_acpi_pm_ticks();
+            return generic_acpi_pm_ticks(s);
         return 0;
     }
     if (addr >= GENERIC_IOSAPIC_BASE &&
@@ -1413,47 +783,6 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         for (unsigned i = 0; i < size; i++)
             v |= (uint64_t)vga_ibm_io_read(&s->vga,
                     (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i)) << (i * 8);
-        return v;
-    }
-    if (addr >= GENERIC_KBD_IO_BASE && addr + size <= GENERIC_KBD_IO_BASE + GENERIC_KBD_IO_SIZE) {
-        uint32_t off = (uint32_t)(addr - GENERIC_KBD_IO_BASE);
-        if (off == 0)
-            return s->kbd_head != s->kbd_tail;
-        if (off == 4)
-            return kbd_pop(s);
-        return 0;
-    }
-    if (addr >= GENERIC_HDD_IO_BASE &&
-        addr + size <= GENERIC_HDD_IO_BASE + GENERIC_HDD_IO_SIZE) {
-        uint32_t off = (uint32_t)(addr - GENERIC_HDD_IO_BASE);
-        if (off == 0x00) return s->hdd != NULL;
-        if (off == 0x0C) return s->hdd_result;
-        if (off == 0x10) return (uint32_t)s->hdd_sectors;
-        return 0;
-    }
-    if (addr >= GENERIC_HDD_BUF_BASE &&
-        addr + size <= GENERIC_HDD_BUF_BASE + GENERIC_HDD_SECTOR_SIZE) {
-        uint64_t v = 0;
-        memcpy(&v, s->hdd_buf + (addr - GENERIC_HDD_BUF_BASE), size);
-        return v;
-    }
-    if (addr >= GENERIC_CDROM_IO_BASE && addr + size <= GENERIC_CDROM_IO_BASE + GENERIC_CDROM_IO_SIZE) {
-        uint32_t off = (uint32_t)(addr - GENERIC_CDROM_IO_BASE);
-        if (off == 0)
-            return gemu_drive_inserted(s->cdrom);
-        if (off == 0xC)
-            return s->cdrom_result;
-        if (off == 0x10)
-            return s->file_size;
-        if (off == 0x14)
-            return s->chunk_size;
-        if (off == 0x20)
-            return s->pe_entry_rva;
-        return 0;
-    }
-    if (addr >= GENERIC_CDROM_BUF_BASE && addr + size <= GENERIC_CDROM_BUF_BASE + GENERIC_CDROM_BUF_SIZE) {
-        uint64_t v = 0;
-        memcpy(&v, s->cdrom_buf + (addr - GENERIC_CDROM_BUF_BASE), size);
         return v;
     }
     if (addr + size <= s->ram_size) {
@@ -1555,7 +884,7 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
             /* A level may already be active when NT unmasks/reprograms its
              * redirection entry.  Real I/O SAPIC hardware presents it
              * immediately; the old edge-only model silently discarded it. */
-            if (reg == 0x10 + 14 * 2 && s->ide_irq_asserted)
+            if (reg == 0x10 + 14 * 2 && ide_intrq(&s->ide))
                 generic_raise_irq(s, 14);
         }
         return;
@@ -1575,57 +904,6 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
             vga_ibm_io_write(&s->vga,
                     (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i),
                     (uint8_t)(val >> (i * 8)));
-        return;
-    }
-    if (addr >= GENERIC_HDD_IO_BASE &&
-        addr + size <= GENERIC_HDD_IO_BASE + GENERIC_HDD_IO_SIZE) {
-        uint32_t off = (uint32_t)(addr - GENERIC_HDD_IO_BASE);
-        if (off == 0x04) {
-            s->hdd_lba = (uint32_t)val;
-        } else if (off == 0x08) {
-            if ((uint8_t)val == GENERIC_HDD_CMD_READ) hdd_do_read(s);
-            else if ((uint8_t)val == GENERIC_HDD_CMD_WRITE) hdd_do_write(s);
-        }
-        return;
-    }
-    if (addr >= GENERIC_HDD_BUF_BASE &&
-        addr + size <= GENERIC_HDD_BUF_BASE + GENERIC_HDD_SECTOR_SIZE) {
-        memcpy(s->hdd_buf + (addr - GENERIC_HDD_BUF_BASE), &val, size);
-        return;
-    }
-    if (addr >= GENERIC_CDROM_IO_BASE && addr + size <= GENERIC_CDROM_IO_BASE + GENERIC_CDROM_IO_SIZE) {
-        uint32_t off = (uint32_t)(addr - GENERIC_CDROM_IO_BASE);
-        if (off == 4) {
-            s->cdrom_lba = (uint32_t)val;
-        } else if (off == 8) {
-            uint8_t cmd = (uint8_t)val;
-            if (cmd == GENERIC_CDROM_CMD_READ)
-                cdrom_do_read(s);
-            else if (cmd == GENERIC_CDROM_CMD_OPEN)
-                cdrom_open_file(s, s->cdrom_path_buf);
-            else if (cmd == GENERIC_CDROM_CMD_READ_NEXT)
-                cdrom_read_next_chunk(s);
-            else if (cmd == GENERIC_CDROM_CMD_LOAD_PE)
-                cdrom_load_pe_image(s, s->pe_src, s->pe_dst);
-            else if (cmd == GENERIC_CDROM_CMD_READ_DMA)
-                cdrom_do_read_dma(s);
-        } else if (off == 0x18) {
-            s->pe_src = (uint32_t)val;
-        } else if (off == 0x1C) {
-            s->pe_dst = (uint32_t)val;
-        } else if (off == 0x24) {
-            s->cdrom_dma_dst = (uint32_t)val;
-        } else if (off == 0x28) {
-            s->cdrom_dma_size = (uint32_t)val;
-        }
-        return;
-    }
-    if (addr >= GENERIC_CDROM_PATH_BASE && addr + size <= GENERIC_CDROM_PATH_BASE + GENERIC_CDROM_PATH_SIZE) {
-        for (unsigned i = 0; i < size; i++) {
-            uint32_t off = (uint32_t)(addr - GENERIC_CDROM_PATH_BASE) + i;
-            if (off < sizeof(s->cdrom_path_buf))
-                s->cdrom_path_buf[off] = (char)(val >> (i * 8));
-        }
         return;
     }
     if (addr + size <= s->ram_size) {
@@ -1813,23 +1091,14 @@ static GemuMonCmd generic_cmd_calls(GemuMonitor *mon, const char *args, void *ud
 static GemuMonCmd generic_cmd_key(GemuMonitor *mon, const char *args, void *ud) {
     Ia64GenericState *s = ud;
     const char *arg = args;
-    if (s->qemu_firmware) {
-        if (strcmp(arg, "enter") == 0) uart_rx_push(s, '\r');
-        else if (strcmp(arg, "space") == 0) uart_rx_push(s, ' ');
-        else if (strcmp(arg, "escape") == 0) uart_rx_push(s, 0x1b);
-        else if (arg[0] != '\0' && arg[1] == '\0')
-            uart_rx_push(s, (uint8_t)arg[0]);
-        else
-            gemu_monitor_printf(mon, "usage: key <character|space|enter|escape>\n");
-    } else if (strcmp(arg, "up") == 0) {
-        kbd_push(s, GENERIC_KBD_KEY_UP);
-    } else if (strcmp(arg, "down") == 0) {
-        kbd_push(s, GENERIC_KBD_KEY_DOWN);
-    } else if (strcmp(arg, "enter") == 0) {
-        kbd_push(s, GENERIC_KBD_KEY_ENTER);
-    } else {
-        gemu_monitor_printf(mon, "usage: key <up|down|enter>\n");
-    }
+    /* The console is COM1 (see the run loop's raw-key feed). */
+    if (strcmp(arg, "enter") == 0) uart_rx_push(s, '\r');
+    else if (strcmp(arg, "space") == 0) uart_rx_push(s, ' ');
+    else if (strcmp(arg, "escape") == 0) uart_rx_push(s, 0x1b);
+    else if (arg[0] != '\0' && arg[1] == '\0')
+        uart_rx_push(s, (uint8_t)arg[0]);
+    else
+        gemu_monitor_printf(mon, "usage: key <character|space|enter|escape>\n");
     return GEMU_MON_NONE;
 }
 
@@ -1974,10 +1243,223 @@ static void generic_report_halt(Ia64GenericState *s) {
     fputs(buf, stderr);
 }
 
+/* ── The core machine (stage I1) ─────────────────────────────────────────────
+ * board (generic-board): the I/O SAPIC's registers, PM1 control, the PCI
+ * configuration spaces, NVRAM, the firmware's framebuffer, COM1's input
+ * queue; ram; cpu (the Merced, the machine's executor); vga; ide (the
+ * channel, the CD-ROM and its drive); com1 (the 16450).
+ *
+ * Time is the processor's time base: ITC ticks at 200 MHz (what the
+ * firmware advertises), each instruction slot charging one.  A run executes
+ * slots until the time base has moved on by its budget, so the machine's
+ * time is the time base's.  Like the i2000's, the time base also follows
+ * host time: when the guest runs slower than real time the run loop owes
+ * it the difference, and a run pays that first.  The ACPI PM timer and the
+ * RTC read the time base (the RTC from the host's time at power-on, or
+ * GEMU_FIXED_TIME); GEMU_CPI=n charges n ticks a slot and owes nothing, so
+ * the guest takes the same path however fast the host is.
+ * Before stage I the ITC, the PM timer and the RTC read the host's clock
+ * directly, the ITC only between runs of 500,000 slots, stepped one at a
+ * time through the interpreter; now the slots run through the processor's
+ * fast path (the JIT with -accel jit), slot by slot only while breakpoints
+ * or watchpoints are set. */
+#define GENERIC_ITC_HZ        UINT64_C(200000000)
+#define GENERIC_IRQ_QUANTUM   64u
+
+typedef struct GenericCore {
+    GemuMachine  *machine;
+    GemuDevice   *board, *ram, *cpu, *vga, *ide, *com1;
+    GemuExecutor *exec;
+    uint64_t      run_tb;       /* the time base when the run began */
+    uint64_t      owed;         /* ticks host time is ahead of the time base */
+    unsigned      slot_ticks;
+    bool          host_time;    /* follow host time (not GEMU_CPI) */
+    uint64_t      rtc_epoch;    /* seconds since 1970 at time base 0 */
+} GenericCore;
+
+static uint64_t generic_ns(const Ia64GenericState *s) {
+    return merced_get_time_base(s->cpu) * (UINT64_C(1000000000) / GENERIC_ITC_HZ);
+}
+
+static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s) {
+    uint64_t ns = generic_ns(s);
+    return (uint32_t)((ns / UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ +
+                      (ns % UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ /
+                          UINT64_C(1000000000));
+}
+
+static uint64_t generic_rtc_seconds(Ia64GenericState *s) {
+    return s->core->rtc_epoch + generic_ns(s) / UINT64_C(1000000000);
+}
+
+#define GENERIC_DEVICE_TYPE(var, tname, tdesc) \
+    static const GemuDeviceType var = { .name = tname, .desc = tdesc }
+GENERIC_DEVICE_TYPE(generic_board_type, "generic-board",
+                    "generic IA-64 board: I/O SAPIC, PCI configuration, NVRAM, framebuffer");
+GENERIC_DEVICE_TYPE(generic_ram_type, "generic-ram", "main memory");
+GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) processor");
+GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
+GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
+GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
+
+#define B(field) ok &= GEMU_STATE_MEMBER(d, "", s, field)
+/* The board's state.  Not saved: the firmware (loaded), the host side of
+ * the serial port, the display. */
+static bool generic_board_state(Ia64GenericState *s, GemuDevice *d) {
+    bool ok = true;
+    B(halted); B(iosapic_select); B(iosapic_redir); B(acpi_pm1_control); B(pci_cfg_addr);
+    B(ide_cfg); B(qemu_ide_cfg); B(qemu_vga_cfg); B(qemu_nvram); B(fb);
+    B(ide_irq_delivered); B(uart_rx); B(uart_rx_head); B(uart_rx_tail);
+    return ok;
+}
+#undef B
+
+static GemuDevice *generic_part(Ia64GenericState *s, const GemuDeviceType *type, const char *name) {
+    return gemu_device_add(s->core->machine, type, name, NULL, NULL);
+}
+
+static bool generic_state_register(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    bool ok = generic_board_state(s, c->board) && merced_state_add(c->cpu, s->cpu);
+    ok &= (c->ram = generic_part(s, &generic_ram_type, "ram")) &&
+          gemu_state_add(c->ram, "ram", s->ram, 1, (size_t)s->ram_size);
+    ok &= (c->vga = generic_part(s, &generic_vga_type, "vga")) &&
+          vga_ibm_state_add(c->vga, "", &s->vga);
+    ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
+          ins8250_state_add(c->com1, "", &s->uart);
+    if (s->cdrom) {
+        ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
+              ide_channel_state_add(c->ide, "", &s->ide) &&
+              atapi_cdrom_state_add(c->ide, "cd.", &s->cd) &&
+              gemu_drive_add_state(c->ide, "cdrom", &s->cdrom);
+    }
+    return ok;
+}
+
+/* A halt: the CPU stopped at an instruction it can't run. */
+static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
+    if (st == MERCED_OK) return true;
+    s->halted = true;
+    s->halt_status = st;
+    generic_report_halt(s);
+    return false;
+}
+
+/* Slots until the run's budget is spent: the fast path, or slot by slot
+ * while breakpoints or watchpoints are set. */
+static void generic_run_slice(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    bool check_exec = gemu_monitor_has_exec_breakpoints(s->monitor);
+    bool check_mem = gemu_monitor_has_mem_breakpoints(s->monitor);
+    for (;;) {
+        uint64_t ran = merced_get_time_base(s->cpu) - c->run_tb;
+        uint64_t budget = gemu_executor_budget(c->exec);
+        if (ran >= budget)
+            return;
+        uint64_t left = (budget - ran + c->slot_ticks - 1) / c->slot_ticks;
+        if (!check_exec && !check_mem) {
+            unsigned q = left < GENERIC_IRQ_QUANTUM ? (unsigned)left : GENERIC_IRQ_QUANTUM;
+            unsigned n = 0;
+            if (!generic_after_step(s, merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
+                break;
+            continue;
+        }
+        if (check_exec && gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
+            break;
+        if (!generic_after_step(s, merced_step(s->cpu)))
+            break;
+        if (check_mem && gemu_monitor_is_paused(s->monitor))
+            break;
+    }
+    gemu_machine_stop(c->machine);
+}
+
+static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
+    Ia64GenericState *s = ud;
+    GenericCore *c = s->core;
+    uint64_t start = merced_get_time_base(s->cpu);
+    c->run_tb = start;
+    if (c->owed) {
+        uint64_t pay = c->owed < budget ? c->owed : budget;
+        merced_advance_itc(s->cpu, pay);
+        c->owed -= pay;
+    }
+    if (!s->halted && merced_get_time_base(s->cpu) - start < budget)
+        generic_run_slice(s);
+    return merced_get_time_base(s->cpu) - start;
+}
+
+static uint64_t generic_cpu_elapsed(void *ud) {
+    Ia64GenericState *s = ud;
+    return merced_get_time_base(s->cpu) - s->core->run_tb;
+}
+
+static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
+    GenericCore *c = s->core = calloc(1, sizeof *c);
+    if (!c || !(c->machine = gemu_machine_new("generic-ia64")) ||
+        !(c->board = gemu_device_add(c->machine, &generic_board_type, "board", NULL, NULL)) ||
+        !(c->cpu = gemu_device_add(c->machine, &generic_cpu_type, "cpu", NULL, NULL)))
+        return false;
+    bool registered = generic_state_register(s);
+    if (!gemu_machine_init(c->machine) || !registered) {
+        fprintf(stderr, "generic: core machine: %s\n", gemu_machine_error(c->machine)[0]
+                ? gemu_machine_error(c->machine) : "a device couldn't be added");
+        return false;
+    }
+    const char *cpi_text = getenv("GEMU_CPI");
+    unsigned cpi = cpi_text ? (unsigned)strtoul(cpi_text, NULL, 0) : 0;
+    c->slot_ticks = cpi ? cpi : 1;
+    c->host_time = !cpi;
+    merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
+    merced_set_external_itc(s->cpu, false);
+    merced_set_accel(s->cpu, cfg->jit ? MERCED_ACCEL_JIT : MERCED_ACCEL_INTERPRETER);
+    const char *fixed = getenv("GEMU_FIXED_TIME");
+    time_t now = time(NULL);
+    c->rtc_epoch = fixed ? strtoull(fixed, NULL, 0) : (now < 0 ? 0 : (uint64_t)now);
+    static const GemuExecutorOps cpu_ops = {
+        .run = generic_cpu_run, .elapsed = generic_cpu_elapsed,
+    };
+    if (!(c->exec = gemu_executor_new(c->cpu, GENERIC_ITC_HZ, &cpu_ops, s)) ||
+        !gemu_machine_start(c->machine))
+        return false;
+    gemu_monitor_attach_machine(s->monitor, c->machine, NULL);
+    return true;
+}
+
+static void generic_core_free(Ia64GenericState *s) {
+    if (!s->core) return;
+    gemu_machine_free(s->core->machine);
+    free(s->core);
+    s->core = NULL;
+}
+
+/* The machine to time base tb (or a halt, a breakpoint, a watchpoint). */
+static inline void generic_run_to(Ia64GenericState *s, uint64_t tb) {
+    GemuMachine *m = s->core->machine;
+    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
+        uint64_t before = merced_get_time_base(s->cpu);
+        gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(GENERIC_ITC_HZ, tb - before));
+        if (merced_get_time_base(s->cpu) == before) break;      /* stopped */
+        if (gemu_monitor_is_paused(s->monitor)) break;
+    }
+}
+
+/* A frame's worth of running: what the time base owes host time, then
+ * INSTR_PER_FRAME slots. */
+static void generic_frame(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    if (s->halted) return;
+    uint64_t ticks = c->owed + (uint64_t)INSTR_PER_FRAME * c->slot_ticks;
+    gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) + gemu_clocks(GENERIC_ITC_HZ, ticks));
+    c->owed = 0;            /* a stopped run leaves the rest to the next frame's sums */
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
 Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     Ia64GenericState *s = calloc(1, sizeof(*s));
+    if (s)
+        generic_uart_init(s);
     if (!s)
         return NULL;
 
@@ -2020,7 +1502,6 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         ia64_generic_destroy(s);
         return NULL;
     }
-    gemu_drive_attach_monitor(s->hdd, s->monitor);
     gemu_drive_attach_monitor(s->cdrom, s->monitor);
     if (s->cdrom) {
         /* PCI bus 0, device 4, function 0: a compatibility-mode PIIX IDE
@@ -2032,12 +1513,18 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         s->ide_cfg[0x0B] = 0x01;
         s->ide_cfg[0x0E] = 0x00;
         s->ide_cfg[0x3C] = 14; s->ide_cfg[0x3D] = 1;
-        s->atapi_count = 1;
-        s->atapi_lba_low = 1;
-        s->atapi_lba_mid = 0x14;
-        s->atapi_lba_high = 0xEB;
-        s->atapi_device = 0xA0;
-        s->atapi_status = 0x40;
+        atapi_cdrom_init(&s->cd, &(AtapiCdromConfig){
+            .drive = s->cdrom, .now = generic_now, .ctx = s, .latency = 0,
+            .debug = getenv("IDE_DEBUG") != NULL,
+        });
+        s->ide.dev[0] = &s->cd.ide;
+        ide_reset(&s->ide);
+        atapi_cdrom_monitor_bind(s->monitor, "atapistate", &s->cd);
+    }
+
+    if (!generic_core_build(s, cfg)) {
+        ia64_generic_destroy(s);
+        return NULL;
     }
 
     s->serial_listen_fd = GENERIC_INVALID_SOCK;
@@ -2055,8 +1542,6 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
             .scale = cfg->display_scale,
             .ini_section = "generic",
             .no_menu = cfg->menu_disabled,
-            .actions = generic_kbd_actions,
-            .n_actions = (int)(sizeof generic_kbd_actions / sizeof *generic_kbd_actions),
         };
         s->display = gemu_display_create(cfg->display_type, &dc);
         if (!s->display) {
@@ -2072,11 +1557,12 @@ void ia64_generic_destroy(Ia64GenericState *s) {
         return;
     if (s->serial_enabled) generic_serial_disable(s);
     if (s->display) gemu_display_destroy(s->display);
+    generic_core_free(s);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     if (s->cpu) merced_destroy(s->cpu);
     /* The drive table owns the drives; just stop them calling back here. */
     gemu_drive_set_change_cb(s->cdrom, NULL, NULL);
-    free(s->atapi_data);
+    atapi_cdrom_free(&s->cd);
     free(s->ram);
     free(s);
 }
@@ -2084,15 +1570,14 @@ void ia64_generic_destroy(Ia64GenericState *s) {
 void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
     (void)cfg;
     gemu_monitor_start(s->monitor);
-    /*
-     * The QEMU-compatible firmware advertises a 200 MHz ITC (20 ticks per
-     * 100 ns).  Tie that clock to elapsed machine time: an interpreter that
-     * advances ITC once per executed slot makes a five-second Windows delay
-     * take minutes on the host.  CPU-only tests retain their deterministic
-     * instruction clock because external mode is enabled only here.
-     */
-    merced_set_external_itc(s->cpu, s->qemu_firmware);
-    uint64_t itc_last_ns = generic_monotonic_ns();
+    /* The time base follows host time (see the core machine's comment):
+     * each frame works out the ticks elapsed host time has added and owes
+     * the time base what it is behind by. */
+    GenericCore *c = s->core;
+    uint64_t itc_last_ns = gemu_host_ns();
+    uint64_t itc_fraction = 0;
+    uint64_t itc_target = merced_get_time_base(s->cpu);
+    uint64_t itc_seen = itc_target;
 
     bool running = true;
     while (running) {
@@ -2143,58 +1628,52 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         if (!running)
             break;
 
-        if (s->qemu_firmware) {
-            uint64_t now_ns = generic_monotonic_ns();
-            if (gemu_monitor_is_paused(s->monitor) || s->halted) {
-                itc_last_ns = now_ns;
-            } else {
-                uint64_t ticks =
-                    (now_ns - itc_last_ns) / GENERIC_IA64_ITC_TICK_NS;
-                if (ticks != 0) {
-                    merced_advance_itc(s->cpu, ticks);
-                    itc_last_ns += ticks * GENERIC_IA64_ITC_TICK_NS;
-                }
-            }
+        /* loadvm restores these CPU settings too: reassert them. */
+        merced_set_external_itc(s->cpu, false);
+        merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
+        uint64_t now_ns = gemu_host_ns();
+        uint64_t time_base = merced_get_time_base(s->cpu);
+        if (time_base < itc_seen)           /* loadvm: re-anchor */
+            itc_target = time_base;
+        itc_seen = time_base;
+        if (!c->host_time) {
+            itc_last_ns = now_ns;
+        } else if (gemu_monitor_is_paused(s->monitor) || s->halted) {
+            itc_last_ns = now_ns;
+            itc_target = time_base;
+            c->owed = 0;
+        } else {
+            /* Exact ticks for the elapsed host time, the remainder carried
+             * (in 1/10^9 ticks); the span bounded so the product can't
+             * overflow.  A guest ahead of real time owes nothing. */
+            uint64_t elapsed_ns = now_ns - itc_last_ns;
+            if (elapsed_ns > UINT64_C(10000000000))
+                elapsed_ns = UINT64_C(10000000000);
+            itc_fraction += elapsed_ns * GENERIC_ITC_HZ;
+            uint64_t ticks = itc_fraction / UINT64_C(1000000000);
+            itc_fraction %= UINT64_C(1000000000);
+            itc_last_ns = now_ns;
+            itc_target += ticks;
+            if (time_base < itc_target)
+                c->owed = itc_target - time_base;
+            else
+                itc_target = time_base;
         }
 
-        if (!gemu_monitor_is_paused(s->monitor) && !s->halted) {
-            for (int i = 0; i < INSTR_PER_FRAME; i++) {
-                if (gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
-                    break;
-                MercedStatus st = merced_step(s->cpu);
-                if (st != MERCED_OK) {
-                    s->halted = true;
-                    s->halt_status = st;
-                    generic_report_halt(s);
-                    break;
-                }
-                if (gemu_monitor_is_paused(s->monitor))
-                    break;
-            }
-        }
+        if (!gemu_monitor_is_paused(s->monitor) && !s->halted)
+            generic_frame(s);
 
         generic_serial_poll(s);
 
         if (s->display) {
             gemu_display_poll(s->display);
-            uint32_t pressed = gemu_display_last_pressed(s->display);
-            if (pressed & KBD_ACTION_UP) kbd_push(s, GENERIC_KBD_KEY_UP);
-            if (pressed & KBD_ACTION_DOWN) kbd_push(s, GENERIC_KBD_KEY_DOWN);
-            if (pressed & KBD_ACTION_ENTER) kbd_push(s, GENERIC_KBD_KEY_ENTER);
-            if (s->qemu_firmware) {
-                /* This firmware's ConIn is its own UART (GENERIC_QEMU_UART_BASE),
-                 * not our custom kbd controller - feed the display's raw
-                 * Unicode key queue into the same UART RX ring COM1 uses,
-                 * so real typing (and Delete/Escape for the boot hotkey
-                 * window, both already mapped by the raw queue) reaches it. */
-                uint32_t cp;
-                while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
-                    if (cp <= 0x7F) {
-                        uint8_t next = (uint8_t)(s->uart_rx_tail + 1);
-                        if (next != s->uart_rx_head)
-                            s->uart_rx[s->uart_rx_tail++] = (uint8_t)cp;
-                    }
-                }
+            /* The console is COM1 (the firmware's UART at
+             * GENERIC_QEMU_UART_BASE is the same port): the window's typing,
+             * Delete and Escape included, goes into its receive queue. */
+            uint32_t cp;
+            while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
+                if (cp <= 0x7F)
+                    uart_rx_push(s, (uint8_t)cp);
             }
             gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor) || s->halted);
             generic_render_frame(s);

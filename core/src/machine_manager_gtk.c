@@ -21,11 +21,14 @@
  * terminal to read it in.
  *
  * Tables come from configure: generated/manager_machines.inc (types: their
- * media, memory range, cpu, sound...), manager_features.inc (-M switches),
+ * media, memory range, cpu, sound...), the -M settings from the device
+ * registry (the options of each machine's settings="yes" parts, stage H1),
  * manager_devices.inc (device categories), devices.inc, soundhw.inc and
  * romdb.inc.
  */
 #ifdef GEMU_GTK
+#include "gemu/dev/device.h"
+#include "gemu/dev/option.h"
 #include "gemu/machine_manager.h"
 #include "gemu/args.h"
 #include "gemu/gemu.h"
@@ -81,14 +84,34 @@ static const GemuDevDesc3 soundhws[] = {
 };
 #define N_SOUNDHW ((int)(sizeof soundhws / sizeof *soundhws) - 1)
 
-/* -M NAME,OPTS switches: values "" = on/off (on by default, off is "-NAME"),
- * else the choices for NAME=VALUE. */
-typedef struct { const char *machine, *name, *desc, *values; } Feature;
-static const Feature features[] = {
-#include "generated/manager_features.inc"
-    { NULL, NULL, NULL, NULL }
-};
-#define N_FEATURES ((int)(sizeof features / sizeof *features) - 1)
+/* A machine's -M NAME=VALUE settings (stage H1): the options of the parts
+ * its XML marks settings="yes", as their types (in the device registry)
+ * describe them.  A VM keeps the ones changed from their defaults. */
+#define MAX_SETTINGS 32
+static int machine_settings(const char *machine, const GemuOptionDef **out) {
+    int n = 0;
+    size_t np;
+    const GemuMachinePart *p = gemu_machine_parts(machine, &np);
+    for (size_t i = 0; i < np; i++) {
+        if (!(p[i].flags & GEMU_PART_SETTINGS)) continue;
+        const GemuDeviceType *dt = gemu_device_type_find(p[i].type);
+        for (const GemuOptionDef *o = dt ? dt->options : NULL; o && o->name && n < MAX_SETTINGS; o++)
+            out[n++] = o;
+    }
+    return n;
+}
+
+/* An option's default as the text a VM would store. */
+static const char *setting_default(const GemuOptionDef *o) {
+    if (o->def) return o->def;
+    switch (o->kind) {
+    case GEMU_OPT_BOOL:   return "off";
+    case GEMU_OPT_CHOICE: return o->choices && o->choices[0] ? o->choices[0] : "";
+    case GEMU_OPT_INT:
+    case GEMU_OPT_SIZE:   return "0";
+    default:              return "";
+    }
+}
 
 /* Same rows as hardware/romdb.c's table: the ROMs each machine knows by SHA-256. */
 typedef struct { const char *sha256; uint32_t addr; const char *region, *machine, *label; } KnownRom;
@@ -775,10 +798,11 @@ static Vm *vm_load(const char *path, const char *id) {
         if (p) vm_set_media(vm, slots[i].info->key, p);
         g_free(p);
     }
-    for (int i = 0; i < N_FEATURES; i++) {
-        if (strcmp(features[i].machine, types[ti].name) != 0) continue;
-        char *v = kf_str(kf, "features", features[i].name);
-        if (v) g_hash_table_insert(vm->features, g_strdup(features[i].name), v);
+    const GemuOptionDef *sets[MAX_SETTINGS];
+    int nsets = machine_settings(types[ti].name, sets);
+    for (int i = 0; i < nsets; i++) {
+        char *v = kf_str(kf, "features", sets[i]->name);
+        if (v) g_hash_table_insert(vm->features, g_strdup(sets[i]->name), v);
     }
     GError *e = NULL;
     gboolean on = g_key_file_get_boolean(kf, "network", "enabled", &e);
@@ -1025,20 +1049,19 @@ static bool valid_mac(const char *s) {
     return strlen(s) == 17 && !(v[0] & 1);                 /* unicast */
 }
 
-/* The -M argument: the type plus the feature switches changed from their defaults. */
+/* The -M argument: the type plus the settings changed from their defaults. */
 static char *machine_arg(const Vm *vm) {
     const MachineType *t = &types[vm->type];
     GString *s = g_string_new(t->name);
-    for (int i = 0; i < N_FEATURES; i++) {
-        const Feature *f = &features[i];
-        if (strcmp(f->machine, t->name) != 0) continue;
-        const char *v = g_hash_table_lookup(vm->features, f->name);
-        if (!v) continue;
-        if (!f->values[0]) {
-            if (strcmp(v, "off") == 0) g_string_append_printf(s, ",-%s", f->name);
-        } else {
-            g_string_append_printf(s, ",%s=%s", f->name, v);
-        }
+    const GemuOptionDef *sets[MAX_SETTINGS];
+    int n = machine_settings(t->name, sets);
+    for (int i = 0; i < n; i++) {
+        const char *v = g_hash_table_lookup(vm->features, sets[i]->name);
+        if (!v || !*v || strcmp(v, setting_default(sets[i])) == 0) continue;
+        if (sets[i]->kind == GEMU_OPT_BOOL && strcmp(v, "off") == 0)
+            g_string_append_printf(s, ",-%s", sets[i]->name);
+        else
+            g_string_append_printf(s, ",%s=%s", sets[i]->name, v);
     }
     return g_string_free(s, FALSE);
 }
@@ -1424,21 +1447,38 @@ static void on_accel(GtkComboBox *c, gpointer data) {
     edit_changed(mg);
 }
 
-static void on_feature_toggle(GtkToggleButton *b, gpointer data) {
-    Manager *mg = data;
-    const char *name = g_object_get_data(G_OBJECT(b), "feature");
-    if (gtk_toggle_button_get_active(b)) g_hash_table_remove(mg->edit->features, name);
-    else g_hash_table_insert(mg->edit->features, g_strdup(name), g_strdup("off"));
+/* A setting's new value: kept only when it isn't the default. */
+static void setting_set(Manager *mg, const GemuOptionDef *o, const char *v) {
+    if (!v || !*v || strcmp(v, setting_default(o)) == 0)
+        g_hash_table_remove(mg->edit->features, o->name);
+    else
+        g_hash_table_insert(mg->edit->features, g_strdup(o->name), g_strdup(v));
     edit_changed(mg);
 }
 
-static void on_feature_choice(GtkComboBox *c, gpointer data) {
-    Manager *mg = data;
-    const char *name = g_object_get_data(G_OBJECT(c), "feature");
-    const char *id = gtk_combo_box_get_active_id(c);
-    if (!id || strcmp(id, "auto") == 0) g_hash_table_remove(mg->edit->features, name);
-    else g_hash_table_insert(mg->edit->features, g_strdup(name), g_strdup(id));
-    edit_changed(mg);
+static void on_setting_toggle(GtkToggleButton *b, gpointer data) {
+    setting_set(data, g_object_get_data(G_OBJECT(b), "setting"),
+                gtk_toggle_button_get_active(b) ? "on" : "off");
+}
+
+static void on_setting_choice(GtkComboBox *c, gpointer data) {
+    setting_set(data, g_object_get_data(G_OBJECT(c), "setting"), gtk_combo_box_get_active_id(c));
+}
+
+static void on_setting_spin(GtkSpinButton *sb, gpointer data) {
+    char v[32];
+    snprintf(v, sizeof v, "%d", gtk_spin_button_get_value_as_int(sb));
+    setting_set(data, g_object_get_data(G_OBJECT(sb), "setting"), v);
+}
+
+static void on_setting_text(GtkEntry *e, gpointer data) {
+    setting_set(data, g_object_get_data(G_OBJECT(e), "setting"), gtk_entry_get_text(e));
+}
+
+/* A bool setting's current state, from a stored value or the default. */
+static bool setting_on(const GemuOptionDef *o, const char *v) {
+    const char *s = v ? v : setting_default(o);
+    return !strcmp(s, "on") || !strcmp(s, "yes") || !strcmp(s, "true") || !strcmp(s, "1");
 }
 
 static void on_display(GtkComboBox *c, gpointer data) {
@@ -1532,39 +1572,56 @@ static GtkWidget *page_general(Manager *mg) {
         ? "The JIT translates guest code to host code (x86-64 hosts) and is much faster; "
           "the interpreter runs one instruction at a time, which is handy for debugging."
         : "This machine's processor runs in the interpreter."));
-    int n_feat = 0;
-    for (int i = 0; i < N_FEATURES; i++) {
-        const Feature *f = &features[i];
-        if (strcmp(f->machine, t->name) != 0) continue;
-        if (!n_feat++) {
+    const GemuOptionDef *sets[MAX_SETTINGS];
+    int n_sets = machine_settings(t->name, sets);
+    for (int i = 0; i < n_sets; i++) {
+        const GemuOptionDef *o = sets[i];
+        if (i == 0) {
             GtkWidget *h = gtk_label_new(NULL);
-            gtk_label_set_markup(GTK_LABEL(h), "<b>Machine features</b>");
+            gtk_label_set_markup(GTK_LABEL(h), "<b>Machine settings</b>");
             gtk_widget_set_halign(h, GTK_ALIGN_START);
             gtk_widget_set_margin_top(h, 10);
             form_row(g, NULL, h);
         }
-        const char *v = g_hash_table_lookup(vm->features, f->name);
-        if (!f->values[0]) {
-            GtkWidget *cb = gtk_check_button_new_with_label(f->desc);
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb), !(v && strcmp(v, "off") == 0));
-            g_object_set_data(G_OBJECT(cb), "feature", (gpointer)f->name);
-            g_signal_connect(cb, "toggled", G_CALLBACK(on_feature_toggle), mg);
-            gtk_widget_set_tooltip_text(cb, f->name);
+        const char *v = g_hash_table_lookup(vm->features, o->name);
+        if (o->kind == GEMU_OPT_BOOL) {
+            GtkWidget *cb = gtk_check_button_new_with_label(o->desc);
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb), setting_on(o, v));
+            g_object_set_data(G_OBJECT(cb), "setting", (gpointer)o);
+            g_signal_connect(cb, "toggled", G_CALLBACK(on_setting_toggle), mg);
+            gtk_widget_set_tooltip_text(cb, o->name);
             form_row(g, NULL, cb);
-        } else {
-            GtkWidget *c = combo();
-            combo_add(c, "auto", "Automatic");
-            char **vals = g_strsplit(f->values, ",", -1);
-            for (int k = 0; vals[k]; k++) combo_add(c, vals[k], vals[k]);
-            g_strfreev(vals);
-            gtk_combo_box_set_active_id(GTK_COMBO_BOX(c), v ? v : "auto");
-            g_object_set_data(G_OBJECT(c), "feature", (gpointer)f->name);
-            g_signal_connect(c, "changed", G_CALLBACK(on_feature_choice), mg);
-            char *lab = g_strconcat(f->desc, ":", NULL);
-            GtkWidget *fl = form_row(g, lab, c);
-            gtk_widget_set_tooltip_text(fl, f->name);
-            g_free(lab);
+            continue;
         }
+        GtkWidget *w;
+        if (o->kind == GEMU_OPT_CHOICE) {
+            w = combo();
+            for (int k = 0; o->choices && o->choices[k]; k++) {
+                bool is_def = !strcmp(o->choices[k], setting_default(o));
+                char *lab = is_def ? g_strdup_printf("%s (default)", o->choices[k])
+                                   : g_strdup(o->choices[k]);
+                combo_add(w, o->choices[k], lab);
+                g_free(lab);
+            }
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(w), v ? v : setting_default(o));
+            g_signal_connect(w, "changed", G_CALLBACK(on_setting_choice), mg);
+        } else if (o->kind == GEMU_OPT_INT) {
+            double lo = o->min || o->max ? (double)o->min : -2147483648.0;
+            double hi = o->min || o->max ? (double)o->max : 2147483647.0;
+            w = gtk_spin_button_new_with_range(lo, hi, 1);
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), g_ascii_strtod(v ? v : setting_default(o), NULL));
+            g_signal_connect(w, "value-changed", G_CALLBACK(on_setting_spin), mg);
+        } else {
+            w = gtk_entry_new();
+            gtk_entry_set_placeholder_text(GTK_ENTRY(w), setting_default(o));
+            gtk_entry_set_text(GTK_ENTRY(w), v ? v : "");
+            g_signal_connect(w, "changed", G_CALLBACK(on_setting_text), mg);
+        }
+        g_object_set_data(G_OBJECT(w), "setting", (gpointer)o);
+        char *lab = g_strconcat(o->desc, ":", NULL);
+        GtkWidget *fl = form_row(g, lab, w);
+        gtk_widget_set_tooltip_text(fl, o->name);
+        g_free(lab);
     }
 
     /* Advanced */
@@ -3559,7 +3616,7 @@ static void show_details(Manager *mg) {
     if (g_hash_table_size(vm->features)) {
         char *m = machine_arg(vm);
         const char *comma = strchr(m, ',');
-        detail_row(s, "Features changed", comma ? comma + 1 : "");
+        detail_row(s, "Settings changed", comma ? comma + 1 : "");
         g_free(m);
     }
 

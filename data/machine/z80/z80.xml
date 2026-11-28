@@ -1,3 +1,7 @@
 <?xml version="1.0"?>
 <machine name="z80" media="rom,cpm" family="z80" description="Generic Zilog Z80 machine (flat 64 KB)"
-         cpu="z80" ram="64K" status="preliminary"/>
+         cpu="z80" ram="64K" status="preliminary">
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="z80gen-board"/>
+    <part name="cpu" type="z80"/>
+</machine>

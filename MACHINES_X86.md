@@ -11,7 +11,7 @@
 
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`) or Hercules (`-vga hercules`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`). No cassette, printer yet |
+| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`) or Hercules (`-vga hercules`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb2.0|cms`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
 
 ## IBM 5150 hardware
 
@@ -128,6 +128,55 @@ Click the window to capture the host mouse; Ctrl+Alt+G (as in QEMU) or
 Ctrl+middle-click releases it.
 The monitor's `mouse_move DX DY` and `mouse_button STATE` (1 left, 4 right)
 work as in QEMU.
+
+## Sound
+
+The speaker, and sound cards from 86Box (through GEMU's 86Box layer,
+`compat/86box`), all mixed to the same output:
+
+- `-device adlib`: the AdLib Music Synthesizer Card, an OPL2 (YM3812) at
+  388h-389h (the Nuked OPL2 core).
+- `-device sb2.0`, `sb1.5` or `sb`: the Sound Blaster 2.0, 1.5 or 1.0 -
+  the DSP (2.01 or 1.05: 8-bit digitised sound by DMA on channel 1,
+  auto-init on the 2.0) and an OPL2, at `base=` 220h (210h-260h)
+  on `irq=` 5 (the 2.0) or 7 (the others); the 1.0 has the Game Blaster's
+  two SAA1099s too (`cms=on` on the 1.5 and 2.0).
+- `-device cms`: the Creative Music System / Game Blaster, two Philips
+  SAA1099s at `base=` 220h.
+
+`wavcapture FILE` in the monitor records the lot.
+
+## Option ROMs
+
+`-device isarom,bios_fn=FILE,bios_addr=0xD0000` fits 86Box's generic ISA ROM
+board: a socket with a ROM image at an address from C0000h to EE000h (8K
+steps; `bios_size=` 4K-64K, default 8K).  `isarom_dual` and `isarom_quad`
+have two and four sockets (`bios_fn2=`, `bios_addr2=`, ...).  The 10/27/82
+BIOS (`-rom roms/ibm5150`) scans C8000h-F4000h at POST and runs every ROM it
+finds there (55 AAh, the length, a good checksum); the earlier BIOSes don't
+look.  `rom_writes_enabled=on` makes a socket a flash part: writes stick,
+are part of `savevm`, and are kept between runs in `~/.gemu/86box/`.
+
+## Saving the machine
+
+The monitor's `savevm FILE` saves the whole PC - the CPU, RAM, every chip
+and card, the keyboard and mouse - and `loadvm FILE` puts it back, exactly
+where it was: the same instructions follow, to the clock.  Load it in a later
+run with the same configuration (the same `-M`, `-m`, `-vga` and `-device`
+options and the same disk images); a state that doesn't fit is refused and
+the machine carries on untouched:
+
+```
+(gemu) loadvm dos.gemu
+loadvm: state: isa/fdc: floppy0: 'other.img' is 737280 bytes; the state's disk ('DISK01.IMG') was 368640
+```
+
+The disks' contents are part of the state only with `-snapshot` (or
+`snapshot=on`): then the guest's writes are kept in the file, and loading it
+brings them back.  Without it the writes go to the image, so a state loaded
+after the guest has written more finds the newer disk (GEMU warns when the
+image changed since the save) - use `-snapshot` to come back to a state more
+than once.
 
 ## CPU test suite
 

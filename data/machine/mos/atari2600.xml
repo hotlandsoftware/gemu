@@ -4,4 +4,10 @@
     <device name="cx40"/>
     <description description="The Atari 2600 was one of the first popular home video game consoles, released on October 14, 1977.
     It was originally named the Atari VCS (Video Computer System) until 1982, when it was renamed following the release of the Atari 5200."/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="atari2600-board" settings="yes"/>
+    <part name="cpu" type="mos6507"/>
+    <part name="riot" type="mos6532"/>
+    <part name="tia" type="tia"/>
+    <part name="cart" type="atari2600-cart-slot"/>
 </machine>

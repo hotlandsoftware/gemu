@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bus/pci.h"
 #include "i2c/i2c.h"
 #include "storage/fwh82802.h"
 
@@ -162,6 +163,11 @@ bool i460gx_pci_write(I460GX *s, unsigned bus, unsigned dev, unsigned fun,
 bool i460gx_mmio_read(I460GX *s, uint64_t addr, unsigned size, uint64_t *value);
 bool i460gx_mmio_write(I460GX *s, uint64_t addr, uint64_t value, unsigned size);
 
+/* The IFB's I/O functions 0 (PM/APM), 2 (UHCI) and 3 (SMBus) as PCI
+ * functions for a PciDecode: their windows now and these accesses.  No
+ * config ops (config cycles stay i460gx_pci_*); the opaque is the I460GX. */
+extern const PciFunctionOps i460gx_ifb_pm_ops, i460gx_ifb_usb_ops, i460gx_ifb_smbus_ops;
+
 /* Separate IFB functions preserve board I/O decode ordering: function 0 is
  * PM/APM, function 2 is UHCI, and function 3 is SMBus. */
 bool i460gx_ifb_io_read(I460GX *s, unsigned fun, uint64_t port,
@@ -196,3 +202,8 @@ bool i460gx_flash_access(I460GX *s, bool write, uint64_t addr, unsigned size,
 /* The image range the firmware programmed or erased since the last call, as
  * offsets into the board's flash; false when nothing changed. */
 bool i460gx_flash_take_changes(I460GX *s, uint32_t *offset, uint32_t *length);
+
+/* Monitor output (the device's _mon.c, linked with the monitor). */
+struct GemuMonitor;
+/* The I/O SAPIC entries that aren't at a reset value. */
+void i460gx_monitor_print_iosapic(struct GemuMonitor *mon, const I460GX *s);

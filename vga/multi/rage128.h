@@ -11,10 +11,9 @@
  * core (vga.h) serves the legacy ports and the 0xA0000 window, and its VRAM is
  * the card's frame buffer.
  *
- * Rage128 is plain data so a machine can snapshot it as raw bytes. The host
- * pointers inside it are `wiring` (three function pointers and an opaque),
- * `vga` and `rom`; after loading a raw dump call rage128_rebind() and
- * rage128_set_rom() to point them at the live objects again. */
+ * Its save state is registered by rage128_state_add() (rage128_state.h),
+ * which leaves out the host pointers: `wiring` (three function pointers and
+ * an opaque), `vga` and `rom`. */
 
 #include "vga.h"
 
@@ -88,7 +87,7 @@ typedef struct Rage128 {
      * and GEN_INT_STATUS CRTC_VBLANK_INT / CRTC_VLINE_INT were last cleared. */
     uint64_t vblank_save_clear, int_vblank_clear, int_vline_clear;
     bool irq_out;                     /* INTA# as last reported */
-    _Alignas(8) Rage128Cce cce;        /* appended; i2000 can import v40 states */
+    Rage128Cce cce;
 } Rage128;
 
 /* Power-on. `vga` is borrowed and must already be initialised with
@@ -125,6 +124,13 @@ bool rage128_mem_ranges(const Rage128 *r, uint64_t *fb_base, uint64_t *fb_size,
                         uint64_t *reg_base, uint64_t *reg_size);
 /* The same for the expansion ROM window; false unless it is enabled. */
 bool rage128_rom_range(const Rage128 *r, uint64_t *base, uint64_t *size);
+/* Whether the card decodes a memory address: its frame buffer, register and
+ * ROM BARs, and the legacy VGA window (A0000h-BFFFFh) while memory space is
+ * enabled. */
+bool rage128_mem_claims(const Rage128 *r, uint64_t addr);
+/* The card's PCI function: config space, memory and I/O (bus/pci.h). */
+struct PciFunctionOps;
+extern const struct PciFunctionOps rage128_pci_ops;
 
 /* Bring INTA# up to date with the raster (VBLANK/VLINE interrupts). Call
  * periodically; cheap when no interrupt is enabled. */

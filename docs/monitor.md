@@ -194,7 +194,10 @@ These are available on every machine that implements them; `help` marks the ones
 
 > ``savevm <file>`` / ``loadvm <file>``
 
-Saves or restores the full machine state.
+Saves or restores the full machine state.  On machines built from core
+devices (the IBM 5150) a load checks the whole file against the machine
+first - the same devices, RAM and disks - and if anything doesn't fit it
+says what and changes nothing.
 
 > ``sendkey <keys>``
 
@@ -205,7 +208,7 @@ Presses keys or buttons on the machine's input device. The key names depend on t
 Toggles the hex editor window (the same as Debug > Hex Editor).
 
 # Machine-specific commands
-Run `help` on any machine for the authoritative list; the machines each command supports are shown in brackets.
+Run `help` on any machine for the authoritative list: it shows the commands that machine provides, in their own section, and `help all` every command (with `*` on this machine's).  The monitor itself knows no machines: a command is there when the running machine provides it, and elsewhere says "not supported on this machine".  The Machines column below is for reference.
 
 | Command | Machines | Description |
 |---------|----------|-------------|
@@ -217,8 +220,11 @@ Run `help` on any machine for the authoritative list; the machines each command 
 | `service` | vssmb, vsskatekids | press the service button |
 | `mouse`, `mousemove`, `mouseclear`, `mousestate` | um6578, asobou, czdf1 (`mousemove`, `mousestate` also i2000) | drive a synthetic mouse |
 | `key`, `trace`, `history`, `calls`, `dump`, `vhptstats`, `faultstats` | i2000, generic-ia64 | IA-64 debugging |
-| `input`, `panel`, `mousekick`, `atapistate` | i2000 | i2000 debugging |
-| `regpoke`, `vgareg`, `vgapeek` | generic-ia64 | generic IA-64 debugging |
+| `atapistate` | i2000, generic-ia64 | ATAPI CD-ROM state (the device's own) |
+| `vgareg`, `vgapeek` | i2000, generic-ia64 | VGA registers / plane bytes (on the i2000, the Rage 128's VGA core) |
+| `input`, `panel`, `mousekick`, `iosapic`, `audio` | i2000 | i2000 debugging: keyboard controller, PIT and key backlog; front panel; I/O SAPIC, PIC and CPU interrupt state; sound card and host audio |
+| `irqs` | i2000 | the interrupt lines: each one's 8259 input, GSI, I/O SAPIC entry, current route (sapic, legacy, none), legacy latch and last edge sent, plus the 8259 registers |
+| `regpoke` | generic-ia64 | generic IA-64 debugging |
 | `disas [addr] [count]` / `u` | atari2600 | disassemble, with TIA/RIOT register names and symbols |
 | `tia`, `riot` | atari2600 | chip state: registers, object positions, collisions; timer and ports |
 | `frame [n]`, `scanline [n]`, `breakline <n> \| off` | atari2600 | run n frames / scanlines then stop; stop when the beam reaches a scanline |
