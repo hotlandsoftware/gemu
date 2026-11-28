@@ -9,4 +9,9 @@
     <rom name="destryera_2"  addr="0x0800" sha256="129bd155efe64e2e647edd4eeed1161578ca80d8a80214981fdfd433ec491cd3"/>
     <rom name="destryera_3"  addr="0x1000" sha256="fe8b2a80d4e537925f9d4a43ef92da92cf8a251ff072fc96ad5dd756ee7132d2"/>
     <rom name="destryera_4"  addr="0x1800" sha256="27072fcbd3b648d05cac6207a92178fb9a7454abae927520b8cebf2d06685b46"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="destroyer-board"/>
+    <part name="cpu" type="cdp1802"/>
+    <part name="vis" type="cdp1869"/>
+    <part name="tone" type="tone" optional="yes"/>
 </machine>

@@ -9,7 +9,7 @@
 ## Machines
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `i2000` | HP i2000 (2001) | preliminary | HP i2000 guest with 460GX chipset. Capable of running Intel SDV and certain guest operating systems. |
+| `i2000` | HP i2000 (2001) | working | HP i2000 guest with 460GX chipset. Capable of running Intel SDV and certain guest operating systems. |
 
 ## Operating Systems
 ### i2000

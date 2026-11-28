@@ -1059,12 +1059,9 @@ static bool apple1_core_build(Apple1State *s) {
     Apple1Core *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("apple1")))
         return false;
-    static const GemuDeviceType *const set_types[] = { &apple1_board_type };
-    char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 1, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
     static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
     snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);

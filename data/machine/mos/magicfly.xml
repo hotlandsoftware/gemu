@@ -5,4 +5,7 @@
     <rom name="magicfly2.bin"   region="gfx2"    addr="0x0000" sha256="b074bc691ab03a871237b1534beab842a691eaef1d536edc3b1c7a570205eeed"/>
     <rom name="magicfly1.bin"   region="gfx1"    addr="0x0000" sha256="c9638a534c59945e5c2eb6cf12acd9568d34ed9fc1a7d687bf929298a93105b0"/>
     <rom name="magicfly0.bin"   region="gfx0"    addr="0x0000" sha256="338dd93b4fe2d8f082533a7f8271625c46419ec91a1c3085a1f7c381abedf1fa"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="magicfly-board" settings="yes"/>
+    <part name="cpu" type="mos6502"/>
 </machine>

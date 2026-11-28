@@ -5,4 +5,9 @@
     <rom name="84933.ic12" addr="0x0200" sha256="e894799e1757cedd73a17cbacad1e0c9a3846eae1b9cfa9d3f6c2a038cd452e6"/>
     <rom name="85456.ic13" addr="0x0400" sha256="1e6541bbbd6ceb30271129384da91b50b2b8503e3cc947e9b6e7cc85e1f609bc"/>
     <rom name="85457.ic14" addr="0x0600" sha256="0d4d96a4971e419e2919e96c57c7cbc85b8ab8e02898c0c428f5df84f0e209b3"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="studio2-board"/>
+    <part name="cpu" type="cdp1802"/>
+    <part name="vdc" type="cdp1861"/>
+    <part name="tone" type="tone" optional="yes"/>
 </machine>

@@ -208,7 +208,7 @@ Presses keys or buttons on the machine's input device. The key names depend on t
 Toggles the hex editor window (the same as Debug > Hex Editor).
 
 # Machine-specific commands
-Run `help` on any machine for the authoritative list; the machines each command supports are shown in brackets.
+Run `help` on any machine for the authoritative list: it shows the commands that machine provides, in their own section, and `help all` every command (with `*` on this machine's).  The monitor itself knows no machines: a command is there when the running machine provides it, and elsewhere says "not supported on this machine".  The Machines column below is for reference.
 
 | Command | Machines | Description |
 |---------|----------|-------------|

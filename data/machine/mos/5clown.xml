@@ -7,4 +7,11 @@
     <rom name="9.u35"          region="audiocpu" addr="0x0000" sha256="75d81695e2535401b5cc11ea0fa80f451f344e88357523fdb6abf7ddae91445c"/>
     <rom name="dm74s287an.u32" region="proms"    addr="0x0000" sha256="927d5318d96e5fa426d16d04685e01d3486069f0e29854cd2340bd10ac8e9e53"/>
     <description description="Poker Game from 1993 by IGS. It runs on Bonanza Enterprise's Golden Poker hardware. Not much information about this board is available, and its not listed on the IGS website."/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="5clown-board" settings="yes"/>
+    <part name="cpu" type="mos6502"/>
+    <part name="audiocpu" type="mos6502"/>
+    <part name="pia0" type="pia6821"/>
+    <part name="pia1" type="pia6821"/>
+    <part name="oki" type="okim6295-5clown"/>
 </machine>

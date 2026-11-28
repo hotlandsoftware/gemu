@@ -37,6 +37,7 @@
 typedef struct { uint16_t port; bool is_write; uint8_t val; unsigned count; } Ibm5150IoLogEnt;
 
 typedef struct Ibm5150State {
+    const char *machine_opts;   /* -M ibm5150,OPTS: the switches part's settings */
     X86Cpu cpu;
     uint64_t cycles;       /* CPU clocks since power-on */
     unsigned pit_phase;    /* CPU clocks not yet turned into PIT clocks */

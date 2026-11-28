@@ -456,7 +456,7 @@ static void pecom_sound_out(void *ud, const float *samples, size_t frames) {
 static bool pecom_core_build(RcaPecom32State *s) {
     const RcaConfig *cfg = s->cfg;
     RcaPecomCore *c = s->core = calloc(1, sizeof *c);
-    if (!c || !(c->machine = gemu_machine_new("pecom")))
+    if (!c || !(c->machine = gemu_machine_new("pecom32")))
         return false;
     bool ok = (c->board = gemu_device_add(c->machine, &pecom_board_type, "board", NULL, NULL)) &&
               (c->cpu = gemu_device_add(c->machine, &gemu_cdp1802_type, "cpu", NULL, NULL)) &&

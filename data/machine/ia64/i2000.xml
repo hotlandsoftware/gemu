@@ -8,4 +8,22 @@
     <rom name="bios117c.BIN"  addr="0x0000" sha256="312996a7a001db786a2c342f7fd692aa8d0943f85d21b2532a84ff40a20da559"/>
     <rom name="rage128gl_pci_113-53008-100.rom" region="vga" addr="0x0000" sha256="9e8e7d5a567dc15f54b060527f3208bbba796e0aaa71a8dec20b3832715ad586"/>
     <description description="The first Itanium workstation released by HP, built on the Merced Itanium processor. It was released in 2001 and is capable of running the Intel SDV firmware."/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="i2000-board"/>
+    <part name="cpu" type="i2000-merced"/>
+    <part name="pic" type="i2000-8259-pair"/>
+    <part name="iosapic" type="i2000-iosapic"/>
+    <part name="ram" type="i2000-ram"/>
+    <part name="flash" type="i2000-flash"/>
+    <part name="chipset" type="i460gx"/>
+    <part name="pit" type="i2000-8254"/>
+    <part name="sysctl" type="i2000-sysctl"/>
+    <part name="rtc" type="i2000-rtc"/>
+    <part name="kbc" type="i2000-8042"/>
+    <part name="keyboard" type="ps2-keyboard"/>
+    <part name="mouse" type="ps2-mouse"/>
+    <part name="com1" type="i2000-com1"/>
+    <part name="ide" type="i2000-ide"/>
+    <part name="smbus" type="i2000-smbus"/>
+    <part name="audio" type="i2000-audio"/>
 </machine>

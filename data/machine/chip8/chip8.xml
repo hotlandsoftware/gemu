@@ -1,2 +1,6 @@
 <?xml version="1.0"?>
-<machine name="chip8" media="program" family="chip8" description="Generic CHIP-8 interpreter" status="working"/>
+<machine name="chip8" media="program" family="chip8" description="Generic CHIP-8 interpreter" status="working">
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="chip8-board"/>
+    <part name="cpu" type="chip8"/>
+</machine>

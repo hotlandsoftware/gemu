@@ -2,4 +2,7 @@
 <machine name="mos" media="rom" ram-min="1K" ram-max="64K" family="mos" description="Generic MOS 6502 machine (flat 64 KB)"
          cpu="6502" ram="64K" status="preliminary">
     <rom name="6502_functional_test.bin" addr="0x0000" sha256="9f00c8a4055f441894683462ac8ecbf007d15df29cef77e03555977f9a03a2f0"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="mos-generic-board"/>
+    <part name="cpu" type="mos6502"/>
 </machine>

@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A machine's own part, in the registry for its settings (stage H1/H2):
+     not a -device option (no <machine>). -->
+<device name="ibm5150-switches" description="IBM 5150 DIP switches SW1 and SW2" status="working">
+    <type symbol="ibm5150_switches_type" source="hardware/machine/x86/machine_ibm5150.c"/>
+</device>

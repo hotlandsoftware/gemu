@@ -153,6 +153,7 @@ typedef struct MosConfig {
     bool            devices_none;    /* -device none: suppress default input devices */
     bool            generic_keyboard; /* -device keyboard: host ASCII/QWERTY keyboard */
     const char     *machine_opts; /* -M NAME,OPTS: the OPTS (the NES's settings: machine_nes.c) */
+    const char     *machine_name; /* the -M machine (an alias: its own name), NULL = the main one */
     bool            kim_keyboard; /* KIM-1: -device kim-keypad → visual keypad overlay */
     bool            want_wozmon;  /* -device wozmon → patch wozmon into KIM-1 ROM at $1AA0 */
     bool            a1ci;         /* Apple I Cassette Interface attached */

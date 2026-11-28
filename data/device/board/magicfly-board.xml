@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A machine's own part, in the registry for its settings (stage H1/H2):
+     not a -device option (no <machine>). -->
+<device name="magicfly-board" description="Magic Fly board" status="working">
+    <type symbol="magicfly_board_type" source="hardware/machine/mos/machine_magicfly.c"/>
+</device>

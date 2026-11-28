@@ -550,7 +550,7 @@ static const GemuOptionDef a26_board_opts[] = {
       a26_diff_choices },
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
-static const GemuDeviceType a26_board_type = {
+const GemuDeviceType a26_board_type = {
     .name = "atari2600-board", .desc = "Atari 2600 console board", .size = sizeof(Atari2600State *),
     .describe = a26_board_describe, .post_load = a26_board_post_load, .options = a26_board_opts,
 };
@@ -719,14 +719,10 @@ static bool a26_core_build(Atari2600State *s) {
     A26Core *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("atari2600")))
         return false;
-    static const GemuDeviceType *const set_types[] = { &a26_board_type, &a26_cpu_type, &a26_tia_type,
-                                                       &a26_riot_type, &a26_cart_type };
-    char set[5][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 5, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
-    bool ok = (c->board = a26_part_opts(s, &a26_board_type, "board", set[0])) &&
+    bool ok = (c->board = a26_part_opts(s, &a26_board_type, "board", NULL)) &&
               a26_board_state(s, c->board) &&
               (c->cpu = a26_part(s, &a26_cpu_type, "cpu")) && mos6502_state_add(c->cpu, "", &s->cpu) &&
               (c->tia = a26_part(s, &a26_tia_type, "tia")) && tia_state_add(c->tia, "", &s->tia) &&

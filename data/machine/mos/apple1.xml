@@ -13,4 +13,8 @@
     That also proved too expensive, so he built the computer around the MOS 6502 (which was deliberately compatible with the Motorola 6800). This PC was easier to use than the Altair since it had a keyboard and could display characters on a television.
     Steve Jobs - whom had worked with Wozniak on Breakout at Atari - was interested in this machine, and together they formed the Apple Computer Company and tried to sell the machine.
     This PC sold in July 1976 for $666.66 since Wozniak liked repeating digits. It sold about 175 of its 200 produced units."/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="apple1-board"/>
+    <part name="cpu" type="mos6502"/>
+    <part name="pia" type="pia6821"/>
 </machine>

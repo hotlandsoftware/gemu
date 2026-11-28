@@ -12,3 +12,9 @@ typedef struct {
 
 /* Sorted by name (strcmp), then a { NULL, NULL } entry. */
 extern const GemuDeviceTypeEntry gemu_device_type_table[];
+
+/* The machines' declared parts (stage H2): configure generates the table
+ * (in the same file) from the <part> elements in data/machine XML, an alias
+ * getting its main machine's.  Grouped by machine, in declaration order,
+ * then a { NULL } entry.  Read through gemu_machine_parts(). */
+extern const GemuMachinePart gemu_machine_part_table[];

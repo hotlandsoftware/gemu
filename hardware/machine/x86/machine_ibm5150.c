@@ -713,7 +713,8 @@ static uint32_t configure_switches(Ibm5150State *s, uint32_t ram) {
 }
 
 /* -M ibm5150,OPTS: DIP switch settings that override the ones worked out
- * from the configuration.  -1 = not given. */
+ * from the configuration: the options of the board's "switches" part
+ * (ibm5150-switches, a settings part in ibm5150.xml).  -1 = not given. */
 typedef struct {
     int floppy;      /* SW1-1: diskette drives installed (0/1) */
     int floppies;    /* SW1-7/8: how many (1-4) */
@@ -721,48 +722,67 @@ typedef struct {
     long ram_kb;     /* SW1-3/4 + SW2: memory the switches claim */
 } Switches;
 
-static bool parse_switches(const char *opts, Switches *sw) {
+static const char *const switch_onoff[] = { "auto", "on", "off", NULL };
+static const char *const switch_display[] = { "auto", "none", "cga40", "cga80", "mono", NULL };
+static const GemuOptionDef switch_opts[] = {
+    { "floppy", "Diskette drives installed (SW1-1)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_onoff },
+    { "floppies", "Number of diskette drives, 0 = as the drives given (SW1-7/8)",
+      GEMU_OPT_INT, "0", 0, 4, NULL },
+    { "display", "Display type (SW1-5/6)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_display },
+    { "ram-switch", "Memory the switches claim, 16K-544K, 0 = as fitted (SW1-3/4, SW2)",
+      GEMU_OPT_SIZE, "0", 0, 544 * 1024, NULL },
+    { NULL, NULL, 0, NULL, 0, 0, NULL },
+};
+
+/* The switch blocks as a part: their settings are the machine's -M ones. */
+const GemuDeviceType ibm5150_switches_type = {
+    .name = "ibm5150-switches", .desc = "IBM 5150 DIP switches SW1 and SW2",
+    .stateless = true, .options = switch_opts,
+};
+
+static bool switches_from(GemuDevice *d, Switches *sw) {
     *sw = (Switches){ -1, -1, -1, -1 };
-    if (!opts) return true;
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s", opts);
-    for (char *o = strtok(buf, ","); o; o = strtok(NULL, ",")) {
-        char *v = strchr(o, '=');
-        if (v) *v++ = '\0';
-        if (!v) {
-            fprintf(stderr, "gemu: -M ibm5150,%s: expected KEY=VALUE\n", o);
+    int f = gemu_opt_choice(d, "floppy");
+    if (f) sw->floppy = f == 1;
+    if (gemu_opt_int(d, "floppies")) sw->floppies = (int)gemu_opt_int(d, "floppies");
+    int disp = gemu_opt_choice(d, "display");
+    if (disp) sw->display = disp - 1;
+    uint64_t ram = gemu_opt_size(d, "ram-switch");
+    if (ram) {
+        if (ram < 16 * 1024) {
+            fprintf(stderr, "gemu: -M ibm5150: ram-switch=16K-544K (what the switches can say)\n");
             return false;
         }
-        if (strcmp(o, "floppy") == 0 && (!strcmp(v, "on") || !strcmp(v, "off"))) {
-            sw->floppy = strcmp(v, "on") == 0;
-        } else if (strcmp(o, "floppies") == 0 && v[0] >= '1' && v[0] <= '4' && !v[1]) {
-            sw->floppies = v[0] - '0';
-        } else if (strcmp(o, "display") == 0) {
-            static const char *const names[] = { "none", "cga40", "cga80", "mono" };
-            for (int i = 0; i < 4; i++) if (strcmp(v, names[i]) == 0) sw->display = i;
-            if (sw->display < 0) {
-                fprintf(stderr, "gemu: -M ibm5150: display=none|cga40|cga80|mono\n");
-                return false;
-            }
-        } else if (strcmp(o, "ram-switch") == 0) {
-            char *end;
-            sw->ram_kb = strtol(v, &end, 10);
-            if (*end == 'K' || *end == 'k') end++;
-            if (*end || sw->ram_kb < 16 || sw->ram_kb > 544) {
-                fprintf(stderr, "gemu: -M ibm5150: ram-switch=16K-544K (what the switches can say)\n");
-                return false;
-            }
-        } else if (strcmp(o, "fpu") == 0) {
+        sw->ram_kb = (long)(ram >> 10);
+    }
+    return true;
+}
+
+/* The switches before the machine is built (the RAM's size follows them):
+ * read through the same part on a machine of its own. */
+static bool parse_switches(const char *opts, Switches *sw) {
+    static const GemuDeviceType *const types[] = { &ibm5150_switches_type };
+    char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
+    /* SW1-2, the 8087's socket: not a setting while there's no 8087 */
+    for (const char *o = opts; o && *o; o += strcspn(o, ","), o += *o == ',') {
+        const char *n = *o == '-' || *o == '+' ? o + 1 : o;
+        if (!strncmp(n, "fpu", 3) && (n[3] == '=' || n[3] == ',' || !n[3])) {
             fprintf(stderr, "gemu: -M ibm5150: fpu= isn't available yet: GEMU doesn't emulate "
                             "the 8087, and software trusting the switch would crash\n");
             return false;
-        } else {
-            fprintf(stderr, "gemu: -M ibm5150: unknown switch '%s=%s' (floppy=on|off, "
-                            "floppies=1-4, display=none|cga40|cga80|mono, ram-switch=SIZE)\n", o, v);
-            return false;
         }
     }
-    return true;
+    if (!gemu_opts_route(opts, types, 1, set, why, sizeof why)) {
+        fprintf(stderr, "gemu: -M ibm5150: %s\n", why);
+        return false;
+    }
+    GemuMachine *m = gemu_machine_new("ibm5150-switches");
+    GemuDevice *d = m ? gemu_device_add(m, &ibm5150_switches_type, "switches", NULL,
+                                        set[0][0] ? set[0] : NULL) : NULL;
+    bool ok = d && switches_from(d, sw);
+    if (m && !d) fprintf(stderr, "gemu: -M ibm5150: %s\n", gemu_machine_error(m));
+    gemu_machine_free(m);
+    return ok;
 }
 
 /* Floppy drives come from -drive if=floppy / -fda / -fdb, with as many
@@ -1094,8 +1114,10 @@ static bool build_board(Ibm5150State *s) {
     char sw[48], clock[32];
     snprintf(sw, sizeof(sw), "sw1=%u,sw2=%u", s->sw1, s->sw2);
     snprintf(clock, sizeof(clock), "clock=%u", IBM5150_CPU_HZ);
+    /* -M settings: the switches part (a settings part in ibm5150.xml) */
+    if (!gemu_machine_set_settings(m, s->machine_opts)) return false;
     GemuDevice *board = add_own(s, &board_type, "board", NULL);
-    if (!board ||
+    if (!board || !add_own(s, &ibm5150_switches_type, "switches", board) ||
         !(s->dev_cpu = add_own(s, &cpu_type, "cpu", board)) ||
         !(s->dev_dma = add_dev(s, "i8237", "dma", board, "space=program")) ||
         !(s->dev_pic = add_dev(s, "i8259", "pic", board, NULL)) ||
@@ -1228,6 +1250,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         else      s->has_mda = true;
         s->head_opts[i] = i == 0 ? cfg->vga_opts : cfg->vga2_opts;   /* checked by the device */
     }
+    s->machine_opts = cfg->machine_opts;
     Switches sw;
     if (!parse_switches(cfg->machine_opts, &sw)) { free(s); return NULL; }
     s->ram_size = configure_switches(s, ram);

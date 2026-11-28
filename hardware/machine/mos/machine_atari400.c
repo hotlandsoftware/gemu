@@ -1039,14 +1039,10 @@ static bool a400_core_build(Atari400State *s) {
     A400Core *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("atari400")))
         return false;
-    /* -M settings (stage T7): its devices have none, so any is refused */
-    static const GemuDeviceType *const set_types[] = { &a400_board_type, &a400_cpu_type,
-        &a400_antic_type, &a400_pokey_type, &a400_pia_type, &a400_cart_type };
-    char set[6][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 6, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings (stage T7): its devices have none, so any is refused at init */
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
     bool ok = (c->board = a400_part(s, &a400_board_type, "board")) &&
               (c->cpu = a400_part(s, &a400_cpu_type, "cpu")) && mos6502_state_add(c->cpu, "", &s->cpu) &&
               (c->antic = a400_part(s, &a400_antic_type, "antic")) &&

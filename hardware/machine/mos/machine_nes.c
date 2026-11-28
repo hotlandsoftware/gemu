@@ -1732,16 +1732,16 @@ static const GemuOptionDef nes_ppu_opts[] = {
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
 
-static const GemuDeviceType nes_board_type = {
+const GemuDeviceType nes_board_type = {
     .name = "nes-board", .desc = "NES/Famicom console board", .size = sizeof(NesState *),
     .describe = nes_board_describe, .post_load = nes_board_post_load, .options = nes_board_opts,
 };
 NES_TYPE(nes_cpu_type, "rp2a03-cpu", "Ricoh 2A03/2A07 CPU (6502)", nes_cpu_describe);
-static const GemuDeviceType nes_ppu_type = {
+const GemuDeviceType nes_ppu_type = {
     .name = "rp2c02", .desc = "Ricoh 2C02/2C07 PPU", .size = sizeof(NesState *),
     .describe = nes_ppu_describe, .options = nes_ppu_opts,
 };
-static const GemuDeviceType nes_apu_type = {
+const GemuDeviceType nes_apu_type = {
     .name = "rp2a03-apu", .desc = "Ricoh 2A03/2A07 APU", .size = sizeof(NesState *),
     .describe = nes_apu_describe, .options = nes_apu_opts,
 };
@@ -1800,21 +1800,18 @@ static GemuDevice *nes_part_opts(NesState *s, const GemuDeviceType *t, const cha
 
 static bool nes_core_build(NesState *s) {
     NesCore *c = s->core = calloc(1, sizeof *c);
-    if (!c || !(c->machine = gemu_machine_new("nes")))
+    if (!c || !(c->machine = gemu_machine_new(s->cfg->machine_name ? s->cfg->machine_name : "nes")))
         return false;
-    static const GemuDeviceType *const set_types[] = { &nes_board_type, &nes_apu_type, &nes_ppu_type };
-    char set[3][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 3, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
-    bool ok = (c->board = nes_part_opts(s, &nes_board_type, "board", set[0])) &&
+    bool ok = (c->board = nes_part_opts(s, &nes_board_type, "board", NULL)) &&
               nes_board_state(s, c->board);
     ok = ok && (c->cpu = nes_part(s, &nes_cpu_type, "cpu")) &&
          mos6502_state_add(c->cpu, "", &s->cpu);
-    ok = ok && (c->ppu = nes_part_opts(s, &nes_ppu_type, "ppu", set[2])) &&
+    ok = ok && (c->ppu = nes_part_opts(s, &nes_ppu_type, "ppu", NULL)) &&
          rp2c02_state_add(c->ppu, "", &s->ppu);
-    ok = ok && (c->apu = nes_part_opts(s, &nes_apu_type, "apu", set[1])) &&
+    ok = ok && (c->apu = nes_part_opts(s, &nes_apu_type, "apu", NULL)) &&
          apu2a03_state_add(c->apu, "", &s->apu);
     ok = ok && (c->cart = nes_part(s, &nes_cart_type, "cart")) &&
          nes_cart_state_add(c->cart, "", &s->cart);

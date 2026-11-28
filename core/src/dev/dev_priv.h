@@ -116,8 +116,18 @@ typedef struct {
     GemuTime      pace_machine;   /* machine time at the anchor */
 } GemuSched;
 
+/* parts.c: one -M setting (gemu_machine_set_settings). */
+#define GEMU_SETTINGS_MAX 32
+typedef struct {
+    const char *name, *value;    /* into GemuMachine.settings; value NULL = bare */
+    bool        taken;           /* a settings part took it */
+} GemuSetting;
+
 struct GemuMachine {
     char       *name;
+    char       *settings;         /* parts.c: the -M settings, split in place */
+    GemuSetting setting[GEMU_SETTINGS_MAX];
+    unsigned    n_settings;
     GemuDevice  root;
     bool        inited;           /* gemu_machine_init has run every init */
     bool        started;          /* ... and gemu_machine_start the power-on reset */
@@ -130,6 +140,12 @@ struct GemuMachine {
     GemuMixer   mixer;
     unsigned    load_epoch;       /* state.c: marks what a load has matched */
 };
+
+/* parts.c: the options a device at path gets (NULL = just `given`; else
+ * free it), and the check at init (false with the machine's error set). */
+char *gemu_parts_options(GemuMachine *m, const char *path, const GemuDeviceType *t,
+                         const char *given);
+bool  gemu_parts_check(GemuMachine *m);
 
 /* device.c: the machine's error message (gemu_machine_error). */
 void gemu_machine_set_error(GemuMachine *m, const char *fmt, ...)

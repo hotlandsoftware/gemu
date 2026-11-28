@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A machine's own part, in the registry for its settings (stage H1/H2):
+     not a -device option (no <machine>). -->
+<device name="nes-board" description="NES/Famicom console board" status="working">
+    <type symbol="nes_board_type" source="hardware/machine/mos/machine_nes.c"/>
+</device>

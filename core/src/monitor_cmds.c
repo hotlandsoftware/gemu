@@ -7,11 +7,12 @@
  * the command set and its documentation are the same on every machine.
  *
  * Adding a command:
- *   - universal, works everywhere:   give it a builtin
- *   - universal, needs the machine:  builtin = NULL, machines = NULL, and
- *                                    bind it in each machine that can
- *   - machine-specific:              builtin = NULL, machines = "a b c",
- *                                    and bind it in those machines
+ *   - works everywhere:      give it a builtin
+ *   - needs the machine:     builtin = NULL, and bind it in each machine
+ *                            that has it
+ * The table knows no machines (stage H3): a command is available wherever
+ * it is built in or bound, and 'help' shows what this machine has.
+ * Device types offer their own commands too (GemuDeviceType.commands).
  * Keep the table sorted by name; 'help' prints it in order.
  */
 #include "monitor_priv.h"
@@ -48,22 +49,10 @@ typedef struct {
     const char *aliases;   /* space-separated, or NULL */
     const char *params;
     const char *help;
-    const char *machines;  /* NULL = every machine; else space-separated -M names */
     MonBuiltin  builtin;   /* NULL = the machine must bind it */
     unsigned    needs;
 } MonCmdDef;
 
-/* Machine groups for restricted commands (names as given to -M). */
-#define M_NES       "nes nespal famicom dendy"
-#define M_VS        "vssmb vsskatekids"
-#define M_NES_ALL   M_NES " " M_VS
-#define M_MAGICFLY  "magicfly 7mezzo"
-#define M_DESTROYER "destroyer altair2"
-#define M_UM6578    "um6578 asobou czdf1"
-#define M_IA64      "i2000 generic-ia64"
-#define M_A2600     "atari2600 atari2600pal atari2600secam"
-#define M_Z80       "z80"
-#define M_LAGONDA   "lagonda"
 
 static GemuMonCmd cmd_help(GemuMonitor *, const char *);
 static GemuMonCmd cmd_info(GemuMonitor *, const char *);
@@ -97,169 +86,165 @@ static GemuMonCmd cmd_loadvm(GemuMonitor *mon, const char *args) { return mon_de
 static const MonCmdDef mon_cmds[] = {
     /* name          aliases         params                        help */
     { "atapistate",  NULL,           "",
-      "show ATAPI CD-ROM state", M_IA64, NULL, 0 },
+      "show ATAPI CD-ROM state", NULL, 0 },
     { "audio",       NULL,           "",
-      "show PCI audio, DMA and host output state", "i2000", NULL, 0 },
+      "show PCI audio, DMA and host output state", NULL, 0 },
     { "autoreload",  NULL,           "[on | off]",
-      "reload the cartridge (and symbols) whenever the file changes", M_A2600, NULL, 0 },
+      "reload the cartridge (and symbols) whenever the file changes", NULL, 0 },
     { "break",       "b",            "<addr>",
-      "set exec breakpoint", NULL, cmd_break, 0 },
+      "set exec breakpoint", cmd_break, 0 },
     { "breakline",   NULL,           "[<line> | off]",
-      "stop when the beam reaches a scanline", M_A2600, NULL, 0 },
+      "stop when the beam reaches a scanline", NULL, 0 },
     { "calls",       NULL,           "[count]",
-      "dump the recent call history to stderr", M_IA64, NULL, 0 },
+      "dump the recent call history to stderr", NULL, 0 },
     { "cartpin",     NULL,           "[list | <pin> good|open|flaky | tilt <deg> | reinsert | clock <Hz>|default]",
-      "fault the cartridge connector's contacts, tilt the cartridge, set the CPU clock (M2)", M_NES, NULL, 0 },
+      "fault the cartridge connector's contacts, tilt the cartridge, set the CPU clock (M2)", NULL, 0 },
     { "change",      NULL,           "<device> <file> | vnc password",
-      "insert/change media, or set the VNC password", NULL, cmd_change, 0 },
+      "insert/change media, or set the VNC password", cmd_change, 0 },
     { "coin",        NULL,           "[slot]",
-      "insert a coin", M_VS " 5clown " M_MAGICFLY, NULL, 0 },
+      "insert a coin", NULL, 0 },
     { "cont",        "c continue resume", "",
-      "resume emulation", NULL, cmd_cont, 0 },
+      "resume emulation", cmd_cont, 0 },
     { "cpu",         NULL,           "",
-      "show CPU state (same as 'info cpu')", NULL, cmd_cpu, 0 },
+      "show CPU state (same as 'info cpu')", cmd_cpu, 0 },
     { "debugcolors", NULL,           "[on | off]",
-      "draw each TIA object in a fixed colour; show blanking", M_A2600, NULL, 0 },
+      "draw each TIA object in a fixed colour; show blanking", NULL, 0 },
     { "delete",      "del",          "[N]",
-      "delete breakpoint N (or all if N omitted)", NULL, cmd_delete, 0 },
+      "delete breakpoint N (or all if N omitted)", cmd_delete, 0 },
     { "dipswitch",   "dip",          "[list | <switch> <value>]",
-      "list or set DIP switches", M_VS " 5clown " M_MAGICFLY " " M_DESTROYER " " M_A2600, NULL, 0 },
+      "list or set DIP switches", NULL, 0 },
     { "disas",       "u",            "[addr] [count]",
-      "disassemble (default: from the PC)", M_A2600 " " M_Z80 " " M_LAGONDA, NULL, 0 },
+      "disassemble (default: from the PC)", NULL, 0 },
     { "dump",        NULL,           "<addr> <len> <file>",
-      "write len bytes (both hex) of the system bus to file", M_IA64, NULL, 0 },
+      "write len bytes (both hex) of the system bus to file", NULL, 0 },
     { "eject",       NULL,           "<device>",
-      "eject media", NULL, cmd_eject, 0 },
+      "eject media", cmd_eject, 0 },
     { "expire_password", NULL,       "vnc now|never",
-      "expire the VNC password now (or keep it, 'never')", NULL, cmd_expire_password, 0 },
+      "expire the VNC password now (or keep it, 'never')", cmd_expire_password, 0 },
     { "faultstats",  NULL,           "",
-      "show CPU fault counters", M_IA64, NULL, 0 },
+      "show CPU fault counters", NULL, 0 },
     { "flip",        NULL,           "<device>",
-      "flip disk media to the next side", NULL, cmd_flip, NEED_FLIP },
+      "flip disk media to the next side", cmd_flip, NEED_FLIP },
     { "frame",       NULL,           "[count]",
-      "run count frames (default 1), then stop", M_A2600, NULL, 0 },
+      "run count frames (default 1), then stop", NULL, 0 },
     { "frameinfo",   NULL,           "[watch on | off]",
-      "scanline counts and VSYNC/VBLANK of recent frames", M_A2600, NULL, 0 },
+      "scanline counts and VSYNC/VBLANK of recent frames", NULL, 0 },
     { "gamegenie",   NULL,           "add <code> | list | delete <code>",
-      "manage Game Genie codes", M_NES, NULL, 0 },
+      "manage Game Genie codes", NULL, 0 },
     { "help",        "?",            "[command | all]",
-      "list commands, or describe one", NULL, cmd_help, 0 },
+      "list commands, or describe one", cmd_help, 0 },
     { "hexeditor",   NULL,           "",
-      "toggle the hex editor window", NULL, NULL, 0 },
+      "toggle the hex editor window", NULL, 0 },
     { "hide",        NULL,           "[p0 p1 m0 m1 bl pf | none]",
-      "hide TIA objects from the picture (collisions still happen)", M_A2600, NULL, 0 },
+      "hide TIA objects from the picture (collisions still happen)", NULL, 0 },
     { "history",     NULL,           "[count]",
-      "dump the most recently executed slots to stderr", M_IA64, NULL, 0 },
+      "dump the most recently executed slots to stderr", NULL, 0 },
     { "info",        NULL,           "<subcommand>",
-      "show machine information ('help info' lists subcommands)", NULL, cmd_info, 0 },
+      "show machine information ('help info' lists subcommands)", cmd_info, 0 },
     { "input",       "input-state",  "",
-      "show keyboard controller and PIT state", "i2000", NULL, 0 },
+      "show keyboard controller and PIT state", NULL, 0 },
     { "ioports",     NULL,           "",
-      "show the I/O port map: each range and its device", "ibm5150", NULL, 0 },
+      "show the I/O port map: each range and its device", NULL, 0 },
     { "iosapic",     NULL,           "",
-      "show programmed I/O SAPIC redirection entries", "i2000", NULL, 0 },
+      "show programmed I/O SAPIC redirection entries", NULL, 0 },
     { "irqs",        NULL,           "",
-      "show the interrupt lines: 8259 input, GSI, route, latches", "i2000", NULL, 0 },
+      "show the interrupt lines: 8259 input, GSI, route, latches", NULL, 0 },
     { "key",         NULL,           "<key|text>",
-      "inject a key (up, down, enter, ctrl-alt-delete, ...) or type text", M_IA64, NULL, 0 },
+      "inject a key (up, down, enter, ctrl-alt-delete, ...) or type text", NULL, 0 },
     { "loadvm",      NULL,           "<file>",
-      "restore machine state from file", NULL, cmd_loadvm, NEED_MACHINE },
+      "restore machine state from file", cmd_loadvm, NEED_MACHINE },
     { "mapperdump",  NULL,           "",
-      "show cartridge mapper registers", M_NES_ALL " " M_A2600, NULL, 0 },
+      "show cartridge mapper registers", NULL, 0 },
     { "memsave",     "pmemsave",     "<addr> <size> <file>",
-      "save size bytes of memory at addr to file", NULL, cmd_memsave, NEED_MEM },
+      "save size bytes of memory at addr to file", cmd_memsave, NEED_MEM },
     { "mouse",       NULL,           "<x> <y> [left] [right] [none]",
-      "move the synthetic mouse to an absolute position", M_UM6578, NULL, 0 },
+      "move the synthetic mouse to an absolute position", NULL, 0 },
     { "mouseclear",  NULL,           "",
-      "return mouse control to the host pointer", M_UM6578, NULL, 0 },
+      "return mouse control to the host pointer", NULL, 0 },
     { "mousekick",   NULL,           "",
-      "re-raise a stuck mouse interrupt", "i2000", NULL, 0 },
+      "re-raise a stuck mouse interrupt", NULL, 0 },
     { "mouse_button", NULL,          "<state>",
-      "set the mouse buttons (1 left, 2 middle, 4 right)", "ibm5150", NULL, 0 },
+      "set the mouse buttons (1 left, 2 middle, 4 right)", NULL, 0 },
     { "mouse_move",  NULL,           "<dx> <dy>",
-      "move the mouse", "ibm5150", NULL, 0 },
+      "move the mouse", NULL, 0 },
     { "mousemove",   NULL,           "<dx> <dy> [left] [right]",
-      "move the mouse relative to its position", M_UM6578 " i2000", NULL, 0 },
+      "move the mouse relative to its position", NULL, 0 },
     { "mousestate",  NULL,           "",
-      "show mouse and controller state", M_UM6578 " i2000", NULL, 0 },
+      "show mouse and controller state", NULL, 0 },
     { "netplay",     NULL,           "[info | servers | connect <host[:port]> [name] [conn] | games | create | join <id> | start | leave | chat <text> | log | disconnect]",
-      "play over the network (Kaillera)", M_NES, NULL, 0 },
+      "play over the network (Kaillera)", NULL, 0 },
     { "ntsym",       NULL,           "<va>",
-      "name the Windows PE image and export containing a VA", M_IA64, NULL, 0 },
+      "name the Windows PE image and export containing a VA", NULL, 0 },
     { "panel",       NULL,           "<file>",
-      "write the CPU/MMIO debug front panel image to file", "i2000", NULL, 0 },
+      "write the CPU/MMIO debug front panel image to file", NULL, 0 },
     { "peek",        NULL,           "<addr> [len]",
-      "hex dump len bytes of memory (default 16)", NULL, cmd_peek, NEED_MEM },
+      "hex dump len bytes of memory (default 16)", cmd_peek, NEED_MEM },
     { "poke",        NULL,           "<addr> <byte>...",
-      "write bytes (hex) to memory", NULL, cmd_poke, NEED_MEM | NEED_MEM_WRITE },
+      "write bytes (hex) to memory", cmd_poke, NEED_MEM | NEED_MEM_WRITE },
     { "ppudump",     NULL,           "",
-      "show PPU registers, palette, nametable and OAM", M_NES_ALL, NULL, 0 },
+      "show PPU registers, palette, nametable and OAM", NULL, 0 },
     { "quit",        "q",            "",
-      "quit the emulator", NULL, cmd_quit, 0 },
+      "quit the emulator", cmd_quit, 0 },
     { "regpoke",     NULL,           "<reg> <value>",
-      "set general register r<reg> to a hex value", "generic-ia64", NULL, 0 },
+      "set general register r<reg> to a hex value", NULL, 0 },
     { "reload",      NULL,           "",
-      "reload the cartridge file and power-cycle", M_A2600, NULL, 0 },
+      "reload the cartridge file and power-cycle", NULL, 0 },
     { "reset",       "system_reset", "[keys]",
-      "reset the machine ('reset keys' restores default input bindings)",
-      NULL, cmd_reset, 0 },
+      "reset the machine ('reset keys' restores default input bindings)", cmd_reset, 0 },
     { "riot",        NULL,           "",
-      "show the 6532 RIOT timer and ports", M_A2600, NULL, 0 },
+      "show the 6532 RIOT timer and ports", NULL, 0 },
     { "rwatch",      NULL,           "<addr>",
-      "set read watchpoint", NULL, cmd_rwatch, 0 },
+      "set read watchpoint", cmd_rwatch, 0 },
     { "savevm",      NULL,           "<file>",
-      "save machine state to file", NULL, cmd_savevm, NEED_MACHINE },
+      "save machine state to file", cmd_savevm, NEED_MACHINE },
     { "scanline",    NULL,           "[count]",
-      "run count scanlines (default 1), then stop", M_A2600, NULL, 0 },
+      "run count scanlines (default 1), then stop", NULL, 0 },
     { "screendump",  NULL,           "<file>[.png]",
-      "save screenshot (PPM or PNG)", NULL, cmd_screendump, NEED_SCREEN },
+      "save screenshot (PPM or PNG)", cmd_screendump, NEED_SCREEN },
     { "sendkey",     NULL,           "<keys>",
-      "press keys/buttons on the machine's input device", NULL, NULL, 0 },
+      "press keys/buttons on the machine's input device", NULL, 0 },
     { "sensor",      NULL,           "[list | <name> <value>]",
-      "list or set the car's sensors and switches", M_LAGONDA, NULL, 0 },
+      "list or set the car's sensors and switches", NULL, 0 },
     { "service",     NULL,           "",
-      "press the service button", M_VS, NULL, 0 },
+      "press the service button", NULL, 0 },
     { "set_link",    NULL,           "<name> on|off",
-      "plug or unplug a network adapter's cable (name from 'info network')",
-      NULL, cmd_set_link, 0 },
+      "plug or unplug a network adapter's cable (name from 'info network')", cmd_set_link, 0 },
     { "set_password", NULL,          "vnc <password>",
-      "set the VNC password (needs -vnc ...,password=on)", NULL, cmd_set_password, 0 },
+      "set the VNC password (needs -vnc ...,password=on)", cmd_set_password, 0 },
     { "stopcapture", NULL,           "",
-      "stop the WAV recording", NULL, cmd_stopcapture, NEED_MACHINE },
+      "stop the WAV recording", cmd_stopcapture, NEED_MACHINE },
     { "step",        "s",            "[count]",
-      "execute count instructions (default 1), then stop", NULL, cmd_step, 0 },
+      "execute count instructions (default 1), then stop", cmd_step, 0 },
     { "stop",        "halt",         "",
-      "halt emulation", NULL, cmd_stop, 0 },
+      "halt emulation", cmd_stop, 0 },
     { "system_powerdown", NULL,      "",
-      "press the power button (the guest's ACPI handler decides)", "i2000", NULL, 0 },
+      "press the power button (the guest's ACPI handler decides)", NULL, 0 },
     { "symbols",     "sym",          "[load <file> | reload | list [text] | clear]",
-      "load assembler labels; addresses then accept names", NULL, mon_cmd_symbols, 0 },
+      "load assembler labels; addresses then accept names", mon_cmd_symbols, 0 },
     { "tia",         NULL,           "",
-      "show TIA registers, object positions and collisions", M_A2600, NULL, 0 },
+      "show TIA registers, object positions and collisions", NULL, 0 },
     { "trace",       NULL,           "<count> | <file> | off",
-      "trace execution (ia64: next count slots to stderr; atari2600: every instruction to file)",
-      M_IA64 " " M_A2600, NULL, 0 },
+      "trace execution (ia64: next count slots to stderr; atari2600: every instruction to file)", NULL, 0 },
     { "view",        NULL,           "[tv | full]",
-      "show the TV picture or the full-frame debug view", M_A2600, NULL, 0 },
+      "show the TV picture or the full-frame debug view", NULL, 0 },
     { "vdp",         NULL,           "[n]",
-      "show the video display processors' registers", M_LAGONDA, NULL, 0 },
+      "show the video display processors' registers", NULL, 0 },
     { "vgapeek",     NULL,           "<plane> <offset> <count>",
-      "dump VGA plane memory", M_IA64, NULL, 0 },
+      "dump VGA plane memory", NULL, 0 },
     { "vgareg",      NULL,           "",
-      "show VGA registers", M_IA64, NULL, 0 },
+      "show VGA registers", NULL, 0 },
     { "vhptstats",   NULL,           "",
-      "show VHPT walker statistics", M_IA64, NULL, 0 },
+      "show VHPT walker statistics", NULL, 0 },
     { "wavcapture",  NULL,           "<file>",
-      "record the machine's sound to a WAV file", NULL, cmd_wavcapture, NEED_MACHINE },
+      "record the machine's sound to a WAV file", cmd_wavcapture, NEED_MACHINE },
     { "watch",       "awatch",       "<addr>",
-      "set read+write watchpoint", NULL, cmd_watch, 0 },
+      "set read+write watchpoint", cmd_watch, 0 },
     { "wwatch",      NULL,           "<addr>",
-      "set write watchpoint", NULL, cmd_wwatch, 0 },
+      "set write watchpoint", cmd_wwatch, 0 },
     { "x",           NULL,           "[/fmt] <addr> [count]",
-      "examine memory; fmt is [count][x|d|u|o|c][b|h|w|g]", NULL, cmd_x, NEED_MEM },
+      "examine memory; fmt is [count][x|d|u|o|c][b|h|w|g]", cmd_x, NEED_MEM },
     { "xp",          NULL,           "[/fmt] <addr> [count]",
-      "examine physical memory (same as x on machines without an MMU)",
-      NULL, cmd_x, NEED_MEM },
+      "examine physical memory (same as x on machines without an MMU)", cmd_x, NEED_MEM },
 };
 
 #define N_CMDS (sizeof(mon_cmds) / sizeof(mon_cmds[0]))
@@ -351,18 +336,10 @@ static const MonBinding *find_binding(const GemuMonitor *mon, const MonCmdDef *d
 
 typedef enum {
     AVAIL_OK,
-    AVAIL_WRONG_MACHINE,  /* restricted to machines other than this one */
-    AVAIL_UNSUPPORTED,    /* allowed here, but the machine doesn't provide it */
+    AVAIL_UNSUPPORTED,    /* the machine doesn't provide it */
 } MonAvail;
 
-static bool machine_allowed(const MonCmdDef *def) {
-    const char *machine = mon_machine_name();
-    return !def->machines || !machine || word_in_list(def->machines, machine);
-}
-
 static MonAvail availability(const GemuMonitor *mon, const MonCmdDef *def) {
-    if (!machine_allowed(def))
-        return AVAIL_WRONG_MACHINE;
     if (find_binding(mon, def))
         return AVAIL_OK;
     if (!def->builtin)
@@ -385,17 +362,6 @@ static MonAvail availability(const GemuMonitor *mon, const MonCmdDef *def) {
     return AVAIL_OK;
 }
 
-/* "nes nespal famicom" -> "nes, nespal, famicom" */
-static void format_machine_list(const char *list, char *out, size_t out_len) {
-    out[0] = '\0';
-    char word[64];
-    const char *p = list;
-    while ((p = take_token(p, word, sizeof(word))) != NULL) {
-        size_t used = strlen(out);
-        snprintf(out + used, out_len - used, "%s%s", used ? ", " : "", word);
-    }
-}
-
 bool gemu_monitor_bind(GemuMonitor *mon, const char *name,
                        GemuMonHandler fn, void *ud) {
     if (!mon || !name || !fn) return false;
@@ -405,10 +371,6 @@ bool gemu_monitor_bind(GemuMonitor *mon, const char *name,
                         "(add it to mon_cmds[] in core/src/monitor_cmds.c)\n", name);
         return false;
     }
-    if (!machine_allowed(def))
-        fprintf(stderr, "monitor: '%s' is bound but not enabled for machine '%s' "
-                        "(update its machine list in core/src/monitor_cmds.c)\n",
-                name, mon_machine_name());
     MonBinding *b = (MonBinding *)find_binding(mon, def);
     if (!b) {
         if (mon->n_bindings >= MON_BIND_MAX) {
@@ -490,12 +452,7 @@ GemuMonCmd mon_dispatch(GemuMonitor *mon, const char *line) {
         return GEMU_MON_NONE;
     }
 
-    char machines[512];
     switch (availability(mon, def)) {
-    case AVAIL_WRONG_MACHINE:
-        format_machine_list(def->machines, machines, sizeof(machines));
-        mon_printf(mon, "%s: only available on %s\n", def->name, machines);
-        return GEMU_MON_NONE;
     case AVAIL_UNSUPPORTED:
         mon_printf(mon, "%s: not supported on this machine\n", def->name);
         return GEMU_MON_NONE;
@@ -736,8 +693,8 @@ static void print_help_line(GemuMonitor *mon, const MonCmdDef *def) {
     char syn[160];
     format_synopsis(def, syn, sizeof(syn));
     const char *note = "";
-    if (availability(mon, def) == AVAIL_UNSUPPORTED && !def->machines)
-        note = " (not supported on this machine)";
+    if (availability(mon, def) == AVAIL_UNSUPPORTED)
+        note = " (not on this machine)";
     print_help_row(mon, ' ', syn, def->help, note);
 }
 
@@ -745,15 +702,7 @@ static void help_command(GemuMonitor *mon, const MonCmdDef *def) {
     char syn[160];
     format_synopsis(def, syn, sizeof(syn));
     mon_printf(mon, "%s\n    %s\n", syn, def->help);
-    if (def->machines) {
-        char machines[512];
-        format_machine_list(def->machines, machines, sizeof(machines));
-        mon_printf(mon, "    machines: %s\n", machines);
-    }
     switch (availability(mon, def)) {
-    case AVAIL_WRONG_MACHINE:
-        mon_printf(mon, "    not available on this machine\n");
-        break;
     case AVAIL_UNSUPPORTED:
         mon_printf(mon, "    not supported on this machine\n");
         break;
@@ -787,26 +736,25 @@ static GemuMonCmd cmd_help(GemuMonitor *mon, const char *args) {
         all = true;
     }
 
-    /* Only what this machine can run, unless "help all". */
+    /* Only what this machine can run, unless "help all": first the commands
+     * built in, then the ones this machine provides (binds). */
     for (size_t i = 0; i < N_CMDS; i++)
-        if (!mon_cmds[i].machines && (all || availability(mon, &mon_cmds[i]) == AVAIL_OK))
+        if (mon_cmds[i].builtin && (all || availability(mon, &mon_cmds[i]) == AVAIL_OK))
             print_help_line(mon, &mon_cmds[i]);
 
     const char *machine = mon_machine_name();
     bool header = false;
     for (size_t i = 0; i < N_CMDS; i++) {
         const MonCmdDef *def = &mon_cmds[i];
-        if (!def->machines) continue;
-        bool here = machine && availability(mon, def) == AVAIL_OK;
+        if (def->builtin) continue;
+        bool here = availability(mon, def) == AVAIL_OK;
         if (!here && !all) continue;
         if (!header) {
             if (all)
-                mon_printf(mon, "\nMachine-specific commands%s%s%s:\n",
-                           machine ? " (* = available on " : "",
-                           machine ? machine : "", machine ? ")" : "");
+                mon_printf(mon, "\nCommands machines provide (* = %s has it):\n",
+                           machine ? machine : "this machine");
             else
-                mon_printf(mon, "\n%s%s commands:\n", machine ? machine : "Machine",
-                           machine ? "" : "-specific");
+                mon_printf(mon, "\n%s commands:\n", machine ? machine : "This machine's");
             header = true;
         }
         char syn[160];
@@ -815,7 +763,7 @@ static GemuMonCmd cmd_help(GemuMonitor *mon, const char *args) {
     }
     mon_dev_help(mon, help_row);
     if (!all)
-        mon_printf(mon, "\n'help <command>' describes one; 'help all' lists every machine's.\n");
+        mon_printf(mon, "\n'help <command>' describes one; 'help all' lists every command.\n");
     return GEMU_MON_NONE;
 }
 

@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A machine's own part, in the registry for its settings (stage H1/H2):
+     not a -device option (no <machine>). -->
+<device name="5clown-board" description="IGS 5 Clown board" status="working">
+    <type symbol="fiveclown_board_type" source="hardware/machine/mos/machine_5clown.c"/>
+</device>

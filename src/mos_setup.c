@@ -485,6 +485,7 @@ int mos_setup(int argc, char *argv[]) {
             cfg.is_pal   = cfg.is_dendy || (md->tv && strcmp(md->tv, "pal") == 0);
             cfg.is_secam = md->tv && strcmp(md->tv, "secam") == 0;
             cfg.is_7mezzo = strcmp(md->name, "7mezzo") == 0;
+            cfg.machine_name = md->name;
             if (!args.cpu && md->cpu) {
                 if (!parse_cpu(md->cpu, &cfg.cpu)) {
                     fprintf(stderr, "gemu: machine '%s' has unknown default cpu '%s'\n",

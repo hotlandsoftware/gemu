@@ -542,7 +542,7 @@ static const GemuOptionDef magicfly_board_opts[] = {
     { "dsw", "DIP switches (input select 0)", GEMU_OPT_INT, "0xFF", 0, 255, NULL },
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
-static const GemuDeviceType magicfly_board_type = {
+const GemuDeviceType magicfly_board_type = {
     .name = "magicfly-board", .desc = "Magic Fly / 7 e Mezzo board", .size = sizeof(MagicflyState *),
     .describe = magicfly_board_describe, .post_load = magicfly_board_post_load,
     .options = magicfly_board_opts,
@@ -612,17 +612,14 @@ static bool magicfly_core_build(MagicflyState *s) {
     MagicflyCore *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new(s->cfg->is_7mezzo ? "7mezzo" : "magicfly")))
         return false;
-    static const GemuDeviceType *const set_types[] = { &magicfly_board_type };
-    char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 1, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
     static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
     snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
     bool ok = (c->board = gemu_device_add(c->machine, &magicfly_board_type, "board", NULL,
-                                          set[0][0] ? set[0] : NULL)) &&
+                                          NULL)) &&
               (c->cpu = gemu_device_add(c->machine, &gemu_mos6502_type, "cpu", NULL, cpu_opts));
     if (ok) {
         *(MagicflyState **)c->board->priv = s;

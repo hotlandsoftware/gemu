@@ -12,4 +12,12 @@
     <rom name="2b" region="gfx1" addr="0x0000" sha256="bd5e7f307e1c3c3458b9cdfb3db7deb751f238079ee0db78ed75c20d60ff081d"/>
     <rom name="2a" region="gfx1" addr="0x2000" sha256="b26ea7836d3bb370a9d4551471c096671ac074c7329b29076cec5ab366303cc0"/>
     <rom name="rp2c04-0004.pal" region="ppu1:palette" addr="0x0000" sha256="705d33ac4b3197047b8c01ba3b6b96cd0fcea504de08c23efcd60e68337005a8"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h): the NES's,
+         the board's DIP switches a setting -->
+    <part name="board" type="nes-board" settings="yes"/>
+    <part name="cpu" type="rp2a03-cpu"/>
+    <part name="ppu" type="rp2c02" settings="yes"/>
+    <part name="apu" type="rp2a03-apu" settings="yes"/>
+    <part name="cart" type="nes-cart-slot"/>
+    <part name="fds" type="fds-adapter" optional="yes"/>
 </machine>

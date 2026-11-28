@@ -454,7 +454,7 @@ static const GemuOptionDef fiveclown_board_opts[] = {
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
 static void fiveclown_board_post_load(GemuDevice *d);
-static const GemuDeviceType fiveclown_board_type = {
+const GemuDeviceType fiveclown_board_type = {
     .name = "5clown-board", .desc = "IGS 5 Clown board", .size = sizeof(FiveClownState *),
     .describe = fiveclown_board_describe, .options = fiveclown_board_opts,
     .post_load = fiveclown_board_post_load,
@@ -545,16 +545,13 @@ static bool fiveclown_core_build(FiveClownState *s) {
     FiveClownCore *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("5clown")))
         return false;
-    static const GemuDeviceType *const set_types[] = { &fiveclown_board_type };
-    char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
-    if (!gemu_opts_route(s->cfg->machine_opts, set_types, 1, set, why, sizeof why)) {
-        fprintf(stderr, "gemu: %s\n", why);
+    /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
+    if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    }
     static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
     snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
-    bool ok = (c->board = fiveclown_part(s, &fiveclown_board_type, "board", set[0])) &&
+    bool ok = (c->board = fiveclown_part(s, &fiveclown_board_type, "board", NULL)) &&
               (c->cpu = fiveclown_part(s, &gemu_mos6502_type, "cpu", cpu_opts)) &&
               (c->audiocpu = fiveclown_part(s, &gemu_mos6502_type, "audiocpu", NULL)) &&
               (c->pia0 = fiveclown_part(s, &gemu_pia6821_type, "pia0", NULL)) &&

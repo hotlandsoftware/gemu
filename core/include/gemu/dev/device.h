@@ -94,6 +94,37 @@ struct GemuDevice {
     bool         started;           /* init has run */
 };
 
+/* ── Declared parts (stage H2) ────────────────────────────────────────────
+ * A machine's XML (data/machine) lists its parts:
+ *   <part name="apu" type="rp2a03-apu" [options="k=v,..."] [optional="yes"]
+ *         [settings="yes"] [bus="yes"]/>
+ * name is the device's path, type its type's name.  The core uses them:
+ *   - options are the part's defaults: gemu_device_add() merges them under
+ *     the machine's -M settings and the option string the builder gives
+ *     (the builder's wins, then -M, then the XML);
+ *   - settings="yes": the part's options are the machine's -M settings
+ *     (gemu_machine_set_settings()), and the Machine Manager's settings page;
+ *   - gemu_machine_init() checks the machine built is the one declared:
+ *     every device declared, with its type; every part not optional="yes"
+ *     there.  Devices under a bus="yes" part (cards from -device) aren't
+ *     checked.  A machine with no <part>s isn't checked.
+ * GEMU_DUMP_PARTS=1 prints each machine's tree as <part>s at init. */
+enum {
+    GEMU_PART_OPTIONAL = 1,
+    GEMU_PART_SETTINGS = 2,
+    GEMU_PART_BUS      = 4,
+};
+typedef struct GemuMachinePart {
+    const char *machine;   /* the XML machine name */
+    const char *path;
+    const char *type;
+    const char *options;   /* NULL = none */
+    unsigned    flags;
+} GemuMachinePart;
+
+/* The parts machine declares (n of them), or NULL if none. */
+const GemuMachinePart *gemu_machine_parts(const char *machine, size_t *n);
+
 /* ── Machine ──────────────────────────────────────────────────────────────── */
 
 GemuMachine *gemu_machine_new(const char *name);
@@ -105,6 +136,11 @@ bool         gemu_machine_start(GemuMachine *m);
 bool         gemu_machine_started(const GemuMachine *m);
 void         gemu_machine_reset(GemuMachine *m, GemuResetKind kind);
 const char  *gemu_machine_error(const GemuMachine *m);   /* "" when none */
+/* The machine's -M settings ("-name", "+name", "name", "name=value", comma
+ * separated), for its settings="yes" parts: each goes to the first such
+ * part, as it is added, whose type has an option of that name.  One that
+ * none took fails gemu_machine_init() (naming the settings there are). */
+bool         gemu_machine_set_settings(GemuMachine *m, const char *spec);
 
 /* ── Devices ──────────────────────────────────────────────────────────────── */
 

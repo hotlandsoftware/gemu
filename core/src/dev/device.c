@@ -47,6 +47,7 @@ void gemu_machine_free(GemuMachine *m) {
     gemu_space_free_all(m);
     gemu_state_free_items(&m->root);
     free(m->root.core);
+    free(m->settings);
     free(m->name);
     free(m);
 }
@@ -89,11 +90,25 @@ static bool start_tree(GemuDevice *d) {
     return true;
 }
 
+static bool dump_part(GemuDevice *d, void *ud) {
+    (void)ud;
+    if (d->type)
+        fprintf(stderr, "    <part name=\"%s\" type=\"%s\"%s%s%s/>\n", d->path, d->type->name,
+                d->opts ? " options=\"" : "", d->opts ? d->opts : "", d->opts ? "\"" : "");
+    return true;
+}
+
 bool gemu_machine_init(GemuMachine *m) {
     if (m->inited)
         return true;
     m->error[0] = 0;
     if (!start_tree(&m->root))
+        return false;
+    if (getenv("GEMU_DUMP_PARTS")) {           /* the tree as <part>s (see device.h) */
+        fprintf(stderr, "<!-- parts of %s -->\n", m->name);
+        gemu_device_walk(&m->root, dump_part, NULL);
+    }
+    if (!gemu_parts_check(m))
         return false;
     m->inited = true;
     return true;
@@ -205,12 +220,18 @@ GemuDevice *gemu_device_add(GemuMachine *m, const GemuDeviceType *t,
         free(d);
         return NULL;
     }
+    /* the XML's defaults and the -M settings for a declared part (H2) */
+    char *merged = gemu_parts_options(m, d->path, t, opts);
+    if (merged) opts = merged;
     if ((opts && !(d->opts = strdup(opts))) || !(d->core = calloc(1, sizeof *d->core))) {
         gemu_machine_set_error(m, "%s: out of memory", d->path);
+        free(merged);
         free_device(d);
         return NULL;
     }
-    if (!gemu_options_parse(d, opts)) {
+    bool parsed = gemu_options_parse(d, opts);
+    free(merged);
+    if (!parsed) {
         free_device(d);
         return NULL;
     }

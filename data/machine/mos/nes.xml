@@ -4,8 +4,11 @@
     <device name="nes-controller"/>
     <rom name="disksys.rom" addr="0xE000" sha256="99c18490ed9002d9c6d999b9d8d15be5c051bdfa7cc7e73318053c9a994b0178"/>
     <!-- -M nes,-NAME turns one of these off (all on by default) -->
-    <feature name="sweep_registers" description="APU sweep units"/>
-    <feature name="dmc_channel"     description="APU DMC (sample) channel"/>
-    <feature name="frame_irq"       description="APU frame counter IRQ"/>
-    <feature name="odd_frame_skip"  description="PPU skips a dot on odd frames"/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="nes-board"/>
+    <part name="cpu" type="rp2a03-cpu"/>
+    <part name="ppu" type="rp2c02" settings="yes"/>
+    <part name="apu" type="rp2a03-apu" settings="yes"/>
+    <part name="cart" type="nes-cart-slot"/>
+    <part name="fds" type="fds-adapter" optional="yes"/>
 </machine>
