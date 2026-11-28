@@ -1,5 +1,12 @@
 #include "generic.h"
 #include "merced.h"
+#include "merced_state.h"
+#include "vga_ibm_state.h"
+#include "serial/ins8250_state.h"
+#include "storage/ide_state.h"
+#include "gemu/dev/device.h"
+#include "gemu/dev/scheduler.h"
+#include "gemu/dev/state.h"
 #include "vga_ibm.h"
 #include "vgafont16.h"
 #include "gemu/gemu_display.h"
@@ -42,27 +49,10 @@ typedef int generic_sock_t;
 #define FB_W 640
 #define FB_H 400
 #define INSTR_PER_FRAME 500000
-#define GENERIC_IA64_ITC_TICK_NS 5
 #define GENERIC_ACPI_PM_HZ UINT64_C(3579545)
 #define GENERIC_QEMU_RTC_BASE UINT64_C(0x00000000ffef0000)
 #define GENERIC_QEMU_RTC_SIZE UINT64_C(0x0000000000002000)
 
-static uint64_t generic_monotonic_ns(void) {
-#ifdef _WIN32
-    LARGE_INTEGER counter, frequency;
-    QueryPerformanceCounter(&counter);
-    QueryPerformanceFrequency(&frequency);
-    uint64_t count = (uint64_t)counter.QuadPart;
-    uint64_t freq = (uint64_t)frequency.QuadPart;
-    return count / freq * UINT64_C(1000000000) +
-           count % freq * UINT64_C(1000000000) / freq;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
-           (uint64_t)ts.tv_nsec;
-#endif
-}
 #define HALT_TRACE_LINES 32
 #define HALT_CALL_LINES 32
 #define GENERIC_COM1_PORT 0x3F8u
@@ -73,7 +63,12 @@ typedef enum {
     GENERIC_SERIAL_TCP,
 } GenericSerialBackend;
 
+struct GenericCore;
+static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s);
+static uint64_t generic_rtc_seconds(Ia64GenericState *s);
+
 struct Ia64GenericState {
+    struct GenericCore *core;   /* the core machine (stage I1) */
     GemuMonitor   *monitor;
     GemuDisplay   *display;
     Merced        *cpu;
@@ -156,13 +151,6 @@ struct Ia64GenericState {
 static bool path_ends_with(const char *path, const char *suffix) {
     size_t n = strlen(path), m = strlen(suffix);
     return n >= m && strcmp(path + n - m, suffix) == 0;
-}
-
-static uint32_t generic_acpi_pm_ticks(void) {
-    uint64_t ns = generic_monotonic_ns();
-    return (uint32_t)((ns / UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ +
-                      (ns % UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ /
-                          UINT64_C(1000000000));
 }
 
 static void generic_qemu_firmware_reset(Ia64GenericState *s) {
@@ -737,10 +725,8 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
          * taken over; returning open-bus all-ones makes its elapsed-time
          * loops permanent.
          */
-        if (addr == GENERIC_QEMU_RTC_BASE && size == sizeof(uint64_t)) {
-            time_t now = time(NULL);
-            return now < 0 ? 0 : (uint64_t)now;
-        }
+        if (addr == GENERIC_QEMU_RTC_BASE && size == sizeof(uint64_t))
+            return generic_rtc_seconds(s);
         return 0;
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
@@ -765,7 +751,7 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         if (off < 6)
             return s->acpi_pm1_control | 1u; /* SCI_EN: ACPI mode active */
         if (off >= 8 && off < 12)
-            return generic_acpi_pm_ticks();
+            return generic_acpi_pm_ticks(s);
         return 0;
     }
     if (addr >= GENERIC_IOSAPIC_BASE &&
@@ -1257,6 +1243,217 @@ static void generic_report_halt(Ia64GenericState *s) {
     fputs(buf, stderr);
 }
 
+/* ── The core machine (stage I1) ─────────────────────────────────────────────
+ * board (generic-board): the I/O SAPIC's registers, PM1 control, the PCI
+ * configuration spaces, NVRAM, the firmware's framebuffer, COM1's input
+ * queue; ram; cpu (the Merced, the machine's executor); vga; ide (the
+ * channel, the CD-ROM and its drive); com1 (the 16450).
+ *
+ * Time is the processor's time base: ITC ticks at 200 MHz (what the
+ * firmware advertises), each instruction slot charging one.  A run executes
+ * slots until the time base has moved on by its budget, so the machine's
+ * time is the time base's.  Like the i2000's, the time base also follows
+ * host time: when the guest runs slower than real time the run loop owes
+ * it the difference, and a run pays that first.  The ACPI PM timer and the
+ * RTC read the time base (the RTC from the host's time at power-on, or
+ * GEMU_FIXED_TIME); GEMU_CPI=n charges n ticks a slot and owes nothing, so
+ * the guest takes the same path however fast the host is.
+ * Before stage I the ITC, the PM timer and the RTC read the host's clock
+ * directly, the ITC only between runs of 500,000 slots, stepped one at a
+ * time through the interpreter; now the slots run through the processor's
+ * fast path (the JIT with -accel jit), slot by slot only while breakpoints
+ * or watchpoints are set. */
+#define GENERIC_ITC_HZ        UINT64_C(200000000)
+#define GENERIC_IRQ_QUANTUM   64u
+
+typedef struct GenericCore {
+    GemuMachine  *machine;
+    GemuDevice   *board, *ram, *cpu, *vga, *ide, *com1;
+    GemuExecutor *exec;
+    uint64_t      run_tb;       /* the time base when the run began */
+    uint64_t      owed;         /* ticks host time is ahead of the time base */
+    unsigned      slot_ticks;
+    bool          host_time;    /* follow host time (not GEMU_CPI) */
+    uint64_t      rtc_epoch;    /* seconds since 1970 at time base 0 */
+} GenericCore;
+
+static uint64_t generic_ns(const Ia64GenericState *s) {
+    return merced_get_time_base(s->cpu) * (UINT64_C(1000000000) / GENERIC_ITC_HZ);
+}
+
+static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s) {
+    uint64_t ns = generic_ns(s);
+    return (uint32_t)((ns / UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ +
+                      (ns % UINT64_C(1000000000)) * GENERIC_ACPI_PM_HZ /
+                          UINT64_C(1000000000));
+}
+
+static uint64_t generic_rtc_seconds(Ia64GenericState *s) {
+    return s->core->rtc_epoch + generic_ns(s) / UINT64_C(1000000000);
+}
+
+#define GENERIC_DEVICE_TYPE(var, tname, tdesc) \
+    static const GemuDeviceType var = { .name = tname, .desc = tdesc }
+GENERIC_DEVICE_TYPE(generic_board_type, "generic-board",
+                    "generic IA-64 board: I/O SAPIC, PCI configuration, NVRAM, framebuffer");
+GENERIC_DEVICE_TYPE(generic_ram_type, "generic-ram", "main memory");
+GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) processor");
+GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
+GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
+GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
+
+#define B(field) ok &= GEMU_STATE_MEMBER(d, "", s, field)
+/* The board's state.  Not saved: the firmware (loaded), the host side of
+ * the serial port, the display. */
+static bool generic_board_state(Ia64GenericState *s, GemuDevice *d) {
+    bool ok = true;
+    B(halted); B(iosapic_select); B(iosapic_redir); B(acpi_pm1_control); B(pci_cfg_addr);
+    B(ide_cfg); B(qemu_ide_cfg); B(qemu_vga_cfg); B(qemu_nvram); B(fb);
+    B(ide_irq_delivered); B(uart_rx); B(uart_rx_head); B(uart_rx_tail);
+    return ok;
+}
+#undef B
+
+static GemuDevice *generic_part(Ia64GenericState *s, const GemuDeviceType *type, const char *name) {
+    return gemu_device_add(s->core->machine, type, name, NULL, NULL);
+}
+
+static bool generic_state_register(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    bool ok = generic_board_state(s, c->board) && merced_state_add(c->cpu, s->cpu);
+    ok &= (c->ram = generic_part(s, &generic_ram_type, "ram")) &&
+          gemu_state_add(c->ram, "ram", s->ram, 1, (size_t)s->ram_size);
+    ok &= (c->vga = generic_part(s, &generic_vga_type, "vga")) &&
+          vga_ibm_state_add(c->vga, "", &s->vga);
+    ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
+          ins8250_state_add(c->com1, "", &s->uart);
+    if (s->cdrom) {
+        ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
+              ide_channel_state_add(c->ide, "", &s->ide) &&
+              atapi_cdrom_state_add(c->ide, "cd.", &s->cd) &&
+              gemu_drive_add_state(c->ide, "cdrom", &s->cdrom);
+    }
+    return ok;
+}
+
+/* A halt: the CPU stopped at an instruction it can't run. */
+static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
+    if (st == MERCED_OK) return true;
+    s->halted = true;
+    s->halt_status = st;
+    generic_report_halt(s);
+    return false;
+}
+
+/* Slots until the run's budget is spent: the fast path, or slot by slot
+ * while breakpoints or watchpoints are set. */
+static void generic_run_slice(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    bool check_exec = gemu_monitor_has_exec_breakpoints(s->monitor);
+    bool check_mem = gemu_monitor_has_mem_breakpoints(s->monitor);
+    for (;;) {
+        uint64_t ran = merced_get_time_base(s->cpu) - c->run_tb;
+        uint64_t budget = gemu_executor_budget(c->exec);
+        if (ran >= budget)
+            return;
+        uint64_t left = (budget - ran + c->slot_ticks - 1) / c->slot_ticks;
+        if (!check_exec && !check_mem) {
+            unsigned q = left < GENERIC_IRQ_QUANTUM ? (unsigned)left : GENERIC_IRQ_QUANTUM;
+            unsigned n = 0;
+            if (!generic_after_step(s, merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
+                break;
+            continue;
+        }
+        if (check_exec && gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
+            break;
+        if (!generic_after_step(s, merced_step(s->cpu)))
+            break;
+        if (check_mem && gemu_monitor_is_paused(s->monitor))
+            break;
+    }
+    gemu_machine_stop(c->machine);
+}
+
+static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
+    Ia64GenericState *s = ud;
+    GenericCore *c = s->core;
+    uint64_t start = merced_get_time_base(s->cpu);
+    c->run_tb = start;
+    if (c->owed) {
+        uint64_t pay = c->owed < budget ? c->owed : budget;
+        merced_advance_itc(s->cpu, pay);
+        c->owed -= pay;
+    }
+    if (!s->halted && merced_get_time_base(s->cpu) - start < budget)
+        generic_run_slice(s);
+    return merced_get_time_base(s->cpu) - start;
+}
+
+static uint64_t generic_cpu_elapsed(void *ud) {
+    Ia64GenericState *s = ud;
+    return merced_get_time_base(s->cpu) - s->core->run_tb;
+}
+
+static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
+    GenericCore *c = s->core = calloc(1, sizeof *c);
+    if (!c || !(c->machine = gemu_machine_new("generic-ia64")) ||
+        !(c->board = gemu_device_add(c->machine, &generic_board_type, "board", NULL, NULL)) ||
+        !(c->cpu = gemu_device_add(c->machine, &generic_cpu_type, "cpu", NULL, NULL)))
+        return false;
+    bool registered = generic_state_register(s);
+    if (!gemu_machine_init(c->machine) || !registered) {
+        fprintf(stderr, "generic: core machine: %s\n", gemu_machine_error(c->machine)[0]
+                ? gemu_machine_error(c->machine) : "a device couldn't be added");
+        return false;
+    }
+    const char *cpi_text = getenv("GEMU_CPI");
+    unsigned cpi = cpi_text ? (unsigned)strtoul(cpi_text, NULL, 0) : 0;
+    c->slot_ticks = cpi ? cpi : 1;
+    c->host_time = !cpi;
+    merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
+    merced_set_external_itc(s->cpu, false);
+    merced_set_accel(s->cpu, cfg->jit ? MERCED_ACCEL_JIT : MERCED_ACCEL_INTERPRETER);
+    const char *fixed = getenv("GEMU_FIXED_TIME");
+    time_t now = time(NULL);
+    c->rtc_epoch = fixed ? strtoull(fixed, NULL, 0) : (now < 0 ? 0 : (uint64_t)now);
+    static const GemuExecutorOps cpu_ops = {
+        .run = generic_cpu_run, .elapsed = generic_cpu_elapsed,
+    };
+    if (!(c->exec = gemu_executor_new(c->cpu, GENERIC_ITC_HZ, &cpu_ops, s)) ||
+        !gemu_machine_start(c->machine))
+        return false;
+    gemu_monitor_attach_machine(s->monitor, c->machine, NULL);
+    return true;
+}
+
+static void generic_core_free(Ia64GenericState *s) {
+    if (!s->core) return;
+    gemu_machine_free(s->core->machine);
+    free(s->core);
+    s->core = NULL;
+}
+
+/* The machine to time base tb (or a halt, a breakpoint, a watchpoint). */
+static inline void generic_run_to(Ia64GenericState *s, uint64_t tb) {
+    GemuMachine *m = s->core->machine;
+    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
+        uint64_t before = merced_get_time_base(s->cpu);
+        gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(GENERIC_ITC_HZ, tb - before));
+        if (merced_get_time_base(s->cpu) == before) break;      /* stopped */
+        if (gemu_monitor_is_paused(s->monitor)) break;
+    }
+}
+
+/* A frame's worth of running: what the time base owes host time, then
+ * INSTR_PER_FRAME slots. */
+static void generic_frame(Ia64GenericState *s) {
+    GenericCore *c = s->core;
+    if (s->halted) return;
+    uint64_t ticks = c->owed + (uint64_t)INSTR_PER_FRAME * c->slot_ticks;
+    gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) + gemu_clocks(GENERIC_ITC_HZ, ticks));
+    c->owed = 0;            /* a stopped run leaves the rest to the next frame's sums */
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
 Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
@@ -1325,6 +1522,11 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         atapi_cdrom_monitor_bind(s->monitor, "atapistate", &s->cd);
     }
 
+    if (!generic_core_build(s, cfg)) {
+        ia64_generic_destroy(s);
+        return NULL;
+    }
+
     s->serial_listen_fd = GENERIC_INVALID_SOCK;
     s->serial_client_fd = GENERIC_INVALID_SOCK;
     if (cfg->serial_spec && !generic_serial_configure(s, cfg->serial_spec)) {
@@ -1355,6 +1557,7 @@ void ia64_generic_destroy(Ia64GenericState *s) {
         return;
     if (s->serial_enabled) generic_serial_disable(s);
     if (s->display) gemu_display_destroy(s->display);
+    generic_core_free(s);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     if (s->cpu) merced_destroy(s->cpu);
     /* The drive table owns the drives; just stop them calling back here. */
@@ -1367,15 +1570,14 @@ void ia64_generic_destroy(Ia64GenericState *s) {
 void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
     (void)cfg;
     gemu_monitor_start(s->monitor);
-    /*
-     * The QEMU-compatible firmware advertises a 200 MHz ITC (20 ticks per
-     * 100 ns).  Tie that clock to elapsed machine time: an interpreter that
-     * advances ITC once per executed slot makes a five-second Windows delay
-     * take minutes on the host.  CPU-only tests retain their deterministic
-     * instruction clock because external mode is enabled only here.
-     */
-    merced_set_external_itc(s->cpu, s->qemu_firmware);
-    uint64_t itc_last_ns = generic_monotonic_ns();
+    /* The time base follows host time (see the core machine's comment):
+     * each frame works out the ticks elapsed host time has added and owes
+     * the time base what it is behind by. */
+    GenericCore *c = s->core;
+    uint64_t itc_last_ns = gemu_host_ns();
+    uint64_t itc_fraction = 0;
+    uint64_t itc_target = merced_get_time_base(s->cpu);
+    uint64_t itc_seen = itc_target;
 
     bool running = true;
     while (running) {
@@ -1426,35 +1628,40 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         if (!running)
             break;
 
-        if (s->qemu_firmware) {
-            uint64_t now_ns = generic_monotonic_ns();
-            if (gemu_monitor_is_paused(s->monitor) || s->halted) {
-                itc_last_ns = now_ns;
-            } else {
-                uint64_t ticks =
-                    (now_ns - itc_last_ns) / GENERIC_IA64_ITC_TICK_NS;
-                if (ticks != 0) {
-                    merced_advance_itc(s->cpu, ticks);
-                    itc_last_ns += ticks * GENERIC_IA64_ITC_TICK_NS;
-                }
-            }
+        /* loadvm restores these CPU settings too: reassert them. */
+        merced_set_external_itc(s->cpu, false);
+        merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
+        uint64_t now_ns = gemu_host_ns();
+        uint64_t time_base = merced_get_time_base(s->cpu);
+        if (time_base < itc_seen)           /* loadvm: re-anchor */
+            itc_target = time_base;
+        itc_seen = time_base;
+        if (!c->host_time) {
+            itc_last_ns = now_ns;
+        } else if (gemu_monitor_is_paused(s->monitor) || s->halted) {
+            itc_last_ns = now_ns;
+            itc_target = time_base;
+            c->owed = 0;
+        } else {
+            /* Exact ticks for the elapsed host time, the remainder carried
+             * (in 1/10^9 ticks); the span bounded so the product can't
+             * overflow.  A guest ahead of real time owes nothing. */
+            uint64_t elapsed_ns = now_ns - itc_last_ns;
+            if (elapsed_ns > UINT64_C(10000000000))
+                elapsed_ns = UINT64_C(10000000000);
+            itc_fraction += elapsed_ns * GENERIC_ITC_HZ;
+            uint64_t ticks = itc_fraction / UINT64_C(1000000000);
+            itc_fraction %= UINT64_C(1000000000);
+            itc_last_ns = now_ns;
+            itc_target += ticks;
+            if (time_base < itc_target)
+                c->owed = itc_target - time_base;
+            else
+                itc_target = time_base;
         }
 
-        if (!gemu_monitor_is_paused(s->monitor) && !s->halted) {
-            for (int i = 0; i < INSTR_PER_FRAME; i++) {
-                if (gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
-                    break;
-                MercedStatus st = merced_step(s->cpu);
-                if (st != MERCED_OK) {
-                    s->halted = true;
-                    s->halt_status = st;
-                    generic_report_halt(s);
-                    break;
-                }
-                if (gemu_monitor_is_paused(s->monitor))
-                    break;
-            }
-        }
+        if (!gemu_monitor_is_paused(s->monitor) && !s->halted)
+            generic_frame(s);
 
         generic_serial_poll(s);
 
