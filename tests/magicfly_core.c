@@ -163,13 +163,17 @@ void magicfly_core_checks(void) {
      * time with its raw samples taken from the DAC's buffer */
     MosConfig ca = cfg_for(false), cr = cfg_for(false);
     ca.sound = cr.sound = MOS_SOUND_PCSPK;              /* a dummy host device */
-    MagicflyState *A = magicfly_create(&ca), *B = magicfly_create(&cr);
-    CHECK(A && B && A->audio_dev);
+    /* one after the other: SDL 2.0's dummy driver (CI) opens one device */
+    MagicflyState *A = magicfly_create(&ca);
+    CHECK(A && A->audio_dev);
     gemu_mixer_set_output(A->core->machine, 44100, 1, capture, NULL);
+    for (int i = 0; i < 120; i++) magicfly_frame(A);
+    magicfly_destroy(A);
+    MagicflyState *B = magicfly_create(&cr);
+    CHECK(B && B->audio_dev);
     size_t raw_cap = 1u << 20, raw_n = 0;
     float *raw = malloc(raw_cap * sizeof *raw);
     for (int i = 0; i < 120; i++) {
-        magicfly_frame(A);
         gemu_machine_run_until(B->core->machine, B->core->frame_end);
         B->core->frame_end += MAGICFLY_FRAME;
         size_t n = (size_t)B->dac_frame_n;
@@ -188,7 +192,6 @@ void magicfly_core_checks(void) {
     CHECK(diff == 0 && nonzero > cap_n / 4);
     free(raw);
     free(cap);
-    magicfly_destroy(A);
     magicfly_destroy(B);
 
     /* the DIP bank as a setting */

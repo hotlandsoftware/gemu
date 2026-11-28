@@ -168,13 +168,18 @@ int main(void) {
      * (what the console queued to the host before T5) */
     MosConfig ct = cfg_for(f8), cr = cfg_for(f8);
     ct.sound = cr.sound = MOS_SOUND_TIA;      /* a dummy host device */
-    Atari2600State *A = atari2600_create(&ct), *B = atari2600_create(&cr);
-    CHECK(A && B && A->tia.sound.dev);
+    /* one after the other: SDL 2.0's dummy driver (CI) opens one device */
+    Atari2600State *A = atari2600_create(&ct);
+    CHECK(A && A->tia.sound.dev);
     gemu_mixer_set_output(A->core->machine, TIA_SOUND_RATE, 1, capture, NULL);
     for (int i = 0; i < 120; i++) a26_frame(A);
+    uint64_t a_insns = A->cpu.insn_count;
+    atari2600_destroy(A);
+    Atari2600State *B = atari2600_create(&cr);
+    CHECK(B && B->tia.sound.dev);
     size_t raw_cap = 1u << 20, raw_n = 0;
     float *raw = malloc(raw_cap * sizeof *raw);
-    while (B->cpu.insn_count < A->cpu.insn_count) {
+    while (B->cpu.insn_count < a_insns) {
         steps(B, 1);                      /* the TIA caught up after each */
         size_t n = (size_t)B->tia.sound.buf_n;
         if (raw_n + n > raw_cap) n = raw_cap - raw_n;
@@ -196,7 +201,6 @@ int main(void) {
     CHECK(diff == 0 && nonzero > cap_n / 4);
     free(raw);
     free(cap);
-    atari2600_destroy(A);
     atari2600_destroy(B);
 
     /* T6: savevm/loadvm through the file; an old-format file is refused,

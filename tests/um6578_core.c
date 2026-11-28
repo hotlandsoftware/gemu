@@ -149,13 +149,17 @@ void um6578_core_checks(void) {
     /* the APU's samples reach the mixer's output unchanged and in order */
     MosConfig ca = cfg_for(), cr = cfg_for();
     ca.sound = cr.sound = MOS_SOUND_2A03;
-    Um6578State *A = um6578_create(&ca), *B = um6578_create(&cr);
-    CHECK(A && B && A->apu.audio_dev);
+    /* one after the other: SDL 2.0's dummy driver (CI) opens one device */
+    Um6578State *A = um6578_create(&ca);
+    CHECK(A && A->apu.audio_dev);
     gemu_mixer_set_output(A->core->machine, APU2A03_SAMPLE_RATE, 1, capture, NULL);
+    for (int i = 0; i < 120; i++) frame(A);
+    um6578_destroy(A);
+    Um6578State *B = um6578_create(&cr);
+    CHECK(B && B->apu.audio_dev);
     size_t raw_cap = 1u << 20, raw_n = 0;
     float *raw = malloc(raw_cap * sizeof *raw);
     for (int i = 0; i < 120; i++) {
-        frame(A);
         um6578_handle_keys(B, 0);
         um6578_mouse_frame_tick(B);
         B->ppu.dirty = false;
@@ -179,7 +183,6 @@ void um6578_core_checks(void) {
     CHECK(diff == 0 && nonzero > cap_n / 4);
     free(raw);
     free(cap);
-    um6578_destroy(A);
     um6578_destroy(B);
 
     MosConfig e = cfg_for();

@@ -60,6 +60,7 @@ jobs:
             make
             mingw-w64-x86_64-toolchain
             mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-python
 
@@ -106,9 +107,25 @@ jobs:
           install: >-
             make
             mingw-w64-i686-toolchain
-            mingw-w64-i686-SDL2
+            mingw-w64-i686-pkgconf
             mingw-w64-i686-ninja
             mingw-w64-i686-python
+
+      # MSYS2 no longer packages SDL2 for mingw32 (SDL2 became sdl2-compat on
+      # SDL3, which has no i686 build), so take SDL's own MinGW release.
+      - name: Install SDL2 (upstream i686 build)
+        env:
+          SDL2_VERSION: 2.32.10
+          SDL2_SHA256: 83a5d74012311edc3c0d40ea6faecbe57ad692aa033fa5dc273cc937e3938ff2
+        run: |
+          f=SDL2-devel-$SDL2_VERSION-mingw.tar.gz
+          curl -sSfLO "https://github.com/libsdl-org/SDL/releases/download/release-$SDL2_VERSION/$f"
+          echo "$SDL2_SHA256  $f" | sha256sum -c -
+          tar xzf "$f"
+          cp -r SDL2-$SDL2_VERSION/i686-w64-mingw32/. /mingw32/
+          sed -i 's|^prefix=.*|prefix=/mingw32|' /mingw32/lib/pkgconfig/sdl2.pc
+          rm -rf "$f" SDL2-$SDL2_VERSION
+          pkg-config --modversion sdl2
 
       # NT 5.2 (XP/2003/ReactOS) compatible build: no OpenSSL (it hard-imports
       # Vista+ SRW locks), Windows headers pinned to 5.2 so Vista-only APIs
