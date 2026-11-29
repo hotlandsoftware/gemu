@@ -130,6 +130,9 @@ static uint32_t f32_op(unsigned op, uint32_t a, uint32_t b, uint32_t csr, unsign
             return b | F32_QNAN_BIT;
         }
         if (f32_denormal(b)) *flags |= MX_DE;
+        /* below zero (-0 is its own root): invalid, here rather than from
+         * the host, whose sqrtf need not raise it (MinGW's doesn't) */
+        if ((b & 0x80000000) && !f32_zero(b)) { *flags |= MX_IE; return F32_DEFAULT_NAN; }
     } else if (f32_nan(a) || f32_nan(b)) {
         /* The first operand's NaN wins, quieted. */
         if (f32_snan(a) || f32_snan(b)) *flags |= MX_IE;
