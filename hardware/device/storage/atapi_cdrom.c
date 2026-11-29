@@ -21,6 +21,8 @@ static const char *packet_name(uint8_t opcode) {
     case 0x25: return "READ CAPACITY";
     case 0x28: return "READ(10)";
     case 0x43: return "READ TOC";
+    case 0x1A: return "MODE SENSE(6)";
+    case 0x5A: return "MODE SENSE(10)";
     case 0xA8: return "READ(12)";
     default:   return "unknown";
     }
@@ -133,6 +135,9 @@ static void set_reply(AtapiCdrom *d, const void *reply, size_t len) {
 /* The command failed: sense key in the error register's high nibble. */
 static void fail(AtapiCdrom *d, uint8_t error) {
     free_data(d);
+    d->sense_key = error >> 4;
+    if (d->sense_key == 0x02 && !d->sense_asc)
+        d->sense_asc = 0x3A;            /* NOT READY: medium not present */
     d->count = 0x03;                /* command completion, I/O to host */
     d->error = error;
     d->status = 0x41;               /* DRDY|ERR */
@@ -165,14 +170,68 @@ static void reply(AtapiCdrom *d) {
         set_data(d, NULL, 0);
         break;
     case 0x03:                                  /* REQUEST SENSE */
+        /* the last failure's sense (reported once), else the medium's */
         r[0] = 0x70;
-        if (!medium) {
+        if (d->sense_key) {
+            r[2] = d->sense_key;
+            r[12] = d->sense_asc;
+        } else if (!medium) {
             r[2] = 0x02;                        /* NOT READY */
             r[12] = 0x3a;                       /* medium not present */
         }
+        d->sense_key = d->sense_asc = 0;
         r[7] = 10;
         set_reply(d, r, p[4] < 18 ? p[4] : 18);
         break;
+    case 0x1A:                                  /* MODE SENSE(6) */
+    case 0x5A: {                                /* MODE SENSE(10) */
+        /* A data CD, read-only: an optional block descriptor (2048-byte
+         * blocks; DBD leaves it out), then the page asked for - caching
+         * (08h), capabilities (2Ah), all (3Fh), or none for page 0 (no
+         * page format).  Changeable values (PC 1) read as zeros. */
+        bool ten = p[0] == 0x5A;
+        unsigned page = p[2] & 0x3F, pc = p[2] >> 6;
+        size_t hdr = ten ? 8 : 4, n = hdr;
+        uint8_t m[64] = {0};
+        if (!(p[1] & 0x08)) {                   /* block descriptor */
+            uint32_t nb = blocks > 0xFFFFFF ? 0xFFFFFF : blocks;
+            m[n + 1] = nb >> 16; m[n + 2] = nb >> 8; m[n + 3] = nb;
+            m[n + 6] = 0x08;                    /* 2048 */
+            n += 8;
+        }
+        if (page == 0x08 || page == 0x3F) {     /* caching */
+            m[n] = 0x08; m[n + 1] = 0x0A;
+            n += 12;
+        }
+        if (page == 0x2A || page == 0x3F) {     /* capabilities */
+            m[n] = 0x2A; m[n + 1] = 0x12;
+            if (pc != 1) {
+                m[n + 2] = 0x00;                /* reads CD-ROM only */
+                m[n + 4] = 0x29;                /* audio play, multisession, ... */
+                m[n + 6] = 0x29;                /* lock, eject, tray */
+                m[n + 8] = 0x02; m[n + 9] = 0xC0;   /* max speed (KB/s) */
+                m[n + 14] = 0x02; m[n + 15] = 0xC0; /* current speed */
+            }
+            n += 20;
+        }
+        if (page != 0x00 && page != 0x08 && page != 0x2A && page != 0x3F) {
+            d->sense_asc = 0x24;                /* invalid field in CDB */
+            fail(d, 0x50);                      /* ILLEGAL REQUEST */
+            break;
+        }
+        m[ten ? 2 : 1] = 0x01;                  /* 120 mm data CD */
+        m[ten ? 3 : 2] = 0x80;                  /* write-protected */
+        if (ten) {
+            m[0] = (uint8_t)((n - 2) >> 8); m[1] = (uint8_t)(n - 2);
+            m[7] = (p[1] & 0x08) ? 0 : 8;
+        } else {
+            m[0] = (uint8_t)(n - 1);
+            m[3] = (p[1] & 0x08) ? 0 : 8;
+        }
+        size_t alloc = ten ? ((size_t)p[7] << 8) | p[8] : p[4];
+        set_reply(d, m, alloc < n ? alloc : n);
+        break;
+    }
     case 0x12: {                                /* INQUIRY */
         r[0] = 0x05; r[1] = 0x80; r[2] = 0x00;
         r[3] = 0x21; r[4] = 31;
@@ -217,7 +276,9 @@ static void reply(AtapiCdrom *d) {
         if ((len && !buf) || lba >= blocks || count > blocks - lba ||
             (len && !gemu_drive_read(d->cfg.drive, (uint64_t)lba * 2048, buf, len))) {
             free(buf);
-            d->error = 0x50;                    /* ILLEGAL REQUEST */
+            d->sense_key = 0x05;                /* ILLEGAL REQUEST: */
+            d->sense_asc = 0x21;                /* LBA out of range */
+            d->error = 0x50;
             d->status = 0x41;
             d->count = 0x03;
             raise_irq(d);
@@ -231,6 +292,8 @@ static void reply(AtapiCdrom *d) {
     }
     default:
         fprintf(stderr, "atapi: unsupported packet command %02X\n", p[0]);
+        d->sense_key = 0x05;                    /* ILLEGAL REQUEST: */
+        d->sense_asc = 0x20;                    /* invalid command opcode */
         d->error = 0x50;
         d->status = 0x41;
         d->count = 0x03;
@@ -386,6 +449,27 @@ static void command(IdeDevice *dev, uint8_t cmd) {
         d->count = 1;
         d->lba_mid = 0x14;
         d->lba_high = 0xEB;
+        break;
+    case 0xEF:                                  /* SET FEATURES */
+        /* Transfer mode (03h) and the like: accepted (data moves at
+         * whatever pace the host asks, so there is nothing to change).
+         * HP-UX sets the mode after IDENTIFY PACKET and drops a device
+         * that refuses. */
+        d->status = 0x40;
+        raise_irq(d);
+        break;
+    case 0xEC:                                  /* IDENTIFY DEVICE */
+        /* An ATAPI device aborts it with its signature in the task file,
+         * which is how a host tells it to send IDENTIFY PACKET DEVICE
+         * instead (HP-UX's side_identify checks the signature; whatever
+         * the last PACKET left in the cylinder registers reads as no
+         * device). */
+        signature(d);
+        d->error = 0x04;                        /* ABRT */
+        d->status = 0x41;
+        raise_irq(d);
+        if (d->cfg.debug)
+            fprintf(stderr, "atapi: IDENTIFY DEVICE aborted with the packet signature\n");
         break;
     default:
         d->error = 0x04;                        /* ABRT */

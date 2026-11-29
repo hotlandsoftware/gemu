@@ -62,6 +62,11 @@ typedef struct {
     bool     irq_pending;
     uint64_t irq_ready_at;
     uint32_t irq_epoch;         /* bumped by each new interrupt and by nIEN */
+
+    /* The last failed packet command's sense (key, additional sense code),
+     * for REQUEST SENSE; cleared when reported.  Not state: a load reports
+     * no error, which is what a fresh drive does. */
+    uint8_t  sense_key, sense_asc;
 } AtapiCdrom;
 
 void atapi_cdrom_init(AtapiCdrom *d, const AtapiCdromConfig *cfg);

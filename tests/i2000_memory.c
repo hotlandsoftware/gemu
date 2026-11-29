@@ -2543,6 +2543,43 @@ static void check_ttag(bool fast) {
         }
     }
     merced_destroy(cpu);
+    /* Only Merced's 51 implemented VA bits count: HP-UX maps its IOSAPIC
+     * at 0xFFFFFFFFFFFFE000 (rid 0xDEAD) and stores tag 0x6F56FFFFFFFFFE */
+    memset(fx, 0, sizeof *fx);
+    cpu = be_cpu(fx, raw, false);
+    if (cpu) {
+        cpu->rr[7] = (UINT64_C(0xDEAD) << 8) | (12 << 2) | 1;
+        cpu->gr_static[2] = UINT64_C(0xFFFFFFFFFFFFE000);
+        if (be_run(cpu, fast, false, "ttag"))
+            be_expect(cpu->gr_static[4], UINT64_C(0x6F56FFFFFFFFFE),
+                      "ttag of a top-of-region-7 address", fast, false);
+    }
+    merced_destroy(cpu);
+    free(fx);
+}
+
+/* A Data Key Miss reports the faulting translation's key and page size in
+ * cr.itir - not the region's RID, which an OS (HP-UX's _dkey_miss) would
+ * load into a PKR and miss on again forever. */
+static void check_key_miss_itir(bool fast) {
+    RseFixture *fx = calloc(1, sizeof *fx);
+    Merced *cpu = be_cpu(fx, (UINT64_C(4) << 37) | (UINT64_C(3) << 30) | (UINT64_C(2) << 20) |
+                             (UINT64_C(4) << 6), false);           /* ld8 r4=[r2] */
+    if (cpu) {
+        const uint64_t itir = (UINT64_C(0xBEEF) << 8) | (16 << 2);
+        cpu->psr |= (UINT64_C(1) << 17) | (UINT64_C(1) << 15);   /* dt, pk */
+        cpu->cr[2] = 0x8000;                                       /* iva */
+        cpu->rr[0] = (UINT64_C(3) << 8) | (16 << 2) | 1;
+        cpu->dtr[0] = (MercedTlbEntry) {
+            .va_start = 0x10000, .va_end = 0x1ffff, .pfn_base = 0x10000, .rid = 3,
+            .ps = 16, .valid = 1, .itir = itir, .pte = 0x10661,
+        };
+        cpu->gr_static[2] = 0x10000;
+        handoff_step(cpu, fast);
+        be_expect(cpu->ip, 0x8000 + 0x1C00, "key miss: data key miss vector", fast, false);
+        be_expect(cpu->cr[21], itir, "key miss: itir is the translation's key and ps", fast, false);
+    }
+    merced_destroy(cpu);
     free(fx);
 }
 
@@ -6870,6 +6907,7 @@ int main(void) {
         check_rse_interrupted_context(fast, false, true);
         check_rse_interrupted_context(fast, true, true);
         check_ttag(fast);
+        check_key_miss_itir(fast);
         for (unsigned big_endian = 0; big_endian < 2; big_endian++) {
             check_big_endian_data(fast, big_endian);
             check_rse_flush(fast, big_endian);

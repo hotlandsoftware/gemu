@@ -818,6 +818,28 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
     if (isr & ISR_RS)
         isr &= ~ISR_ED;
     m->nfaults++;
+    /* MERCED_LOG_ILLEGAL: report General Exceptions (illegal operation,
+     * privileged operation/register, reserved register/field, ...) and
+     * user-level Break faults - the IP, slot, ISR and bundle - for finding
+     * what an OS's SIGILL was (the first 64). */
+    if ((vec == VEC_GENERAL ||
+         ((vec == VEC_BREAK || vec == VEC_UNALIGNED || vec == VEC_UNSUPPORTED) &&
+          ((m->psr >> PSR_CPL_SHIFT) & 3) == 3)) &&
+        getenv("MERCED_LOG_ILLEGAL")) {
+        static unsigned logged;
+        if (logged++ < 64) {
+            uint8_t b[16] = {0};
+            bool got = dbg_read(m, m->ip & ~UINT64_C(0xF), b, sizeof b);
+            fprintf(stderr, "merced: %s isr=%016" PRIX64 " ifa=%016" PRIX64 " ip=%016" PRIX64 " slot %u cpl %u bundle=",
+                    vec == VEC_GENERAL ? "general exception" : vec == VEC_BREAK ? "break"
+                    : vec == VEC_UNALIGNED ? "unaligned reference" : "unsupported data reference", isr,
+                    set_ifa ? ifa : 0,
+                    m->ip & ~UINT64_C(0xF), (unsigned)(m->ip & 3),
+                    (unsigned)((m->psr >> PSR_CPL_SHIFT) & 3));
+            for (unsigned i = 0; i < 16; i++) fprintf(stderr, "%02x", b[i]);
+            fprintf(stderr, "%s\n", got ? "" : " (unreadable)");
+        }
+    }
     /* Interruption delivery is both an instruction- and data-serialization
      * event (SDM Vol. 2, 3.1.4).  In particular, a ptc/ptr issued by a page
      * fault handler must have completed before any nested handler lookup.
@@ -1055,8 +1077,16 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
          * access cr.iha, not the translation of the original cr.ifa. */
         if (vec == VEC_VHPT)
             rr = m->rr[m->cr[CR_IHA] >> 61];
-        m->cr[CR_ITIR] = (rr & 0xFCu) |
-                         (((rr >> 8) & 0xFFFFFFull) << 8);
+        /* Key Miss and Key Permission describe the translation that
+         * faulted: its page size and protection key, which the handler
+         * loads into a PKR (HP-UX's _dkey_miss).  The rest report the
+         * region's preferred page size and RID. */
+        if (vec == VEC_INST_KEY_MISS || vec == VEC_DATA_KEY_MISS ||
+            vec == VEC_KEY_PERMISSION)
+            m->cr[CR_ITIR] = m->key_fault_itir & UINT64_C(0xFFFFFFFC);
+        else
+            m->cr[CR_ITIR] = (rr & 0xFCu) |
+                             (((rr >> 8) & 0xFFFFFFull) << 8);
     }
     /*
      * Exception entry does not merely clear ic/i.  The interruption PSR is
@@ -1193,17 +1223,22 @@ static unsigned tlb_effective_perm(unsigned ar, unsigned pl, unsigned cpl) {
     case 5: return cpl > pl ? 0
                             : (cpl < pl ? (PERM_R | PERM_W | PERM_X)
                                         : (PERM_R | PERM_X));
+    /* ar 6 is RWX at the page's own level and only RW more privileged
+     * (Linux's _PAGE_AR_RWX_RW): user pages the kernel must not execute.
+     * HP-UX maps a process's pages so; its first process runs from one. */
     case 6: return cpl > pl ? 0
-                            : (cpl < pl ? (PERM_R | PERM_W | PERM_X)
-                                        : (PERM_R | PERM_W));
+                            : (cpl < pl ? (PERM_R | PERM_W)
+                                        : (PERM_R | PERM_W | PERM_X));
     default: return cpl == 0 ? (PERM_R | PERM_X) : PERM_X;
     }
 }
 
 /* Protection-key check.  A key with no matching valid PKR raises Key Miss;
  * a match whose rd/wd/xd bit denies the access raises Key Permission. */
-static uint32_t key_fault_vector(Merced *m, uint32_t key, unsigned needed,
+static uint32_t key_fault_vector(Merced *m, uint64_t itir, unsigned needed,
                                  bool ifetch) {
+    uint32_t key = (uint32_t)((itir >> 8) & 0xFFFFFFull);
+    m->key_fault_itir = itir;          /* cr.itir, should this fault */
     uint64_t match = 0;
     bool matched = false;
     for (unsigned i = 0; i < 16; i++) {
@@ -1243,12 +1278,18 @@ static uint32_t translation_fault_vector_at_pl(Merced *m,
     if (((pte >> PTE_MA_SHIFT) & 7) == PTE_MA_NATPAGE)
         return VEC_NAT;
 
+    /* A reference needing no permission at all - tpa, which only reports
+     * where a translation leads - takes none of the key, rights or
+     * access/dirty-bit faults (HP-UX's ltor() tpa's pages whose key it
+     * holds no PKR for; a key miss there loops its _dkey_miss). */
+    if (!needed)
+        return 0;
+
     /* Key checks apply only with PSR.pk set and the matching translation
      * bit on - the RSE uses PSR.rt rather than PSR.dt. */
     if ((m->psr & PSR_PK) &&
         (m->psr & (ifetch ? PSR_IT : (is_rse ? PSR_RT : PSR_DT)))) {
-        kv = key_fault_vector(m, (uint32_t)((e->itir >> 8) & 0xFFFFFFull),
-                              needed, ifetch);
+        kv = key_fault_vector(m, e->itir, needed, ifetch);
         if (kv)
             return kv;
     }
@@ -3437,7 +3478,7 @@ static int vhpt_entry_pa(Merced *m, uint64_t entry_va, uint64_t *pa) {
         (unsigned)((pte >> PTE_PL_SHIFT) & 3), 0);
     uint32_t key = (uint32_t)((e->itir >> 8) & 0xFFFFFFull);
     uint32_t key_fault = (m->psr & PSR_PK)
-        ? key_fault_vector(m, key, PERM_R, false) : 0;
+        ? key_fault_vector(m, e->itir, PERM_R, false) : 0;
     if (!(pte & PTE_PRESENT) || ma != 0 || !(perm & PERM_R) ||
         (!(pte & PTE_ACCESSED) && !(m->psr & PSR_DA)) || key_fault) {
         if (getenv("MERCED_MMU_DEBUG")) {
@@ -3485,6 +3526,13 @@ void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
     *tagfail = dbg_vhpt_tagfail; *np = dbg_vhpt_np;
 }
 
+/* Merced implements 51 virtual address bits (PAL_VM_SUMMARY's impl_va_msb
+ * 50): the VHPT hash and tag see only those - HP-UX builds its tags so, and
+ * a kernel address near the top of region 7 (all of bits 50-60 set, where
+ * HP-UX maps device registers) must hash and tag alike either way. */
+#define MERCED_IMPL_VA_BITS 51
+#define MERCED_IMPL_VA_MASK ((UINT64_C(1) << MERCED_IMPL_VA_BITS) - 1)
+
 /* The long-format VHPT tag of va's page in region register rr's region:
  * Itanium's (Merced) tag, vpn ^ rid << 39 - HP-UX's ttag_assign_Itanium
  * computes the same - with ti (bit 63) always clear: a tag that sets it
@@ -3492,7 +3540,7 @@ void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
 static uint64_t vhpt_tag(uint64_t rr, uint64_t va) {
     unsigned rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;
-    uint64_t vpn = (va & ((1ull << 61) - 1)) >> ps;
+    uint64_t vpn = (va & MERCED_IMPL_VA_MASK) >> ps;
     uint64_t rid = (rr >> 8) & 0xFFFFFFull;
     return (vpn ^ (rid << 39)) & ~(1ull << 63);
 }
@@ -3516,10 +3564,9 @@ static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
     rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;    /* region's preferred page size */
 
-    /* IA64_IMPL_VA_MSB=60 in the reference model: the full 61-bit payload
-     * below the 3-bit region field is implemented, so there are no
-     * unimplemented bits to sign-extend/validate here. */
-    uint64_t payload = va & ((1ull << 61) - 1);
+    /* Only the implemented VA bits (MERCED_IMPL_VA_BITS) enter the hash,
+     * as on Merced: the unimplemented ones are copies of the top one. */
+    uint64_t payload = va & MERCED_IMPL_VA_MASK;
     uint64_t hpn = payload >> ps;
     uint32_t rid = (uint32_t)((rr >> 8) & 0xFFFFFFull);
 
@@ -3568,10 +3615,9 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
           (ps >= 16 && ps <= 28 && !(ps & 1))))
         return VHPT_MISS;
 
-    /* IA64_IMPL_VA_MSB=60 in the reference model: the full 61-bit payload
-     * below the 3-bit region field is implemented, so there are no
-     * unimplemented bits to sign-extend/validate here. */
-    uint64_t payload = va & ((1ull << 61) - 1);
+    /* Only the implemented VA bits (MERCED_IMPL_VA_BITS) enter the hash,
+     * as on Merced: the unimplemented ones are copies of the top one. */
+    uint64_t payload = va & MERCED_IMPL_VA_MASK;
     uint64_t hpn = payload >> ps;
     uint32_t rid = (uint32_t)((rr >> 8) & 0xFFFFFFull);
 
@@ -4139,7 +4185,7 @@ static MercedStatus pal_dispatch(Merced *m) {
                  ((uint64_t)(MERCED_N_ITR - 1) << 32) |
                  ((uint64_t)(MERCED_N_DTR - 1) << 40) |
                  (UINT64_C(4) << 48) | (UINT64_C(2) << 56);
-            r10 = UINT64_C(60) | (UINT64_C(24) << 8);  /* impl_va_msb, rid_bits */
+            r10 = (MERCED_IMPL_VA_BITS - 1) | (UINT64_C(24) << 8);  /* impl_va_msb, rid_bits */
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4968,9 +5014,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 return deliver_fault(m, VEC_PAGE_NOT_PRESENT,
                                      probe_isr, va, true);
             if ((m->psr & PSR_PK)) {
-                uint32_t kv = key_fault_vector(
-                    m, (uint32_t)((e->itir >> 8) & 0xFFFFFFull),
-                    needed, false);
+                uint32_t kv = key_fault_vector(m, e->itir, needed, false);
                 if (kv == VEC_KEY_PERMISSION) {
                     gr_write(m, r1, 0, 0);
                     return MERCED_OK;
@@ -5009,8 +5053,13 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         /* tpa is an explicit translation query - it must do a real
          * lookup even when psr.dt is currently off (see va_translate_ex).
          * Software uses it precisely in that state: to compute a physical
-         * jump target before/after flipping dt via rfi. */
-        if (!va_translate_ex(m, va, false, false, ISR_R, true, &pa, &st))
+         * jump target before/after flipping dt via rfi.
+         * It is a non-access reference: a fault reports ISR.na with code 0
+         * (tpa) and neither r nor w, and no access rights are checked.
+         * HP-UX probes unmapped kernel addresses with it (ltor()); its miss
+         * handler recognises the probe by na/code and fails it, where a
+         * plain read would be an unresolvable kernel fault (panic). */
+        if (!va_translate_ex(m, va, false, false, ISR_NA, true, &pa, &st))
             return st;
         gr_write(m, r1, pa, 0);
         return MERCED_OK;
@@ -5027,12 +5076,14 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             (m->psr & PSR_DT) && vhpt_walk(m, va, false) == VHPT_HIT)
             e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
 
-        /* TAK returns the translation's protection key.  Architecturally,
-         * 1 is the no-present-translation sentinel; returning key zero for
-         * every query makes NT mistake an uncommitted system-range page for
-         * a mapped key-0 page and bypass its normal page-allocation path. */
+        /* TAK returns the translation's protection key where ITIR and the
+         * PKRs hold it, bits 31:8 - HP-UX's _dkey_miss compares it with a
+         * PKR image whose low byte it clears - or 1 when no translation is
+         * present (bit 0, which no key value can be).  Returning key zero
+         * for every query made NT mistake an uncommitted system-range page
+         * for a mapped key-0 page and bypass its page-allocation path. */
         uint64_t key = (e && (e->pte & PTE_PRESENT))
-                     ? ((e->itir >> 8) & 0xFFFFFFull) : 1;
+                     ? (e->itir & UINT64_C(0xFFFFFF00)) : 1;
         gr_write(m, r1, key, 0);
         return MERCED_OK;
     }
@@ -5947,6 +5998,12 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                 /* Promote to the page's privilege level when the epc's
                  * own page has execute/promote rights (TLB.ar = 7). */
                 const MercedTlbEntry *e = itlb_entry(m, m->ip);
+                /* The fetch caches can outlive the ITC entry the epc's page
+                 * came through (evicted since); the processor fetched it
+                 * through a translation, so walk for it again rather than
+                 * miss the promotion (HP-UX's syscall gateway page). */
+                if (!e && vhpt_walk(m, m->ip, true) == VHPT_HIT)
+                    e = itlb_entry(m, m->ip);
                 if (e && ((e->pte >> PTE_AR_SHIFT) & 7) == 7) {
                     unsigned pl = (unsigned)((e->pte >> PTE_PL_SHIFT) & 3);
                     if (pl < cpl)
@@ -8391,8 +8448,17 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
       m->ar[AR_BSP], m->ar[AR_BSPSTORE], m->ar[AR_RNAT], m->ar[AR_RSC]);
     P("iva %016" PRIX64 "  iip %016" PRIX64 "  ipsr %016" PRIX64 "  isr %016" PRIX64 "\n",
       m->cr[CR_IVA], m->cr[CR_IIP], m->cr[CR_IPSR], m->cr[CR_ISR]);
-    P("ifa %016" PRIX64 "  itir %016" PRIX64 "  halt: %s\n",
-      m->cr[CR_IFA], m->cr[CR_ITIR], m->halt_msg);
+    P("ifa %016" PRIX64 "  itir %016" PRIX64 "  pta %016" PRIX64 "  halt: %s\n",
+      m->cr[CR_IFA], m->cr[CR_ITIR], m->cr[CR_PTA], m->halt_msg);
+    P("kr  %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "\n"
+      "    %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "  lid %016" PRIX64 "\n",
+      m->ar[AR_KR0], m->ar[AR_KR0 + 1], m->ar[AR_KR0 + 2], m->ar[AR_KR0 + 3],
+      m->ar[AR_KR0 + 4], m->ar[AR_KR0 + 5], m->ar[AR_KR0 + 6], m->ar[AR_KR0 + 7],
+      m->cr[CR_LID]);
+    P("pkr");
+    for (unsigned i = 0; i < 16; i++)
+        P("%s%08" PRIX64, i == 8 ? "\n   " : " ", m->pkr[i]);
+    P("\n");
     {
         unsigned ext_count = 0;
         int ext_highest = -1;
@@ -8419,6 +8485,13 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
               " pa=%016" PRIX64 " ps=%u\n", i, m->dtr[i].rid,
               m->dtr[i].va_start, m->dtr[i].va_end,
               m->dtr[i].pfn_base, m->dtr[i].ps);
+    }
+    for (unsigned i = 0; i < MERCED_N_ITR; i++) {
+        if (m->itr[i].valid)
+            P("itr[%u] rid=%06X va=%016" PRIX64 "-%016" PRIX64
+              " pa=%016" PRIX64 " ps=%u\n", i, m->itr[i].rid,
+              m->itr[i].va_start, m->itr[i].va_end,
+              m->itr[i].pfn_base, m->itr[i].ps);
     }
     #undef P
 }

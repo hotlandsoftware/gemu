@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
+/* Control register indices a machine needs (cr.lid: id 31:24, eid 23:16). */
+#define MERCED_CR_LID 64
+
 typedef struct Merced Merced;
 #include "merced_cache.h"
 
@@ -141,7 +144,7 @@ struct Merced {
     MercedFpReg fr[MERCED_N_FR];
     uint64_t br[MERCED_N_BR];
     uint64_t ar[MERCED_N_AR];
-    uint64_t cr[MERCED_N_CR];
+    uint64_t cr[MERCED_N_CR];           /* cr[MERCED_CR_LID]: the processor's id/eid */
     uint64_t rr[MERCED_N_RR];
     uint64_t pkr[16];
     uint64_t dbr[16], ibr[16];
@@ -260,6 +263,10 @@ struct Merced {
     uint64_t ninsts;
     uint64_t nfaults;
     uint64_t last_successful_bundle;
+    /* The translation's itir behind the latest Key Miss / Key Permission
+     * fault: what cr.itir reports for those (not state - set and used
+     * within one reference). */
+    uint64_t key_fault_itir;
     char     halt_msg[256];
     uint64_t halt_ip;
 

@@ -62,6 +62,25 @@ int main(void) {
     CHECK(!cmd649_io_write(&c, 0x1F6, 1, 0xA0));
     CHECK(cmd649_decode(&c, 0x177, &ch, &reg) && ch == 1);
 
+    /* The BARs, once assigned and with I/O decoding on, in either mode (as
+     * HP-UX uses them): the secondary's task file at BAR2, its alternate
+     * status at BAR3 + 2; legacy mode keeps 170h too. */
+    cmd649_cfg_write(&c, 0x18, 4, 0x1180);
+    cmd649_cfg_write(&c, 0x1C, 4, 0x1194);
+    CHECK(!cmd649_decode(&c, 0x1187, &ch, &reg));            /* I/O off */
+    cmd649_cfg_write(&c, 0x04, 2, 1);
+    CHECK(cmd649_decode(&c, 0x1187, &ch, &reg) && ch == 1 && reg == 7);
+    CHECK(cmd649_decode(&c, 0x1196, &ch, &reg) && ch == 1 && reg == 8);
+    CHECK(cmd649_decode(&c, 0x177, &ch, &reg) && ch == 1);
+    /* native mode (prog-if bits 0/2, programmable per bits 1/3) drops the
+     * legacy ports */
+    cmd649_cfg_write(&c, 0x09, 1, 0x8F);
+    CHECK(cmd649_cfg_read(&c, 0x09, 1) == 0x8F);
+    CHECK(cmd649_decode(&c, 0x1187, &ch, &reg) && !cmd649_decode(&c, 0x177, &ch, &reg));
+    cmd649_cfg_write(&c, 0x09, 1, 0x00);                     /* back to legacy */
+    CHECK(cmd649_cfg_read(&c, 0x09, 1) == 0x8A);              /* only bits 0/2 move */
+    CHECK(cmd649_decode(&c, 0x177, &ch, &reg) && cmd649_decode(&c, 0x1187, &ch, &reg));
+
     printf("cmd649: %u checks passed\n", checks);
     return 0;
 }

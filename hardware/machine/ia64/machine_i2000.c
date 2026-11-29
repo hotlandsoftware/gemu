@@ -244,6 +244,7 @@ _Static_assert(sizeof(i2000_keyboard_keysyms) / sizeof(i2000_keyboard_keysyms[0]
 #define HALT_CALL_LINES  32
 
 #define RAGE128_PCI_DEV       2u
+#define I2000_IDE_PCI_GSI     46u   /* 00:03 INTA# (the CMD649), per PCI0._PRT */
 #define NIC_PCI_DEV             5u
 #define AUDIO_PCI_DEV           4u
 
@@ -464,7 +465,7 @@ typedef struct {
     bool            io;
 } I2000Window;
 
-#define I2000_WINDOWS_MAX 24
+#define I2000_WINDOWS_MAX 32
 typedef struct I2000Core I2000Core;
 struct I2000Core {
     GemuSpace  *mem, *io;
@@ -478,6 +479,15 @@ struct I2000Core {
     GemuLine    *legacy[I2000_IRQS];    /* to the 8259 pair (lines with an IRQ) */
     GemuLine    *sapic[I2000_IRQS];     /* to the I/O SAPIC */
     GemuLine    *sci;                   /* to the GSI the chipset picks */
+    /* The CMD649's PCI INTA# (00:03), where PCI0._PRT puts it: GSI 46,
+     * which HP-UX programs for its IDE driver (Windows and the firmware
+     * use the channels' legacy IRQ14/15 lines).  Asserted by either
+     * channel's INTRQ, one pulse per new completion; the edges last sent
+     * aren't state (a load may repeat one), and the line isn't one of
+     * i2000_irq_lines[], whose delivery state snapshots hold. */
+    GemuLine    *ide_pci;
+    uint32_t     ide_pci_sent[2];
+    bool         ide_pci_sent_valid[2];
     int          sci_gsi;               /* where sci is connected; -1 none */
     GemuLineIn  *ir[16], *gsi[64];
     bool         pins_stale;            /* the pair's pins reset or loaded */
@@ -678,6 +688,11 @@ static uint64_t i2000_now_ticks(void *ctx) {
 /* The IDE devices' wiring: the -hda disk and the -cdrom drive, each busy
  * for I2000_IDE_LATENCY_TICKS of the time base after a command.  Also after
  * a state load, which brings the device's state but not its host pointers. */
+static bool io_ide(Ia64I2000State *s, bool write, uint64_t port, unsigned size, uint64_t *v);
+static bool cmd649_board_io(void *ud, bool write, uint16_t port, unsigned size, uint64_t *v) {
+    return io_ide(ud, write, port, size, v);
+}
+
 static void i2000_ide_wire(Ia64I2000State *s) {
     AtaDiskConfig cfg = {
         .drive = s->hda, .now = i2000_now_ticks, .ctx = s,
@@ -697,6 +712,10 @@ static void i2000_ide_wire(Ia64I2000State *s) {
      * ports are left to the floating-bus answers in io_ide(). */
     s->cmd649.channel[0] = s->hda ? &s->ide_primary : NULL;
     s->cmd649.channel[1] = &s->ide_secondary;
+    /* a channel switched to native mode answers at its BARs through the
+     * same handler as the legacy ports */
+    s->cmd649.io = cmd649_board_io;
+    s->cmd649.io_ud = s;
 }
 
 /* Whether the 8259 pair would pass legacy ISA IRQ n to the CPU: its own
@@ -1598,6 +1617,9 @@ static bool i2000_lines_create(Ia64I2000State *s, const Ia64Config *cfg) {
             !gemu_line_connect_in(c->legacy[line], c->ir[irq], 0))
             return false;
     }
+    if (!(c->ide_pci = gemu_line_out(c->board, "ide-pci-sapic")) ||
+        !gemu_line_connect_in(c->ide_pci, c->gsi[I2000_IDE_PCI_GSI], 0))
+        return false;
     static const GemuExecutorOps cpu_ops = {
         .run = i2000_cpu_run, .elapsed = i2000_cpu_elapsed,
     };
@@ -1902,6 +1924,38 @@ static bool mem_chipset(Ia64I2000State *s, bool write, uint64_t addr, unsigned s
                  : i460gx_mmio_read(&s->chipset, addr, size, v);
 }
 
+/* The Processor Interrupt Block's interrupt delivery region: an 8-byte store
+ * at (id << 12 | eid << 4) interrupts that processor - vector in bits 7:0,
+ * delivery mode in 10:8 (0 INT, 2 PMI, 4 NMI, 5 INIT, 7 ExtINT).  HP-UX
+ * sends itself its clock tick this way (cr_itm_int raises clock_int's
+ * vector); stores for other processors find none here.  Reads are 0. */
+#define I2000_PIB_BASE 0xFEE00000ull
+#define I2000_PIB_SIZE 0x100000ull
+static bool mem_pib(Ia64I2000State *s, bool write, uint64_t addr, unsigned size,
+                    uint64_t *v) {
+    (void)size;
+    if (!write) {
+        *v = 0;
+        return true;
+    }
+    uint64_t off = addr - I2000_PIB_BASE, lid = s->cpu->cr[MERCED_CR_LID];
+    if (((off >> 12) & 0xFF) != ((lid >> 24) & 0xFF) ||
+        ((off >> 4) & 0xFF) != ((lid >> 16) & 0xFF))
+        return true;
+    unsigned mode = (unsigned)((*v >> 8) & 7);
+    if (mode == 0) {
+        merced_raise_external(s->cpu, (uint8_t)*v);
+    } else if (mode == 7) {
+        merced_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
+    } else {
+        static bool warned;
+        if (!warned)
+            fprintf(stderr, "i2000: interrupt block delivery mode %u not modelled\n", mode);
+        warned = true;
+    }
+    return true;
+}
+
 static uint8_t i2000_legacy_ack(Ia64I2000State *s);
 static bool mem_legacy_ack(Ia64I2000State *s, bool write, uint64_t addr, unsigned size,
                            uint64_t *v) {
@@ -2109,6 +2163,7 @@ static bool i2000_core_create(Ia64I2000State *s, const Ia64Config *cfg) {
     } fixed[] = {
         { false, I460GX_SAC_CBNR & ~0xFFFull, 0x1000, mem_chipset, -1, "SAC registers" },
         { false, I460GX_IOSAPIC_BASE, 0x1000, mem_chipset, -1, "I/O SAPIC" },
+        { false, I2000_PIB_BASE, I2000_PIB_SIZE, mem_pib, -1, "processor interrupt block" },
         { false, I2000_LEGACY_ACK_ADDR, 0x1000, mem_legacy_ack, -1, "legacy interrupt acknowledge" },
         { false, I460GX_FWH_REG_BASE, (I2000_FLASH_BASE - I460GX_FWH_REG_BASE) + I2000_FLASH_SIZE,
           mem_flash, -1, "firmware hubs" },
@@ -4130,6 +4185,17 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
     if (s->irq[I2000_IRQ_ATA].legacy)
         i2000_pic_raise(s);
     ata_deliver_irq(s);
+    /* Either channel also asserts the controller's PCI INTA# (GSI 46). */
+    for (unsigned ch = 0; ch < 2; ch++) {
+        const IdeChannel *chan = ch ? &s->ide_secondary : &s->ide_primary;
+        uint32_t epoch = ch ? atapi_cdrom_irq_epoch(&s->cd) : ata_disk_irq_epoch(&s->hd);
+        if (!s->cmd649.channel[ch] || !ide_intrq(chan) ||
+            (s->core->ide_pci_sent_valid[ch] && s->core->ide_pci_sent[ch] == epoch))
+            continue;
+        s->core->ide_pci_sent[ch] = epoch;
+        s->core->ide_pci_sent_valid[ch] = true;
+        gemu_line_pulse(s->core->ide_pci);
+    }
     /* Secondary IDE uses GSI15. Windows installs a fixed SAPIC vector;
      * firmware leaves that entry masked and uses its legacy ExtINT thunk.
      * Device-control nIEN masks the output without discarding completion. */
@@ -4279,6 +4345,22 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
 static bool i2000_after_step(Ia64I2000State *s, MercedStatus st) {
     if (s->reset_requested) {
         fprintf(stderr, "i2000: firmware requested a platform reset\n");
+        /* I2000_STOP_ON_RESET=N: pause at the Nth reset request, before
+         * resetting, so the state that asked for it (an OS that panicked
+         * and reboots) can be examined from the monitor; cont resets.
+         * Power-on itself makes two. */
+        static unsigned resets, stop_at;
+        static bool stop_read;
+        if (!stop_read) {
+            const char *e = getenv("I2000_STOP_ON_RESET");
+            stop_at = e ? (unsigned)strtoul(e, NULL, 0) : 0;
+            stop_read = true;
+        }
+        if (stop_at && ++resets == stop_at && s->monitor) {
+            fprintf(stderr, "i2000: paused before reset %u (I2000_STOP_ON_RESET)\n", resets);
+            gemu_monitor_pause(s->monitor);
+            return false;
+        }
         if (s->reset_requested == 1) {
             /* Reset the platform while retaining the chipset's bootstrap
              * latches, as a CF9 system reset does on this board. */
