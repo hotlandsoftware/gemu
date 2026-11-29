@@ -1930,6 +1930,31 @@ static void phys_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
     m->bus.write(m->bus.ud, pa, v, size);
 }
 
+/* ── Data byte order (PSR.be) ────────────────────────────────────────────────
+ * IA-64 data references follow PSR.be: with it set, a 2-, 4- or 8-byte value
+ * has its most significant byte at the lowest address (HP-UX runs this way;
+ * Windows and the firmware run little-endian).  Instruction fetch is always
+ * little-endian, IA-32 references too, and the RSE and the VHPT walker take
+ * their order from RSC.be and DCR.be instead.  The bus is little-endian, so
+ * a big-endian reference is the swapped value. */
+static inline uint64_t be_swap(uint64_t v, unsigned size) {
+    switch (size) {
+    case 2: return __builtin_bswap16((uint16_t)v);
+    case 4: return __builtin_bswap32((uint32_t)v);
+    case 8: return __builtin_bswap64(v);
+    default: return v;
+    }
+}
+/* An IA-64 data load / store of 1, 2, 4 or 8 bytes in PSR.be's order. */
+static inline uint64_t data_read(Merced *m, uint64_t pa, unsigned size) {
+    uint64_t v = phys_read(m, pa, size);
+    return __builtin_expect(m->psr & PSR_BE, 0) ? be_swap(v, size) : v;
+}
+static inline void data_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
+    if (__builtin_expect(m->psr & PSR_BE, 0)) v = be_swap(v, size);
+    phys_write(m, pa, v, size);
+}
+
 /* ── Halt bookkeeping ────────────────────────────────────────────────────── */
 
 #include <stdarg.h>
@@ -2758,7 +2783,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         if (!va_translate(m, va, false, false, ISR_R, &pa, &st))
             return st;
         if (!alat_check(m, r1, pa, size, clear))
-            gr_write(m, r1, phys_read(m, pa, size), 0);
+            gr_write(m, r1, data_read(m, pa, size), 0);
         return MERCED_OK;
     }
 
@@ -2786,20 +2811,20 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         }
         if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st)) return st;
         if (x6 <= 0x07) {                       /* cmpxchg.acq/.rel */
-            uint64_t old = phys_read(m, pa, size);
+            uint64_t old = data_read(m, pa, size);
             uint64_t ccv = m->ar[AR_CCV];
             /* The loaded 1/2/4-byte value is zero-extended, then compared
              * against the full 64-bit ar.ccv.  Truncating ar.ccv makes a
              * compare spuriously succeed when only its low word matches,
              * which can turn NT's failed lock-free update into a write. */
             if (old == ccv)
-                phys_write(m, pa, gr_read(m, r2, &n2), size);
+                data_write(m, pa, gr_read(m, r2, &n2), size);
             gr_write(m, r1, old, 0);
             return MERCED_OK;
         }
         if (x6 >= 0x08 && x6 <= 0x0B) {         /* xchg */
-            uint64_t old = phys_read(m, pa, size);
-            phys_write(m, pa, gr_read(m, r2, &n2), size);
+            uint64_t old = data_read(m, pa, size);
+            data_write(m, pa, gr_read(m, r2, &n2), size);
             gr_write(m, r1, old, 0);
             return MERCED_OK;
         }
@@ -2809,8 +2834,8 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             int s = (int)bits(raw, 15, 1);
             int64_t inc = (i2b == 3) ? 1 : (1 << (4 - i2b));
             if (s) inc = -inc;
-            uint64_t old = phys_read(m, pa, size);
-            phys_write(m, pa, old + (uint64_t)inc, size);
+            uint64_t old = data_read(m, pa, size);
+            data_write(m, pa, old + (uint64_t)inc, size);
             gr_write(m, r1, old, 0);
             return MERCED_OK;
         }
@@ -2909,7 +2934,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 bool clear = x6 >= 0x20 && x6 <= 0x23;
                 bool alat_hit = check && alat_check(m, r1, pa, size, clear);
                 if (!check || !alat_hit) {
-                    uint64_t v = phys_read(m, pa, size);
+                    uint64_t v = data_read(m, pa, size);
                     uint8_t nat = 0;
                     if (x6 == 0x1B)                /* ld8.fill: NaT from UNAT */
                         nat = (uint8_t)((m->ar[AR_UNAT] >> ((va >> 3) & 0x3F)) & 1);
@@ -2958,7 +2983,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 if (n2) m->ar[AR_UNAT] |= 1ull << bit;
                 else    m->ar[AR_UNAT] &= ~(1ull << bit);
             }
-            phys_write(m, pa, v, size);
+            data_write(m, pa, v, size);
             if (major == 5)
                 gr_write(m, r3, va + (uint64_t)imm9, n3);
             else if (mbit)
@@ -3007,7 +3032,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             if (!skip) {
                 MercedFpReg f[2];
                 for (unsigned k = 0; k < 2; k++) {
-                    uint64_t u = phys_read(m, pa + k * esz, esz);
+                    uint64_t u = data_read(m, pa + k * esz, esz);
                     if (fmt == 1) {
                         MercedFpReg g = {u, 0x1003E, 0, 0};
                         f[k] = g;
@@ -3127,9 +3152,12 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             if (!check_load)
                 alat_invalidate_reg(m, alat_key);
             MercedFpReg f = {0, 0, 0, 0};
+            /* The spill and extended images are one datum: big-endian
+             * reverses the whole of it, sign/exponent first (be_*). */
+            bool be = (m->psr & PSR_BE) != 0;
             if (x6 == 0x1B) {                       /* ldf.fill: spill format */
-                f.sig = phys_read(m, pa, 8);
-                uint64_t se = phys_read(m, pa + 8, 8);
+                f.sig = data_read(m, pa + (be ? 8 : 0), 8);
+                uint64_t se = data_read(m, pa + (be ? 0 : 8), 8);
                 f.exp = (uint32_t)(se & 0x1FFFF);
                 f.sign = (uint8_t)((se >> 17) & 1);
                 /* the NaTVal encoding (sign 0, exponent 0x1FFFE, zero
@@ -3138,16 +3166,16 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                     f.nat = 1;
             } else switch (fmt) {
             case 0: {                                /* ldfe: 80-bit extended */
-                f.sig = phys_read(m, pa, 8);
-                uint32_t hw = (uint32_t)phys_read(m, pa + 8, 2);
+                f.sig = data_read(m, pa + (be ? 2 : 0), 8);
+                uint32_t hw = (uint32_t)data_read(m, pa + (be ? 0 : 8), 2);
                 uint32_t me = hw & 0x7FFFu;
                 f.exp = me == 0x7FFFu ? 0x1FFFFu : me == 0 ? 0 : me + 0xC000u;
                 f.sign = (uint8_t)((hw >> 15) & 1);
                 break;
             }
-            case 1: f.sig = phys_read(m, pa, 8); f.exp = 0x1003E; break; /* ldf8 */
-            case 2: f = merced_fp_from_single_mem((uint32_t)phys_read(m, pa, 4)); break;
-            case 3: f = merced_fp_from_double_mem(phys_read(m, pa, 8)); break;
+            case 1: f.sig = data_read(m, pa, 8); f.exp = 0x1003E; break; /* ldf8 */
+            case 2: f = merced_fp_from_single_mem((uint32_t)data_read(m, pa, 4)); break;
+            case 3: f = merced_fp_from_double_mem(data_read(m, pa, 8)); break;
             }
             fr_write(m, (unsigned)bits(raw, 6, 7), f);
             if ((x6 >= 0x08 && x6 <= 0x0F) || (x6 >= 0x28 && x6 <= 0x2B))
@@ -3155,25 +3183,23 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         fp_load_done:;
         } else if (is_st) {
             MercedFpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
+            bool be = (m->psr & PSR_BE) != 0;      /* as the loads above */
             if (x6 == 0x3B) {                        /* stf.spill */
-                if (f.nat) {                         /* NaTVal's spill image */
-                    phys_write(m, pa, 0, 8);
-                    phys_write(m, pa + 8, 0x1FFFE, 8);
-                } else {
-                    phys_write(m, pa, f.sig, 8);
-                    phys_write(m, pa + 8, ((uint64_t)f.sign << 17) | f.exp, 8);
-                }
+                uint64_t sig = f.nat ? 0 : f.sig;    /* NaTVal's spill image */
+                uint64_t se = f.nat ? 0x1FFFE : ((uint64_t)f.sign << 17) | f.exp;
+                data_write(m, pa + (be ? 8 : 0), sig, 8);
+                data_write(m, pa + (be ? 0 : 8), se, 8);
             } else switch (fmt) {
             case 0: {                                /* stfe: 80-bit extended */
                 uint32_t me = f.exp == 0x1FFFFu ? 0x7FFFu : f.exp == 0 ? 0
                             : (f.exp - 0xC000u) & 0x7FFFu;
-                phys_write(m, pa, f.sig, 8);
-                phys_write(m, pa + 8, ((uint32_t)f.sign << 15) | me, 2);
+                data_write(m, pa + (be ? 2 : 0), f.sig, 8);
+                data_write(m, pa + (be ? 0 : 8), ((uint32_t)f.sign << 15) | me, 2);
                 break;
             }
-            case 1: phys_write(m, pa, f.sig, 8); break;
-            case 2: phys_write(m, pa, merced_fp_to_single_mem(f), 4); break;
-            case 3: phys_write(m, pa, merced_fp_to_double_mem(f), 8); break;
+            case 1: data_write(m, pa, f.sig, 8); break;
+            case 2: data_write(m, pa, merced_fp_to_single_mem(f), 4); break;
+            case 3: data_write(m, pa, merced_fp_to_double_mem(f), 8); break;
             }
         } else {
             return mhalt(m, "unimpl M fp-mem x6=0x%02X major %u", x6, major);
@@ -3459,6 +3485,18 @@ void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
     *tagfail = dbg_vhpt_tagfail; *np = dbg_vhpt_np;
 }
 
+/* The long-format VHPT tag of va's page in region register rr's region:
+ * Itanium's (Merced) tag, vpn ^ rid << 39 - HP-UX's ttag_assign_Itanium
+ * computes the same - with ti (bit 63) always clear: a tag that sets it
+ * would mark every entry an OS builds with ttag invalid. */
+static uint64_t vhpt_tag(uint64_t rr, uint64_t va) {
+    unsigned rr_ps = (unsigned)((rr >> 2) & 0x3F);
+    unsigned ps = rr_ps < 12 ? 12 : rr_ps;
+    uint64_t vpn = (va & ((1ull << 61) - 1)) >> ps;
+    uint64_t rid = (rr >> 8) & 0xFFFFFFull;
+    return (vpn ^ (rid << 39)) & ~(1ull << 63);
+}
+
 static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
     uint64_t pta = m->cr[CR_PTA];
     unsigned vrn = (unsigned)(va >> 61);
@@ -3495,7 +3533,9 @@ static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
     {
         uint64_t base = pta & ~0x7FFFull;
         uint64_t entries = 1ull << (size - 5);
-        uint64_t hash = (hpn ^ (hpn >> 7) ^ rid) & (entries - 1);
+        /* Itanium's (Merced) long-format hash, as HP-UX's
+         * thash_assign_Itanium computes it */
+        uint64_t hash = (hpn ^ rid) & (entries - 1);
         uint64_t offset = hash << 5;
         uint64_t mask = (1ull << size) - 1;
         return (base & ~mask) | (offset & mask);
@@ -3577,11 +3617,7 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
         pte = vhpt_load_u64(m, entry_pa);
         itir = vhpt_load_u64(m, entry_pa + 8);
         uint64_t tag = vhpt_load_u64(m, entry_pa + 16);
-        unsigned hpn_bits = ps > 60 ? 0 : 61 - ps;
-        uint64_t expected_tag = hpn_bits
-            ? (((uint64_t)rid << hpn_bits) | (hpn & ((1ull << hpn_bits) - 1)))
-            : rid;
-        if ((tag & (1ull << 63)) || tag != expected_tag) {
+        if ((tag & (1ull << 63)) || tag != vhpt_tag(rr, va)) {
             dbg_vhpt_tagfail++;
             return VHPT_MISS; /* collision slot / stale memory, not our entry */
         }
@@ -4963,15 +4999,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
     }
     case 0x1B: {                                    /* ttag */
         uint64_t va = gr_read(m, r3, &n3);
-        unsigned vrn = (unsigned)(va >> 61);
-        uint64_t rid = (m->rr[vrn] >> 8) & 0xFFFFFFull;
-        unsigned rr_ps = (unsigned)((m->rr[vrn] >> 2) & 0x3F);
-        unsigned ps = rr_ps < 12 ? 12 : rr_ps;   /* match vhpt_walk's tag check */
-        unsigned hpn_bits = ps > 60 ? 0 : 61 - ps;
-        uint64_t hpn = (va & 0x1FFFFFFFFFFFFFFFull) >> ps;
-        uint64_t tag = hpn_bits
-            ? ((rid << hpn_bits) | (hpn & ((1ull << hpn_bits) - 1)))
-            : rid;
+        uint64_t tag = vhpt_tag(m->rr[va >> 61], va);   /* as the walker checks */
         gr_write(m, r1, tag, 0);
         return MERCED_OK;
     }
@@ -5737,16 +5765,16 @@ static MercedStatus exec_m_xchg_compact(Merced *m, uint64_t raw, int qp) {
     warn_once(m, WARN_SEMAPHORE, "semaphore ops executed non-atomically");
     uint64_t va = gr_read(m, r3, &n3), pa;
     if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st)) return st;
-    uint64_t old = phys_read(m, pa, size);
+    uint64_t old = data_read(m, pa, size);
     if (is_cmpxchg) {
         uint64_t ccv = m->ar[AR_CCV];
         /* Like the M16 form, the zero-extended loaded value is compared
          * against the full 64-bit ar.ccv.  Truncating ccv makes a failed
          * 1/2/4-byte lock-free update spuriously succeed. */
         if (old == ccv)
-            phys_write(m, pa, gr_read(m, r2, &n2), size);
+            data_write(m, pa, gr_read(m, r2, &n2), size);
     } else {
-        phys_write(m, pa, gr_read(m, r2, &n2), size);
+        data_write(m, pa, gr_read(m, r2, &n2), size);
     }
     gr_write(m, r1, old, 0);
     return MERCED_OK;
@@ -5773,8 +5801,8 @@ static MercedStatus exec_m_fetchadd_compact(Merced *m, uint64_t raw, int qp) {
     warn_once(m, WARN_SEMAPHORE, "semaphore ops executed non-atomically");
     uint64_t va = gr_read(m, r3, &n3), pa;
     if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st)) return st;
-    uint64_t old = phys_read(m, pa, size);
-    phys_write(m, pa, old + (uint64_t)inc, size);
+    uint64_t old = data_read(m, pa, size);
+    data_write(m, pa, old + (uint64_t)inc, size);
     gr_write(m, r1, old, 0);
     return MERCED_OK;
 }
@@ -7908,7 +7936,7 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         /* These are non-speculative loads.  Translation failure transfers
          * control to the fault handler without committing either output. */
         if (!fast_dtranslate(m, va, ISR_R, &pa, &st)) return st;
-        gr_write_inl(m, r1, phys_read(m, pa, x & LDST_SIZE), 0);
+        gr_write_inl(m, r1, data_read(m, pa, x & LDST_SIZE), 0);
         if (x & (LDST_INC_IMM | LDST_INC_REG)) {
             uint64_t base = gr_read_inl(m, r3, &n3);
             if (x & LDST_INC_IMM)
@@ -7936,7 +7964,7 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         if (data_debug_fault(m, va, x & LDST_SIZE, ISR_W, &st)) return st;
         if (unaligned_fault(m, va, x & LDST_SIZE, ISR_W, false, &st)) return st;
         if (!fast_dtranslate(m, va, ISR_W, &pa, &st)) return st;
-        phys_write(m, pa, v, x & LDST_SIZE);
+        data_write(m, pa, v, x & LDST_SIZE);
         if (x & LDST_INC_IMM)
             gr_write_inl(m, r3, va + (uint64_t)imm, n3);
         else if (x & LDST_INC_REG)

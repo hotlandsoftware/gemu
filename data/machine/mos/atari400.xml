@@ -16,6 +16,6 @@
     <part name="pia" type="pia6821"/>
     <part name="pokey" type="pokey"/>
     <part name="cart" type="atari400-cart-slot"/>
-    <part name="fdd" type="atari810"/>
+    <part name="fdd" type="atari810" optional="yes"/>
     <part name="axlon" type="axlon1056" optional="yes"/>
 </machine>

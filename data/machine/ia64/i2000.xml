@@ -26,4 +26,6 @@
     <part name="ide" type="i2000-ide"/>
     <part name="smbus" type="i2000-smbus"/>
     <part name="audio" type="i2000-audio"/>
+    <part name="video" type="rage128" optional="yes"/>
+    <part name="lan" type="e100" optional="yes"/>
 </machine>

@@ -300,7 +300,9 @@ static void mj_htlb_fill(Merced *m, MercedJit *j, uint64_t va, bool write);
  * registers, uncached fetch).  No block is entered then, and a slot that
  * brings one about ends its block. */
 static inline bool mj_extras(const Merced *m) {
-    return (m->psr & (PSR_IS | PSR_ONE_SHOT | PSR_LP | PSR_TB | PSR_SS)) ||
+    /* PSR.be: translated loads and stores are little-endian only; the
+     * interpreter's (data_read/data_write) swap */
+    return (m->psr & (PSR_IS | PSR_ONE_SHOT | PSR_LP | PSR_TB | PSR_SS | PSR_BE)) ||
            debug_active(m) ||
            pmu_count_on || m->cache.observe || fetch_uncached(m);
 }

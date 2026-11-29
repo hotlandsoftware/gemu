@@ -6,6 +6,7 @@
 #include "gemu/monitor.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define IO_BASE UINT64_C(0x00000ffffc000000)
@@ -822,11 +823,13 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
     const uint64_t itir = (UINT64_C(3) << 8) | (13 << 2);
     const uint64_t psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
                          (UINT64_C(1) << 36); /* IC, DT, IT */
+    /* Long format: Itanium's hash and tag of vpn 0x200, rid 3 -
+     * (vpn ^ rid) * 32 into the table, vpn ^ rid << 39 */
     VhptFixture fixture = {
-        .entry_pa = long_format ? 0x240e0 : 0x21000,
+        .entry_pa = long_format ? 0x20000 + (0x200 ^ 3) * 32 : 0x21000,
         .pte = pte | bad_pte,
         .itir = itir | bad_itir,
-        .tag = (UINT64_C(3) << 48) | 0x200,
+        .tag = (UINT64_C(3) << 39) ^ 0x200,
     };
     MercedBus bus = {.ud = &fixture, .read = vhpt_read, .write = handoff_write};
     Merced *cpu = merced_create(&bus);
@@ -2364,6 +2367,183 @@ static void check_rse_flush(bool fast, bool big_endian) {
     FLUSH_EXPECT(cpu->nfaults, 0, "physical flush has no faults");
 #undef FLUSH_EXPECT
     merced_destroy(cpu);
+}
+
+/* PSR.be: IA-64 data references in big-endian order (HP-UX runs so).  One
+ * M-unit instruction at 0x1000, data at 0x3000; r2 = the address.  Each
+ * datum's big-endian image is its little-endian one reversed, the 10-byte
+ * extended and 16-byte spill formats included (sign/exponent first). */
+#define BE_DATA 0x3000u
+static Merced *be_cpu(RseFixture *fx, uint64_t raw, bool be) {
+    const uint64_t nop = UINT64_C(0x08000000);
+    rse_test_bundle(fx, 0x1000, 1, raw, nop, nop);
+    static MercedBus bus;
+    bus = (MercedBus){.ud = fx, .read = rse_test_read, .fetch = rse_test_read,
+                      .write = rse_test_write};
+    Merced *cpu = merced_create(&bus);
+    if (!cpu) return NULL;
+    cpu->ip = 0x1000;
+    cpu->psr = (UINT64_C(1) << 13) | (be ? UINT64_C(2) : 0);
+    cpu->cr[72] = UINT64_C(1) << 16;
+    cpu->gr_static[2] = BE_DATA;
+    return cpu;
+}
+static void be_expect(uint64_t actual, uint64_t expected, const char *what,
+                      bool fast, bool be) {
+    if (actual == expected) return;
+    failures++;
+    fprintf(stderr, "big-endian data %s (%s, %s): got 0x%" PRIX64 ", expected 0x%" PRIX64 "\n",
+            what, fast ? "fast" : "slow", be ? "BE" : "LE", actual, expected);
+}
+/* Run raw once; false (and counted) unless it completed without a fault. */
+static bool be_run(Merced *cpu, bool fast, bool be, const char *what) {
+    MercedStatus st = handoff_step(cpu, fast);
+    be_expect(st, MERCED_OK, what, fast, be);
+    be_expect(cpu->nfaults, 0, what, fast, be);
+    return st == MERCED_OK && cpu->nfaults == 0;
+}
+static void be_put(RseFixture *fx, const uint8_t *img, unsigned n, bool be) {
+    for (unsigned i = 0; i < n; i++)
+        fx->memory[BE_DATA + i] = img[be ? n - 1 - i : i];
+}
+static bool be_same(const RseFixture *fx, const uint8_t *img, unsigned n, bool be) {
+    for (unsigned i = 0; i < n; i++)
+        if (fx->memory[BE_DATA + i] != img[be ? n - 1 - i : i]) return false;
+    return true;
+}
+#define BE_M(op, x6, xb, r1, r2, r3) \
+    (((uint64_t)(op) << 37) | ((uint64_t)(x6) << 30) | ((uint64_t)(xb) << 27) | \
+     ((uint64_t)(r3) << 20) | ((uint64_t)(r2) << 13) | ((uint64_t)(r1) << 6))
+
+static void check_big_endian_data(bool fast, bool be) {
+    static const uint8_t le8[8] = { 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
+    const uint64_t v8 = UINT64_C(0x1122334455667788);
+    /* integer loads: ld1/2/4/8 (M1, x6 0-3) see the same value either way */
+    for (unsigned lg = 0; lg < 4; lg++) {
+        unsigned n = 1u << lg;
+        RseFixture *fx = calloc(1, sizeof *fx);
+        be_put(fx, le8, n, be);                           /* the low n bytes of v8 */
+        Merced *cpu = be_cpu(fx, BE_M(4, lg, 0, 4, 0, 2), be);
+        if (cpu && be_run(cpu, fast, be, "ld"))
+            be_expect(cpu->gr_static[4], n == 8 ? v8 : v8 & ((UINT64_C(1) << (8 * n)) - 1),
+                      "ld value", fast, be);
+        merced_destroy(cpu);
+        free(fx);
+    }
+    /* integer stores: st1/2/4/8 (M4, x6 0x30-0x33) and st8.spill (0x3B) */
+    for (unsigned k = 0; k < 5; k++) {
+        unsigned n = k == 4 ? 8 : 1u << k, x6 = k == 4 ? 0x3B : 0x30 + k;
+        RseFixture *fx = calloc(1, sizeof *fx);
+        Merced *cpu = be_cpu(fx, BE_M(4, x6, 0, 0, 3, 2), be);
+        if (cpu) {
+            cpu->gr_static[3] = v8;
+            if (be_run(cpu, fast, be, "st"))
+                be_expect(be_same(fx, le8, n, be), 1, "st image", fast, be);
+        }
+        merced_destroy(cpu);
+        free(fx);
+    }
+    /* semaphores (M16, x=1): cmpxchg8.acq (0x03) compares and replaces in
+     * the same order; fetchadd4.acq (0x12) +1 carries across the image */
+    {
+        RseFixture *fx = calloc(1, sizeof *fx);
+        be_put(fx, le8, 8, be);
+        Merced *cpu = be_cpu(fx, BE_M(4, 0x03, 1, 4, 3, 2), be);
+        if (cpu) {
+            cpu->ar[32] = v8;                               /* ar.ccv */
+            cpu->gr_static[3] = UINT64_C(0x0102030405060708);
+            static const uint8_t le_new[8] = { 8, 7, 6, 5, 4, 3, 2, 1 };
+            if (be_run(cpu, fast, be, "cmpxchg8")) {
+                be_expect(cpu->gr_static[4], v8, "cmpxchg8 old value", fast, be);
+                be_expect(be_same(fx, le_new, 8, be), 1, "cmpxchg8 swapped in", fast, be);
+            }
+        }
+        merced_destroy(cpu);
+        static const uint8_t le_ff[4] = { 0xFF, 0x00, 0x00, 0x00 }, le_100[4] = { 0, 1, 0, 0 };
+        memset(fx, 0, sizeof *fx);
+        be_put(fx, le_ff, 4, be);
+        cpu = be_cpu(fx, BE_M(4, 0x12, 1, 4, 3 << 0, 2), be);   /* inc 1: i2b = 3 */
+        if (cpu && be_run(cpu, fast, be, "fetchadd4")) {
+            be_expect(cpu->gr_static[4], 0xFF, "fetchadd4 old value", fast, be);
+            be_expect(be_same(fx, le_100, 4, be), 1, "fetchadd4 carried", fast, be);
+        }
+        merced_destroy(cpu);
+        free(fx);
+    }
+    /* FP: each format loaded little-endian from its image and big-endian
+     * from the reversed image gives the same register, and stores back the
+     * same way: ldfe/stfe (10), ldf8 (8), ldfs (4), ldfd (8), ldf.fill /
+     * stf.spill (16) */
+    static const struct { unsigned ld, st, n; const char *what; } fmt[] = {
+        { 0x00, 0x30, 10, "ldfe/stfe" }, { 0x01, 0x31, 8, "ldf8/stf8" },
+        { 0x02, 0x32, 4, "ldfs/stfs" },  { 0x03, 0x33, 8, "ldfd/stfd" },
+        { 0x1B, 0x3B, 16, "ldf.fill/stf.spill" },
+    };
+    static const uint8_t img[16] = {               /* -1.5 or so, in each format */
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0,
+        0xFF, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    static const uint8_t img_s[4] = { 0x00, 0x00, 0xC0, 0xBF };
+    static const uint8_t img_d[8] = { 0, 0, 0, 0, 0, 0, 0xF8, 0xBF };
+    static const uint8_t img_fill[16] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0,
+        0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 };   /* sign 1, exp 0xFFFF */
+    for (unsigned k = 0; k < 5; k++) {
+        const uint8_t *src = k == 2 ? img_s : k == 3 ? img_d : k == 4 ? img_fill : img;
+        unsigned n = fmt[k].n;
+        RseFixture *fx = calloc(1, sizeof *fx);
+        be_put(fx, src, n, be);
+        Merced *cpu = be_cpu(fx, BE_M(6, fmt[k].ld, 0, 6, 0, 2), be);
+        if (cpu && be_run(cpu, fast, be, fmt[k].what)) {
+            MercedFpReg f = cpu->fr[6];
+            /* the little-endian load, for comparison */
+            RseFixture *lf = calloc(1, sizeof *lf);
+            be_put(lf, src, n, false);
+            Merced *lc = be_cpu(lf, BE_M(6, fmt[k].ld, 0, 6, 0, 2), false);
+            if (lc && be_run(lc, fast, false, fmt[k].what)) {
+                be_expect(f.sig, lc->fr[6].sig, fmt[k].what, fast, be);
+                be_expect(f.exp, lc->fr[6].exp, fmt[k].what, fast, be);
+                be_expect(f.sign, lc->fr[6].sign, fmt[k].what, fast, be);
+                be_expect(f.sig != 0, 1, "FP datum loaded at all", fast, be);
+            }
+            merced_destroy(lc);
+            free(lf);
+            /* and stored back from f6 */
+            memset(fx, 0, sizeof *fx);
+            Merced *sc = be_cpu(fx, BE_M(6, fmt[k].st, 0, 0, 6, 2), be);
+            if (sc) {
+                sc->fr[6] = f;
+                if (be_run(sc, fast, be, fmt[k].what))
+                    be_expect(be_same(fx, src, n, be), 1, fmt[k].what, fast, be);
+            }
+            merced_destroy(sc);
+        }
+        merced_destroy(cpu);
+        free(fx);
+    }
+}
+#undef BE_M
+
+/* ttag (M46: op 1, x6 0x1B): Itanium's tag, vpn ^ rid << 39, never with ti
+ * (bit 63) set - HP-UX's region IDs (0x3FFFF, 0xDEAD) have bit 14 set, which
+ * a rid << (61 - ps) tag pushed into ti, so every entry it built read as
+ * invalid. */
+static void check_ttag(bool fast) {
+    RseFixture *fx = calloc(1, sizeof *fx);
+    uint64_t raw = (UINT64_C(1) << 37) | (UINT64_C(0x1B) << 27) | (UINT64_C(2) << 20) |
+                   (UINT64_C(4) << 6);
+    Merced *cpu = be_cpu(fx, raw, false);
+    if (cpu) {
+        const uint64_t rid = 0x3FFFF, va = UINT64_C(0x0000000123456000);
+        cpu->rr[0] = (rid << 8) | (12 << 2) | 1;
+        cpu->gr_static[2] = va;
+        if (be_run(cpu, fast, false, "ttag")) {
+            be_expect(cpu->gr_static[4], ((va >> 12) ^ (rid << 39)) & ~(UINT64_C(1) << 63),
+                      "ttag is vpn ^ rid << 39", fast, false);
+            be_expect(cpu->gr_static[4] >> 63, 0, "ttag leaves ti clear", fast, false);
+        }
+    }
+    merced_destroy(cpu);
+    free(fx);
 }
 
 typedef struct {
@@ -6689,7 +6869,9 @@ int main(void) {
         check_rse_interrupted_context(fast, false, false);
         check_rse_interrupted_context(fast, false, true);
         check_rse_interrupted_context(fast, true, true);
+        check_ttag(fast);
         for (unsigned big_endian = 0; big_endian < 2; big_endian++) {
+            check_big_endian_data(fast, big_endian);
             check_rse_flush(fast, big_endian);
             for (unsigned dirty = 0; dirty < 2; dirty++)
                 for (unsigned rewind = 0; rewind < 2; rewind++)
