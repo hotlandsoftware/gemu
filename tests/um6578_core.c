@@ -2,6 +2,7 @@
  * tests/data/mos/standin.py.  Built with -DM_HEAD against HEAD's driver it
  * runs HEAD's own frame (to the PPU's frame).  Run: ninja check-um6578_core */
 #include "../hardware/machine/mos/machine_um6578.c"
+#include "test_env.h"
 #include "data/mos/standin.h"
 #include "gemu/sha256.h"
 
@@ -76,7 +77,7 @@ void um6578_core_checks(void);
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
-    setenv("HOME", ".", 1);
+    test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("um-rom.rom", mos_standin_um6578, sizeof mos_standin_um6578);
     MosConfig c = cfg_for();
     Um6578State *s = um6578_create(&c);

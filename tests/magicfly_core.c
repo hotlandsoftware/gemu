@@ -2,6 +2,7 @@
  * tests/data/mos/standin.py.  Built with -DM_HEAD against HEAD's driver it
  * runs HEAD's own frame.  Run: ninja check-magicfly_core */
 #include "../hardware/machine/mos/machine_magicfly.c"
+#include "test_env.h"
 #include "data/mos/standin.h"
 #include "gemu/sha256.h"
 
@@ -83,14 +84,14 @@ void magicfly_core_checks(void);
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
-    setenv("HOME", ".", 1);                 /* the NVRAM file goes here, not ~/.gemu */
+    test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("mf-prg.rom", mos_standin_magicfly_prg, sizeof mos_standin_magicfly_prg);
     write_file("mf-gfx0.rom", mos_standin_magicfly_gfx0, sizeof mos_standin_magicfly_gfx0);
     write_file("mf-gfx1.rom", mos_standin_magicfly_gfx1, sizeof mos_standin_magicfly_gfx1);
     write_file("mf-gfx2.rom", mos_standin_magicfly_gfx2, sizeof mos_standin_magicfly_gfx2);
     for (int mezzo = 0; mezzo < 2; mezzo++) {
-        remove(".gemu/magicfly.nvram");
-        remove(".gemu/7mezzo.nvram");
+        test_config_remove("magicfly.nvram");
+        test_config_remove("7mezzo.nvram");
         MosConfig c = cfg_for(mezzo);
         MagicflyState *s = magicfly_create(&c);
         CHECK(s);
@@ -126,7 +127,7 @@ static void capture(void *ud, const float *samples, size_t frames) {
 
 /* The core machine's own checks (stage M6). */
 void magicfly_core_checks(void) {
-    remove(".gemu/magicfly.nvram");
+    test_config_remove("magicfly.nvram");
     MosConfig c = cfg_for(false), d = cfg_for(false);
     MagicflyState *s = magicfly_create(&c);
     CHECK(s && s->core);

@@ -2,6 +2,7 @@
  * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
  * runs HEAD's own frame.  Run: ninja check-studio2_core */
 #include "../hardware/machine/rca/machine_studio2.c"
+#include "test_env.h"
 #include "rca_harness.h"
 
 #ifdef R_HEAD

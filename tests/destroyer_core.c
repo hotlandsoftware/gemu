@@ -2,6 +2,7 @@
  * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
  * runs HEAD's own frame.  Run: ninja check-destroyer_core */
 #include "../hardware/machine/rca/machine_destroyer.c"
+#include "test_env.h"
 #include "rca_harness.h"
 
 #ifdef R_HEAD

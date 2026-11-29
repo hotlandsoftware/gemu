@@ -3,6 +3,7 @@
  * runs HEAD's own frame (main CPU, then sound CPU, a frame's cycles each)
  * and prints what stage M compares.  Run: ninja check-fiveclown_core */
 #include "../hardware/machine/mos/machine_5clown.c"
+#include "test_env.h"
 #include "data/mos/standin.h"
 #include "gemu/sha256.h"
 
@@ -91,12 +92,12 @@ void fiveclown_core_checks(void);   /* the core's own checks (below main) */
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
-    setenv("HOME", ".", 1);                 /* the NVRAM file goes here, not ~/.gemu */
+    test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("fc-prg.rom", mos_standin_5clown_prg, sizeof mos_standin_5clown_prg);
     write_file("fc-audio.rom", mos_standin_5clown_audio, sizeof mos_standin_5clown_audio);
     write_file("fc-gfx.rom", mos_standin_5clown_gfx, sizeof mos_standin_5clown_gfx);
     write_file("fc-proms.rom", mos_standin_5clown_proms, sizeof mos_standin_5clown_proms);
-    remove(".gemu/5clown.nvram");
+    test_config_remove("5clown.nvram");
     MosConfig c = cfg_for();
     FiveClownState *s = fiveclown_create(&c);
     CHECK(s);
@@ -120,7 +121,7 @@ int main(int argc, char **argv) {
 #ifndef M_HEAD
 /* The core machine's own checks (stage M5). */
 void fiveclown_core_checks(void) {
-    remove(".gemu/5clown.nvram");
+    test_config_remove("5clown.nvram");
     MosConfig c = cfg_for(), d = cfg_for();
     FiveClownState *s = fiveclown_create(&c);
     CHECK(s && s->core && s->core->cpu && s->core->audiocpu);

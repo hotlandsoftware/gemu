@@ -1,6 +1,7 @@
 /* The NES console's core machine (stage N): its devices' state.
  * Run: ninja check-nes_core */
 #include "../hardware/machine/mos/machine_nes.c"
+#include "test_env.h"
 #include <assert.h>
 
 static unsigned checks;

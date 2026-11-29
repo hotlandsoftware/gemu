@@ -2,6 +2,7 @@
  * stand-in OS from tests/data/atari/standin.py.
  * Run: ninja check-atari400_core */
 #include "../hardware/machine/mos/machine_atari400.c"
+#include "test_env.h"
 #include "data/atari/standin.h"
 
 static unsigned checks;

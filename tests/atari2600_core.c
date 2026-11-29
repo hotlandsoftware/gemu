@@ -1,6 +1,7 @@
 /* The Atari 2600's core machine (stage T): its devices' state.
  * Run: ninja check-atari2600_core */
 #include "../hardware/machine/mos/machine_atari2600.c"
+#include "test_env.h"
 #include "data/atari/standin.h"
 
 static unsigned checks;
