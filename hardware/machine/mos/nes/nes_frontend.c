@@ -123,6 +123,42 @@ static const GemuActionDef nes_fc2mic_actions[NES_FC2MIC_N_ACTIONS] = {
     { "Send Mic",  GEMU_ACTION(16), "m"           },
 };
 
+/* The Family BASIC keyboard's 72 keys on the host's, by position where the
+ * layouts agree (the Famicom's is Japanese: @ [ ] after P, : ] after ;),
+ * the rest where they're handy.  Row, column, $4017 bit (1-4), host keys
+ * (SDL key names, either one). */
+static const struct { uint8_t row, col, bit; const char *key, *alt; } nes_kb_map[] = {
+    {0,0,1,"F8"},     {0,0,2,"Return"}, {0,0,3,"]"},  {0,0,4,"\\"},          /* F8 RETURN [ ] */
+    {0,1,1,"Right Alt"}, {0,1,2,"Right Shift"}, {0,1,3,"`"}, {0,1,4,"End","Pause"}, /* KANA RSHIFT YEN STOP */
+    {1,0,1,"F7"},     {1,0,2,"["},      {1,0,3,"'"},  {1,0,4,";"},           /* F7 @ : ; */
+    {1,1,1,"PageDown"}, {1,1,2,"/"},    {1,1,3,"-"},  {1,1,4,"="},           /* _ / - ^ */
+    {2,0,1,"F6"}, {2,0,2,"O"}, {2,0,3,"L"}, {2,0,4,"K"},
+    {2,1,1,"."},  {2,1,2,","}, {2,1,3,"P"}, {2,1,4,"0"},
+    {3,0,1,"F5"}, {3,0,2,"I"}, {3,0,3,"U"}, {3,0,4,"J"},
+    {3,1,1,"M"},  {3,1,2,"N"}, {3,1,3,"9"}, {3,1,4,"8"},
+    {4,0,1,"F4"}, {4,0,2,"Y"}, {4,0,3,"G"}, {4,0,4,"H"},
+    {4,1,1,"B"},  {4,1,2,"V"}, {4,1,3,"7"}, {4,1,4,"6"},
+    {5,0,1,"F3"}, {5,0,2,"T"}, {5,0,3,"R"}, {5,0,4,"D"},
+    {5,1,1,"F"},  {5,1,2,"C"}, {5,1,3,"5"}, {5,1,4,"4"},
+    {6,0,1,"F2"}, {6,0,2,"W"}, {6,0,3,"S"}, {6,0,4,"A"},
+    {6,1,1,"X"},  {6,1,2,"Z"}, {6,1,3,"E"}, {6,1,4,"3"},
+    {7,0,1,"F1"}, {7,0,2,"Escape"}, {7,0,3,"Q"}, {7,0,4,"Left Ctrl","Tab"},  /* F1 ESC Q CTR */
+    {7,1,1,"Left Shift"}, {7,1,2,"Left Alt"}, {7,1,3,"1"}, {7,1,4,"2"},     /* LSHIFT GRPH 1 2 */
+    {8,0,1,"Home"}, {8,0,2,"Up"}, {8,0,3,"Right"}, {8,0,4,"Left"},           /* CLR/HOME, cursor */
+    {8,1,1,"Down"}, {8,1,2,"Space"}, {8,1,3,"Backspace","Delete"}, {8,1,4,"Insert"}, /* DEL INS */
+};
+
+/* The keyboard's keys from the host's, each frame. */
+static void nes_kb_poll(NesState *s) {
+    memset(s->kb_keys, 0, sizeof s->kb_keys);
+    if (!g_display) return;
+    for (size_t i = 0; i < sizeof nes_kb_map / sizeof nes_kb_map[0]; i++) {
+        bool held = gemu_display_is_key_held(g_display, nes_kb_map[i].key) ||
+                    (nes_kb_map[i].alt && gemu_display_is_key_held(g_display, nes_kb_map[i].alt));
+        if (held) s->kb_keys[nes_kb_map[i].row][nes_kb_map[i].col] |= (uint8_t)(1u << nes_kb_map[i].bit);
+    }
+}
+
 static const GemuInputPage nes_fc2mic_pages[] = {
     { "nes-controller", 8 },   /* P1: A, B, Select, Start, Up, Down, Left, Right */
     { "famicom-mic",    7 },   /* P2: A, B, Up, Down, Left, Right, Send Mic */
@@ -591,6 +627,7 @@ static void nes_handle_keys(NesState *s, uint32_t held) {
         return;
     }
 
+    if (s->cfg->famicom_keyboard) nes_kb_poll(s);
     if (!g_display) {
         /* Headless: no input source */
         s->ctrl_state[0] = 0; s->ctrl_state[1] = 0;
@@ -733,6 +770,20 @@ NesState *nes_create(const MosConfig *cfg) {
         } else if (has_fc2_mic) {
             acts      = nes_fc2mic_actions; n_acts  = NES_FC2MIC_N_ACTIONS;
             act_pages = nes_fc2mic_pages;   n_pages = 2;
+        }
+        /* The Family BASIC keyboard first in the Input menu: listed, though
+         * its keys aren't bindings (nes_kb_map), then the controllers */
+        static GemuInputPage kb_pages[3];
+        if (cfg->famicom_keyboard && !cfg->is_arcade) {
+            kb_pages[0] = (GemuInputPage){ "famicom-keyboard", 0 };
+            if (act_pages) {
+                for (int i = 0; i < n_pages; i++) kb_pages[1 + i] = act_pages[i];
+                n_pages++;
+            } else {
+                kb_pages[1] = (GemuInputPage){ "nes-controller", n_acts };
+                n_pages = 2;
+            }
+            act_pages = kb_pages;
         }
         g_display = gemu_display_create(cfg->display_type,
             &(GemuDisplayConfig){

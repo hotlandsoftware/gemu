@@ -187,14 +187,14 @@ bool nes_cart_prg_ram_mapped(const NesCart *c) {
 uint8_t nes_cart_read(NesCart *c, uint16_t addr, uint8_t bus) {
     uint8_t v;
     if (c->ops->read && c->ops->read(c, addr, &v)) return v;
-    if (addr >= 0x6000 && nes_cart_prg_ram_mapped(c)) return c->prg_ram[addr & 0x1FFFu];
+    if (addr >= 0x6000 && nes_cart_prg_ram_mapped(c)) return *nes_cart_prg_ram_at(c, addr);
     return bus;
 }
 
 void nes_cart_write(NesCart *c, uint16_t addr, uint8_t val) {
     if (c->ops->write && c->ops->write(c, addr, val)) return;
     if (addr >= 0x6000 && addr < 0x8000 && nes_cart_prg_ram_mapped(c))
-        c->prg_ram[addr & 0x1FFFu] = val;
+        *nes_cart_prg_ram_at(c, addr) = val;
 }
 
 void nes_cart_out(NesCart *c, uint8_t val) {
@@ -205,7 +205,7 @@ bool nes_cart_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
     if (addr < 0x6000) return c->ops->peek && c->ops->peek(c, addr, val);
     if (addr < 0x8000) {
         if (!nes_cart_prg_ram_mapped(c)) return false;
-        *val = c->prg_ram[addr & 0x1FFFu];
+        *val = *nes_cart_prg_ram_at((NesCart *)c, addr);
         return true;
     }
     if (!c->prg) return false;

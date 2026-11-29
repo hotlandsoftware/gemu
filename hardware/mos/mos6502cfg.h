@@ -142,6 +142,7 @@ typedef struct MosConfig {
     bool            char_gen_explicit;
     NesDeviceType   ports[NES_PORTS]; /* devices on controller ports 1–2 */
     int             n_ports;          /* how many ports were explicitly assigned */
+    bool            famicom_keyboard; /* Family BASIC keyboard on the expansion port */
     A2600Controller a2600_ports[A2600_PORTS]; /* Atari 2600 left/right controller jacks */
     int             n_a2600_ports;
     bool            is_secam;    /* SECAM TV (Atari 2600: 8-colour palette) */

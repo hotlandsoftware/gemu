@@ -44,6 +44,9 @@ typedef struct NesMapper {
     bool    (*read)(struct NesCart *c, uint16_t addr, uint8_t *val);
     /* $6000-$7FFF is PRG-RAM (NULL: never). */
     bool    (*prg_ram)(const struct NesCart *c);
+    /* The PRG-RAM byte behind $6000-$7FFF, for boards that bank it (NULL:
+     * prg_ram[addr & $1FFF]). */
+    uint8_t *(*prg_ram_at)(struct NesCart *c, uint16_t addr);
     /* $8000-$FFFF when it isn't the PRG windows. */
     uint8_t (*prg_read)(const struct NesCart *c, uint16_t addr);
     /* A pattern-table fetch when it isn't the CHR windows. */
@@ -136,6 +139,9 @@ typedef struct {                 /* MMC5 (ExROM) */
     uint8_t  exattr_latch;       /* ExRAM byte for the current BG tile */
     bool     prg_is_ram[4];      /* a PRG window maps PRG-RAM */
     uint8_t  exram[0x400];       /* $5C00-$5FFF / nametable */
+    /* PRG-RAM banks 1-7 (bank 0 is the cart's prg_ram, battery-backed):
+     * 64 KB, the most an ExROM board carries (two 32 KB chips) */
+    uint8_t  prg_ram_hi[7][0x2000];
 } NesMmc5;
 
 typedef struct {                 /* MMC2 (PxROM) */
@@ -229,6 +235,11 @@ void    nes_cart_write(NesCart *c, uint16_t addr, uint8_t val);
 /* $4016 writes: the 2A03's OUT pins. */
 void    nes_cart_out(NesCart *c, uint8_t val);
 bool    nes_cart_prg_ram_mapped(const NesCart *c);
+/* The PRG-RAM byte behind $6000-$7FFF (whichever bank the board maps). */
+static inline uint8_t *nes_cart_prg_ram_at(NesCart *c, uint16_t addr) {
+    if (c->ops->prg_ram_at) return c->ops->prg_ram_at(c, addr);
+    return &c->prg_ram[addr & 0x1FFFu];
+}
 /* The byte at $8000-$FFFF; needs c->prg.  No side effects. */
 static inline uint8_t nes_cart_prg(const NesCart *c, uint16_t addr) {
     if (c->ops->prg_read) return c->ops->prg_read(c, addr);

@@ -17,20 +17,25 @@ static void mmc5_update_prg(NesCart *c) {
         for (int i = 0; i < 4; i++) c->prg_off[i] = base + (uint32_t)i * unit;
         break;
     }
+    /* a RAM window's prg_off is its offset in the 64 KB of PRG-RAM
+     * (bank 0-7), a ROM window's its offset in the PRG-ROM */
     case 1: { /* 16KB from $5115 at $8000, 16KB from $5117 at $C000 */
-        if (!(r[2] & 0x80u)) m->prg_is_ram[0] = m->prg_is_ram[1] = true;
-        uint32_t b0 = ((uint32_t)(r[2] & 0x7Eu) * unit) % size;
+        bool ram = !(r[2] & 0x80u);
+        if (ram) m->prg_is_ram[0] = m->prg_is_ram[1] = true;
+        uint32_t b0 = ram ? (uint32_t)(r[2] & 6u) * unit : ((uint32_t)(r[2] & 0x7Eu) * unit) % size;
         uint32_t b1 = ((uint32_t)(r[4] & 0x7Eu) * unit) % size;
         c->prg_off[0] = b0;  c->prg_off[1] = b0 + unit;
         c->prg_off[2] = b1;  c->prg_off[3] = b1 + unit;
         break;
     }
     case 2: { /* 16KB from $5115, 8KB from $5116, 8KB from $5117 */
-        if (!(r[2] & 0x80u)) m->prg_is_ram[0] = m->prg_is_ram[1] = true;
+        bool ram = !(r[2] & 0x80u);
+        if (ram) m->prg_is_ram[0] = m->prg_is_ram[1] = true;
         if (!(r[3] & 0x80u)) m->prg_is_ram[2] = true;
-        uint32_t b0 = ((uint32_t)(r[2] & 0x7Eu) * unit) % size;
+        uint32_t b0 = ram ? (uint32_t)(r[2] & 6u) * unit : ((uint32_t)(r[2] & 0x7Eu) * unit) % size;
         c->prg_off[0] = b0;  c->prg_off[1] = b0 + unit;
-        c->prg_off[2] = ((uint32_t)(r[3] & 0x7Fu) * unit) % size;
+        c->prg_off[2] = m->prg_is_ram[2] ? (uint32_t)(r[3] & 7u) * unit
+                                         : ((uint32_t)(r[3] & 0x7Fu) * unit) % size;
         c->prg_off[3] = ((uint32_t)(r[4] & 0x7Fu) * unit) % size;
         break;
     }
@@ -38,16 +43,29 @@ static void mmc5_update_prg(NesCart *c) {
         for (int i = 0; i < 4; i++) {
             uint8_t reg = r[i + 1];
             if (i < 3 && !(reg & 0x80u)) m->prg_is_ram[i] = true;
-            c->prg_off[i] = ((uint32_t)(reg & 0x7Fu) * unit) % size;
+            c->prg_off[i] = m->prg_is_ram[i] ? (uint32_t)(reg & 7u) * unit
+                                             : ((uint32_t)(reg & 0x7Fu) * unit) % size;
         }
         break;
     }
 }
 
+/* PRG-RAM bank 0-7: 64 KB, the most an ExROM board carries (bank 0 is
+ * prg_ram, the battery-backed one) */
+static uint8_t *mmc5_ram_bank(NesCart *c, unsigned bank) {
+    bank &= 7u;
+    return bank ? c->m.mmc5.prg_ram_hi[bank - 1u] : c->prg_ram;
+}
+
+/* $6000-$7FFF: $5113's bank */
+static uint8_t *mmc5_prg_ram_at(NesCart *c, uint16_t addr) {
+    return &mmc5_ram_bank(c, c->m.mmc5.prg_regs[0])[addr & 0x1FFFu];
+}
+
 static uint8_t mmc5_prg_read(const NesCart *c, uint16_t addr) {
     unsigned slot = (addr >> 13) & 3u;
     if (c->m.mmc5.prg_is_ram[slot])
-        return c->prg_ram[(c->prg_off[slot] + (addr & 0x1FFFu)) & 0x1FFFu];
+        return mmc5_ram_bank((NesCart *)c, c->prg_off[slot] >> 13)[addr & 0x1FFFu];
     return c->prg[c->prg_off[slot] + (addr & 0x1FFFu)];
 }
 
@@ -121,7 +139,8 @@ static uint8_t mmc5_nt_read(NesCart *c, uint16_t addr) {
     switch (mode) {
     case 0: return c->ppu->vram[off];
     case 1: return c->ppu->vram[0x400u + off];
-    case 2: return m->exram_mode >= 2 ? m->exram[off & 0x3FFu] : 0;
+    case 2: /* ExRAM: a nametable in modes 0 and 1; 2 and 3 read it as 0 */
+        return m->exram_mode <= 1 ? m->exram[off & 0x3FFu] : 0;
     case 3: /* fill mode */
         return off >= 0x3C0u ? (uint8_t)((m->fill_attr & 3u) * 0x55u) : m->fill_tile;
     }
@@ -180,6 +199,11 @@ static void mmc5_reset(NesCart *c) {
 
 static bool mmc5_write(NesCart *c, uint16_t addr, uint8_t val) {
     NesMmc5 *m = &c->m.mmc5;
+    if (addr >= 0x8000) {                       /* a PRG window mapping RAM */
+        unsigned slot = (addr >> 13) & 3u;
+        if (m->prg_is_ram[slot]) mmc5_ram_bank(c, c->prg_off[slot] >> 13)[addr & 0x1FFFu] = val;
+        return true;
+    }
     if (addr < 0x5000 || addr >= 0x6000) return false;
     if (addr == 0x5100) { m->prg_mode = val & 3u; mmc5_update_prg(c); return true; }
     if (addr == 0x5101) { m->chr_mode = val & 3u; return true; }
@@ -242,7 +266,7 @@ static bool mmc5_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
     return false;
 }
 
-/* $6000-$7FFF is always RAM ($5113's bank; one 8 KB bank here) */
+/* $6000-$7FFF is always RAM ($5113's bank: mmc5_prg_ram_at) */
 static bool always(const NesCart *c) { (void)c; return true; }
 
 static void mmc5_dump(const NesCart *c, char *buf, size_t len) {
@@ -258,7 +282,7 @@ static void mmc5_dump(const NesCart *c, char *buf, size_t len) {
 
 const NesMapper nes_mapper_mmc5 = {
     5, "MMC5", .reset = mmc5_reset, .write = mmc5_write, .read = mmc5_read,
-    .prg_ram = always, .prg_read = mmc5_prg_read, .chr_read = mmc5_chr_read,
+    .prg_ram = always, .prg_ram_at = mmc5_prg_ram_at, .prg_read = mmc5_prg_read, .chr_read = mmc5_chr_read,
     .nt_read = mmc5_nt_read, .nt_write = mmc5_nt_write, .scanline = mmc5_scanline,
     .peek = mmc5_peek, .dump = mmc5_dump,
 };

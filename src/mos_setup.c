@@ -328,13 +328,19 @@ static bool attach_device(MosConfig *cfg, bool *want_vt100, const char *name,
     static const struct { const char *name; NesDeviceType type; } nes_devs[] = {
         {"nes-controller",   NES_DEVICE_CONTROLLER},
         {"zapper",           NES_DEVICE_ZAPPER},
-        {"famicom-keyboard", NES_DEVICE_KEYBOARD},
         {"rob",              NES_DEVICE_ROB},
         {"rob-famicom",      NES_DEVICE_ROB_FAMICOM},
         {"famicom-mic",      NES_DEVICE_FC2_MIC},
         {"mouse",            NES_DEVICE_MOUSE},
         {"subor-mouse",      NES_DEVICE_MOUSE},
     };
+    /* The Famicom keyboard plugs into the expansion port: the controllers
+     * stay as they are */
+    if (strcmp(name, "famicom-keyboard") == 0) {
+        cfg->devices_none = false;
+        cfg->famicom_keyboard = true;
+        return true;
+    }
     NesDeviceType type = NES_DEVICE_NONE;
     for (int d = 0; d < (int)(sizeof(nes_devs)/sizeof(nes_devs[0])); d++)
         if (strcmp(name, nes_devs[d].name) == 0) { type = nes_devs[d].type; break; }
@@ -517,7 +523,7 @@ int mos_setup(int argc, char *argv[]) {
              * controller(s): the 2600's joystick, the NES/UM6578 pad. */
             static const char *const a2600_ctrls[] = { "cx40", "cx10", "cx30", NULL };
             static const char *const nes_ctrls[] = {
-                "nes-controller", "zapper", "famicom-keyboard", "rob", "rob-famicom",
+                "nes-controller", "zapper", "rob", "rob-famicom",
                 "famicom-mic", "mouse", "subor-mouse", NULL };
             const char *const *ctrls =
                 cfg.machine == MOS_MACHINE_ATARI2600 ? a2600_ctrls :

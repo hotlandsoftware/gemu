@@ -146,7 +146,7 @@ static const GemuStateField mmc5_fields[] = {
     F(NesMmc5, chr_hi), F(NesMmc5, irq_target), F(NesMmc5, irq_enabled),
     F(NesMmc5, irq_pending), F(NesMmc5, in_frame), F(NesMmc5, irq_counter), F(NesMmc5, mul),
     F(NesMmc5, last_chr_bg), F(NesMmc5, exattr_latch), F(NesMmc5, prg_is_ram),
-    F(NesMmc5, exram),
+    F(NesMmc5, exram), F(NesMmc5, prg_ram_hi),
 };
 static const GemuStateField mmc2_fields[] = {
     F(NesMmc2, prg_reg), F(NesMmc2, chr_lfd), F(NesMmc2, chr_lfe), F(NesMmc2, chr_rfd),

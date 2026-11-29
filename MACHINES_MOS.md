@@ -34,7 +34,7 @@
 | cx30 | `Atari CX30 paddle controllers` | working | a pair per jack; the mouse turns player 1's paddle, Left/Right turn either |
 | cx40 | `Atari CX40 joystick` | working | default Atari 2600 controller |
 | fds | `Famicom Disk System` | working |  |
-| famicom-keyboard | `Famicom 72-key Keyboard` | working |  |
+| famicom-keyboard | `Famicom 72-key Keyboard` | working | Family BASIC keyboard on the expansion port (the controllers stay plugged in); keys by position: `[` `]` `\` = @ [ ], `'` = :, `=` = ^, `` ` `` = ¥, PgDn = _, Tab/Ctrl = CTR, Alt = GRPH, Right Alt = KANA, End/Pause = STOP, Home = CLR/HOME, Backspace = DEL |
 | famicom-mic | `Famicom Microphone Controller` | working | no proper mic detection yet, can send mic sound by pressing M (default) |
 | rob | `R.O.B. (Robotic Operating Buddy)` | working | opens in a second window, 3D simulation of ROB |
 | keyboard | `Generic QWERTY Keyboard` | working |  |

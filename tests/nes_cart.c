@@ -217,11 +217,65 @@ static void test_vs_and_snapshot(void) {
     CHECK(c.prg == NULL && nes_cart_chr_read(0x0000, &c) == 0);
 }
 
+/* MMC5 as NES 64 uses it: 64 KB of PRG-RAM in 8 KB banks at $6000-$BFFF,
+ * and ExRAM as the nametable (written in mode 2, shown in mode 0). */
+static void test_mmc5(void) {
+    NesCart *c = insert(5, 2, 1, 0);
+    nes_cart_write(c, 0x5100, 3);                  /* four 8 KB windows */
+    nes_cart_write(c, 0x5113, 0);                  /* $6000: RAM bank 0 */
+    nes_cart_write(c, 0x5114, 1);                  /* $8000: RAM bank 1 */
+    nes_cart_write(c, 0x5115, 2);                  /* $A000: RAM bank 2 */
+    nes_cart_write(c, 0x5116, 0x80);               /* $C000: ROM bank 0 */
+    nes_cart_write(c, 0x5117, 0x83);               /* $E000: ROM bank 3 */
+    nes_cart_write(c, 0x6000, 0x11);
+    nes_cart_write(c, 0x8000, 0x22);
+    nes_cart_write(c, 0xA000, 0x33);
+    nes_cart_write(c, 0xBFFF, 0x34);
+    /* three separate banks, not one 8 KB mirrored */
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x11 && nes_cart_prg(c, 0x8000) == 0x22);
+    CHECK(nes_cart_prg(c, 0xA000) == 0x33 && nes_cart_prg(c, 0xBFFF) == 0x34);
+    CHECK(nes_cart_prg(c, 0xC000) == 0 && nes_cart_prg(c, 0xE000) == 3);
+    nes_cart_write(c, 0xC000, 0x99);               /* a ROM window: no effect */
+    CHECK(nes_cart_prg(c, 0xC000) == 0);
+    /* bank 7 is the 64th KB; $6000 follows $5113 */
+    nes_cart_write(c, 0x5113, 7);
+    nes_cart_write(c, 0x7FFF, 0x77);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0 && c->m.mmc5.prg_ram_hi[6][0x1FFF] == 0x77);
+    nes_cart_write(c, 0x5114, 7);                  /* the same bank at $8000 */
+    CHECK(nes_cart_prg(c, 0x9FFF) == 0x77);
+    nes_cart_write(c, 0x5113, 0);
+    uint8_t v;
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x11 && nes_cart_peek(c, 0x6000, &v) && v == 0x11);
+    /* 16 KB mode ($5100 = 1): $5115 bits 1-2 pick the RAM pair */
+    nes_cart_write(c, 0x5100, 1);
+    nes_cart_write(c, 0x5115, 0x03);               /* banks 2 and 3 (bit 0 ignored) */
+    CHECK(nes_cart_prg(c, 0x8000) == 0x33 && nes_cart_prg(c, 0xBFFF) == 0);
+
+    /* ExRAM: written by the CPU in mode 2, a nametable in modes 0 and 1 */
+    nes_cart_write(c, 0x5105, 0xAA);               /* all four nametables: ExRAM */
+    nes_cart_write(c, 0x5104, 2);
+    nes_cart_write(c, 0x5C00, 0x2A);
+    nes_cart_write(c, 0x5FBF, 0x2B);
+    CHECK(nes_cart_read(c, 0x5C00, 0) == 0x2A);
+    CHECK(nes_cart_nt_read(0x2000, c) == 0);       /* mode 2: the PPU reads 0 */
+    nes_cart_write(c, 0x5104, 0);
+    CHECK(nes_cart_nt_read(0x2000, c) == 0x2A && nes_cart_nt_read(0x2FBF, c) == 0x2B);
+    CHECK(nes_cart_read(c, 0x5C00, 0xEE) == 0xEE); /* mode 0: CPU reads open bus */
+    nes_cart_write(c, 0x5104, 3);
+    CHECK(nes_cart_nt_read(0x2000, c) == 0);
+    /* fill mode */
+    nes_cart_write(c, 0x5105, 0xFF);
+    nes_cart_write(c, 0x5106, 0x20);
+    CHECK(nes_cart_nt_read(0x2400, c) == 0x20);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
     test_mmc1();
     test_mmc3();
+    test_mmc5();
     test_vrc6();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);

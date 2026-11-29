@@ -260,6 +260,39 @@ int main(void) {
 
     free(a);
     nes_core_destroy(s);
+
+    /* the Family BASIC keyboard on the expansion port, scanned as NES 64
+     * does ($05 reset, $04 column 0, $06 column 1, $04 the next row); the
+     * controller stays in port 1 */
+    MosConfig ck = cfg_for(nrom);
+    ck.famicom_keyboard = true;
+    NesState *k = nes_core_create(&ck);
+    CHECK(k && k->cfg->ports[0] == NES_DEVICE_CONTROLLER);
+    nes_reset(k);
+    k->kb_keys[0][0] = 0x04;                       /* RETURN: row 0, column 0, D2 */
+    k->kb_keys[6][1] = 0x08;                       /* E: row 6, column 1, D3 */
+    uint8_t rows[10][2];
+    bus_io_w(k, 0x16, 0x05);
+    for (int r = 0; r < 10; r++) {
+        bus_io_w(k, 0x16, 0x04);
+        rows[r][0] = bus_io_r(k, 0x17) & 0x1E;
+        bus_io_w(k, 0x16, 0x06);
+        rows[r][1] = bus_io_r(k, 0x17) & 0x1E;
+    }
+    CHECK(rows[0][0] == (0x1E & ~0x04) && rows[0][1] == 0x1E);
+    CHECK(rows[6][1] == (0x1E & ~0x08) && rows[6][0] == 0x1E && rows[5][1] == 0x1E);
+    CHECK(rows[9][0] == 0x1E && rows[9][1] == 0x1E);       /* past the last row: none */
+    bus_io_w(k, 0x16, 0x00);                                /* disabled: 0, no keyboard */
+    CHECK((bus_io_r(k, 0x17) & 0x1E) == 0);
+    /* the scan position is state; without the keyboard nothing changes */
+    bus_io_w(k, 0x16, 0x05);
+    bus_io_w(k, 0x16, 0x06);
+    bus_io_w(k, 0x16, 0x04);                                /* row 1 */
+    CHECK(gemu_machine_save_state(k->core->machine, &a, &na));
+    bus_io_w(k, 0x16, 0x05);
+    CHECK(gemu_machine_load_state(k->core->machine, a, na) && k->kb_row == 1 && k->kb_enabled);
+    free(a);
+    nes_core_destroy(k);
     nes_core_destroy(t);
     nes_core_destroy(u);
     printf("nes_core: %u checks passed\n", checks);

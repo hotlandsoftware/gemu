@@ -599,6 +599,13 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
         return ctrl_open | bit | mic;
     }
     if (addr == 0x4017) {
+        /* the Family BASIC keyboard drives D1-D4: the selected row and
+         * column's four keys, 0 = pressed (row 9: none); disabled, 0 (how
+         * software tells there's no keyboard) */
+        uint8_t kb = 0;
+        if (s->cfg->famicom_keyboard && s->kb_enabled)
+            kb = s->kb_row < 9 ? (uint8_t)(~s->kb_keys[s->kb_row][s->kb_col] & 0x1Eu) : 0x1Eu;
+        ctrl_open |= kb;
         if (s->cfg->ports[1] == NES_DEVICE_ZAPPER) {
             /* Bit 4: trigger (1 = half-pulled); bit 3: light sense (0 = detected) */
             uint8_t trigger = (s->zapper_trigger_ttl > 0) ? 0x10u : 0u;
@@ -657,6 +664,17 @@ static void bus_io_w(void *ud, uint64_t off, uint8_t val) {
             s->ctrl_shift[1] = s->ctrl_state[1];
         }
         s->ctrl_strobe = new_strobe;
+        if (s->cfg->famicom_keyboard) {
+            /* the Family BASIC keyboard: D0 back to row 0; D1 the column,
+             * the next row when it falls; D2 enables it */
+            bool col = (val & 0x02u) != 0, was = s->kb_col;
+            s->kb_col = col;
+            s->kb_enabled = (val & 0x04u) != 0;
+            if (s->kb_enabled) {
+                if (was && !col) s->kb_row = (uint8_t)((s->kb_row + 1u) % 10u);
+                if (val & 0x01u) s->kb_row = 0;
+            }
+        }
         nes_cart_out(&s->cart, val);   /* OUT0-2: the VS. System's CHR bank */
         nes_maps_sync(s);
         return;
@@ -691,7 +709,7 @@ static bool bus_cart_peek(void *ud, uint64_t off, uint8_t *v) {
     NesState *s = ud;
     uint16_t addr = (uint16_t)(0x4020u + off);
     if (addr < 0x6000 || !s->cart.prg) return false;   /* board registers */
-    if (addr < 0x8000) { *v = s->cart.prg_ram[addr - 0x6000u]; return true; }
+    if (addr < 0x8000) return nes_cart_peek(&s->cart, addr, v);
     *v = nes_cart_prg(&s->cart, addr);
     return true;
 }
@@ -1106,7 +1124,7 @@ static bool nes_mon_write(void *ud, uint64_t addr64, uint8_t val) {
         return true;
     }
     if (addr < 0x8000 && nes_cart_prg_ram_mapped(&s->cart)) {
-        s->cart.prg_ram[addr & 0x1FFFu] = val;
+        *nes_cart_prg_ram_at(&s->cart, addr) = val;
         return true;
     }
     return false;
@@ -1780,6 +1798,11 @@ static bool nes_board_state(NesState *s, GemuDevice *d) {
     BOARD(vs_service);
     BOARD(cart_irq);
     BOARD(cpu_bus);
+    if (s->cfg->famicom_keyboard) {     /* only with it: other states unchanged */
+        BOARD(kb_row);
+        BOARD(kb_col);
+        BOARD(kb_enabled);
+    }
     return ok;
 }
 #undef BOARD

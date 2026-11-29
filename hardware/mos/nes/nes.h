@@ -62,6 +62,13 @@ typedef struct NesState {
     bool     mic_noise;     /* FC2 microphone active (drives $4016 D2) */
     bool     port2_controller; /* a controller in port 2 though none is configured
                                   (netplay's player 2) */
+    /* Family BASIC keyboard (cfg->famicom_keyboard): the host's keys, 9 rows
+     * x 2 columns, $4017 bits 1-4 set for a pressed key; the scan position
+     * the game sets through $4016 */
+    uint8_t  kb_keys[9][2];
+    uint8_t  kb_row;
+    bool     kb_col;
+    bool     kb_enabled;
 
     char           cart_path_buf[512]; /* path of currently loaded cartridge */
     uint64_t       ppu_synced_cpu_cycle;
