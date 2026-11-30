@@ -76,33 +76,16 @@ static const GemuArgsDef def = {
         "  -rom FILE       Load firmware flash image (top-aligned, max 4 MiB)\n"
         "  -rom DIR|ZIP    Scan for known firmware by SHA-256\n"
         "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512)\n"
-        "  -device i82559,netdev=ID\n"
-        "                  i2000: the onboard Intel 82559 LAN (attached by\n"
-        "                  default on user-mode networking; -nic none removes it)\n"
-        "  -device none    i2000: leave out the default PS/2 mouse (-device mouse\n"
-        "                  after it puts one back); disks and network stay\n"
-        "  -soundhw CARD   i2000: cs4281 (onboard/default), ac97, or none\n"
-        "                  Each card requires its matching guest driver\n"
+        "  -nvram FILE     i2000: load and save the firmware's NVRAM (flash\n"
+        "                  configuration database and RTC battery RAM) in FILE\n"
+        "                  (default: i2000-<firmware hash>.nvram in the config dir)\n"
         "  -microprogram F Run an architectural microprogram on a bare core\n"
         "                  and print the resulting state (conformance testing;\n"
         "                  see tools/ia64_conformance.py)\n"
-        "  -serial stdio   generic machine only: attach COM1 to host stdio\n"
-        "                  (casual use only - shares stdout with the VGA\n"
-        "                  text mirror, not a clean debugger transport)\n"
         "  -serial tcp:HOST:PORT\n"
         "                  generic machine only: attach COM1 to a listening\n"
         "                  TCP socket (a clean full-duplex byte stream, for\n"
         "                  a real Windows kernel debugger to connect to)\n"
-        "\nDrives (-drive/-hda/-cdrom, raw images only):\n"
-        "  i2000         ide0-hd0 (-hda, index=0): ATA hard disk, 512-byte\n"
-        "                sectors; ide1-cd0 (-cdrom, index=2): ATAPI CD-ROM,\n"
-        "                ISO with 2048-byte sectors, may start empty\n"
-        "                (-drive if=ide,index=2,media=cdrom). No slave\n"
-        "                units (-hdb, -hdd) or other interfaces.\n"
-        "  generic-ia64  the same two: ide0-hd0 is its HDD, ide1-cd0 its\n"
-        "                CD-ROM.\n"
-        "  Raw disk images can be made with\n"
-        "  'qemu-img create -f raw winxp.img 5G'.\n"
         "\nThe SDL display is a front panel: CPU state, POST code, unhandled\n"
         "MMIO log, and the COM1 serial console (also echoed to stdout).\n"
         "Monitor: 'info cpu', 'step [N]', 'x ADDR [COUNT]' (phys hexdump).\n"
@@ -271,6 +254,13 @@ int ia64_setup(int argc, char *argv[]) {
             uint64_t sz = parse_size(rem[++i]);
             if (!sz) return 1;
             cfg.ram_size = sz;
+        } else if (strcmp(rem[i], "-nvram") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -nvram requires an argument\n"); return 1; }
+            cfg.nvram = rem[++i];
+            if (strcmp(alias, "i2000") != 0) {
+                fprintf(stderr, "gemu: -nvram is supported by i2000 only\n");
+                return 1;
+            }
         } else if (strcmp(rem[i], "-soundhw") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundhw requires an argument\n"); return 1; }
             const char *hw = rem[++i];

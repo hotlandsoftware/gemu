@@ -57,6 +57,10 @@ typedef struct {
     /* Option ROMs found by -rom DIR (SHA-256 matched), or NULL. */
     const char     *video_rom;      /* Rage 128 video BIOS */
     const char     *nic_rom;        /* 82559 EFI UNDI driver */
+    /* -nvram FILE: the firmware's flash database and RTC battery RAM, loaded
+     * and saved there instead of the per-firmware default in the config
+     * directory.  NULL = the default. */
+    const char     *nvram;
 } Ia64Config;
 
 typedef struct Ia64I2000State Ia64I2000State;

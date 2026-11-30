@@ -439,6 +439,7 @@ struct Ia64I2000State {
     /* persistent writable flash overlay (the ROM itself stays clean). */
     char nvram_path[512];
     bool nvram_dirty;
+    bool nvram_explicit;   /* -nvram FILE: keep it, not the per-firmware default */
     /* reusable PS/2 keyboard device behind this machine's 8042. */
     Ps2Keyboard ps2_keyboard;
 
@@ -2589,10 +2590,12 @@ bool ia64_i2000_load_firmware(Ia64I2000State *s, const char *path) {
         firmware_id ^= s->flash[i];
         firmware_id *= UINT64_C(1099511628211);
     }
-    char nvram_name[64];
-    snprintf(nvram_name, sizeof(nvram_name), "i2000-%016" PRIx64 ".nvram",
-             firmware_id);
-    gemu_config_path(s->nvram_path, sizeof(s->nvram_path), nvram_name);
+    if (!s->nvram_explicit) {
+        char nvram_name[64];
+        snprintf(nvram_name, sizeof(nvram_name), "i2000-%016" PRIx64 ".nvram",
+                 firmware_id);
+        gemu_config_path(s->nvram_path, sizeof(s->nvram_path), nvram_name);
+    }
     i2000_nvram_load(s);
     gemu_monitor_register_rom(s->monitor, (uint32_t)(I2000_FLASH_BASE + off),
                               (uint32_t)len, path);
@@ -3877,6 +3880,15 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
 
     i2000_pic_reset(s);
     s->mouse_enabled = cfg->mouse_enabled;
+    if (cfg->nvram) {
+        if (strlen(cfg->nvram) >= sizeof(s->nvram_path)) {
+            fprintf(stderr, "gemu: -nvram path is too long\n");
+            ia64_i2000_destroy(s);
+            return NULL;
+        }
+        snprintf(s->nvram_path, sizeof(s->nvram_path), "%s", cfg->nvram);
+        s->nvram_explicit = true;
+    }
 
     s->ram_size = cfg->ram_size;
     s->ram = calloc(1, (size_t)s->ram_size);
@@ -4478,6 +4490,7 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
     char nvram_path[sizeof(s->nvram_path)];
     memcpy(nvram_path, s->nvram_path, sizeof(nvram_path));
     bool nvram_dirty = s->nvram_dirty;
+    bool nvram_explicit = s->nvram_explicit;
     mc146818_clock_restart(&s->rtc);        /* the RTC keeps running */
     i2000_sample_ratio_latch(s);
     merced_reset(s->cpu);
@@ -4492,6 +4505,7 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
            offsetof(Ia64I2000State, mouse_enabled));
     memcpy(s->nvram_path, nvram_path, sizeof(s->nvram_path));
     s->nvram_dirty = nvram_dirty;
+    s->nvram_explicit = nvram_explicit;
     ps2_keyboard_init(&s->ps2_keyboard);
     ps2_mouse_init(&s->mouse);
     s->mouse_resets_seen = 0;
