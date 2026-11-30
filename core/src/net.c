@@ -2,6 +2,11 @@
  * See gemu/net.h for the model.  Backends run on one I/O thread; every
  * backend call (slirp included) and every adapter queue is under net_lock. */
 
+#ifdef _WIN32
+/* Winsock's fd_set is an array of sockets, 64 by default: slirp has one per
+ * guest connection.  Must precede the first winsock2.h. */
+#  define FD_SETSIZE 1024
+#endif
 #include "gemu/net.h"
 #include <ctype.h>
 #include <errno.h>
@@ -26,8 +31,19 @@
 #  ifdef HAVE_SLIRP
 #    include <slirp/libslirp.h>
 #  endif
+typedef int net_sock;
 #else
-#  undef HAVE_SLIRP
+/* Windows: user-mode networking only (no tap).  As in QEMU's Win32 main
+ * loop, slirp's sockets are waited on with select() (see net_poll). */
+#  define NET_HOST_IO 1
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <pthread.h>
+#  include <time.h>
+#  ifdef HAVE_SLIRP
+#    include <slirp/libslirp.h>
+#  endif
+typedef SOCKET net_sock;
 #endif
 
 #define MAX_BACKENDS 16
@@ -539,9 +555,26 @@ static pthread_mutex_t net_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t       net_thread;
 static bool            net_thread_up;
 static volatile bool   net_stop;
-static int             wake_pipe[2] = { -1, -1 };
 #  define LOCK()   pthread_mutex_lock(&net_lock)
 #  define UNLOCK() pthread_mutex_unlock(&net_lock)
+#  ifdef _WIN32
+/* select() waits on sockets only, so the I/O thread's wake-up is a loopback
+ * UDP socket connected to itself rather than a pipe. */
+static SOCKET          wake_sock = INVALID_SOCKET;
+#    define WAKE_FD    wake_sock
+static void net_wake(void) {
+    if (wake_sock != INVALID_SOCKET) {
+        char c = 0;
+        send(wake_sock, &c, 1, 0);
+    }
+}
+static void wake_drain(void) {
+    char drain[64];
+    while (recv(wake_sock, drain, sizeof(drain), 0) > 0) {}
+}
+#  else
+static int             wake_pipe[2] = { -1, -1 };
+#    define WAKE_FD    wake_pipe[0]
 static void net_wake(void) {
     if (wake_pipe[1] >= 0) {
         char c = 0;
@@ -549,6 +582,11 @@ static void net_wake(void) {
         (void)r;
     }
 }
+static void wake_drain(void) {
+    char drain[64];
+    while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
+}
+#  endif
 #else
 #  define LOCK()   ((void)0)
 #  define UNLOCK() ((void)0)
@@ -577,7 +615,7 @@ static void backend_send(Backend *b, const uint8_t *f, size_t len) {
         return;
     }
 #endif
-#ifdef NET_HOST_IO
+#if defined(NET_HOST_IO) && !defined(_WIN32)
     if (b->type == BE_TAP && b->tapfd >= 0) {
         ssize_t r = write(b->tapfd, f, len);
         (void)r;
@@ -648,7 +686,37 @@ static int64_t now_ns(void) {
 
 typedef struct { struct pollfd *fds; int n, cap; } PollSet;
 
-static int pollset_add(PollSet *ps, int fd, short events) {
+#ifdef _WIN32
+/* poll() for Winsock, the way QEMU's Win32 main loop serves slirp
+ * (util/main-loop.c, pollfds_fill/pollfds_poll): read, write and except sets
+ * for POLLIN, POLLOUT and POLLPRI, through select().  WSAPoll is not used:
+ * it rejects POLLPRI, and misses failed non-blocking connects. */
+static int net_poll(struct pollfd *fds, int n, int timeout_ms) {
+    fd_set rfds, wfds, xfds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    FD_ZERO(&xfds);
+    for (int i = 0; i < n; i++) {
+        fds[i].revents = 0;
+        if (fds[i].events & POLLIN)  FD_SET(fds[i].fd, &rfds);
+        if (fds[i].events & POLLOUT) FD_SET(fds[i].fd, &wfds);
+        if (fds[i].events & POLLPRI) FD_SET(fds[i].fd, &xfds);
+    }
+    struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+    int r = select(0, &rfds, &wfds, &xfds, &tv);
+    if (r == SOCKET_ERROR) return -1;
+    for (int i = 0; i < n; i++) {
+        if (FD_ISSET(fds[i].fd, &rfds)) fds[i].revents |= POLLIN;
+        if (FD_ISSET(fds[i].fd, &wfds)) fds[i].revents |= POLLOUT;
+        if (FD_ISSET(fds[i].fd, &xfds)) fds[i].revents |= POLLPRI;
+    }
+    return r;
+}
+#else
+#  define net_poll(fds, n, timeout_ms) poll((fds), (nfds_t)(n), (timeout_ms))
+#endif
+
+static int pollset_add(PollSet *ps, net_sock fd, short events) {
     if (ps->n == ps->cap) {
         int cap = ps->cap ? ps->cap * 2 : 32;
         struct pollfd *nf = realloc(ps->fds, (size_t)cap * sizeof(*nf));
@@ -711,7 +779,7 @@ static int sl_add_poll(slirp_os_socket fd, int events, void *opaque) {
     if (events & SLIRP_POLL_IN)  ev |= POLLIN;
     if (events & SLIRP_POLL_OUT) ev |= POLLOUT;
     if (events & SLIRP_POLL_PRI) ev |= POLLPRI;
-    return pollset_add(opaque, (int)fd, ev);
+    return pollset_add(opaque, (net_sock)fd, ev);
 }
 static int sl_get_revents(int idx, void *opaque) {
     PollSet *ps = opaque;
@@ -817,17 +885,24 @@ static bool tap_start(Backend *b) {
 static void *net_thread_main(void *arg) {
     (void)arg;
     PollSet ps = { 0 };
-    uint8_t buf[RXQ_FRAME + 64];
+#ifndef _WIN32
+    uint8_t buf[RXQ_FRAME + 64];          /* tap frames */
+#endif
     while (!net_stop) {
         LOCK();
         ps.n = 0;
-        pollset_add(&ps, wake_pipe[0], POLLIN);
+        pollset_add(&ps, WAKE_FD, POLLIN);
+#ifndef _WIN32
         int tap_idx[MAX_BACKENDS];
+#endif
         uint32_t timeout = 1000;
         for (int i = 0; i < n_backends; i++) {
             Backend *b = &backends[i];
-            tap_idx[i] = b->type == BE_TAP && b->tapfd >= 0
-                       ? pollset_add(&ps, b->tapfd, POLLIN) : -1;
+#ifndef _WIN32
+            tap_idx[i] = -1;
+            if (b->type == BE_TAP && b->tapfd >= 0)
+                tap_idx[i] = pollset_add(&ps, b->tapfd, POLLIN);
+#endif
 #ifdef HAVE_SLIRP
             if (b->slirp) slirp_pollfds_fill_socket(b->slirp, &timeout, sl_add_poll, &ps);
 #endif
@@ -843,15 +918,14 @@ static void *net_thread_main(void *arg) {
 #endif
         UNLOCK();
 
-        int r = poll(ps.fds, (nfds_t)ps.n, (int)timeout);
+        int r = net_poll(ps.fds, ps.n, (int)timeout);
 
         LOCK();
-        if (ps.fds[0].revents & POLLIN) {
-            char drain[64];
-            while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
-        }
+        if (ps.fds[0].revents & POLLIN)
+            wake_drain();
         for (int i = 0; i < n_backends; i++) {
             Backend *b = &backends[i];
+#ifndef _WIN32
             if (tap_idx[i] >= 0 && (ps.fds[tap_idx[i]].revents & POLLIN)) {
                 for (int k = 0; k < 64; k++) {
                     ssize_t len = read(b->tapfd, buf, sizeof(buf));
@@ -859,6 +933,7 @@ static void *net_thread_main(void *arg) {
                     backend_deliver(b, buf, (size_t)len);
                 }
             }
+#endif
 #ifdef HAVE_SLIRP
             if (b->slirp) slirp_pollfds_poll(b->slirp, r < 0, sl_get_revents, &ps);
 #endif
@@ -880,8 +955,41 @@ static void *net_thread_main(void *arg) {
     return NULL;
 }
 
+#ifdef _WIN32
+static bool winsock_up;
+
+/* The wake-up socket: UDP on loopback, connected to its own address. */
+static bool wake_open(void) {
+    wake_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (wake_sock == INVALID_SOCKET) return false;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int alen = sizeof(a);
+    u_long nonblock = 1;
+    if (bind(wake_sock, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        getsockname(wake_sock, (struct sockaddr *)&a, &alen) == 0 &&
+        connect(wake_sock, (struct sockaddr *)&a, alen) == 0 &&
+        ioctlsocket(wake_sock, FIONBIO, &nonblock) == 0)
+        return true;
+    closesocket(wake_sock);
+    wake_sock = INVALID_SOCKET;
+    return false;
+}
+#endif
+
 static bool backends_start(void) {
     if (!n_backends) return true;
+#ifdef _WIN32
+    /* Before slirp_new: host forwards open their listening sockets there. */
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "gemu: network: WSAStartup failed\n");
+        return false;
+    }
+    winsock_up = true;
+#endif
     for (int i = 0; i < n_backends; i++) {
         Backend *b = &backends[i];
 #ifdef HAVE_SLIRP
@@ -889,6 +997,13 @@ static bool backends_start(void) {
 #endif
         if (b->type == BE_TAP && !tap_start(b)) return false;
     }
+#ifdef _WIN32
+    if (!wake_open()) {
+        fprintf(stderr, "gemu: network: cannot create the wake-up socket (error %d)\n",
+                WSAGetLastError());
+        return false;
+    }
+#else
     if (pipe(wake_pipe) < 0) {
         fprintf(stderr, "gemu: network: pipe: %s\n", strerror(errno));
         return false;
@@ -897,6 +1012,7 @@ static bool backends_start(void) {
         fcntl(wake_pipe[k], F_SETFL, fcntl(wake_pipe[k], F_GETFL) | O_NONBLOCK);
         fcntl(wake_pipe[k], F_SETFD, FD_CLOEXEC);
     }
+#endif
     if (pthread_create(&net_thread, NULL, net_thread_main, NULL) != 0) {
         fprintf(stderr, "gemu: network: cannot start the I/O thread\n");
         return false;
@@ -927,8 +1043,14 @@ void gemu_net_shutdown(void) {
 #ifdef HAVE_SLIRP
         if (b->slirp) { slirp_cleanup(b->slirp); b->slirp = NULL; }
 #endif
+#ifndef _WIN32
         if (b->tapfd >= 0) { close(b->tapfd); b->tapfd = -1; }
+#endif
     }
+#ifdef _WIN32
+    if (wake_sock != INVALID_SOCKET) { closesocket(wake_sock); wake_sock = INVALID_SOCKET; }
+    if (winsock_up) { WSACleanup(); winsock_up = false; }
+#endif
 #endif
 }
 
