@@ -121,12 +121,17 @@ static const char *i2000_cached_getenv(const char *name) {
 #define I2000_SPD_BASE_ADDR 0x50
 
 /* front panel framebuffer */
-#define FB_W 800
-#define FB_H 600
+/* The scan-out buffer: the largest picture the Rage 128's CRTC drives
+ * (2048x1536), packed at the current mode's size by i2000_render_frame. */
+#define FB_W 2048
+#define FB_H 1536
+/* The monitor's debug panel, and the window's initial size. */
+#define PANEL_W 800
+#define PANEL_H 600
 #define CELL_W 6
 #define CELL_H 8
-#define COLS (FB_W / CELL_W)     /* 106 */
-#define ROWS (FB_H / CELL_H)     /* 50  */
+#define COLS (PANEL_W / CELL_W)  /* 133 */
+#define ROWS (PANEL_H / CELL_H)  /* 75  */
 #define CON_ROWS 30              /* serial console area at the bottom */
 
 #define INSTR_PER_FRAME 50000
@@ -2622,7 +2627,7 @@ static void panel_text(Ia64I2000State *s, int col, int row,
         for (int x = 0; x < CELL_W; x++)
             for (int y = 0; y < 8; y++)
                 if (g[x] & (1 << y))
-                    s->fb[(py + y) * FB_W + (px + x)] = color;
+                    s->fb[(py + y) * PANEL_W + (px + x)] = color;
     }
 }
 
@@ -2630,7 +2635,7 @@ static void panel_render(Ia64I2000State *s) {
     char line[COLS + 1];
     Merced *m = s->cpu;
 
-    for (int i = 0; i < FB_W * FB_H; i++)
+    for (int i = 0; i < PANEL_W * PANEL_H; i++)
         s->fb[i] = C_BG;
 
     panel_text(s, 0, 0, C_TITLE,
@@ -2706,7 +2711,8 @@ static void i2000_render_frame(Ia64I2000State *s) {
                             true, &y0, &y1);
     }
     if (!shown || !w || !h) {
-        memset(s->fb, 0, sizeof(s->fb));
+        /* no signal: the last picture's size, black */
+        memset(s->fb, 0, (size_t)i2000_pic_w * i2000_pic_h * sizeof(s->fb[0]));
         return;
     }
     if (w > FB_W) w = FB_W;
@@ -3190,7 +3196,7 @@ static GemuMonCmd i2000_cmd_panel(GemuMonitor *mon, const char *args, void *ud) 
         return GEMU_MON_NONE;
     }
     panel_render(s);
-    if (gemu_screendump_argb(panel_path, s->fb, FB_W, FB_H))
+    if (gemu_screendump_argb(panel_path, s->fb, PANEL_W, PANEL_H))
         gemu_monitor_printf(mon, "wrote debug panel to %s\n", panel_path);
     else
         gemu_monitor_printf(mon, "cannot write %s\n", panel_path);
@@ -4012,9 +4018,9 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
 
     if (gemu_display_wanted(cfg->display_type)) {
         GemuDisplayConfig dc = {
-            .fb_width = FB_W,
+            .fb_width = PANEL_W,
             .monitor = s->monitor,
-            .fb_height = FB_H,
+            .fb_height = PANEL_H,
             .scale = cfg->display_scale,
             .actions = i2000_keyboard_actions,
             .n_actions = (int)(sizeof(i2000_keyboard_actions) /
