@@ -11,6 +11,12 @@
  *
  *   -netdev user,id=n0[,hostfwd=tcp::2222-:22,...]   libslirp NAT, DHCP, DNS
  *   -netdev tap,id=n0,ifname=tap0,script=no          host TAP interface (Linux)
+ *   -netdev wss,id=n0,url=wss://HOST[:PORT][/PATH]   Ethernet-over-WebSocket
+ *                                                    relay (ws:// plain; wss://
+ *                                                    needs libssl), net_ws.c
+ *   mac=random (any adapter) picks a random locally administered MAC each
+ *   run; an adapter on a wss/ws relay - a shared segment - gets one by
+ *   default instead of the fixed 52:54:00:12:34:56.
  *   -device i82559,netdev=n0[,mac=52:54:00:12:34:56][,id=lan]
  *   -nic user[,model=i82559][,mac=...][,hostfwd=...]  netdev + adapter in one
  *   -nic none                                        no adapters at all

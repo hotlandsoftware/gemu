@@ -2039,6 +2039,26 @@ static MercedJitBlock *mj_translate(Merced *m, MercedJit *j, uint64_t ip,
         size_t before = jit_backend_used(j->be);
         blk->code = mj_codegen(j, blk);
         j->stats.code_bytes += jit_backend_used(j->be) - before;
+        /* MERCED_JIT_DUMP=VA: write the host code of blocks at guest VA to
+         * merced-jit-VA-N.bin (objdump -D -b binary -m i386:x86-64) */
+        {
+            static uint64_t dump_va = 1;
+            if (dump_va == 1) {
+                const char *e = getenv("MERCED_JIT_DUMP");
+                dump_va = e ? strtoull(e, NULL, 16) : 0;
+            }
+            if (dump_va && blk->code && ip == dump_va) {
+                static unsigned n;
+                char name[64];
+                snprintf(name, sizeof(name), "merced-jit-%" PRIX64 "-%u.bin", ip, n++);
+                FILE *f = fopen(name, "wb");
+                if (f) {
+                    fwrite((const void *)(uintptr_t)blk->code,
+                           jit_backend_used(j->be) - before, 1, f);
+                    fclose(f);
+                }
+            }
+        }
         if (!blk->code) {
             j->stats.flush_full++;
             /* out of code space: start over with an empty cache */

@@ -56,11 +56,12 @@ static void print_usage(const GemuArgsDef *def) {
         printf("  %-14s Leave out the machine's default drives (QEMU syntax)\n", "-nodefaults");
     }
     if (def->net_devices) {
-        printf("  %-14s Network adapter + backend, QEMU syntax: TYPE[,model=M][,mac=ADDR]\n"
-               "  %-14s [,hostfwd=...]; TYPE user|tap; -nic none = no adapters\n", "-nic SPEC", "");
+        printf("  %-14s Network adapter + backend, QEMU syntax: TYPE[,model=M][,mac=ADDR|random]\n"
+               "  %-14s [,hostfwd=...]; TYPE user|tap|wss; -nic none = no adapters\n", "-nic SPEC", "");
         printf("  %-14s Host backend: user,id=ID[,net=,hostfwd=,restrict=,...] |\n"
-               "  %-14s tap,id=ID,ifname=NAME,script=no (attach: -device MODEL,netdev=ID)\n",
-               "-netdev SPEC", "");
+               "  %-14s tap,id=ID,ifname=NAME,script=no | wss,id=ID,url=wss://HOST/PATH\n"
+               "  %-14s (a WebSocket Ethernet relay; ws:// unencrypted) (attach: -device MODEL,netdev=ID)\n",
+               "-netdev SPEC", "", "");
         printf("  %-14s Legacy hub: nic[,model=,macaddr=,vlan=] | user[,vlan=] | none\n", "-net SPEC");
     }
     printf("  %-14s Pause/halt instead of exiting on monitor shutdown\n", "-no-shutdown");

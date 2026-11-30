@@ -8,6 +8,7 @@
 #  define FD_SETSIZE 1024
 #endif
 #include "gemu/net.h"
+#include "net_ws.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -54,7 +55,7 @@ typedef SOCKET net_sock;
 #define RXQ_FRAME    2048
 #define MIN_FRAME    60
 
-typedef enum { BE_USER, BE_TAP } BeType;
+typedef enum { BE_USER, BE_TAP, BE_WS } BeType;
 
 typedef struct {
     bool     udp;
@@ -83,6 +84,10 @@ typedef struct Backend {
     /* tap */
     char     ifname[32];
     int      tapfd;
+    /* wss / ws: Ethernet frames over a WebSocket relay */
+    NetWs   *ws;
+    int64_t  ws_retry_ns;         /* next reconnect attempt */
+    uint64_t ws_tx, ws_rx;        /* frames each way (info network) */
 } Backend;
 
 struct GemuNic {
@@ -91,6 +96,7 @@ struct GemuNic {
     char     netdev[64];          /* -device/-net nic netdev= */
     uint8_t  mac[6];
     bool     has_mac;
+    bool     mac_random;          /* mac=random (or a relay's default) */
     bool     from_device;         /* -device (names it with id=) */
     Backend *peer;
     int      hub;                 /* legacy hub, -1 none */
@@ -293,9 +299,11 @@ static Backend *backend_new(const char *type, Opts *o, const char *id, int hub,
         return NULL;
 #endif
         t = BE_TAP;
+    } else if (!strcmp(type, "wss") || !strcmp(type, "ws")) {
+        t = BE_WS;
     } else {
         fprintf(stderr, "gemu: %s: unsupported network backend '%s' "
-                "(supported: user, tap)\n", what, type);
+                "(supported: user, tap, wss, ws)\n", what, type);
         return NULL;
     }
     if (n_backends >= MAX_BACKENDS) {
@@ -383,6 +391,14 @@ static Backend *backend_new(const char *type, Opts *o, const char *id, int hub,
             }
             b->n_fwd++;
         }
+    } else if (t == BE_WS) {
+        v = opt_take(o, "url");
+        if (!v) {
+            fprintf(stderr, "gemu: %s: %s needs url=%s://HOST[:PORT][/PATH]\n",
+                    what, type, type);
+            return NULL;
+        }
+        if (!(b->ws = net_ws_new(v, what))) return NULL;
     } else {
         if ((v = opt_take(o, "ifname"))) snprintf(b->ifname, sizeof(b->ifname), "%s", v);
         if ((v = opt_take(o, "fd"))) {
@@ -428,10 +444,12 @@ static bool nic_common(GemuNic *n, Opts *o, const char *mac_key, const char *wha
         if (!strcmp(v, "help") || !strcmp(v, "?")) help_requested = true;
         else snprintf(n->model, sizeof(n->model), "%s", v);
     }
-    if ((v = opt_take(o, mac_key))) {
+    if ((v = opt_take(o, mac_key)) && !strcmp(v, "random")) {
+        n->mac_random = true;
+    } else if (v) {
         if (!parse_mac(v, n->mac)) {
             fprintf(stderr, "gemu: %s: bad %s=%s (expected a unicast "
-                    "xx:xx:xx:xx:xx:xx)\n", what, mac_key, v);
+                    "xx:xx:xx:xx:xx:xx, or random)\n", what, mac_key, v);
             return false;
         }
         n->has_mac = true;
@@ -534,9 +552,11 @@ bool gemu_net_parse_device(const char *spec) {
     char what[64];
     snprintf(what, sizeof(what), "-device %s", n->model);
     const char *v;
-    if ((v = opt_take(&o, "mac"))) {
+    if ((v = opt_take(&o, "mac")) && !strcmp(v, "random")) {
+        n->mac_random = true;
+    } else if (v) {
         if (!parse_mac(v, n->mac)) {
-            fprintf(stderr, "gemu: %s: bad mac=%s\n", what, v);
+            fprintf(stderr, "gemu: %s: bad mac=%s (expected xx:xx:xx:xx:xx:xx or random)\n", what, v);
             return false;
         }
         n->has_mac = true;
@@ -612,6 +632,14 @@ static void backend_send(Backend *b, const uint8_t *f, size_t len) {
     if (b->type == BE_USER && b->slirp) {
         slirp_input(b->slirp, f, (int)len);
         net_wake();
+        return;
+    }
+#endif
+#ifdef NET_HOST_IO
+    if (b->type == BE_WS && b->ws) {
+        if (net_ws_connected(b->ws)) b->ws_tx++;
+        net_ws_send(b->ws, f, len);
+        if (net_ws_want_write(b->ws)) net_wake();   /* the thread finishes it */
         return;
     }
 #endif
@@ -882,6 +910,39 @@ static bool tap_start(Backend *b) {
 #endif
 }
 
+/* wss/ws: a relay message is one Ethernet frame for the backend's NIC. */
+static void ws_deliver(void *ud, const uint8_t *f, size_t len) {
+    ((Backend *)ud)->ws_rx++;
+    backend_deliver(ud, f, len);
+}
+
+static bool ws_start(Backend *b) {
+    NetWsConn *c = net_ws_open(b->ws);
+    if (c) {
+        net_ws_attach(b->ws, c);
+        fprintf(stderr, "gemu: netdev %s: connected to %s\n", b->id, net_ws_url(b->ws));
+    } else {
+        fprintf(stderr, "gemu: netdev %s: will keep trying %s\n", b->id, net_ws_url(b->ws));
+        b->ws_retry_ns = now_ns() + 5000000000LL;
+    }
+    return true;
+}
+
+/* Reconnect a dropped relay, without the lock: the guest keeps running (its
+ * frames are dropped meanwhile, as on an unplugged cable). */
+static void ws_reconnect(Backend *b) {
+    int64_t now = now_ns();
+    if (net_ws_connected(b->ws) || now < b->ws_retry_ns) return;
+    b->ws_retry_ns = now + 5000000000LL;
+    UNLOCK();
+    NetWsConn *c = net_ws_open(b->ws);
+    LOCK();
+    if (c) {
+        net_ws_attach(b->ws, c);
+        fprintf(stderr, "gemu: netdev %s: reconnected to %s\n", b->id, net_ws_url(b->ws));
+    }
+}
+
 static void *net_thread_main(void *arg) {
     (void)arg;
     PollSet ps = { 0 };
@@ -895,9 +956,19 @@ static void *net_thread_main(void *arg) {
 #ifndef _WIN32
         int tap_idx[MAX_BACKENDS];
 #endif
+        int ws_idx[MAX_BACKENDS];
         uint32_t timeout = 1000;
         for (int i = 0; i < n_backends; i++) {
             Backend *b = &backends[i];
+            ws_idx[i] = -1;
+            if (b->type == BE_WS && b->ws) {
+                ws_reconnect(b);
+                if (net_ws_connected(b->ws)) {
+                    ws_idx[i] = pollset_add(&ps, (net_sock)net_ws_fd(b->ws),
+                                            POLLIN | (net_ws_want_write(b->ws) ? POLLOUT : 0));
+                    if (net_ws_has_buffered(b->ws)) timeout = 0;
+                }
+            }
 #ifndef _WIN32
             tap_idx[i] = -1;
             if (b->type == BE_TAP && b->tapfd >= 0)
@@ -925,6 +996,13 @@ static void *net_thread_main(void *arg) {
             wake_drain();
         for (int i = 0; i < n_backends; i++) {
             Backend *b = &backends[i];
+            if (ws_idx[i] >= 0 && net_ws_connected(b->ws) &&
+                (ps.fds[ws_idx[i]].revents || net_ws_has_buffered(b->ws)) &&
+                !net_ws_service(b->ws, ws_deliver, b)) {
+                fprintf(stderr, "gemu: netdev %s: lost %s, reconnecting\n", b->id,
+                        net_ws_url(b->ws));
+                b->ws_retry_ns = now_ns() + 2000000000LL;
+            }
 #ifndef _WIN32
             if (tap_idx[i] >= 0 && (ps.fds[tap_idx[i]].revents & POLLIN)) {
                 for (int k = 0; k < 64; k++) {
@@ -996,6 +1074,7 @@ static bool backends_start(void) {
         if (b->type == BE_USER && !user_start(b)) return false;
 #endif
         if (b->type == BE_TAP && !tap_start(b)) return false;
+        if (b->type == BE_WS && !ws_start(b)) return false;
     }
 #ifdef _WIN32
     if (!wake_open()) {
@@ -1046,6 +1125,7 @@ void gemu_net_shutdown(void) {
 #ifndef _WIN32
         if (b->tapfd >= 0) { close(b->tapfd); b->tapfd = -1; }
 #endif
+        if (b->ws) { net_ws_free(b->ws); b->ws = NULL; }
     }
 #ifdef _WIN32
     if (wake_sock != INVALID_SOCKET) { closesocket(wake_sock); wake_sock = INVALID_SOCKET; }
@@ -1055,6 +1135,35 @@ void gemu_net_shutdown(void) {
 }
 
 /* ── Resolution ──────────────────────────────────────────────────────────── */
+
+/* A random locally administered unicast MAC (first octet x2/x6/xA/xE). */
+static void random_mac(uint8_t mac[6]) {
+    uint8_t r[6];
+    size_t got = 0;
+#ifndef _WIN32
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) { got = fread(r, 1, sizeof(r), f); fclose(f); }
+#endif
+    if (got != sizeof(r)) {
+        uint64_t x = (uint64_t)time(NULL) * UINT64_C(0x9E3779B97F4A7C15) ^
+                     (uint64_t)clock() << 32 ^ (uint64_t)(uintptr_t)&got;
+        for (int i = 0; i < 6; i++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            r[i] = (uint8_t)(x >> 24);
+        }
+    }
+    memcpy(mac, r, 6);
+    mac[0] = (uint8_t)((mac[0] & 0xFC) | 0x02);
+}
+
+/* Is n on a WebSocket relay: a shared segment, where the fixed default MAC
+ * would collide with every other gemu on it? */
+static bool nic_on_relay(const GemuNic *n) {
+    if (n->peer) return n->peer->type == BE_WS;
+    for (int i = 0; n->hub >= 0 && i < n_backends; i++)
+        if (backends[i].hub == n->hub && backends[i].type == BE_WS) return true;
+    return false;
+}
 
 static bool model_known(const GemuDevDesc *models, int n, const char *m) {
     for (int i = 0; i < n; i++)
@@ -1137,7 +1246,12 @@ bool gemu_net_resolve(const GemuDevDesc *models, int n_models,
                 return false;
             }
         }
-        if (!n->has_mac) {
+        if (!n->has_mac && (n->mac_random || nic_on_relay(n))) {
+            random_mac(n->mac);
+            fprintf(stderr, "gemu: %s: random MAC %02x:%02x:%02x:%02x:%02x:%02x "
+                    "(mac=ADDR keeps one)\n", n->name, n->mac[0], n->mac[1],
+                    n->mac[2], n->mac[3], n->mac[4], n->mac[5]);
+        } else if (!n->has_mac) {
             static const uint8_t base[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
             memcpy(n->mac, base, 6);
             n->mac[5] = (uint8_t)(base[5] + i);
@@ -1179,13 +1293,19 @@ static void backend_desc(const Backend *b, char *buf, size_t cap) {
         ip4_str(b->net, net, sizeof(net));
         snprintf(buf, cap, "type=user,net=%s,restrict=%s", net,
                  b->restricted ? "on" : "off");
+#ifdef NET_HOST_IO
+    } else if (b->type == BE_WS) {
+        snprintf(buf, cap, "type=ws,url=%s (%s, %llu frames out, %llu in)",
+                 net_ws_url(b->ws), net_ws_connected(b->ws) ? "connected" : "reconnecting",
+                 (unsigned long long)b->ws_tx, (unsigned long long)b->ws_rx);
+#endif
     } else {
         snprintf(buf, cap, "type=tap,ifname=%s", b->ifname);
     }
 }
 
 void gemu_net_info(void (*print)(void *, const char *), void *ud) {
-    char line[256], d[160];
+    char line[768], d[640];
     if (!n_nics && !n_backends) { print(ud, "No network devices.\n"); return; }
     LOCK();
     for (int i = 0; i < n_nics; i++) {

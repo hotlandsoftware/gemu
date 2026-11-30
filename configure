@@ -37,7 +37,7 @@ CORE_SRC = [
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c',
     'core/third_party/cjson/cJSON.c',
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
-    'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/util.c',
+    'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c',
     'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
     'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c',
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
@@ -451,7 +451,10 @@ FAMILY_DEFINE = {'mos': 'HAVE_MOS',  'rca': 'HAVE_RCA',  'chip8': 'HAVE_CHIP8', 
 def _xml_files(*patterns):
     paths = []
     for pat in patterns:
-        paths.extend(sorted(glob.glob(pat, recursive=True)))
+        # '/' on every host: Windows' glob returns backslashes, which a
+        # build.ninja configured there carries to Linux hosts
+        paths.extend(sorted(p.replace('\\', '/')
+                            for p in glob.glob(pat, recursive=True)))
     return paths
 
 # Ranks mirror MAME driver status flags; see MACHINES_MOS.md's "Implemented"
@@ -1028,6 +1031,7 @@ def main():
 
     crypto_libs = []
     have_crypto = False
+    have_ssl = False
     if args.sdl and args.crypto:
         lf = pkg('libcrypto', '--libs', *pkg_flags)
         if check('OpenSSL libcrypto (VNC auth)', lf or ['-lcrypto']):
@@ -1036,6 +1040,19 @@ def main():
         else:
             die('OpenSSL libcrypto not found - install libssl-dev '
                 'or pass --disable-crypto')
+        # libssl: TLS for the wss:// network backend (-nic wss,url=...)
+        lf = pkg('libssl', '--libs', *pkg_flags)
+        if lf is None:
+            try:
+                subprocess.run([args.cc, '-x', 'c', '-', '-lssl', '-lcrypto',
+                                '-o', os.devnull], input='int main(void){return 0;}',
+                               text=True, check=True, stderr=subprocess.DEVNULL)
+                lf = ['-lssl']
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                pass
+        if check('OpenSSL libssl (wss:// networking)', lf):
+            crypto_libs = lf + crypto_libs
+            have_ssl = True
 
     print()
 
@@ -1083,6 +1100,7 @@ def main():
     if have_libzip:    defs_list.append('HAVE_LIBZIP')
     if have_slirp:     defs_list.append('HAVE_SLIRP')
     if have_crypto:    defs_list.append('HAVE_CRYPTO')
+    if have_ssl:       defs_list.append('HAVE_SSL')
     defs = ' '.join(f'-D{d}' for d in defs_list)
 
     cflags_parts = ['$CFLAGS_BASE', inc_flags] + sdl2_cflags
