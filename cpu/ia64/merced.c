@@ -1989,10 +1989,10 @@ static inline uint64_t be_swap(uint64_t v, unsigned size) {
 /* An IA-64 data load / store of 1, 2, 4 or 8 bytes in PSR.be's order. */
 static inline uint64_t data_read(Merced *m, uint64_t pa, unsigned size) {
     uint64_t v = phys_read(m, pa, size);
-    return __builtin_expect(m->psr & PSR_BE, 0) ? be_swap(v, size) : v;
+    return __builtin_expect((m->psr & PSR_BE) != 0, 0) ? be_swap(v, size) : v;
 }
 static inline void data_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
-    if (__builtin_expect(m->psr & PSR_BE, 0)) v = be_swap(v, size);
+    if (__builtin_expect((m->psr & PSR_BE) != 0, 0)) v = be_swap(v, size);
     phys_write(m, pa, v, size);
 }
 
@@ -7510,7 +7510,7 @@ MercedStatus merced_step(Merced *m) {
     MercedStatus st;
 
     if (slot > 2) return mhalt(m, "bad IP slot %u", slot);
-    if (__builtin_expect(m->psr & PSR_DB, 0) &&
+    if (__builtin_expect((m->psr & PSR_DB) != 0, 0) &&
         !(m->psr & PSR_IS) && inst_debug_fault(m, bundle_va, &st)) {
         m->ninsts++;
         return st;
@@ -7812,7 +7812,7 @@ MercedStatus merced_step(Merced *m) {
 
     }
 
-    unsigned fp_off = (qp && __builtin_expect(m->psr & (PSR_DFL | PSR_DFH), 0))
+    unsigned fp_off = (qp && __builtin_expect((m->psr & (PSR_DFL | PSR_DFH)) != 0, 0))
                     ? fp_disabled_code(m, unit, raw) : 0;
     if (fp_off) {
         st = deliver_fault(m, VEC_DISABLED_FP, fp_off, 0, false);
@@ -7856,11 +7856,11 @@ MercedStatus merced_step(Merced *m) {
         itc_advance(m, m->slot_cycles);
     if (m->nfaults == faults_before)
         m->last_successful_bundle = bundle_va;
-    if (__builtin_expect(m->psr & PSR_ONE_SHOT, 0) &&
+    if (__builtin_expect((m->psr & PSR_ONE_SHOT) != 0, 0) &&
         m->nfaults == faults_before && !slot_is_rfi(unit, raw))
         m->psr &= ~PSR_ONE_SHOT;
 
-    if (__builtin_expect(psr_before & (PSR_LP | PSR_TB | PSR_SS), 0) &&
+    if (__builtin_expect((psr_before & (PSR_LP | PSR_TB | PSR_SS)) != 0, 0) &&
         m->nfaults == faults_before &&
         post_slot_trap(m, unit, raw, slot, psr_before, bundle_va,
                        m->slot_stop_after)) {
@@ -8118,7 +8118,7 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
 
     MercedStatus st;
     unsigned fp_off = (qp && kind == SLOT_EXEC &&
-                       __builtin_expect(m->psr & (PSR_DFL | PSR_DFH), 0))
+                       __builtin_expect((m->psr & (PSR_DFL | PSR_DFH)) != 0, 0))
                     ? fp_disabled_code(m, bundle_units[tb->tmpl][slot],
                                        tb->slots[slot]) : 0;
     if (fp_off)
@@ -8156,12 +8156,12 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
         itc_advance(m, m->slot_cycles);
     if (m->nfaults == faults_before)
         m->last_successful_bundle = bundle_va;
-    if (__builtin_expect(m->psr & PSR_ONE_SHOT, 0) &&
+    if (__builtin_expect((m->psr & PSR_ONE_SHOT) != 0, 0) &&
         m->nfaults == faults_before &&
         !slot_is_rfi(kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot],
                      kind == SLOT_X ? tb->slots[2] : tb->slots[slot]))
         m->psr &= ~PSR_ONE_SHOT;
-    if (__builtin_expect(psr_before & (PSR_LP | PSR_TB | PSR_SS), 0) &&
+    if (__builtin_expect((psr_before & (PSR_LP | PSR_TB | PSR_SS)) != 0, 0) &&
         m->nfaults == faults_before &&
         post_slot_trap(m, kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot],
                        kind == SLOT_X ? tb->slots[2] : tb->slots[slot], slot,
