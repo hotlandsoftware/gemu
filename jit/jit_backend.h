@@ -107,6 +107,7 @@ void jit_shli(JitBackend *b, JitReg d, JitReg a, unsigned n);
 void jit_shri(JitBackend *b, JitReg d, JitReg a, unsigned n);
 void jit_sari(JitBackend *b, JitReg d, JitReg a, unsigned n);
 void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t imm);
+void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c);     /* low 64 bits */
 void jit_not(JitBackend *b, JitReg d, JitReg a);
 void jit_neg(JitBackend *b, JitReg d, JitReg a);
 void jit_ext(JitBackend *b, JitExt ext, JitReg d, JitReg s);

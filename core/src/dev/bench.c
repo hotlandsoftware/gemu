@@ -71,12 +71,24 @@ bool gemu_bench_check(GemuBench *b) {
     return true;
 }
 
+/* GEMU_PROFILE_SHIFT=n buckets the IP histogram by 2^n bytes (default 16). */
+static unsigned profile_shift(void) {
+    static int shift = -1;
+    if (shift < 0) {
+        const char *e = getenv("GEMU_PROFILE_SHIFT");
+        shift = e ? atoi(e) : 16;
+        if (shift < 1 || shift > 40)
+            shift = 16;
+    }
+    return (unsigned)shift;
+}
+
 void gemu_profile_sample(GemuBench *b, uint64_t pc, bool idle) {
     if (!b->profile)
         return;
     b->samples++;
     b->idle += idle;
-    uint64_t key = (pc >> 16) | 1;
+    uint64_t key = (pc >> profile_shift() << 1) | 1;
     unsigned h = (unsigned)((key * UINT64_C(0x9E3779B97F4A7C15)) >> 52);
     for (unsigned k = 0; k < HIST; k++, h = (h + 1) & (HIST - 1)) {
         if (b->hist[h].key == key) { b->hist[h].n++; return; }
@@ -91,14 +103,14 @@ static void hist_dump(GemuBench *b, double t) {
     if (!total)
         return;
     fprintf(stderr, "profile-ip: t=%6.1f", t);
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < (profile_shift() < 16 ? 12 : 6); k++) {
         unsigned best = 0;
         for (unsigned i = 1; i < HIST; i++)
             if (b->hist[i].n > b->hist[best].n)
                 best = i;
         if (!b->hist[best].n)
             break;
-        fprintf(stderr, " %012" PRIX64 "xxxx:%.0f%%", b->hist[best].key & ~UINT64_C(1),
+        fprintf(stderr, " %016" PRIX64 ":%.0f%%", (b->hist[best].key >> 1) << profile_shift(),
                 100.0 * (double)b->hist[best].n / (double)total);
         b->hist[best].n = 0;
     }

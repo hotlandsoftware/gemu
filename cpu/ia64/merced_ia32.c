@@ -39,6 +39,10 @@ typedef struct {
     bool locked;
     bool p66;              /* an operand-size prefix was present */
     unsigned plen;         /* prefix bytes before the opcode */
+    /* fetch(): the linear code page translated for this instruction */
+    bool fpage_ok;
+    uint32_t fpage;
+    uint64_t fpa;
 } X86;
 
 typedef struct {
@@ -137,12 +141,25 @@ static uint64_t ioaddr(X86 *x, uint16_t port) {
     return x->m->ar[0] | ((uint64_t)(port & 0xfffc) << 10) |
            (port & 0x0fff);
 }
+/* An IA-32 IN or OUT is an uncached transaction to the I/O port space,
+ * which the processor waits for: on the 460GX a PCI I/O cycle takes on the
+ * order of half a microsecond, about 300 cycles at 733 MHz, not the single
+ * slot an instruction is charged.  BIOS delay loops that poll a hardware
+ * counter through a port (the Rage 128 video BIOS's microsecond delay,
+ * PLL_TEST_CNTL) count iterations against that latency. */
+#define IA32_IO_CYCLES 300u
+static void io_stall(X86 *x) {
+    if (!x->m->external_itc)            /* as fast_slot() charges a slot */
+        merced_advance_itc(x->m, IA32_IO_CYCLES);
+}
+
 static unsigned ia32_ata_trace_left;
 static bool ioread(X86 *x, uint16_t port, unsigned size, uint32_t *v) {
     uint64_t q;
     if (!ia32_active(x)) return false;
     if (!merced_ia32_read(x->m, ioaddr(x, port), size, false, &q)) return false;
     *v = (uint32_t)q;
+    io_stall(x);
     if (getenv("IA32_ATA_TRACE") &&
         ((port >= 0x170 && port <= 0x177) || port == 0x376))
         fprintf(stderr, "merced: IA32-ATA read ip=%08X port=%#x size=%u val=%#x ninsts=%" PRIu64 "\n",
@@ -158,10 +175,31 @@ static bool iowrite(X86 *x, uint16_t port, unsigned size, uint32_t v) {
         if (port == 0x177 && size == 1 && v == 0xa1)
             ia32_ata_trace_left = 500;
     }
-    return merced_ia32_write(x->m, ioaddr(x, port), size, v);
+    if (!merced_ia32_write(x->m, ioaddr(x, port), size, v)) return false;
+    io_stall(x);
+    return true;
 }
+/* Instruction bytes.  The first fetch from a page in an instruction
+ * translates it (raising any fault exactly as a byte fetch would); later
+ * fetches from that page reuse the translation and go straight to the bus,
+ * each byte fetched once as before.  An operand that straddles a page takes
+ * the general path, which checks both pages before fetching. */
 static bool fetch(X86 *x, unsigned size, uint32_t *v) {
-    if (!rb(x, x->pc, size, true, v)) return false;
+    const uint32_t a = x->pc;
+    if ((a & 0xfffu) + size > 0x1000u) {
+        if (!rb(x, a, size, true, v)) return false;
+        x->pc += size;
+        return true;
+    }
+    if (!ia32_active(x)) return false;
+    if (!x->fpage_ok || x->fpage != (a & ~0xfffu)) {
+        uint64_t pa;
+        if (!merced_ia32_fetch_pa(x->m, a, &pa)) return false;
+        x->fpage_ok = true;
+        x->fpage = a & ~0xfffu;
+        x->fpa = pa & ~UINT64_C(0xfff);
+    }
+    *v = (uint32_t)merced_ia32_fetch_phys(x->m, x->fpa | (a & 0xfffu), size);
     x->pc += size;
     return true;
 }

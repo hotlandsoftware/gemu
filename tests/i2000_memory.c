@@ -1904,6 +1904,10 @@ static uint64_t rse_test_move(uint64_t addr, int slots) {
             addr -= 8;
         slots++;
     }
+    /* An anchor on a collection slot: the RSE stores the collection word
+     * there first, so the anchor's own register is in the next slot. */
+    if (slots > 0 && (addr & 0x1f8) == 0x1f8)
+        addr += 8;
     while (slots > 0) {
         addr += 8;
         if ((addr & 0x1f8) == 0x1f8)

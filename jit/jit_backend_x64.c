@@ -301,6 +301,15 @@ void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t imm) {
     x64_imul_rri(&b->buf, R(d), R(a), imm);
 }
 
+void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c) {
+    if (d == c) {
+        x64_imul_rr(&b->buf, R(d), R(a));
+    } else {
+        jit_mov(b, d, a);
+        x64_imul_rr(&b->buf, R(d), R(c));
+    }
+}
+
 void jit_not(JitBackend *b, JitReg d, JitReg a) {
     jit_mov(b, d, a);
     x64_not(&b->buf, R(d));
@@ -451,6 +460,7 @@ void jit_shli(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a;
 void jit_shri(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a; (void)n; NOHOST() }
 void jit_sari(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a; (void)n; NOHOST() }
 void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t i) { (void)d; (void)a; (void)i; NOHOST() }
+void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c) { (void)d; (void)a; (void)c; NOHOST() }
 void jit_not(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
 void jit_neg(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
 void jit_ext(JitBackend *b, JitExt e, JitReg d, JitReg s) { (void)e; (void)d; (void)s; NOHOST() }

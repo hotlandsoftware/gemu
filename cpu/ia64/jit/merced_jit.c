@@ -1032,7 +1032,7 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
  * A native slot that writes a stacked register first checks it is inside
  * the current frame (mj_gen_oof_guard()); otherwise the block ends before
  * the slot and the interpreter raises the Illegal Operation fault. */
-typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_AR, MJ_CALL } MJHow;
+typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_XMA, MJ_AR, MJ_CALL } MJHow;
 
 enum { MJ_AR_NONE, MJ_AR_READ, MJ_AR_WRITE, MJ_AR_IMM };
 
@@ -1084,6 +1084,11 @@ static MJHow mj_classify(const MercedTbEntry *tb, unsigned s) {
     if (bundle_units[tb->tmpl][s] == 'M' && bits(tb->slots[s], 37, 4) == 1 &&
         bits(tb->slots[s], 33, 3) == 0 && bits(tb->slots[s], 27, 6) == 0x30)
         return MJ_NOP;
+    /* xma.l (xmpy.l): integer multiply-add on significands, the -O0
+     * firmware's every multiply and divide */
+    if (bundle_units[tb->tmpl][s] == 'F' && bits(tb->slots[s], 37, 4) == 0xE &&
+        bits(tb->slots[s], 36, 1) && bits(tb->slots[s], 34, 2) == 0 && !merced_dbg())
+        return MJ_XMA;
     switch (tb->op[s]) {
     case FOP_ADD: case FOP_SUB: case FOP_AND: case FOP_ANDCM:
     case FOP_OR: case FOP_XOR: case FOP_SHLADD:
@@ -1724,6 +1729,68 @@ static void mj_gen_fpx(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_bind(b, called);
 }
 
+/* T(d) = significand of FR f (fr_read(): f0 = +0, f1 = 1.0).  Clobbers T5. */
+static void mj_fr_sig(MJGen *g, unsigned f, JitReg d) {
+    JitBackend *b = g->b;
+    if (f == 0) {
+        jit_movi(b, d, 0);
+    } else if (f == 1) {
+        jit_movi(b, d, UINT64_C(0x8000000000000000));
+    } else {
+        mj_fr_offset(g, f);
+        jit_ld_envx(b, d, MOFF(fr) + FOFF(sig), JIT_T5, 1, 8);
+    }
+}
+
+/* xma.l f1 = f3, f4, f2 as exec_f() does it: the low 64 bits of
+ * f3.sig * f4.sig + f2.sig, an integer (exponent 0x1003E, positive, no
+ * NaT), with fast_slot()'s FP-disabled check in front. */
+static void mj_gen_xma(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    JitBackend *b = g->b;
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    unsigned s = js->slot;
+    uint64_t raw = tb->slots[s], bva = js->ip & ~UINT64_C(0xF);
+    unsigned f1 = (unsigned)bits(raw, 6, 7), f2 = (unsigned)bits(raw, 13, 7);
+    unsigned f3 = (unsigned)bits(raw, 20, 7), f4 = (unsigned)bits(raw, 27, 7);
+    unsigned banks = fp_banks_used('F', raw);
+    uint64_t disable = ((banks & 1u) ? PSR_DFL : 0) | ((banks & 2u) ? PSR_DFH : 0);
+    JitLabel slow = jit_label(b), done = jit_label(b), called = jit_label(b);
+
+    JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
+    if (disable) {
+        jit_ld_env(b, JIT_T4, MOFF(psr), 8);
+        jit_opi(b, JIT_AND, JIT_T4, JIT_T4, (int64_t)disable);
+        jit_bri(b, JIT_NE, JIT_T4, 0, 64, slow);
+    }
+    if (f1 >= 2) {                              /* fr_write() drops f0/f1 */
+        mj_fr_sig(g, f3, JIT_T0);
+        mj_fr_sig(g, f4, JIT_T2);
+        jit_mul(b, JIT_T0, JIT_T0, JIT_T2);
+        mj_fr_sig(g, f2, JIT_T2);
+        jit_op(b, JIT_ADD, JIT_T0, JIT_T0, JIT_T2);
+        mj_fr_offset(g, f1);
+        jit_st_envx(b, MOFF(fr) + FOFF(sig), JIT_T5, 1, JIT_T0, 8);
+        jit_st_envxi(b, MOFF(fr) + FOFF(exp), JIT_T5, 1, 0x1003E, 4);
+        /* sign = 0, nat = 0, padding = 0: the whole last word */
+        jit_st_envxi(b, MOFF(fr) + FOFF(sign), JIT_T5, 1, 0, 4);
+    }
+    jit_jmp(b, done);
+
+    jit_bind(b, slow);
+    mj_gen_call(g, blk, i, false);
+    jit_jmp(b, called);
+
+    jit_bind(b, done);
+    mj_end_skip(g, skip);
+    mj_account(g, 1);
+    jit_st_envi(b, MOFF(last_successful_bundle), (int64_t)bva, 8);
+    jit_st_envi(b, MOFF(slot_stop_after), tb->stop[s], 1);
+    jit_st_envi(b, MOFF(group_start), tb->stop[s], 1);
+    jit_st_envi(b, MOFF(ip), (int64_t)mj_next_ip(js, tb), 8);
+    jit_bind(b, called);
+}
+
 static void mj_gen_ar(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     JitBackend *b = g->b;
     const MercedJitSlot *js = &blk->slots[i];
@@ -1790,6 +1857,13 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         case MJ_NOP:
             j->stats.nop_slots++;
             g->pending++;
+            break;
+
+        case MJ_XMA:
+            mj_gen_sync(g, blk, i);
+            j->stats.direct_slots++;
+            mj_gen_xma(g, blk, i);
+            g->pending = 0;
             break;
 
         case MJ_FPX:

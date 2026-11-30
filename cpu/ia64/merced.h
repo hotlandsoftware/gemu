@@ -442,6 +442,8 @@ void    merced_request_exit(Merced *m);
 MercedStatus merced_ia32_step(Merced *m);
 /* Print (to stderr) which NT PE image and export a guest VA lies in. */
 void merced_nt_identify(Merced *m, uint64_t va);
+bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa);
+uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size);
 bool merced_ia32_read(Merced *m, uint64_t va, unsigned size,
                       bool ifetch, uint64_t *value);
 bool merced_ia32_read_for_write(Merced *m, uint64_t va, unsigned size,

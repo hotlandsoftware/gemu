@@ -283,6 +283,33 @@ static void test_rom(void) {
     CHECK(!rage128_mem_access(&card, false, ROM_BASE, 4, &v));
 }
 
+/* PLL_TEST_CNTL TEST_COUNT (31:24) counts XTALIN edges while TEST_DEBUG_MUX
+ * bit 8 is set, from whatever was last written; it holds otherwise.  The
+ * video BIOS's microsecond delay: clear the byte, wait for 0x1C. */
+static void test_pll_test_count(void) {
+    enum { PLL_TEST_CNTL = 0x13, TEST_DEBUG_MUX = 0x124 };
+    power_on();
+    map_card();
+    env.ticks = 1000;          /* the test clock is XTALIN: ticks = edges */
+    pll_w(PLL_TEST_CNTL, 0x05000000u);
+    env.ticks += 50;
+    CHECK(pll_r(PLL_TEST_CNTL) >> 24 == 0x05);              /* not counting */
+    reg_w(TEST_DEBUG_MUX, 0x100);
+    env.ticks += 3;
+    CHECK(pll_r(PLL_TEST_CNTL) >> 24 == 0x08);
+    io_w(IO_BASE + CLOCK_CNTL_INDEX, 1, 0x80u | PLL_TEST_CNTL);
+    io_w(IO_BASE + CLOCK_CNTL_DATA + 3, 1, 0);              /* the BIOS's byte write */
+    CHECK((io_r(IO_BASE + CLOCK_CNTL_DATA, 4) & 0x00FFFFFFu) == 0);
+    env.ticks += 0x1C;
+    CHECK(io_r(IO_BASE + CLOCK_CNTL_DATA + 3, 1) == 0x1C);
+    env.ticks += 0x100 - 0x1C + 2;                          /* eight bits wrap */
+    CHECK(pll_r(PLL_TEST_CNTL) >> 24 == 0x02);
+    reg_w(TEST_DEBUG_MUX, 0);
+    env.ticks += 40;
+    CHECK(pll_r(PLL_TEST_CNTL) >> 24 == 0x02);              /* held */
+    env.ticks = 0;
+}
+
 static void test_registers(void) {
     power_on();
     map_card();
@@ -1301,6 +1328,7 @@ int main(void) {
     test_bars();
     test_rom();
     test_registers();
+    test_pll_test_count();
     test_vga_ports();
     test_crtc_shadow();
     test_legacy_window();

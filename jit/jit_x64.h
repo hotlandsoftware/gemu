@@ -259,6 +259,10 @@ static inline void x64_imul_rri(X64Buf *b, int dst, int src, int32_t imm) {
     x64_op_rr(b, 1, 0x69, -1, dst, src, false);
     x64_d(b, (uint32_t)imm);
 }
+/* imul dst, src (dst *= src) */
+static inline void x64_imul_rr(X64Buf *b, int dst, int src) {
+    x64_op_rr(b, 1, 0x0F, 0xAF, dst, src, false);
+}
 /* test r32, r32 */
 static inline void x64_test_rr32(X64Buf *b, int a, int c) {
     x64_op_rr(b, 0, 0x85, -1, c, a, false);

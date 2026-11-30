@@ -3773,21 +3773,18 @@ static bool rse_is_rnat_slot(uint64_t addr) {
     return (addr & 0x1F8ull) == 0x1F8ull;
 }
 
+/* The backing-store address `regs` register slots from addr (SDM vol. 2,
+ * 6.5: BSP = BSPSTORE + 8 * (ndirty + (BSPSTORE{8:3} + ndirty) / 63)).
+ * addr may be a collection slot itself - software can write BSPSTORE (or
+ * leave it) there, and the RSE stores the collection word at it before the
+ * next register - so 0 registers from it is the following slot 0, and its
+ * group's slot 62 is 1 register before it. */
 static uint64_t rse_move_regs(uint64_t addr, int64_t regs) {
-    uint64_t slot = (addr >> 3) & 63;
-    if (regs > 0) {
-        uint64_t n = (uint64_t)regs;
-        /* 63 data slots per group. An anchor on the collection word
-         * itself takes its first step to slot zero of the next group. */
-        uint64_t collections = (slot == 63 ? n - 1 : n + slot) / 63;
-        return addr + (n + collections) * 8;
-    }
-    if (regs < 0) {
-        uint64_t n = UINT64_C(0) - (uint64_t)regs;
-        uint64_t collections = (n + 62 - slot) / 63;
-        return addr - (n + collections) * 8;
-    }
-    return addr;
+    int64_t slot = (int64_t)((addr >> 3) & 63);
+    int64_t delta = slot + regs;
+    if (regs < 0)
+        delta -= 62;
+    return addr + (uint64_t)((regs + delta / 63) * 8);
 }
 
 /* Count register slots (not RNAT words) in the loadrs byte window ending at
@@ -3813,6 +3810,14 @@ static uint64_t rse_addr(Merced *m, int64_t regs_pos) {
  * current frame - i.e. as long as real hardware wouldn't itself have needed
  * to background-spill past the 96-register physical file (see the
  * merced.h simplifications note). */
+/* AR.BSPSTORE: where the next spill goes.  Until the RSE moves past a value
+ * software wrote, that value itself (it may be a collection slot). */
+static uint64_t rse_bspstore(Merced *m) {
+    if (m->rse_flushed_regs == m->rse_anchor_regs)
+        return m->rse_anchor_addr;
+    return rse_addr(m, m->rse_flushed_regs);
+}
+
 static uint32_t rse_stack_slot(Merced *m, int64_t regs_pos) {
     int64_t rel = regs_pos - (int64_t)m->bof_total;
     int64_t idx = ((int64_t)m->bof + rel) % MERCED_RSE_CAPACITY;
@@ -3894,7 +3899,7 @@ static bool rse_fill_range(Merced *m, int64_t start, int64_t end,
         *st = mhalt(m, "RSE fill exceeds register capacity");
         return false;
     }
-    uint64_t store = rse_addr(m, m->rse_flushed_regs);
+    uint64_t store = rse_bspstore(m);
     uint64_t first_rnat = 0;
     uint64_t access = ISR_R | ISR_RS | (incomplete ? ISR_IR : 0);
     for (int64_t p = start; p < end; p++) {
@@ -5100,7 +5105,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
              * records.  Calls/returns move bof_total as frames change. */
             v = rse_addr(m, (int64_t)m->bof_total);
         else if (ar3 == AR_BSPSTORE)
-            v = rse_addr(m, m->rse_flushed_regs);
+            v = rse_bspstore(m);
         if (ar3 == AR_ITC && getenv("ITC_DEBUG"))
             fprintf(stderr, "merced: mov r%u=ar.itc -> %" PRIu64
                     " ip=%016" PRIx64 " ninsts=%" PRIu64 "\n",
@@ -6770,6 +6775,17 @@ bool merced_ia32_read(Merced *m, uint64_t va, unsigned size,
     return ia32_read_access(m, va, size, ifetch, ifetch ? ISR_X : ISR_R, value);
 }
 
+/* An instruction fetch's translation, then plain physical fetches: the IA-32
+ * decoder translates each page once per instruction (merced_ia32.c fetch()). */
+bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa) {
+    MercedStatus st;
+    return va_translate(m, va, true, false, ISR_X, pa, &st);
+}
+
+uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size) {
+    return phys_fetch(m, pa, size);
+}
+
 bool merced_ia32_read_for_write(Merced *m, uint64_t va, unsigned size,
                                 uint64_t *value) {
     return ia32_read_access(m, va, size, false, ISR_R | ISR_W, value);
@@ -7288,7 +7304,13 @@ MercedStatus merced_step(Merced *m) {
          * once per slot. */
         if (m->ninsts <= watch_ip_last[w] + 3 && watch_ip_hits[w]) break;
         watch_ip_last[w] = m->ninsts;
-        if (watch_ip_hits[w]++ < 8) {
+        static unsigned watch_max;
+        if (!watch_max) {
+            const char *e = getenv("MERCED_WATCH_MAX");   /* hits printed per IP */
+            watch_max = e ? (unsigned)strtoul(e, NULL, 0) : 8;
+            if (!watch_max) watch_max = 8;
+        }
+        if (watch_ip_hits[w]++ < watch_max) {
             fprintf(stderr, "merced: WATCH-IP %016" PRIX64 " hit #%u"
                     " ninsts=%" PRIu64 " b0=%016" PRIX64 " args",
                     watch_ip_addr[w], watch_ip_hits[w], m->ninsts, m->br[0]);

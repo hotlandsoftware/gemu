@@ -402,6 +402,27 @@ static unsigned pll_index(const Rage128 *r) {
     return REG(CLOCK_CNTL_INDEX) & 0x1Fu;
 }
 
+/* PLL_TEST_CNTL TEST_COUNT (31:24) counts edges of the test clock that
+ * TEST_DEBUG_MUX bit 8 enables; the RRG doesn't describe the source.  The
+ * video BIOS's microsecond delay clears the count and waits for 0x1C, which
+ * is a microsecond of XTALIN, so XTALIN it is.  While counting, the stored
+ * byte is the count less the free-running edge count, so no time of the
+ * last write has to be kept; it is converted when counting starts or stops. */
+static bool test_counting(const Rage128 *r) {
+    return (REG(TEST_DEBUG_MUX) & 0x100u) != 0;
+}
+
+static uint8_t test_edges(const Rage128 *r) {
+    return (uint8_t)(((unsigned __int128)r->wiring.clock(r->wiring.opaque) * XTALIN_HZ) /
+                     r->wiring.clock_hz);
+}
+
+static void test_count_rebase(Rage128 *r, bool starting) {
+    const uint8_t e = test_edges(r), c = (uint8_t)(r->pll[PLL_TEST_CNTL] >> 24);
+    r->pll[PLL_TEST_CNTL] = (r->pll[PLL_TEST_CNTL] & 0x00FFFFFFu) |
+                            (uint32_t)(uint8_t)(starting ? c - e : c + e) << 24;
+}
+
 static uint32_t pll_read(const Rage128 *r, unsigned idx) {
     if (!pll_info(idx)) {
         char key[24];
@@ -414,12 +435,8 @@ static uint32_t pll_read(const Rage128 *r, unsigned idx) {
     if (idx >= PPLL_REF_DIV && idx <= PLL_DIV_3) {
         v &= ~0x8000u;
     }
-    /* PLL_TEST_CNTL TEST_COUNT (31:24) counts edges of a test clock the RRG
-     * leaves undescribed (TEST_DEBUG_MUX selects it). With no source for the
-     * clock the counter holds what was written. */
-    if (idx == PLL_TEST_CNTL && (REG(TEST_DEBUG_MUX) & 0x100u)) {
-        r128_unimpl("pll-test-count", "PLL_TEST_CNTL TEST_COUNT clock (TEST_DEBUG_MUX 0x%08X): "
-                    "source undocumented, counter does not advance", REG(TEST_DEBUG_MUX));
+    if (idx == PLL_TEST_CNTL && test_counting(r)) {
+        v = (v & 0x00FFFFFFu) | (uint32_t)(uint8_t)((v >> 24) + test_edges(r)) << 24;
     }
     return v;
 }
@@ -429,6 +446,9 @@ static void pll_write(Rage128 *r, unsigned idx, uint32_t v) {
         char key[24];
         snprintf(key, sizeof key, "pll-%02x", idx);
         r128_unimpl(key, "PLL register 0x%02X written (not in the RRG)", idx);
+    }
+    if (idx == PLL_TEST_CNTL && test_counting(r)) {
+        v = (v & 0x00FFFFFFu) | (uint32_t)(uint8_t)((v >> 24) - test_edges(r)) << 24;
     }
     r->pll[idx & 63u] = v;
 }
@@ -614,7 +634,9 @@ void r128_reg_write(Rage128 *r, uint32_t off, uint32_t v, uint32_t mask) {
         /* PLL_WR_EN (CLOCK_CNTL_INDEX bit 7) gates writes. */
         if (REG(CLOCK_CNTL_INDEX) & 0x80u) {
             const unsigned idx = pll_index(r);
-            pll_write(r, idx, (r->pll[idx & 63u] & ~mask) | (v & mask));
+            /* TEST_COUNT's stored byte is relative while it counts */
+            const uint32_t cur = idx == PLL_TEST_CNTL ? pll_read(r, idx) : r->pll[idx & 63u];
+            pll_write(r, idx, (cur & ~mask) | (v & mask));
         }
         return;
     case PALETTE_DATA:
@@ -674,6 +696,14 @@ void r128_reg_write(Rage128 *r, uint32_t off, uint32_t v, uint32_t mask) {
     case CRTC_VLINE_CRNT_VLINE:
         REG(off) = (REG(off) & ~mask) | (v & mask & 0x7FFu);  /* CRTC_VLINE */
         return;
+    case TEST_DEBUG_MUX: {
+        const bool was = test_counting(r);
+        REG(off) = (REG(off) & ~mask) | (v & mask);
+        if (was != test_counting(r)) {
+            test_count_rebase(r, !was);
+        }
+        return;
+    }
     case CONFIG_APER_1_BASE:
         r128_unimpl("aper1-write", "CONFIG_APER_1_BASE written (aperture relocation not modelled)");
         return;
