@@ -593,6 +593,7 @@ static int32_t mouse_accumulate_axis(int32_t pending, int delta) {
 static void i2000_kbc_wire(Ia64I2000State *s) {
     s->kbc.kbd = &s->ps2_keyboard;
     s->kbc.aux = s->mouse_enabled ? &s->mouse : NULL;
+    i8042_sync_translate(&s->kbc);
 }
 
 /* The guest reset the mouse: drop host motion and buttons not yet sent. */
@@ -1086,6 +1087,10 @@ static bool io_kbc(Ia64I2000State *s, bool write, uint64_t port, unsigned size,
     if (size != 1)
         return false;
     if (write) {
+        if (getenv("KBC_DEBUG"))
+            fprintf(stderr, "KBC_DEBUG: write %#x <- %02x ip=%016" PRIx64
+                    " ninsts=%" PRIu64 "\n", (unsigned)port, (unsigned)(uint8_t)*v,
+                    s->cpu->ip, s->cpu->ninsts);
         if (port == 0x64) {                        /* 8042 command */
             i8042_write_command(&s->kbc, (uint8_t)*v);
         } else {                                   /* 8042/keyboard data */
@@ -1099,9 +1104,9 @@ static bool io_kbc(Ia64I2000State *s, bool write, uint64_t port, unsigned size,
          * a new one if another byte is waiting. */
         s->kbc_data_reads++;
         uint8_t b = i8042_read_data(&s->kbc);
-        if (getenv("MOUSE_DEBUG"))
-            fprintf(stderr, "MOUSE_DEBUG: port60 read -> %02x ninsts=%" PRIu64 "\n",
-                    b, s->cpu->ninsts);
+        if (getenv("MOUSE_DEBUG") || getenv("KBC_DEBUG"))
+            fprintf(stderr, "KBC_DEBUG: port60 read -> %02x ip=%016" PRIx64
+                    " ninsts=%" PRIu64 "\n", b, s->cpu->ip, s->cpu->ninsts);
         /* No re-raise here for a remaining mouse byte: the firmware's ISR
          * reads 60h before its legacy acknowledge, which would cancel it.
          * The acknowledge handler schedules the next byte's interrupt. */
@@ -2920,6 +2925,7 @@ static bool i2000_save_snapshot(Ia64I2000State *s, const char *path) {
  * saved state, not saved itself. */
 static void i2000_post_load(Ia64I2000State *s) {
     merced_flush_translation_cache(s->cpu);
+    i2000_kbc_wire(s);
     s->core->owed = 0;
     /* The processor's in-interrupt state isn't part of the CPU's state.
      * (The time base is saved, and with it what's counted from it: the
@@ -4514,6 +4520,7 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
     s->nvram_explicit = nvram_explicit;
     ps2_keyboard_init(&s->ps2_keyboard);
     ps2_mouse_init(&s->mouse);
+    i8042_sync_translate(&s->kbc);
     s->mouse_resets_seen = 0;
     /* mouse_enabled is a CLI-configured setting (-device mouse), not
      * protocol state - a reset should clear the aux device's transient

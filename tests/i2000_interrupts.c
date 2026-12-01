@@ -18,6 +18,9 @@ static Ia64I2000State *machine_with(bool mouse) {
                      .mouse_enabled = mouse};
     Ia64I2000State *s = ia64_i2000_create(&cfg);
     CHECK(s);
+    /* The 8042 translating, as the firmware sets it up: keys in set 1. */
+    s->kbc.command_byte |= 0x40;
+    i8042_sync_translate(&s->kbc);
     return s;
 }
 static Ia64I2000State *machine(void) { return machine_with(false); }

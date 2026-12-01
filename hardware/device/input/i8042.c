@@ -25,6 +25,11 @@ bool i8042_empty(const I8042 *k) {
            !ps2_keyboard_has_data(k->kbd);
 }
 
+void i8042_sync_translate(I8042 *k) {
+    if (k->kbd)
+        k->kbd->translated = (k->command_byte & 0x40) != 0;
+}
+
 static void reply(I8042 *k, uint8_t v) {
     k->out[0] = v;
     k->out_pos = 0;
@@ -75,6 +80,7 @@ void i8042_write_data(I8042 *k, uint8_t val) {
     switch (k->pending_write) {
     case 1:
         k->command_byte = val;
+        i8042_sync_translate(k);
         break;
     case 3:
         /* With nothing on the aux port the byte is consumed and no reply

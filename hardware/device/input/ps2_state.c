@@ -12,7 +12,8 @@ bool i8042_state_add(GemuDevice *d, const char *prefix, I8042 *x) {
     return ok;
 }
 
-/* Ps2Keyboard: every member, in order. */
+/* Ps2Keyboard, in order.  Excluded: translated (the 8042's; see
+ * i8042_sync_translate()). */
 bool ps2_keyboard_state_add(GemuDevice *d, const char *prefix, Ps2Keyboard *x) {
     bool ok = true;
     M(queue); M(queue_pos); M(queue_len); M(pending_command); M(leds); M(typematic);

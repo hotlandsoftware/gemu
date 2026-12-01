@@ -4,6 +4,10 @@
  * the first port and, optionally, a mouse (ps2_mouse.h) on the auxiliary
  * port.  Data at 60h, status (read) and commands (write) at 64h.
  *
+ * Command-byte bit 6 makes the controller translate the keyboard's
+ * scancode set 2 into set 1; the keyboard model queues keys in the
+ * resulting set (Ps2Keyboard.translated, kept in step here).
+ *
  * Controller commands: 20h/60h read/write the command byte, AAh self-test
  * (55h), ABh/A9h keyboard/aux interface tests (aux: 00h with a mouse
  * attached, 01h without), ADh/AEh and A7h/A8h disable/enable the ports
@@ -40,6 +44,9 @@ uint8_t i8042_read_data(I8042 *k);
 uint8_t i8042_read_status(const I8042 *k);
 void    i8042_write_data(I8042 *k, uint8_t val);
 void    i8042_write_command(I8042 *k, uint8_t cmd);
+/* Tell the keyboard whether the controller translates: after wiring it,
+ * and after a state load (the flag isn't keyboard state). */
+void    i8042_sync_translate(I8042 *k);
 
 /* A controller or keyboard byte waiting (the IRQ1 source). */
 bool    i8042_kbd_pending(const I8042 *k);
