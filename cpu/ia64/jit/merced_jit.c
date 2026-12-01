@@ -639,15 +639,36 @@ static unsigned mj_slot_fill(Merced *m, MercedJitBlock *b, unsigned i) {
 #define MOFF(field) ((int32_t)offsetof(Merced, field))
 
 typedef struct {
+    unsigned sof_checked;       /* lower bound proved on every continuing path */
+    uint64_t nat_clear[2];      /* logical GRs proved non-NaT, local to this block */
+    uint64_t dirty_gr[2];       /* stacked writes already marked dirty */
+    unsigned dirty_min;        /* proved rse_flushed_regs <= bof_total + this */
+} MJFacts;
+
+typedef struct {
     JitBackend *b;
     MercedJit *j;
     uint64_t key;               /* the block's key: a chained-to block's too */
     bool bn;
     unsigned sor8, rrb_gr, rrb_pr, sof;
     bool dyn_rrb;               /* rotation bases read from CFM at run time */
+    MJFacts facts;
+    unsigned qp;               /* current slot's qualifying predicate */
     unsigned pending;           /* native slots not yet charged to ninsts */
     uint8_t last_stop;          /* stop bit of the slot being translated */
 } MJGen;
+
+static void mj_forget_facts(MJGen *g) {
+    g->facts = (MJFacts){ .nat_clear = {1, 0}, .dirty_min = MERCED_RSE_CAPACITY };
+}
+
+static bool mj_nat_clear(const MJGen *g, unsigned r) {
+    return (g->facts.nat_clear[r / 64] >> (r % 64)) & 1;
+}
+
+static void mj_forget_nat(MJGen *g, unsigned r) {
+    if (r) g->facts.nat_clear[r / 64] &= ~(UINT64_C(1) << (r % 64));
+}
 
 static unsigned mj_stacked_index(const MJGen *g, unsigned r) {
     unsigned idx = r - 32;
@@ -697,7 +718,8 @@ static void mj_stacked_phys(MJGen *g, unsigned r) {
  * for a rotating register. */
 static void mj_gr_read(MJGen *g, unsigned r, JitReg val, JitReg nat) {
     JitBackend *b = g->b;
-    bool want_nat = nat != JIT_NREGS;
+    bool zero_nat = nat != JIT_NREGS && mj_nat_clear(g, r);
+    bool want_nat = nat != JIT_NREGS && !zero_nat;
     if (r == 0) {
         jit_movi(b, val, 0);
         if (want_nat) jit_movi(b, nat, 0);
@@ -712,6 +734,21 @@ static void mj_gr_read(MJGen *g, unsigned r, JitReg val, JitReg nat) {
         jit_ld_envx(b, val, MOFF(gr_stack), JIT_T5, 8, 8);
         if (want_nat) jit_ld_envx(b, nat, MOFF(nat_stack), JIT_T5, 1, 1);
     }
+    if (zero_nat) jit_movi(b, nat, 0);
+}
+
+/* Native arithmetic can omit even the zero materialization and NaT OR. */
+static JitReg mj_gr_read_nat(MJGen *g, unsigned r, JitReg val, JitReg nat) {
+    if (mj_nat_clear(g, r)) nat = JIT_NREGS;
+    mj_gr_read(g, r, val, nat);
+    return nat;
+}
+
+static JitReg mj_nat_or(MJGen *g, JitReg a, JitReg b) {
+    if (a == JIT_NREGS) return b;
+    if (b == JIT_NREGS) return a;
+    jit_op(g->b, JIT_OR, a, a, b);
+    return a;
 }
 
 /* GR[r] = val, NaT = nat (JIT_NREGS for 0).  gr_write_inl()'s sequence,
@@ -720,6 +757,11 @@ static void mj_gr_write(MJGen *g, unsigned r, JitReg val, JitReg nat) {
     JitBackend *b = g->b;
     if (r == 0)
         return;
+    bool write_nat = nat != JIT_NREGS || !mj_nat_clear(g, r);
+    /* A conditional clear establishes no new fact at its merge. Unknown
+     * writes invalidate the fact even when the predicate could be false. */
+    if (nat != JIT_NREGS) mj_forget_nat(g, r);
+    else if (!g->qp) g->facts.nat_clear[r / 64] |= UINT64_C(1) << (r % 64);
     if (r < 32) {
         bool st = r < 16 || g->bn;
         int32_t voff = st ? MOFF(gr_static) + 8 * (int32_t)r
@@ -728,7 +770,7 @@ static void mj_gr_write(MJGen *g, unsigned r, JitReg val, JitReg nat) {
                           : MOFF(nat_bank0) + (int32_t)(r - 16);
         jit_st_env(b, voff, val, 8);
         if (nat != JIT_NREGS) jit_st_env(b, noff, nat, 1);
-        else                  jit_st_envi(b, noff, 0, 1);
+        else if (write_nat)   jit_st_envi(b, noff, 0, 1);
         return;
     }
     /* T4 = logical index, T5 = physical */
@@ -738,7 +780,19 @@ static void mj_gr_write(MJGen *g, unsigned r, JitReg val, JitReg nat) {
     jit_opi(b, JIT_AND, JIT_T5, JIT_T5, MERCED_RSE_CAPACITY - 1);
     jit_st_envx(b, MOFF(gr_stack), JIT_T5, 8, val, 8);
     if (nat != JIT_NREGS) jit_st_envx(b, MOFF(nat_stack), JIT_T5, 1, nat, 1);
-    else                  jit_st_envxi(b, MOFF(nat_stack), JIT_T5, 1, 0, 1);
+    else if (write_nat)   jit_st_envxi(b, MOFF(nat_stack), JIT_T5, 1, 0, 1);
+    /* Stacked writes only lower the dirty boundary. An earlier guaranteed
+     * write covers this register, and every higher fixed logical index,
+     * until a helper or allocation invalidates the frame facts. */
+    uint64_t bit = UINT64_C(1) << (r % 64);
+    bool fixed = !mj_gr_dyn(g, r);
+    unsigned idx = mj_stacked_index(g, r);
+    if ((g->facts.dirty_gr[r / 64] & bit) || (fixed && idx >= g->facts.dirty_min))
+        return;
+    if (!g->qp) {
+        g->facts.dirty_gr[r / 64] |= bit;
+        if (fixed && idx < g->facts.dirty_min) g->facts.dirty_min = idx;
+    }
     /* if (bof_total + logical < rse_flushed_regs) rse_flushed_regs = ...; */
     JitLabel skip = jit_label(b);
     jit_ld_env(b, JIT_T5, MOFF(bof_total), 8);
@@ -930,11 +984,12 @@ static void mj_gen_alu(MJGen *g, const MercedTbEntry *tb, unsigned s) {
     unsigned op = tb->op[s];
     int64_t imm = tb->imm[s];
     JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
-    mj_gr_read(g, tb->a3[s], JIT_T0, JIT_T1);                 /* b = r3 */
+    JitReg nat = mj_gr_read_nat(g, tb->a3[s], JIT_T0, JIT_T1); /* b = r3 */
+    JitReg nat2;
     switch (op) {
     case FOP_ADD: case FOP_SUB: case FOP_AND: case FOP_ANDCM:
     case FOP_OR: case FOP_XOR: case FOP_SHLADD:
-        mj_gr_read(g, tb->a2[s], JIT_T2, JIT_T3);             /* a = r2 */
+        nat2 = mj_gr_read_nat(g, tb->a2[s], JIT_T2, JIT_T3);
         switch (op) {
         case FOP_ADD:
             jit_op(b, JIT_ADD, JIT_T0, JIT_T0, JIT_T2);
@@ -953,7 +1008,7 @@ static void mj_gen_alu(MJGen *g, const MercedTbEntry *tb, unsigned s) {
             jit_op(b, JIT_ADD, JIT_T0, JIT_T0, JIT_T2);
             break;
         }
-        jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T3);
+        nat = mj_nat_or(g, nat, nat2);
         break;
     default:
         switch (op) {
@@ -968,7 +1023,7 @@ static void mj_gen_alu(MJGen *g, const MercedTbEntry *tb, unsigned s) {
         }
         break;
     }
-    mj_gr_write(g, tb->a1[s], JIT_T0, JIT_T1);
+    mj_gr_write(g, tb->a1[s], JIT_T0, nat);
     mj_end_skip(g, skip);
 }
 
@@ -978,9 +1033,9 @@ static void mj_gen_ext(MJGen *g, const MercedTbEntry *tb, unsigned s) {
         [4] = JIT_SX8, [5] = JIT_SX16, [6] = JIT_SX32,
     };
     JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
-    mj_gr_read(g, tb->a3[s], JIT_T0, JIT_T1);
+    JitReg nat = mj_gr_read_nat(g, tb->a3[s], JIT_T0, JIT_T1);
     jit_ext(g->b, ext[tb->x[s] & 7], JIT_T0, JIT_T0);
-    mj_gr_write(g, tb->a1[s], JIT_T0, JIT_T1);
+    mj_gr_write(g, tb->a1[s], JIT_T0, nat);
     mj_end_skip(g, skip);
 }
 
@@ -997,17 +1052,17 @@ static void mj_gen_cmp(MJGen *g, const MercedTbEntry *tb, unsigned s) {
 
     if (qpr)
         mj_br_pred_false(g, qpr, qp_false);
-    mj_gr_read(g, tb->a3[s], JIT_T0, JIT_T1);                 /* b */
+    JitReg nreg = mj_gr_read_nat(g, tb->a3[s], JIT_T0, JIT_T1); /* b */
     if (x & CMPF_IMM) {
         jit_movi(b, JIT_T2, (uint64_t)(int64_t)tb->imm[s]);   /* a */
     } else {
-        mj_gr_read(g, (unsigned)tb->imm[s], JIT_T2, JIT_T3);
-        jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T3);
+        nreg = mj_nat_or(g, nreg,
+                        mj_gr_read_nat(g, (unsigned)tb->imm[s], JIT_T2, JIT_T3));
     }
     JitCond cc = (x & CMPF_REL) == CMPF_LT ? JIT_LT :
                  (x & CMPF_REL) == CMPF_LTU ? JIT_LTU : JIT_EQ;
+    if (nreg != JIT_NREGS) jit_bri(b, JIT_NE, nreg, 0, 64, nat);
     jit_setcond(b, cc, JIT_T3, JIT_T2, JIT_T0, bits);         /* a rel b */
-    jit_bri(b, JIT_NE, JIT_T1, 0, 64, nat);
     mj_pr_write_reg(g, p1, JIT_T3, false);
     mj_pr_write_reg(g, p2, JIT_T3, true);
     jit_jmp(b, done);
@@ -1104,23 +1159,24 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
         unsigned pos = (unsigned)bits(raw, 14, 6);
         unsigned len = (unsigned)bits(raw, 27, 6) + 1;
         if (len > 64 - pos) len = 64 - pos;
-        mj_gr_read(g, r3, JIT_T0, JIT_T1);
+        JitReg nat = mj_gr_read_nat(g, r3, JIT_T0, JIT_T1);
         jit_shli(b, JIT_T0, JIT_T0, 64 - pos - len);
         if (bits(raw, 13, 1)) jit_sari(b, JIT_T0, JIT_T0, 64 - len);
         else                     jit_shri(b, JIT_T0, JIT_T0, 64 - len);
-        mj_gr_write(g, r1, JIT_T0, JIT_T1);
+        mj_gr_write(g, r1, JIT_T0, nat);
     } else if (major == 5 && x2 == 3 && !x) {       /* shrp */
         unsigned count = (unsigned)bits(raw, 27, 6);
-        mj_gr_read(g, r3, JIT_T0, JIT_T1);
-        mj_gr_read(g, r2, JIT_T2, JIT_T3);
+        JitReg nat = mj_gr_read_nat(g, r3, JIT_T0, JIT_T1);
+        JitReg nat2 = mj_gr_read_nat(g, r2, JIT_T2, JIT_T3);
         if (count) {
             jit_shri(b, JIT_T0, JIT_T0, count);
             jit_shli(b, JIT_T2, JIT_T2, 64 - count);
             jit_op(b, JIT_OR, JIT_T0, JIT_T0, JIT_T2);
         }
-        jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T3);
-        mj_gr_write(g, r1, JIT_T0, JIT_T1);
+        nat = mj_nat_or(g, nat, nat2);
+        mj_gr_write(g, r1, JIT_T0, nat);
     } else {                                      /* dep / dep.z */
+        JitReg nat = JIT_NREGS;
         unsigned pos, len = (unsigned)bits(raw, 27, major == 4 ? 4 : 6) + 1;
         bool zero = major == 5 && x2 == 1;
         if (major == 4) {
@@ -1136,20 +1192,19 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
                                                  bits(raw, 13, 7), 8)
                                 : bits(raw, 36, 1) ? UINT64_MAX : 0;
             jit_movi(b, JIT_T0, imm);
-            jit_movi(b, JIT_T1, 0);
         } else {
-            mj_gr_read(g, r2, JIT_T0, JIT_T1);
+            nat = mj_gr_read_nat(g, r2, JIT_T0, JIT_T1);
         }
         uint64_t mask = UINT64_MAX >> (64 - len);
         jit_opi(b, JIT_AND, JIT_T0, JIT_T0, (int64_t)mask);
         jit_shli(b, JIT_T0, JIT_T0, pos);
         if (!zero) {
-            mj_gr_read(g, r3, JIT_T2, JIT_T3);
+            JitReg nat2 = mj_gr_read_nat(g, r3, JIT_T2, JIT_T3);
             jit_opi(b, JIT_AND, JIT_T2, JIT_T2, (int64_t)~(mask << pos));
             jit_op(b, JIT_OR, JIT_T0, JIT_T0, JIT_T2);
-            jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T3);
+            nat = mj_nat_or(g, nat, nat2);
         }
-        mj_gr_write(g, r1, JIT_T0, JIT_T1);
+        mj_gr_write(g, r1, JIT_T0, nat);
     }
     mj_end_skip(g, skip);
 }
@@ -1345,6 +1400,8 @@ static uint64_t mj_next_ip(const MercedJitSlot *js, const MercedTbEntry *tb) {
  * the Illegal Operation fault).  Clobbers T4. */
 static void mj_gen_oof_guard(MJGen *g, const MercedJitBlock *blk, unsigned i,
                              unsigned r) {
+    if (r - 31 <= g->facts.sof_checked)
+        return;
     JitBackend *b = g->b;
     JitLabel in_frame = jit_label(b);
     jit_ld_env(b, JIT_T4, MOFF(cfm), 8);
@@ -1366,6 +1423,9 @@ static void mj_gen_oof_guard(MJGen *g, const MercedJitBlock *blk, unsigned i,
         jit_reti(b, i);
     }
     jit_bind(b, in_frame);
+    /* This guard precedes predication: even a skipped write reaches the
+     * following native slot only after the frame check succeeded. */
+    g->facts.sof_checked = r - 31;
 }
 
 /* Before a slot that calls into the interpreter: bring the CPU up to date
@@ -1398,6 +1458,8 @@ static bool mj_dyn_branch(const MercedTbEntry *tb, unsigned s) {
 /* Slot i through mj_slot() (or mj_slot_fill()).  Expects mj_gen_sync(). */
 static void mj_gen_call(MJGen *g, const MercedJitBlock *blk, unsigned i,
                         bool fill) {
+    /* A full interpreter helper can change the frame or register mapping. */
+    mj_forget_facts(g);
     JitBackend *b = g->b;
     JitLabel cont = jit_label(b);
     const MercedJitSlot *js = &blk->slots[i];
@@ -1726,7 +1788,11 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
         jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->mem_host);
         jit_ld(b, JIT_T3, JIT_T4, 0, 8);
         jit_ld(b, JIT_T1, JIT_T3, 0, size);
+        MJFacts before_write = g->facts;
         mj_gr_write(g, r1, JIT_T1, JIT_NREGS);
+        /* An ALAT hit skips the write and its dirty-boundary update.
+         * Clearing NaT/lowering the boundary preserves all incoming facts. */
+        g->facts = before_write;
         jit_bind(b, no_write);
         if (x & (LDST_INC_IMM | LDST_INC_REG)) {
             mj_gr_read(g, r3, JIT_T0, JIT_T1);
@@ -1833,10 +1899,12 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
      * block after it: the helper has charged these slots, whereas the hot
      * path keeps them pending until the next sync or exit. */
     unsigned pending = g->pending;
+    MJFacts facts = g->facts;
     mj_gen_sync(g, blk, i);
     mj_gen_call(g, blk, i, true);
     jit_reti(b, i + 1);
     g->pending = pending;
+    g->facts = facts;           /* the slow path returns; only RAM hits join */
 
     /* Inline RAM and the ALAT helpers cannot fault or observe the deferred
      * IP/counters.  Account this slot together with adjacent native slots. */
@@ -2028,6 +2096,7 @@ static void mj_gen_brcall(MJGen *g, const MercedJitBlock *blk, unsigned i) {
  * CFM's frame changes; a new sor changes the block key, so the block ends
  * after it.  r1 is in the new frame (mj_classify()), no out-of-frame guard. */
 static void mj_gen_alloc(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    mj_forget_facts(g);
     JitBackend *b = g->b;
     const MercedJitSlot *js = &blk->slots[i];
     const MercedTbEntry *tb = &blk->tbs[js->bundle];
@@ -2051,6 +2120,8 @@ static void mj_gen_alloc(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_st_env(b, MOFF(cfm), JIT_T4, 8);
     jit_ld_env(b, JIT_T0, MOFF(ar) + 8 * AR_PFS, 8);
     mj_gr_write(g, r1, JIT_T0, JIT_NREGS);
+    MJFacts allocated = g->facts;
+    allocated.sof_checked = sof;
     jit_jmp(b, done);
 
     jit_bind(b, slow);
@@ -2066,6 +2137,9 @@ static void mj_gen_alloc(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     if (sor * 8 != g->sor8 && i + 1 < blk->n_slots)
         jit_reti(b, i + 1);                 /* new key: the next block */
     jit_bind(b, called);
+    /* Both successful paths establish this frame and write a non-NaT PFS.
+     * Faults and key changes leave via the helper or the return above. */
+    g->facts = allocated;
 }
 
 /* exec_m_sys()'s interrupt-mask operations and empty data serialization.
@@ -2111,10 +2185,12 @@ static void mj_gen_sys(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_jmp(b, done);
     jit_bind(b, slow);
     unsigned pending = g->pending;
+    MJFacts facts = g->facts;
     mj_gen_sync(g, blk, i);
     mj_gen_call(g, blk, i, false);
     jit_reti(b, i + 1);
     g->pending = pending;
+    g->facts = facts;           /* the system helper always leaves the block */
     jit_bind(b, done);
 }
 
@@ -2166,8 +2242,10 @@ static void mj_gen_fma(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_bri(b, JIT_EQ, JIT_T0, 0, 64, done);
     jit_reti(b, i + 1);
     jit_bind(b, slow);
+    MJFacts facts = g->facts;
     mj_gen_call(g, blk, i, false);
     jit_reti(b, i + 1);
+    g->facts = facts;           /* successful FMA does not change GRs or CFM */
     jit_bind(b, done);
 }
 
@@ -2211,6 +2289,7 @@ static void mj_gen_ar(MJGen *g, const MercedJitBlock *blk, unsigned i) {
 static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
     MJGen gen, *g = &gen;
     memset(g, 0, sizeof(*g));
+    mj_forget_facts(g);
     g->b = j->be;
     g->j = j;
     g->key = blk->key;
@@ -2230,6 +2309,7 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         unsigned s = js->slot;
         uint64_t bva = js->ip & ~UINT64_C(0xF);
         g->last_stop = tb->stop[s];
+        g->qp = tb->qpr[s];
         MJHow how = mj_classify(tb, s);
         unsigned oof_r = how == MJ_NOP || how == MJ_CALL || how == MJ_SYS || how == MJ_FMA ? 0
                        : mj_stacked_dest(tb, s);

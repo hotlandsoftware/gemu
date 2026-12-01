@@ -602,6 +602,212 @@ static int compare_run_boundaries(Mem mem[2], Merced *cpu[2], unsigned budget) {
     return bad;
 }
 
+/* Facts must survive only dominating checks/writes: cover skipped clears,
+ * NaT-producing overwrites, helper returns, ALAT hits, frame shrinkage and
+ * larger later destinations, including banked/rotating registers. The
+ * forwarding cases also cover T0 clobbers before/after a guest GR read. */
+static int block_fact_cases(void) {
+    static const unsigned budgets[] = {1, 7, 24, 64};
+    static const unsigned frames[] = {8, 9, 20};
+    unsigned cases = 0;
+    for (unsigned form = 0; form < 30; form++)
+    for (unsigned pred = 0; pred < 2; pred++)
+    for (unsigned bank = 0; bank < 2; bank++)
+    for (unsigned rotate = 0; rotate < 2; rotate++)
+    for (unsigned frame = 0; frame < sizeof(frames) / sizeof(frames[0]); frame++)
+    for (unsigned k = 0; k < sizeof(budgets) / sizeof(budgets[0]); k++) {
+        Mem mem[2];
+        Merced *cpu[2];
+        for (int e = 0; e < 2; e++) {
+            mem[e].ram = calloc(1, RAM_SIZE);
+            for (unsigned a = 0; a < RAM_SIZE; a += 16)
+                put_deadloop(mem[e].ram + a);
+            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+                              .read = mem_read, .write = mem_write };
+            Merced *m = cpu[e] = merced_create(&bus);
+            if (e) {
+                merced_set_accel(m, MERCED_ACCEL_JIT);
+                merced_set_direct_ram(m, mem_page);
+            }
+            m->ip = CODE_BASE;
+            m->psr = (UINT64_C(1) << 13) | ((uint64_t)bank << 44);
+            m->pr = pred ? 3 : 1;
+            m->cfm = frames[frame];
+            if (rotate) m->cfm |= F(1,14,4) | F(7,18,7) | F(43,32,6);
+            m->bof = MERCED_RSE_CAPACITY - 4;
+            m->bof_total = 100000;
+            m->rse_flushed_regs = m->bof_total + 96;
+            memset(m->nat_static, 1, sizeof(m->nat_static));
+            memset(m->nat_bank0, 1, sizeof(m->nat_bank0));
+            memset(m->nat_stack, 1, sizeof(m->nat_stack));
+            m->nat_static[0] = m->nat_static[2] = m->nat_static[6] = 0;
+            if (form == 5) m->nat_static[6] = 1; /* deferred ld.s sets NaT */
+            m->gr_static[2] = DATA_BASE;
+            m->gr_static[5] = form == 25 ? DATA_BASE : 0x1234; /* NaT source */
+            m->gr_static[6] = DATA_BASE + 1;
+            m->ar[36] = UINT64_MAX;               /* ld8.fill restores NaT */
+            m->ar[44] = 100;
+            m->cr[1] = k == 1 ? 113 : 0;
+            m->cr[2] = 0x40000;
+            m->group_start = 1;
+            uint8_t *c = mem[e].ram + CODE_BASE;
+            uint64_t ld = F(4,37,4) | F(3,30,6) | F(2,20,7);
+            put_bundle(c, 0x01, ld | F(11,6,7), a4_adds(19, 1, 0), NOP_MI);
+            if (form == 7)
+                put_bundle(c, 0x01, ld | F(8,30,6) | F(40,6,7),
+                           a4_adds(19, 1, 0), NOP_MI);
+            put_bundle(c + 0x10, 0x01, a4_adds(40, 1, form == 7 ? 5 : 19) |
+                       (form == 1 ? 1 : 0), NOP_MI, NOP_MI);
+            uint64_t change = a4_adds(40, 2, 40);
+            if (form == 2) change = a4_adds(40, 0, 5) | 1;
+            if (form == 3) change = F(4,37,4) | F(0x1B,30,6) |
+                                    F(2,20,7) | F(40,6,7);
+            if (form == 4) change = F(1,37,4) | F(6,33,3) |
+                                    F(4,13,7) | F(8,6,7); /* alloc: shrink */
+            if (form == 5) change = F(4,37,4) | F(7,30,6) |
+                                    F(6,20,7) | F(40,6,7);
+            if (form == 6) change = ld | F(40,6,7);
+            if (form == 7) change = F(4,37,4) | F(0x27,30,6) |
+                                    F(2,20,7) | F(40,6,7); /* ld8.c.nc */
+            put_bundle(c + 0x20, 0x01, change, NOP_MI, NOP_MI);
+            put_bundle(c + 0x30, 0x01, a4_adds(38, 1, 40), NOP_MI, NOP_MI);
+            put_bundle(c + 0x40, 0x01, a4_adds(19, 2, 38), NOP_MI, NOP_MI);
+            /* This requires a larger frame than the earlier dominating check. */
+            put_bundle(c + 0x50, 0x01, a4_adds(51, 3, 19), NOP_MI, NOP_MI);
+            if (form == 8) {
+                /* A pre-existing ALAT hit skips a write into a clean frame.
+                 * It proves neither a clear NaT bit nor a dirty boundary. */
+                m->alat[0].valid = true;
+                m->alat[0].reg = 36;
+                m->alat[0].phys_addr = DATA_BASE;
+                m->alat[0].size = 8;
+                m->alat_valid_mask = 1;
+                put_bundle(c + 0x10, 0x01, F(4,37,4) | F(0x27,30,6) |
+                           F(2,20,7) | F(36,6,7), NOP_MI, NOP_MI);
+                put_bundle(c + 0x20, 0x01, a4_adds(40, 1, 0), NOP_MI, NOP_MI);
+                put_bundle(c + 0x30, 0x01, a4_adds(38, 1, 36), NOP_MI, NOP_MI);
+            }
+            if (form >= 9) {
+                unsigned source = form == 10 || form == 17 || form == 18 ||
+                                  form == 19 ? 5 : 19;
+                put_bundle(c + 0x10, 0x01, a4_adds(40, 1, source), NOP_MI, NOP_MI);
+                if (form == 22 || form == 23) {
+                    /* Only the second source has NaT, so the result's NaT
+                     * remains in T3 instead of the usual T1. */
+                    uint64_t add = F(8,37,4) | F(19,20,7) | F(5,13,7) | F(40,6,7);
+                    put_bundle(c + 0x10, 0x01, add, NOP_MI, NOP_MI);
+                }
+                if (form >= 24)
+                    put_bundle(c + 0x10, 0x01,
+                               a4_adds(40, form == 27 ? 1 : 0, form == 25 ? 5 : 2),
+                               NOP_MI, NOP_MI);
+                uint64_t op = a4_adds(38, 7, 40);
+                bool i_unit = false, use_result = true;
+                switch (form) {
+                case 9:  /* cached value is the second T0/T2 operand */
+                case 10: /* both operands alias, with a nonzero NaT */
+                    op = F(8,37,4) | F(form == 9 ? 19 : 40,20,7) |
+                         F(40,13,7) | F(38,6,7);
+                    break;
+                case 11: /* a skipped producer must not publish its result */
+                    op |= 1;
+                    break;
+                case 12: /* compare overwrites T0 but writes no GR */
+                    op = F(0xE,37,4) | F(9,27,6) | F(5,20,7) |
+                         F(19,13,7) | F(8,6,6);
+                    use_result = false;
+                    break;
+                case 13: /* dep imm overwrites T0 before reading its background */
+                    op = F(5,37,4) | F(3,34,2) | F(1,33,1) | F(1,36,1) |
+                         F(7,27,6) | F(40,20,7) | F(63,14,6) | F(38,6,7);
+                    i_unit = true;
+                    break;
+                case 14: /* a full helper returns a status in T0 */
+                    op = F(0x32,27,6) | F(44,20,7) | F(11,6,7); /* ar.itc */
+                    i_unit = true;
+                    use_result = false;
+                    break;
+                case 15: /* inline RAM accesses reuse the integer temporaries */
+                    op = ld | F(11,6,7);
+                    use_result = false;
+                    break;
+                case 16: /* a different result replaces the previously cached GR */
+                    op = F(0x30,27,6) | F(11,6,7); /* mov r11 = ip */
+                    i_unit = true;
+                    use_result = false;
+                    break;
+                case 17: /* dep modifies its first input before reading the second */
+                    op = F(4,37,4) | F(7,27,4) | F(3,31,2) | F(1,33,1) |
+                         F(3,34,2) | F(1,36,1) | F(19,13,7) |
+                         F(40,20,7) | F(38,6,7);
+                    i_unit = true;
+                    break;
+                case 18: /* extract forwards both a value and its nonzero NaT */
+                    op = F(5,37,4) | F(1,34,2) | F(7,27,6) |
+                         F(40,20,7) | F(4,14,6) | F(38,6,7);
+                    i_unit = true;
+                    break;
+                case 19: /* shrp's second operand is the cached result */
+                    op = F(5,37,4) | F(3,34,2) | F(8,27,6) |
+                         F(19,20,7) | F(40,13,7) | F(38,6,7);
+                    i_unit = true;
+                    break;
+                case 20: /* a discarded r0 result cannot keep the old T0 mapping */
+                    op = a4_adds(0, 2, 40);
+                    use_result = false;
+                    break;
+                case 21: /* mov b0 = r5 loads T0 without producing a GR result */
+                    op = F(7,33,3) | F(5,13,7);
+                    i_unit = true;
+                    use_result = false;
+                    break;
+                case 22: /* cached T3 NaT must move to the first source's T1 */
+                    break;
+                case 23: /* cached T3 NaT must survive the first source load */
+                    op = F(8,37,4) | F(5,20,7) | F(40,13,7) | F(38,6,7);
+                    break;
+                case 24: /* a RAM hit consumes the computed address */
+                case 25: /* ld.s's PSR test must not corrupt the forwarded NaT */
+                case 27: /* a misaligned address takes the slow fault path */
+                case 28: /* a skipped memory operation leaves no cached value */
+                    op = F(4,37,4) | F(form == 25 ? 7 : 3,30,6) |
+                         F(40,20,7) | F(11,6,7) | (form == 28 ? 1 : 0);
+                    use_result = false;
+                    break;
+                case 26: /* store with post-increment replaces the base */
+                    op = F(5,37,4) | F(0x33,30,6) | F(40,20,7) |
+                         F(19,13,7) | F(8,6,7);
+                    use_result = false;
+                    break;
+                case 29: /* load into its own base, then post-increment it */
+                    op = F(5,37,4) | F(3,30,6) | F(40,20,7) |
+                         F(8,13,7) | F(40,6,7);
+                    use_result = false;
+                    break;
+                }
+                put_bundle(c + 0x20, 0x01, i_unit ? NOP_MI : op,
+                           i_unit ? op : NOP_MI, NOP_MI);
+                put_bundle(c + 0x30, 0x01, a4_adds(40, 1, use_result ? 38 : 40),
+                           NOP_MI, NOP_MI);
+                put_bundle(c + 0x40, 0x01, a4_adds(19, 2, 40), NOP_MI, NOP_MI);
+            }
+        }
+        int bad = compare_run_boundaries(mem, cpu, budgets[k]);
+        for (int e = 0; e < 2; e++) {
+            merced_destroy(cpu[e]);
+            free(mem[e].ram);
+        }
+        if (bad) {
+            fprintf(stderr, "block facts: form=%u pred=%u bank=%u rotate=%u frame=%u\n",
+                    form, pred, bank, rotate, frame);
+            return 1;
+        }
+        cases++;
+    }
+    printf("merced_jit: %u block-fact cases identical at every run boundary\n", cases);
+    return 0;
+}
+
 /* Compare at every run boundary, including a timer deadline or fault after
  * several successful RAM accesses.  The JIT may defer their IP and counters
  * internally, but a helper, interruption or return must see exact state. */
@@ -1019,6 +1225,7 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
 }
 
 int main(int argc, char **argv) {
+    if (block_fact_cases()) return 1;
     if (fma_sync_cases()) return 1;
     if (purge_count_cases()) return 1;
     if (memory_sync_cases()) return 1;
