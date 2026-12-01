@@ -39,8 +39,9 @@
  *     data access must reach it, which translated code's direct RAM access
  *     and fetch-free dispatch bypass: no block is entered, and a helper
  *     slot that starts the model's observation ends the block.
- *   - Native slots never change anything those conditions read.  Helper
- *     slots might, so after each one mj_slot() re-checks them (plus the
+ *   - Native fast paths preserve those conditions or guard the changes:
+ *     enabling PSR.i with a deliverable interrupt takes the helper path.
+ *     After helper slots mj_slot() re-checks the conditions (plus the
  *     block's own validity: key, code page, translation generation) and
  *     leaves the block if anything changed or the slot redirected IP.
  *   - ninsts/ITC accounting for runs of native slots is batched and flushed
@@ -122,9 +123,9 @@ typedef struct MercedJit {
     uint64_t mem_host;      /* an inline load's host address across a helper call */
     /* Block chaining (mj_gen_chain()): set by mj_run() before each entry.
      * chain_left is how many more slots may run before the caller's budget
-     * or the ITM deadline; chain_slots counts slots run by blocks chained
-     * to, which the entered block's return value doesn't include. */
-    uint32_t chain_left, chain_slots;
+     * or the ITM deadline.  Its decrease counts slots from completed blocks
+     * in the chain; the final block's return value accounts for the rest. */
+    uint32_t chain_left;
     JitBackend *be;         /* host code buffer (jit/jit_backend.h) */
     MercedJitBlock *hash[MJ_HASH_SIZE];
     /* The last block entered at each (hashed) IP: most entries hit here
@@ -256,6 +257,16 @@ static void mj_destroy(MercedJit *j) {
 
 /* ── interrupt / timer conditions ─────────────────────────────────────── */
 
+/* Are any maskable sources deliverable if PSR.i is enabled? */
+static bool mj_maskable_irq(Merced *m) {
+    if (!(m->psr & PSR_IC))
+        return false;
+    if (ext_highest_unmasked(m) >= 0)
+        return true;
+    return m->timer_pending && !(m->cr[CR_ITV] & (1ull << 16)) &&
+           interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]);
+}
+
 /* Could merced_step() deliver an interruption at a group boundary in the
  * current state?  (fast_step()'s conditions without the group_start test.)
  * While IVA is 0, ami_ivt_handoff_pending() depends on the IP, which moves
@@ -268,12 +279,16 @@ static bool mj_irq_blocks(Merced *m) {
         return true;
     if (pmi_deliverable(m))
         return true;
-    if (!(m->psr & PSR_I) || !(m->psr & PSR_IC))
+    if (!(m->psr & PSR_I))
         return false;
-    if (ext_highest_unmasked(m) >= 0)
-        return true;
-    return m->timer_pending && !(m->cr[CR_ITV] & (1ull << 16)) &&
-           interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]);
+    return mj_maskable_irq(m);
+}
+
+/* Pure query for ssm PSR.i: its pending sources may all be masked. */
+static uintptr_t mj_irq_on_enable(Merced *m, uintptr_t unused1, uintptr_t unused2) {
+    (void)unused1;
+    (void)unused2;
+    return mj_maskable_irq(m);
 }
 
 /* Would charging `slots` more slots to the ITC cross cr.itm (latching the
@@ -482,6 +497,130 @@ static unsigned mj_slot_fp(Merced *m, MercedJitBlock *b, unsigned i) {
         return 1;
     }
     return redirected || i + 1 == b->n_slots;
+}
+
+static bool mj_sal_shim_bundle(uint64_t bva);
+
+/* After a taken branch run by a helper: the block translated at the new IP,
+ * if it may run now, with the commit mj_gen_chain() makes (k: the slots the
+ * leaving block ran).  The leaving block's other entry conditions still
+ * hold (its slots change none of them); a branch can change only the IP,
+ * CFM (so the key) and, for br.ret, PSR.cpl, which no condition reads.
+ * The native call/resident-return helpers cannot fault or change interrupt
+ * admission; the chain budget prevents a timer crossing.  fast_slot() can
+ * also redirect on a fault, so its path must re-check those conditions. */
+static MercedJitBlock *mj_chain_dynamic(Merced *m, MercedJit *j,
+                                        MercedTranslationCache *tc,
+                                        unsigned k, bool native) {
+    uint64_t ip = m->ip;
+    if (tc->exit_request || j->flush_pending || (ip & 0xF) > 2 ||
+        (!native && (mj_extras(m) || mj_irq_blocks(m))) ||
+        mj_sal_shim_bundle(ip & ~UINT64_C(0xF)))
+        return NULL;
+    uint64_t key = mj_key(m);
+    MercedJitBlock **jc = &j->jmp_cache[mj_jmp_index(ip)];
+    MercedJitBlock *blk = *jc;
+    if (!blk || blk->va != ip || blk->key != key) {
+        blk = j->hash[mj_hash(ip, key)];
+        while (blk && !(blk->va == ip && blk->key == key))
+            blk = blk->hash_next;
+        if (!blk) return NULL;
+        *jc = blk;
+    }
+    if (!blk->n_slots || (uint64_t)blk->n_slots + k > j->chain_left ||
+        blk->tgen != tc->translation_generation ||
+        blk->code_gen != tc->page_generation[blk->pgidx])
+        return NULL;
+    j->chain_left -= k;
+    j->dirty += blk->stores;
+    tc->fetch_ed = blk->code_ed;
+    j->stats.chained++;
+    return blk;
+}
+
+/* br.ret, an indirect br.call or br through fast_slot(), as mj_slot() runs
+ * it.  Returns 0 to go on in the block, 1 to leave it, or the host code of
+ * the target's block to continue in, so returns and indirect calls don't
+ * each go back through mj_run()'s lookup. */
+static uintptr_t mj_slot_branch(Merced *m, MercedJitBlock *b, unsigned i) {
+    MercedTranslationCache *tc = m->translation_cache;
+    MercedJit *j = tc->jit;
+    const MercedJitSlot *js = &b->slots[i];
+    const MercedTbEntry *tb = &b->tbs[js->bundle];
+    j->stats.helper_calls++;
+    if (j->helper_profile) {
+        uint64_t raw = tb->slots[js->slot];
+        unsigned bucket = (2u << 10) | ((unsigned)bits(raw, 37, 4) << 6) |
+                          (unsigned)bits(raw, 27, 6);
+        if (!j->helper_profile[bucket]++) {
+            j->helper_sample[2 * bucket] = raw;
+            j->helper_sample[2 * bucket + 1] = js->ip;
+        }
+    }
+    m->ip = js->ip;
+    bool redirected = false;
+    MercedStatus st = fast_slot(m, tb, js->slot, js->ip & ~UINT64_C(0xF), &redirected);
+    if (st != MERCED_OK) {
+        j->status = st;
+        return 1;
+    }
+    if (redirected) {
+        MercedJitBlock *next = mj_chain_dynamic(m, j, tc, i + 1, false);
+        return next ? (uintptr_t)next->code : 1;
+    }
+    return 1;           /* not taken: a branch ends its block anyway */
+}
+
+/* fast_slot()'s end of a taken branch slot that didn't fault (the PSR
+ * conditions that would trap are excluded from translated code), then the
+ * dynamic chain. */
+static uintptr_t mj_branch_done(Merced *m, MercedJit *j, MercedTranslationCache *tc,
+                                const MercedJitSlot *js, unsigned i) {
+    m->taken = 0;
+    m->ninsts++;
+    if (!m->external_itc)
+        itc_advance(m, m->slot_cycles);
+    m->last_successful_bundle = js->ip & ~UINT64_C(0xF);
+    m->group_start = 1;
+    MercedJitBlock *next = mj_chain_dynamic(m, j, tc, i + 1, true);
+    return next ? (uintptr_t)next->code : 1;
+}
+
+/* br.ret as exec_b() runs it, when its predicate is true and the frame
+ * it returns to is resident and needs no spill (rse_fill_current_frame()
+ * and rse_spill_excess() would do nothing); mj_slot_branch() otherwise. */
+static uintptr_t mj_ret_fast(Merced *m, MercedJitBlock *b, unsigned i) {
+    MercedTranslationCache *tc = m->translation_cache;
+    MercedJit *j = tc->jit;
+    const MercedJitSlot *js = &b->slots[i];
+    const MercedTbEntry *tb = &b->tbs[js->bundle];
+    uint64_t raw = tb->slots[js->slot];
+    uint64_t new_cfm = m->ar[AR_PFS] & CFM_MASK;
+    int64_t base = (int64_t)m->bof_total - (int64_t)CFM_SOL(new_cfm);
+    if (!pr_read(m, tb->qpr[js->slot]) || base < m->rse_flushed_regs ||
+        base + (int64_t)CFM_SOF(new_cfm) - m->rse_flushed_regs > MERCED_N_STACKED)
+        return mj_slot_branch(m, b, i);
+    j->stats.helper_calls++;
+    m->ip = js->ip;
+    m->slot_stop_after = tb->stop[js->slot];
+    do_ret(m, m->br[bits(raw, 13, 3)] & ~UINT64_C(0xF));
+    return mj_branch_done(m, j, tc, js, i);
+}
+
+/* br.call b1 = b2 (B4: nothing to fault). */
+static uintptr_t mj_icall_fast(Merced *m, MercedJitBlock *b, unsigned i) {
+    MercedTranslationCache *tc = m->translation_cache;
+    MercedJit *j = tc->jit;
+    const MercedJitSlot *js = &b->slots[i];
+    const MercedTbEntry *tb = &b->tbs[js->bundle];
+    uint64_t raw = tb->slots[js->slot];
+    if (!pr_read(m, tb->qpr[js->slot]))
+        return mj_slot_branch(m, b, i);
+    j->stats.helper_calls++;
+    m->ip = js->ip;
+    m->slot_stop_after = tb->stop[js->slot];
+    do_call(m, (unsigned)bits(raw, 6, 3), m->br[bits(raw, 13, 3)] & ~UINT64_C(0xF));
+    return mj_branch_done(m, j, tc, js, i);
 }
 
 static unsigned mj_slot_fill(Merced *m, MercedJitBlock *b, unsigned i) {
@@ -705,8 +844,8 @@ static void mj_account(MJGen *g, unsigned k) {
 /* Leaving a block for a statically known IP: continue straight in the
  * block translated there, if mj_enter() would admit it now.  Nothing it
  * checks besides these can have changed since this block was entered:
- * native slots change no PSR, CFM, interrupt or translation state, and a
- * helper slot that might have leaves through mj_slot() instead.  So:
+ * native fast paths preserve the admission conditions (PSR.i changes are
+ * guarded by mj_gen_sys()); helpers re-check them through mj_slot(). So:
  * the jump-cache entry for next_ip (its index is a constant) must be the
  * block for this IP and key, fit in chain_left with this block's `k`
  * slots, and still match the translation and code generations.  ITC
@@ -744,13 +883,9 @@ static void mj_gen_chain(MJGen *g, unsigned k, uint64_t next_ip) {
     jit_ld(b, JIT_T1, JIT_T1, 0, 4);
     jit_ld(b, JIT_T3, JIT_T0, BOFF(code_gen), 4);
     jit_br(b, JIT_NE, JIT_T1, JIT_T3, 32, no);
-    /* commit: chain_left -= k, chain_slots += k, what mj_run() does per
+    /* commit: chain_left -= k, what mj_run() does per
      * entry (idle-detection store count, the fetch's ITLB.ed), then go */
     jit_opi(b, JIT_SUB, JIT_T2, JIT_T2, k);
-    jit_st(b, JIT_T4, 0, JIT_T2, 4);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->chain_slots);
-    jit_ld(b, JIT_T2, JIT_T4, 0, 4);
-    jit_opi(b, JIT_ADD, JIT_T2, JIT_T2, k);
     jit_st(b, JIT_T4, 0, JIT_T2, 4);
     jit_ld(b, JIT_T1, JIT_T0, BOFF(stores), 1);
     jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->dirty);
@@ -1028,11 +1163,29 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
  *               is disabled (PSR.dfl/dfh), when mj_slot() raises the fault;
  *   MJ_AR       simple application-register transfers, with NaT writes
  *               falling back to mj_slot() to raise the fault;
+ *   MJ_SYS      guarded PSR.i changes and empty data serialization;
+ *   MJ_FMA      shared FMA arithmetic with a batched successful epilogue;
  *   MJ_CALL     mj_slot(): fast_slot(), then the block's re-checks.
  * A native slot that writes a stacked register first checks it is inside
  * the current frame (mj_gen_oof_guard()); otherwise the block ends before
  * the slot and the interpreter raises the Illegal Operation fault. */
-typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_XMA, MJ_AR, MJ_CALL } MJHow;
+typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_XMA, MJ_AR, MJ_BRCALL, MJ_ALLOC, MJ_SYS, MJ_FMA, MJ_CALL } MJHow;
+
+enum { MJ_SYS_NONE, MJ_SYS_SSM_I, MJ_SYS_RSM_I, MJ_SYS_SRLZD };
+
+static unsigned mj_sys_kind(const MercedTbEntry *tb, unsigned s) {
+    if (tb->kind[s] != SLOT_EXEC || bundle_units[tb->tmpl][s] != 'M')
+        return MJ_SYS_NONE;
+    uint64_t raw = tb->slots[s];
+    if (bits(raw, 37, 4) != 0 || bits(raw, 33, 3) != 0)
+        return MJ_SYS_NONE;
+    unsigned x4 = (unsigned)bits(raw, 27, 4);
+    uint64_t imm = (bits(raw, 36, 1) << 23) | (bits(raw, 31, 2) << 21) |
+                   bits(raw, 6, 21);
+    if ((x4 == 6 || x4 == 7) && imm == PSR_I)
+        return x4 == 6 ? MJ_SYS_SSM_I : MJ_SYS_RSM_I;
+    return bits(raw, 27, 6) == 0x30 ? MJ_SYS_SRLZD : MJ_SYS_NONE;
+}
 
 enum { MJ_AR_NONE, MJ_AR_READ, MJ_AR_WRITE, MJ_AR_IMM };
 
@@ -1069,6 +1222,12 @@ static MJHow mj_classify(const MercedTbEntry *tb, unsigned s) {
     default:
         break;
     }
+    if (bundle_units[tb->tmpl][s] == 'F') {
+        unsigned major = (unsigned)bits(tb->slots[s], 37, 4);
+        if (major >= 8 && major <= 0xD &&
+            !(bits(tb->slots[s], 36, 1) && (major & 1)))
+            return MJ_FMA;
+    }
     if (mj_ar_kind(tb, s)) return MJ_AR;
     /* Memory accesses are synchronous in this single-CPU core. These
      * barriers have no additional work in exec_m_sys(); PMU/cache
@@ -1084,6 +1243,21 @@ static MJHow mj_classify(const MercedTbEntry *tb, unsigned s) {
     if (bundle_units[tb->tmpl][s] == 'M' && bits(tb->slots[s], 37, 4) == 1 &&
         bits(tb->slots[s], 33, 3) == 0 && bits(tb->slots[s], 27, 6) == 0x30)
         return MJ_NOP;
+    if (mj_sys_kind(tb, s)) return MJ_SYS;
+    /* alloc with operands exec_m_sys() accepts (the rest fault there) */
+    if (bundle_units[tb->tmpl][s] == 'M' && bits(tb->slots[s], 37, 4) == 1 &&
+        bits(tb->slots[s], 33, 3) == 6) {
+        uint64_t raw = tb->slots[s];
+        unsigned sof = (unsigned)bits(raw, 13, 7), sol = (unsigned)bits(raw, 20, 7);
+        unsigned sor = (unsigned)bits(raw, 27, 4), r1 = (unsigned)bits(raw, 6, 7);
+        if (bits(raw, 0, 6) == 0 && sof <= MERCED_N_STACKED && sol <= sof &&
+            sor * 8 <= sof && r1 != 0 && (r1 < 32 || r1 - 32 < sof))
+            return MJ_ALLOC;
+    }
+    /* br.call target25: the call's effects in mj_call_native(), then
+     * straight into the callee's block */
+    if (bundle_units[tb->tmpl][s] == 'B' && bits(tb->slots[s], 37, 4) == 5)
+        return MJ_BRCALL;
     /* xma.l (xmpy.l): integer multiply-add on significands, the -O0
      * firmware's every multiply and divide */
     if (bundle_units[tb->tmpl][s] == 'F' && bits(tb->slots[s], 37, 4) == 0xE &&
@@ -1211,6 +1385,16 @@ static void mj_gen_sync(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     }
 }
 
+/* br.ret, br.call b2, br b2 (not br.ia): mj_slot_branch(). */
+static bool mj_dyn_branch(const MercedTbEntry *tb, unsigned s) {
+    if (tb->kind[s] != SLOT_EXEC || bundle_units[tb->tmpl][s] != 'B')
+        return false;
+    uint64_t raw = tb->slots[s];
+    unsigned major = (unsigned)bits(raw, 37, 4), x6 = (unsigned)bits(raw, 27, 6);
+    return major == 1 ||
+           (major == 0 && (x6 == 0x21 || (x6 == 0x20 && bits(raw, 6, 3) == 0)));
+}
+
 /* Slot i through mj_slot() (or mj_slot_fill()).  Expects mj_gen_sync(). */
 static void mj_gen_call(MJGen *g, const MercedJitBlock *blk, unsigned i,
                         bool fill) {
@@ -1220,6 +1404,21 @@ static void mj_gen_call(MJGen *g, const MercedJitBlock *blk, unsigned i,
     const MercedTbEntry *tb = &blk->tbs[js->bundle];
     bool fp = !fill && tb->kind[js->slot] == SLOT_EXEC &&
               bundle_units[tb->tmpl][js->slot] == 'F';
+    if (!fill && mj_dyn_branch(tb, js->slot)) {
+        JitLabel leave = jit_label(b);
+        uint64_t raw = tb->slots[js->slot];
+        const void *fn = bits(raw, 37, 4) == 1 ? (const void *)mj_icall_fast
+                       : bits(raw, 27, 6) == 0x21 ? (const void *)mj_ret_fast
+                       : (const void *)mj_slot_branch;
+        jit_call(b, fn, (uintptr_t)blk, i);
+        jit_bri(b, JIT_EQ, JIT_T0, 0, 64, cont);
+        jit_bri(b, JIT_EQ, JIT_T0, 1, 64, leave);
+        jit_jmp_body(b, JIT_T0);
+        jit_bind(b, leave);
+        jit_reti(b, i + 1);
+        jit_bind(b, cont);
+        return;
+    }
     jit_call(b, fill ? (const void *)mj_slot_fill
                      : fp ? (const void *)mj_slot_fp : (const void *)mj_slot,
              (uintptr_t)blk, i);
@@ -1469,6 +1668,8 @@ static void mj_gen_fpmem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     jit_bind(b, called);
 }
 
+/* Integer RAM hits join the native slot-accounting batch.  A slow access
+ * synchronizes and returns instead; FP spill/fill retains its own sync. */
 static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
                        unsigned i) {
     JitBackend *b = g->b;
@@ -1487,7 +1688,7 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     int64_t imm = d.imm;
     bool store = d.store;
     MercedTranslationCache *tc = j->tc;
-    JitLabel miss = jit_label(b), done = jit_label(b), called = jit_label(b);
+    JitLabel miss = jit_label(b), done = jit_label(b);
 
     JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
     if (d.kind == MJM_SPEC || d.kind == MJM_SPEC_ADV) {
@@ -1622,25 +1823,25 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
         jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&blk->code_gen);
         jit_ld(b, JIT_T4, JIT_T4, 0, 4);
         jit_br(b, JIT_EQ, JIT_T1, JIT_T4, 32, same);
-        mj_exit(g, i, 1, bva, true, tb->stop[s], mj_next_ip(js, tb));
+        mj_exit(g, i, g->pending + 1, bva, true, tb->stop[s], mj_next_ip(js, tb));
         jit_bind(b, same);
     }
     jit_jmp(b, done);
 
     jit_bind(b, miss);
+    /* Only a slow access needs the interpreter's per-slot state.  End the
+     * block after it: the helper has charged these slots, whereas the hot
+     * path keeps them pending until the next sync or exit. */
+    unsigned pending = g->pending;
+    mj_gen_sync(g, blk, i);
     mj_gen_call(g, blk, i, true);
-    jit_jmp(b, called);
+    jit_reti(b, i + 1);
+    g->pending = pending;
 
-    /* the slot ran inline (or its predicate was false): finish it as
-     * fast_slot() would */
+    /* Inline RAM and the ALAT helpers cannot fault or observe the deferred
+     * IP/counters.  Account this slot together with adjacent native slots. */
     jit_bind(b, done);
     mj_end_skip(g, skip);
-    mj_account(g, 1);
-    jit_st_envi(b, MOFF(last_successful_bundle), (int64_t)bva, 8);
-    jit_st_envi(b, MOFF(slot_stop_after), tb->stop[s], 1);
-    jit_st_envi(b, MOFF(group_start), tb->stop[s], 1);
-    jit_st_envi(b, MOFF(ip), (int64_t)mj_next_ip(js, tb), 8);
-    jit_bind(b, called);
 }
 
 #define FOFF(field) ((int32_t)offsetof(MercedFpReg, field))
@@ -1791,6 +1992,185 @@ static void mj_gen_xma(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_bind(b, called);
 }
 
+/* exec_b()'s br.call target25 once its predicate is true: do_call() for
+ * the slot at `ip`; `tb1` is the target with b1 in its low bits. */
+static uintptr_t mj_call_native(Merced *m, uintptr_t ip, uintptr_t tb1) {
+    m->ip = ip;
+    do_call(m, (unsigned)(tb1 & 7), tb1 & ~UINT64_C(0xF));
+    m->taken = 0;                   /* fast_slot() clears it after a branch */
+    return 0;
+}
+
+/* br.call target25 (B5), as fast_slot() runs it - nothing it does can
+ * fault, and the PSR conditions that would make it trap keep translated
+ * code from running at all (mj_extras()).  Taken: the call, then the exit
+ * to the target, chained to the callee's block - whose key is known: a
+ * call leaves CFM with no rotation (sor = rrb = 0), so only PSR.bn. */
+static void mj_gen_brcall(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    unsigned s = js->slot;
+    uint64_t raw = tb->slots[s];
+    uint64_t bva = js->ip & ~UINT64_C(0xF);
+    int64_t disp = sext((bits(raw, 36, 1) << 20) | bits(raw, 13, 20), 21) << 4;
+    uint64_t target = bva + (uint64_t)disp;
+    JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
+    jit_call(g->b, (const void *)mj_call_native, js->ip, target | bits(raw, 6, 3));
+    uint64_t key = g->key;
+    g->key = key & (UINT64_C(1) << 63);
+    mj_exit(g, i, g->pending + 1, bva, true, 1, target);
+    g->key = key;
+    mj_end_skip(g, skip);
+}
+
+/* alloc r1 = ar.pfs, i, l, o, r inline (exec_m_sys()): the group-start
+ * fault and a mandatory spill (rse_spill_for_frame()) go to mj_slot().
+ * CFM's frame changes; a new sor changes the block key, so the block ends
+ * after it.  r1 is in the new frame (mj_classify()), no out-of-frame guard. */
+static void mj_gen_alloc(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    JitBackend *b = g->b;
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    unsigned s = js->slot;
+    uint64_t raw = tb->slots[s], bva = js->ip & ~UINT64_C(0xF);
+    unsigned sof = (unsigned)bits(raw, 13, 7), sol = (unsigned)bits(raw, 20, 7);
+    unsigned sor = (unsigned)bits(raw, 27, 4), r1 = (unsigned)bits(raw, 6, 7);
+    JitLabel slow = jit_label(b), done = jit_label(b), called = jit_label(b);
+
+    jit_ld_env(b, JIT_T4, MOFF(group_start), 1);       /* mj_gen_sync() set it */
+    jit_bri(b, JIT_EQ, JIT_T4, 0, 32, slow);
+    /* resident = bof_total + sof - rse_flushed_regs must stay <= 96 */
+    jit_ld_env(b, JIT_T4, MOFF(bof_total), 8);
+    jit_opi(b, JIT_ADD, JIT_T4, JIT_T4, sof);
+    jit_ld_env(b, JIT_T5, MOFF(rse_flushed_regs), 8);
+    jit_op(b, JIT_SUB, JIT_T4, JIT_T4, JIT_T5);
+    jit_bri(b, JIT_GT, JIT_T4, MERCED_N_STACKED, 64, slow);
+    jit_ld_env(b, JIT_T4, MOFF(cfm), 8);
+    jit_opi(b, JIT_AND, JIT_T4, JIT_T4, ~(int64_t)0x3FFFF);
+    jit_opi(b, JIT_OR, JIT_T4, JIT_T4, sof | sol << 7 | sor << 14);
+    jit_st_env(b, MOFF(cfm), JIT_T4, 8);
+    jit_ld_env(b, JIT_T0, MOFF(ar) + 8 * AR_PFS, 8);
+    mj_gr_write(g, r1, JIT_T0, JIT_NREGS);
+    jit_jmp(b, done);
+
+    jit_bind(b, slow);
+    mj_gen_call(g, blk, i, false);
+    jit_jmp(b, called);
+
+    jit_bind(b, done);
+    mj_account(g, 1);
+    jit_st_envi(b, MOFF(last_successful_bundle), (int64_t)bva, 8);
+    jit_st_envi(b, MOFF(slot_stop_after), tb->stop[s], 1);
+    jit_st_envi(b, MOFF(group_start), tb->stop[s], 1);
+    jit_st_envi(b, MOFF(ip), (int64_t)mj_next_ip(js, tb), 8);
+    if (sor * 8 != g->sor8 && i + 1 < blk->n_slots)
+        jit_reti(b, i + 1);                 /* new key: the next block */
+    jit_bind(b, called);
+}
+
+/* exec_m_sys()'s interrupt-mask operations and empty data serialization.
+ * Neither changes the translation key.  Enabling deliverable interrupts,
+ * a privilege fault or a pending purge uses the full slot
+ * helper and returns, so its effects are observed before another slot. */
+static void mj_gen_sys(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    JitBackend *b = g->b;
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    unsigned kind = mj_sys_kind(tb, js->slot);
+    JitLabel slow = jit_label(b), done = jit_label(b);
+    if (kind == MJ_SYS_SRLZD) {
+        /* srlz.d is unpredicated in exec_m_sys(). */
+        jit_ld_env(b, JIT_T0, MOFF(tlb_purge_pending), 4);
+        jit_bri(b, JIT_NE, JIT_T0, 0, 32, slow);
+        jit_st_envi(b, MOFF(psr_ic_inflight), 0, 1);
+    } else {
+        if (tb->qpr[js->slot]) mj_br_pred_false(g, tb->qpr[js->slot], done);
+        jit_ld_env(b, JIT_T0, MOFF(psr), 8);
+        jit_shri(b, JIT_T1, JIT_T0, PSR_CPL_SHIFT);
+        jit_opi(b, JIT_AND, JIT_T1, JIT_T1, 3);
+        jit_bri(b, JIT_NE, JIT_T1, 0, 32, slow);
+        if (kind == MJ_SYS_SSM_I) {
+            JitLabel check = jit_label(b), enable = jit_label(b);
+            jit_ld_env(b, JIT_T1, MOFF(ext_pending_count), 2);
+            jit_bri(b, JIT_NE, JIT_T1, 0, 32, check);
+            jit_ld_env(b, JIT_T1, MOFF(timer_pending), 1);
+            jit_bri(b, JIT_EQ, JIT_T1, 0, 32, enable);
+            jit_bind(b, check);
+            jit_call(b, (const void *)mj_irq_on_enable, 0, 0);
+            jit_bri(b, JIT_NE, JIT_T0, 0, 64, slow);
+            jit_ld_env(b, JIT_T0, MOFF(psr), 8);
+            jit_bind(b, enable);
+            /* PMI delivery depends on PSR.ic, not PSR.i, and the block's
+             * timer budget prevents a new timer latch before its exit. */
+            jit_opi(b, JIT_OR, JIT_T0, JIT_T0, PSR_I);
+        } else {
+            jit_opi(b, JIT_AND, JIT_T0, JIT_T0, ~(int64_t)PSR_I);
+        }
+        jit_st_env(b, MOFF(psr), JIT_T0, 8);
+    }
+    jit_jmp(b, done);
+    jit_bind(b, slow);
+    unsigned pending = g->pending;
+    mj_gen_sync(g, blk, i);
+    mj_gen_call(g, blk, i, false);
+    jit_reti(b, i + 1);
+    g->pending = pending;
+    jit_bind(b, done);
+}
+
+/* FMA's arithmetic is the interpreter's. Only a fault/trap needs the
+ * per-slot epilogue here; successful execution joins the native accounting
+ * batch. The block excludes PMU/cache observation and post-slot PSR traps. */
+static uintptr_t mj_fma_native(Merced *m, uintptr_t packed, uintptr_t ip) {
+    uint64_t raw = packed & ((UINT64_C(1) << 41) - 1);
+    if (mj_stats_on) {
+        MercedJit *j = ((MercedTranslationCache *)m->translation_cache)->jit;
+        j->stats.helper_calls++;
+        if (j->helper_profile)
+            j->helper_profile[(3u << 10) | ((unsigned)bits(raw, 37, 4) << 6) |
+                               (unsigned)bits(raw, 27, 6)]++;
+    }
+    m->ip = ip;
+    m->slot_stop_after = packed >> 63;
+    m->taken = 0;
+    MercedStatus st = exec_fma(m, raw, 1);
+    if (st != MERCED_OK) {
+        MercedJit *j = ((MercedTranslationCache *)m->translation_cache)->jit;
+        j->status = st;
+        return 1;
+    }
+    if (!m->taken) return 0;
+    m->ninsts++;
+    if (!m->external_itc) itc_advance(m, m->slot_cycles);
+    m->group_start = 1;
+    m->taken = 0;
+    return 1;
+}
+
+static void mj_gen_fma(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    JitBackend *b = g->b;
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    unsigned s = js->slot;
+    uint64_t raw = tb->slots[s];
+    unsigned banks = fp_banks_used('F', raw);
+    uint64_t disable = ((banks & 1u) ? PSR_DFL : 0) | ((banks & 2u) ? PSR_DFH : 0);
+    JitLabel done = jit_label(b), slow = jit_label(b);
+    if (tb->qpr[s]) mj_br_pred_false(g, tb->qpr[s], done);
+    if (disable) {
+        jit_ld_env(b, JIT_T0, MOFF(psr), 8);
+        jit_opi(b, JIT_AND, JIT_T0, JIT_T0, (int64_t)disable);
+        jit_bri(b, JIT_NE, JIT_T0, 0, 64, slow);
+    }
+    jit_call(b, (const void *)mj_fma_native, raw | ((uint64_t)tb->stop[s] << 63), js->ip);
+    jit_bri(b, JIT_EQ, JIT_T0, 0, 64, done);
+    jit_reti(b, i + 1);
+    jit_bind(b, slow);
+    mj_gen_call(g, blk, i, false);
+    jit_reti(b, i + 1);
+    jit_bind(b, done);
+}
+
 static void mj_gen_ar(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     JitBackend *b = g->b;
     const MercedJitSlot *js = &blk->slots[i];
@@ -1851,12 +2231,38 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         uint64_t bva = js->ip & ~UINT64_C(0xF);
         g->last_stop = tb->stop[s];
         MJHow how = mj_classify(tb, s);
-        unsigned oof_r = how == MJ_NOP || how == MJ_CALL ? 0
+        unsigned oof_r = how == MJ_NOP || how == MJ_CALL || how == MJ_SYS || how == MJ_FMA ? 0
                        : mj_stacked_dest(tb, s);
         switch (how) {
         case MJ_NOP:
             j->stats.nop_slots++;
             g->pending++;
+            break;
+
+        case MJ_SYS:
+            j->stats.native_slots++;
+            mj_gen_sys(g, blk, i);
+            g->pending++;
+            break;
+
+        case MJ_FMA:
+            mj_gen_sync(g, blk, i);
+            j->stats.direct_slots++;
+            mj_gen_fma(g, blk, i);
+            g->pending = 1;
+            break;
+
+        case MJ_ALLOC:
+            mj_gen_sync(g, blk, i);
+            j->stats.direct_slots++;
+            mj_gen_alloc(g, blk, i);
+            g->pending = 0;
+            break;
+
+        case MJ_BRCALL:
+            j->stats.native_slots++;
+            mj_gen_brcall(g, blk, i);
+            g->pending++;                       /* not taken: falls through */
             break;
 
         case MJ_XMA:
@@ -1878,19 +2284,21 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
 
         case MJ_CALL:
         case MJ_MEM:
-            /* fast_slot() leaves the CPU fully up to date, and so does
-             * mj_gen_mem()'s inline path */
             if (how == MJ_MEM && mj_direct_mem_ok(j, tb, s)) {
+                MjMem d;
+                mj_mem_desc(tb, s, &d);
+                bool batch = d.kind < MJM_FP_SPILL;
                 if (oof_r) mj_gen_oof_guard(g, blk, i, oof_r);
-                mj_gen_sync(g, blk, i);
+                if (!batch) mj_gen_sync(g, blk, i);
                 j->stats.direct_slots++;
                 mj_gen_mem(g, j, blk, i);
+                g->pending = batch ? g->pending + 1 : 0;
             } else {
                 mj_gen_sync(g, blk, i);
                 j->stats.helper_slots++;
                 mj_gen_call(g, blk, i, false);
+                g->pending = 0;
             }
-            g->pending = 0;
             break;
 
         case MJ_NATIVE:
@@ -1932,7 +2340,7 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         const MercedJitSlot *js = &blk->slots[last];
         const MercedTbEntry *tb = &blk->tbs[js->bundle];
         MJHow how = mj_classify(tb, js->slot);
-        bool native_last = how == MJ_NATIVE || how == MJ_NOP;
+        bool native_last = how == MJ_NATIVE || how == MJ_NOP || how == MJ_BRCALL;
         if (g->pending || native_last)
             mj_exit(g, last, g->pending, js->ip & ~UINT64_C(0xF), true,
                     tb->stop[js->slot], mj_next_ip(js, tb));
@@ -2255,9 +2663,10 @@ static MercedStatus mj_run(Merced *m, MercedTranslationCache *tc,
             j->status = MERCED_OK;
             j->in_block = true;
             bool stores = blk->stores;
-            j->chain_slots = 0;
             j->chain_left = stop_hi > stop_lo ? 0 : mj_chain_left(m, max_slots - n);
-            unsigned k = (unsigned)blk->code(m) + j->chain_slots;
+            uint32_t chain_start = j->chain_left;
+            unsigned k = (unsigned)blk->code(m);
+            k += chain_start - j->chain_left;
             j->in_block = false;
             if (j->flush_pending)
                 mj_flush(j);

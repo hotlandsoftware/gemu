@@ -61,6 +61,7 @@ static uint64_t rnd(void) {
 }
 static unsigned rn(unsigned n) { return (unsigned)(rnd() % n); }
 static bool chain_mode;      /* gen_chain_program() instead of random code */
+static bool call_mode;       /* gen_call_program(): calls, alloc, returns */
 static bool alat_mode;       /* destinations mostly r40/r41: ld.a, writes, ld.c */
 static uint64_t prime_raw;   /* instruction mode: an M slot run first (fills the host TLB) */
 
@@ -463,6 +464,15 @@ static void init_state(Merced *m, uint64_t seed) {
         m->ar[65] = 500 + rn(3000);                    /* thousands of iterations */
         m->cr[1] = rn(2) ? m->ar[44] + rn(5000) : 0;   /* a deadline mid-run */
     }
+    if (call_mode) {
+        m->ar[65] = 50 + rn(400);
+        m->cr[1] = rn(2) ? m->ar[44] + rn(5000) : 0;
+        /* a backing store in RAM, the clean partition sometimes holding
+         * the frames returned into (mandatory fills) */
+        m->rse_anchor_addr = 0xC0000 + 8 * rn(64);
+        m->rse_anchor_regs = (int64_t)m->bof_total - rn(300);
+        m->rse_flushed_regs = (int64_t)m->bof_total - (rn(2) ? 0 : rn(200));
+    }
     m->ip = CODE_BASE;
     m->group_start = 1;
 }
@@ -497,6 +507,45 @@ static void gen_chain_program(uint8_t *ram) {
                F(4,37,4) | F((uint64_t)back >> 20,36,1) | F(back,13,20) | F(5,6,3));
 }
 
+/* Calls and returns (mj_gen_brcall(), mj_icall_fast(), mj_ret_fast(),
+ * mj_gen_alloc()): a loop calling a recursive function by br.call target25
+ * and br.call b6.  The function allocates a random frame - large ones force
+ * mandatory spills on the way down and fills on the way back - saves b0 and
+ * ar.pfs in locals, recurses four deep and returns. */
+static void gen_call_program(uint8_t *ram) {
+    uint8_t *c = ram + CODE_BASE;
+    const uint64_t func = CODE_BASE + 16 * 16;
+    unsigned sol = 3 + rn(20), sof = sol + 1 + rn(96 - sol), sor = rn(sof / 8 + 1);
+    uint64_t imm = func;
+    /* main */
+    put_bundle(c + 0x00, 0x01, a4_adds(10, 0, 0), NOP_MI, NOP_MI);
+    put_bundle(c + 0x10, 0x05, NOP_MI, (imm >> 22) & ((UINT64_C(1) << 41) - 1),
+               F(6,37,4) | F(imm >> 63,36,1) | F(imm >> 7,27,9) |
+               F(imm >> 16,22,5) | F(imm >> 21,21,1) | F(imm,13,7) | F(20,6,7));
+    put_bundle(c + 0x20, 0x01, NOP_MI, F(7,33,3) | F(20,13,7) | F(6,6,3), NOP_MI);
+    put_bundle(c + 0x30, 0x11, a4_adds(8, 1, 8), NOP_MI,
+               F(5,37,4) | F(16 - 3,13,20));                /* br.call b0 = func */
+    put_bundle(c + 0x40, 0x01, a4_adds(10, 0, 0), NOP_MI, NOP_MI);
+    put_bundle(c + 0x50, 0x11, NOP_MI, NOP_MI, F(1,37,4) | F(6,13,3)); /* br.call b0 = b6 */
+    int64_t back = -6;
+    put_bundle(c + 0x60, 0x11, a4_adds(9, 1, 9), NOP_MI,
+               F(4,37,4) | F((uint64_t)back >> 20,36,1) | F(back,13,20) | F(5,6,3));
+    /* func: alloc r34 = ar.pfs, sof, sol, sor; mov r33 = b0 */
+    uint8_t *f = c + 16 * 16;
+    put_bundle(f + 0x00, 0x01, F(1,37,4) | F(6,33,3) | F(sor,27,4) | F(sol,20,7) |
+               F(sof,13,7) | F(34,6,7), F(0x31,27,6) | F(0,13,3) | F(33,6,7), NOP_MI);
+    /* cmp.lt p7,p6 = 3, r10; adds r10 = 1, r10 */
+    put_bundle(f + 0x10, 0x01, F(0xC,37,4) | F(2,34,2) | F(6,27,6) | F(10,20,7) |
+               F(3,13,7) | F(7,6,6), a4_adds(10, 1, 10), NOP_MI);
+    /* adds r35 = 1, r32; (p6) br.call b0 = func */
+    put_bundle(f + 0x20, 0x11, a4_adds(35, 1, 32), NOP_MI,
+               F(5,37,4) | F((uint64_t)-2 >> 20,36,1) | F(-2,13,20) | F(6,0,6));
+    /* adds r10 = -1, r10; mov ar.pfs = r34; mov b0 = r33 */
+    put_bundle(f + 0x30, 0x01, a4_adds(10, -1, 10),
+               F(0x2A,27,6) | F(64,20,7) | F(34,13,7), F(7,33,3) | F(33,13,7) | F(0,6,3));
+    put_bundle(f + 0x40, 0x11, NOP_MI, NOP_MI, F(0x21,27,6) | F(0,13,3) | F(4,6,3)); /* br.ret */
+}
+
 static uint8_t *fresh_ram(uint64_t seed) {
     uint8_t *ram = malloc(RAM_SIZE);
     for (unsigned a = 0; a < RAM_SIZE; a += 16)
@@ -507,6 +556,7 @@ static uint8_t *fresh_ram(uint64_t seed) {
         memcpy(ram + DATA_BASE + a, &v, 8);
     }
     if (chain_mode) gen_chain_program(ram);
+    else if (call_mode) gen_call_program(ram);
     else gen_program(ram);
     return ram;
 }
@@ -521,6 +571,332 @@ static void normalize(Merced *m) {
     m->bundle_cache_tmpl = 0;
     memset(m->bundle_cache_slots, 0, sizeof(m->bundle_cache_slots));
     m->itr_hint = m->dtr_hint = m->itc_hint = m->dtc_hint = 0;
+}
+
+static int compare_run_boundaries(Mem mem[2], Merced *cpu[2], unsigned budget) {
+    Merced *state[2] = {malloc(sizeof(Merced)), malloc(sizeof(Merced))};
+    int bad = 0;
+    for (unsigned round = 0; round < 32; round++) {
+        unsigned ran[2] = {0, 0};
+        MercedStatus status[2] = {MERCED_OK, MERCED_OK};
+        while (ran[0] < budget && status[0] == MERCED_OK) {
+            status[0] = merced_step(cpu[0]);
+            ran[0]++;
+        }
+        status[1] = merced_run_fast(cpu[1], budget, &ran[1], 0, 0);
+        for (int e = 0; e < 2; e++) {
+            memcpy(state[e], cpu[e], sizeof(Merced));
+            normalize(state[e]);
+        }
+        if (status[0] != status[1] || ran[0] != ran[1] ||
+            memcmp(state[0], state[1], sizeof(Merced)) ||
+            memcmp(mem[0].ram, mem[1].ram, RAM_SIZE)) {
+            fprintf(stderr, "run boundary: budget=%u round=%u differs\n", budget, round);
+            bad = 1;
+            break;
+        }
+        if (status[0] != MERCED_OK) break;
+    }
+    free(state[0]);
+    free(state[1]);
+    return bad;
+}
+
+/* Compare at every run boundary, including a timer deadline or fault after
+ * several successful RAM accesses.  The JIT may defer their IP and counters
+ * internally, but a helper, interruption or return must see exact state. */
+static int memory_sync_cases(void) {
+    unsigned cases = 0;
+    for (unsigned mode = 0; mode < 7; mode++)
+    for (unsigned budget = 1; budget <= 40; budget++)
+    for (unsigned deadline = 0; deadline <= 30; deadline += 5) {
+        Mem mem[2];
+        Merced *cpu[2];
+        for (int e = 0; e < 2; e++) {
+            mem[e].ram = calloc(1, RAM_SIZE);
+            for (unsigned a = 0; a < RAM_SIZE; a += 16)
+                put_deadloop(mem[e].ram + a);
+            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+                              .read = mem_read, .write = mem_write };
+            cpu[e] = merced_create(&bus);
+            if (e) {
+                merced_set_accel(cpu[e], MERCED_ACCEL_JIT);
+                merced_set_direct_ram(cpu[e], mem_page);
+            }
+            Merced *m = cpu[e];
+            m->ip = CODE_BASE;
+            m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 14); /* ic, i */
+            m->gr_static[2] = DATA_BASE;
+            m->gr_static[4] = mode == 4 ? CODE_BASE + 0x70 : DATA_BASE + 8;
+            m->gr_static[5] = DATA_BASE;
+            m->nat_static[5] = 1;              /* false-predicated load */
+            m->gr_static[6] = DATA_BASE + (mode == 1 ? 0x1000 : mode == 2 ? 1 : 0);
+            m->nat_static[6] = mode == 3;
+            m->gr_static[7] = mode == 4 ? CODE_BASE + 0xF00 : DATA_BASE + 8;
+            m->cfm = mode == 5 ? 4 : 96;
+            m->ar[44] = 100;
+            m->cr[1] = deadline ? 100 + deadline : 0;
+            m->cr[2] = 0x40000;                /* IVA, handlers are dead loops */
+            m->cr[72] = 0x40;                  /* ITV, unmasked */
+            merced_set_cycles_per_slot(m, budget & 1 ? 1 : 3);
+            uint8_t *c = mem[e].ram + CODE_BASE;
+            uint64_t ld = F(4,37,4) | F(3,30,6) | F(2,20,7) | F(10,6,7);
+            uint64_t st = F(4,37,4) | F(0x33,30,6); /* st8, source r0 */
+            put_bundle(c + 0x00, 0x09, st | F(7,20,7), ld, a4_adds(9, 1, 9));
+            put_bundle(c + 0x10, 0x09, ld, ld, a4_adds(9, 1, 9));
+            /* mov r11 = ar.itc must observe both preceding loads. */
+            put_bundle(c + 0x20, 0x09, st | F(2,20,7), ld,
+                       F(0x32,27,6) | F(44,20,7) | F(11,6,7));
+            put_bundle(c + 0x30, 0x09,
+                       F(4,37,4) | F(3,30,6) | F(5,20,7) | F(10,6,7) | 1,
+                       F(4,37,4) | F(0xB,30,6) | F(2,20,7) | F(12,6,7), NOP_MI);
+            put_bundle(c + 0x40, 0x09, st | F(2,20,7),
+                       F(4,37,4) | F(0x23,30,6) | F(2,20,7) | F(12,6,7), NOP_MI);
+            put_bundle(c + 0x50, 0x09, ld,
+                       F(4,37,4) | F(3,30,6) | F(6,20,7) |
+                       F(mode == 5 ? 40 : 10,6,7), a4_adds(9, 1, 9));
+            /* The code-page store is already in the host TLB: it changes
+             * the following bundle and must exit with all slots charged. */
+            put_bundle(c + 0x60, 0x09, ld, st | F(4,20,7), a4_adds(9, 1, 9));
+            if (mode == 6) {
+                /* Compile B before C's back edge, then overwrite B on
+                 * each pass.  Chaining must stop using B when its code
+                 * changes and find the replacement block. */
+                uint8_t replacement[16];
+                put_bundle(replacement, 0x11, a4_adds(9, 3, 9), NOP_MI,
+                           F(4,37,4) | F(2,13,20));
+                memcpy(&m->gr_static[8], replacement, 8);
+                m->gr_static[2] = CODE_BASE + 0x10;
+                m->ar[65] = 3;
+                put_bundle(c, 0x11, NOP_MI, NOP_MI, F(4,37,4) | F(1,13,20));
+                put_bundle(c + 0x10, 0x11, a4_adds(9, 1, 9), NOP_MI,
+                           F(4,37,4) | F(2,13,20));
+                put_bundle(c + 0x30, 0x11, st | F(2,20,7) | F(8,13,7), NOP_MI,
+                           F(4,37,4) | F(1,36,1) | F(-2,13,20) | F(5,6,3));
+                put_deadloop(c + 0x40);
+            }
+        }
+        int bad = compare_run_boundaries(mem, cpu, budget);
+        for (int e = 0; e < 2; e++) {
+            merced_destroy(cpu[e]);
+            free(mem[e].ram);
+        }
+        if (bad) {
+            fprintf(stderr, "memory sync: mode=%u deadline=%u\n", mode, deadline);
+            return 1;
+        }
+        cases++;
+    }
+    printf("merced_jit: %u memory sync cases identical at every run boundary\n", cases);
+    return 0;
+}
+
+/* System-instruction fast paths must preserve privilege faults, predicate
+ * suppression, group-boundary IRQ delivery and nonempty TLB purges. */
+static int system_sync_cases(void) {
+    static const unsigned budgets[] = {1, 2, 3, 7, 24, 64};
+    unsigned cases = 0;
+    for (unsigned form = 0; form < 3; form++)
+    for (unsigned cpl = 0; cpl < 4; cpl++)
+    for (unsigned pending = 0; pending < 9; pending++)
+    for (unsigned pred = 0; pred < 2; pred++)
+    for (unsigned k = 0; k < sizeof(budgets) / sizeof(budgets[0]); k++) {
+        Mem mem[2];
+        Merced *cpu[2];
+        for (int e = 0; e < 2; e++) {
+            mem[e].ram = calloc(1, RAM_SIZE);
+            for (unsigned a = 0; a < RAM_SIZE; a += 16)
+                put_deadloop(mem[e].ram + a);
+            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+                              .read = mem_read, .write = mem_write };
+            cpu[e] = merced_create(&bus);
+            if (e) {
+                merced_set_accel(cpu[e], MERCED_ACCEL_JIT);
+                merced_set_direct_ram(cpu[e], mem_page);
+            }
+            Merced *m = cpu[e];
+            m->ip = CODE_BASE;
+            m->psr = (UINT64_C(1) << 13) | ((uint64_t)cpl << 32);
+            if (form == 1) m->psr |= UINT64_C(1) << 14;
+            m->pr = pred ? 3 : 1;
+            m->psr_ic_inflight = 1;
+            m->ar[44] = 100;
+            m->cr[2] = 0x40000;              /* IVA */
+            m->cr[72] = 0x40;               /* ITV */
+            merced_set_external_itc(m, k & 1);
+            if (pending == 6) m->cr[1] = 106; /* deadline inside the code */
+            if (pending == 1) m->timer_pending = 1;
+            if (pending == 2 || pending == 3) merced_raise_external(m, 0x50);
+            if (pending == 3) m->cr[66] = UINT64_C(1) << 16; /* masked */
+            if (pending == 7) {
+                m->timer_pending = 1;
+                m->cr[72] |= UINT64_C(1) << 16;
+            }
+            if (pending == 8) {
+                merced_raise_external(m, 0x50);
+                m->psr &= ~(UINT64_C(1) << 13); /* PSR.ic masks delivery */
+            }
+            if (pending == 4 || pending == 5) {
+                MercedTlbEntry *t = pending == 4 ? &m->dtc[0] : &m->itc[0];
+                t->valid = t->pending_purge = 1;
+                m->tlb_purge_pending = 1;
+            }
+            uint64_t raw = (form == 2 ? F(0x30,27,6)
+                                     : F(form == 0 ? 6 : 7,27,4) | F(1 << 14,6,21)) | 1;
+            uint8_t *c = mem[e].ram + CODE_BASE;
+            put_bundle(c, 0x01, a4_adds(9, 1, 9), a4_adds(9, 1, 9), NOP_MI);
+            put_bundle(c + 0x10, 0x01, raw, a4_adds(9, 1, 9), NOP_MI);
+            put_bundle(c + 0x20, 0x01, raw,
+                       F(0x32,27,6) | F(44,20,7) | F(11,6,7), NOP_MI);
+        }
+        int bad = compare_run_boundaries(mem, cpu, budgets[k]);
+        for (int e = 0; e < 2; e++) {
+            merced_destroy(cpu[e]);
+            free(mem[e].ram);
+        }
+        if (bad) {
+            fprintf(stderr, "system sync: form=%u cpl=%u pending=%u pred=%u\n",
+                    form, cpl, pending, pred);
+            return 1;
+        }
+        cases++;
+    }
+    printf("merced_jit: %u system sync cases identical at every run boundary\n", cases);
+    return 0;
+}
+
+/* A successful FMA may defer its counters, but faults, traps, disabled
+ * banks, suppressed predicates and ITC reads must still see precise state. */
+static int fma_sync_cases(void) {
+    static const unsigned majors[] = {8, 9, 0xC};
+    static const unsigned budgets[] = {1, 2, 3, 7, 24, 64};
+    unsigned cases = 0;
+    for (unsigned form = 0; form < 3; form++)
+    for (unsigned mode = 0; mode < 6; mode++)
+    for (unsigned timer = 0; timer < 2; timer++)
+    for (unsigned k = 0; k < 6; k++) {
+        Mem mem[2];
+        Merced *cpu[2];
+        for (unsigned e = 0; e < 2; e++) {
+            mem[e].ram = calloc(1, RAM_SIZE);
+            for (unsigned a = 0; a < RAM_SIZE; a += 16) put_deadloop(mem[e].ram + a);
+            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+                              .read = mem_read, .write = mem_write };
+            Merced *m = cpu[e] = merced_create(&bus);
+            if (e) {
+                merced_set_accel(m, MERCED_ACCEL_JIT);
+                merced_set_direct_ram(m, mem_page);
+            }
+            m->ip = CODE_BASE;
+            m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 14);
+            m->pr = mode == 3 ? 1 : 3;
+            m->ar[44] = 100;
+            m->cr[1] = timer ? 106 : 0;
+            m->cr[2] = 0x40000;
+            m->cr[72] = 0x40;
+            for (unsigned f = 2; f <= 5; f++)
+                m->fr[f] = (MercedFpReg){UINT64_C(1) << 63, 0xFFFF, 0, 0};
+            if (mode == 1) m->fr[3].nat = 1;
+            if (mode == 2) m->psr |= UINT64_C(1) << 18;
+            if (mode == 4) {
+                m->fr[4].exp = 0x1FFFF; /* infinity times zero: invalid */
+                m->fr[5] = (MercedFpReg){0};
+                m->ar[40] &= ~UINT64_C(1);
+            }
+            if (mode == 5) {
+                m->fr[3].sig++;
+                m->ar[40] &= ~(UINT64_C(1) << 5); /* unmasked inexact trap */
+            }
+            uint64_t raw = F(majors[form],37,4) | F(5,27,7) | F(4,20,7) |
+                           F(3,13,7) | F(2,6,7) | 1;
+            uint8_t *c = mem[e].ram + CODE_BASE;
+            put_bundle(c, 0x01, a4_adds(9, 1, 9), NOP_MI, NOP_MI);
+            put_bundle(c + 16, 0x0D, a4_adds(9, 1, 9), raw, a4_adds(9, 1, 9));
+            put_bundle(c + 32, 0x0D, NOP_MI, raw,
+                       F(0x32,27,6) | F(44,20,7) | F(11,6,7));
+        }
+        int bad = compare_run_boundaries(mem, cpu, budgets[k]);
+        for (unsigned e = 0; e < 2; e++) { merced_destroy(cpu[e]); free(mem[e].ram); }
+        if (bad) {
+            fprintf(stderr, "FMA sync: form=%u mode=%u timer=%u\n", form, mode, timer);
+            return 1;
+        }
+        cases++;
+    }
+    printf("merced_jit: %u FMA sync cases identical at every run boundary\n", cases);
+    return 0;
+}
+
+/* Replacing or erasing pending entries must keep the summary count exact.
+ * Differential tests alone cannot catch the same bookkeeping bug in both
+ * engines, so also count the actual flags after each instruction bundle. */
+static int purge_count_cases(void) {
+    static const unsigned op[] = {0x2E, 0x2F, 0x0E, 0x0F, 0x34};
+    unsigned cases = 0;
+    for (unsigned form = 0; form < 5; form++)
+    for (unsigned mask = 0; mask < 16; mask++)
+    for (unsigned engine = 0; engine < 2; engine++) {
+        Mem mem = { .ram = calloc(1, RAM_SIZE) };
+        MercedBus bus = { .ud = &mem, .ram_size = RAM_SIZE,
+                          .read = mem_read, .write = mem_write };
+        Merced *m = merced_create(&bus);
+        if (engine) {
+            merced_set_accel(m, MERCED_ACCEL_JIT);
+            merced_set_direct_ram(m, mem_page);
+        }
+        MercedTlbEntry *arrays[] = {m->dtc, m->itc, m->dtr, m->itr};
+        const unsigned sizes[] = {MERCED_N_TC, MERCED_N_TC,
+                                  MERCED_N_DTR, MERCED_N_ITR};
+        for (unsigned a = 0; a < 4; a++) {
+            arrays[a][0].valid = 1;
+            arrays[a][0].pending_purge = (mask >> a) & 1;
+            arrays[a][0].va_start = DATA_BASE + a * 0x1000;
+            arrays[a][0].va_end = arrays[a][0].va_start + 0xFFF;
+            m->tlb_purge_pending += arrays[a][0].pending_purge;
+        }
+        m->ip = CODE_BASE;
+        m->cr[20] = DATA_BASE + 0x8000; /* IFA: new, nonoverlapping mapping */
+        m->cr[21] = 12 << 2;           /* ITIR */
+        m->gr_static[2] = DATA_BASE | 1;
+        m->gr_static[3] = 0;           /* TR slot / ptc.e address */
+        uint64_t instruction = F(1,37,4) | F(op[form],27,6) |
+                               F(2,13,7) | F(3,20,7);
+        put_bundle(mem.ram + CODE_BASE, 0x01, instruction, NOP_MI, NOP_MI);
+        put_bundle(mem.ram + CODE_BASE + 16, 0x01, F(0x30,27,6), NOP_MI, NOP_MI);
+        put_bundle(mem.ram + CODE_BASE + 32, 0x01, F(0x31,27,6), NOP_MI, NOP_MI);
+        int bad = 0;
+        for (unsigned step = 0; step < 3; step++) {
+            unsigned ran = 0;
+            MercedStatus status = MERCED_OK;
+            if (engine) status = merced_run_fast(m, 3, &ran, 0, 0);
+            else while (ran < 3 && status == MERCED_OK) {
+                status = merced_step(m);
+                ran++;
+            }
+            unsigned actual = 0;
+            for (unsigned a = 0; a < 4; a++)
+                for (unsigned i = 0; i < sizes[a]; i++)
+                    actual += arrays[a][i].pending_purge != 0;
+            bad = status != MERCED_OK || ran != 3 || m->nfaults ||
+                  actual != m->tlb_purge_pending || (step == 2 && actual);
+            if (step == 0 && form < 4) {
+                MercedTlbEntry *inserted = arrays[form];
+                bad |= !inserted[0].valid || inserted[0].pending_purge;
+            }
+            if (bad) {
+                fprintf(stderr, "purge count: form=%u mask=%u engine=%u step=%u "
+                        "summary=%u actual=%u faults=%" PRIu64 "\n", form, mask,
+                        engine, step, m->tlb_purge_pending, actual, m->nfaults);
+                break;
+            }
+        }
+        merced_destroy(m);
+        free(mem.ram);
+        if (bad) return 1;
+        cases++;
+    }
+    printf("merced_jit: %u TLB purge replacement/erase cases preserve pending counts\n", cases);
+    return 0;
 }
 
 static uint64_t total_slots, total_faulted, total_blocks_end;
@@ -643,6 +1019,10 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
 }
 
 int main(int argc, char **argv) {
+    if (fma_sync_cases()) return 1;
+    if (purge_count_cases()) return 1;
+    if (memory_sync_cases()) return 1;
+    if (system_sync_cases()) return 1;
     unsigned n = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 0) : 3000;
     uint64_t first = argc > 2 ? strtoull(argv[2], NULL, 0) : 1;
     unsigned failures = 0;
@@ -693,6 +1073,13 @@ int main(int argc, char **argv) {
         if (run_one(first + 200000 + i, false, 0, false)) return 1;
     alat_mode = false;
     printf("merced_jit: 1000 ALAT-heavy programs identical\n");
+    call_mode = true;
+    uint64_t calls_before = total_slots;
+    for (unsigned i = 0; i < 400; i++)
+        if (run_one(first + 400000 + i, false, 0, false)) return 1;
+    call_mode = false;
+    printf("merced_jit: 400 call/alloc/return programs identical (%" PRIu64 " slots)\n",
+           total_slots - calls_before);
     chain_mode = true;
     uint64_t before = total_slots;
     for (unsigned i = 0; i < 300; i++)

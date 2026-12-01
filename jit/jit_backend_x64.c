@@ -234,7 +234,10 @@ void jit_call(JitBackend *b, const void *fn, uintptr_t a1, uintptr_t a2) {
 /* ── values ───────────────────────────────────────────────────────────── */
 
 void jit_movi(JitBackend *b, JitReg d, uint64_t imm) {
-    x64_mov_imm(&b->buf, R(d), imm);
+    /* Host flags are private to each backend operation. A 32-bit XOR
+     * clears the whole register with a shorter, dependency-free idiom. */
+    if (!imm) x64_alu_rr32(&b->buf, X64_XOR, R(d), R(d));
+    else      x64_mov_imm(&b->buf, R(d), imm);
 }
 
 void jit_mov(JitBackend *b, JitReg d, JitReg s) {
@@ -254,6 +257,10 @@ static int alu_of(JitOp op) {
 void jit_op(JitBackend *b, JitOp op, JitReg d, JitReg a, JitReg c) {
     X64Buf *x = &b->buf;
     int hd = R(d), ha = R(a), hc = R(c);
+    if (op == JIT_ADD && d != a && d != c) {
+        x64_lea_x(x, hd, ha, hc, 1, 0);
+        return;
+    }
     if (op == JIT_ANDN) {
         x64_mov_rr(x, SCR, hc);
         x64_not(x, SCR);
@@ -273,6 +280,15 @@ void jit_op(JitBackend *b, JitOp op, JitReg d, JitReg a, JitReg c) {
 void jit_opi(JitBackend *b, JitOp op, JitReg d, JitReg a, int64_t imm) {
     X64Buf *x = &b->buf;
     if (op == JIT_ANDN) imm = ~imm;
+    if ((imm == 0 && (op == JIT_ADD || op == JIT_SUB || op == JIT_OR || op == JIT_XOR)) ||
+        (imm == -1 && (op == JIT_AND || op == JIT_ANDN))) {
+        jit_mov(b, d, a);
+        return;
+    }
+    if (op == JIT_ADD && d != a && imm == (int32_t)imm) {
+        x64_lea(x, R(d), R(a), (int32_t)imm);
+        return;
+    }
     if (d != a) x64_mov_rr(x, R(d), R(a));
     if (imm == (int32_t)imm) {
         x64_alu_ri(x, alu_of(op), R(d), (int32_t)imm);

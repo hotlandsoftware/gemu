@@ -3330,6 +3330,10 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
      * that TC entry and raise Page Not Present.  Conflating P=0 with an
      * unused slot made probes and software refill logic observe a TLB miss
      * instead of the translation Windows actually published. */
+    /* Replacing a pending translation cancels that entry's purge.  Keep
+     * the summary exact or every later serialization scans empty tables. */
+    if (e->pending_purge)
+        m->tlb_purge_pending--;
     e->valid = 1;
     e->pending_purge = 0;
     e->rid = rid;
@@ -3371,7 +3375,12 @@ static void tlb_cache_replaced_tr(Merced *m, const MercedTlbEntry *tr,
 
     MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
     uint32_t *next = instruction ? &m->itc_next : &m->dtc_next;
-    tc[(*next)++ % MERCED_N_TC] = *tr;
+    MercedTlbEntry *dst = &tc[(*next)++ % MERCED_N_TC];
+    if (dst->pending_purge)
+        m->tlb_purge_pending--;
+    *dst = *tr;
+    if (dst->pending_purge)
+        m->tlb_purge_pending++;
     xlate_flush(m);
 }
 
@@ -5280,6 +5289,12 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             return deliver_fault(m, VEC_NAT, UINT64_C(0x10), 0, false);
         memset(m->itc, 0, sizeof(m->itc));
         memset(m->dtc, 0, sizeof(m->dtc));
+        /* ptc.e erases the TCs, but leaves pending TR purges intact. */
+        m->tlb_purge_pending = 0;
+        for (unsigned i = 0; i < MERCED_N_ITR; i++)
+            m->tlb_purge_pending += m->itr[i].pending_purge != 0;
+        for (unsigned i = 0; i < MERCED_N_DTR; i++)
+            m->tlb_purge_pending += m->dtr[i].pending_purge != 0;
         xlate_flush(m);
         return MERCED_OK;
     }
@@ -6265,6 +6280,52 @@ static MercedStatus fp_report(Merced *m, uint64_t raw, unsigned status) {
     return st;
 }
 
+/* F1 multiply-add semantics, also selected directly by the decoded TB.
+ * Keeping this entry point separate avoids the general F-unit dispatcher
+ * on every execution; arithmetic, rounding and exception handling are shared. */
+static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
+    unsigned major = (unsigned)bits(raw, 37, 4);
+    unsigned f1 = (unsigned)bits(raw, 6, 7);
+    unsigned f2 = (unsigned)bits(raw, 13, 7);
+    unsigned f3 = (unsigned)bits(raw, 20, 7);
+    unsigned f4 = (unsigned)bits(raw, 27, 7);
+    if (!qp) return MERCED_OK;
+    unsigned xbit = (unsigned)bits(raw, 36, 1);
+    if (xbit && (major & 1)) {
+        /* fpma (parallel) - unimplemented */
+        return mhalt(m, "unimpl F-unit fpma/parallel major %u", major);
+    }
+    MercedFpReg fa = fr_read(m, f3), fb = fr_read(m, f4), fc = fr_read(m, f2);
+    if (fa.nat || fb.nat || fc.nat) {
+        MercedFpReg nat = {0, 0, 0, 1};
+        fr_write(m, f1, nat);
+        return MERCED_OK;
+    }
+    MercedStatus fst;
+    if (fp_fault_check(m, raw, fp_fault_fma(&fa, &fb, &fc, major >= 0xC,
+                                            major == 0xA || major == 0xB), &fst))
+        return fst;
+    unsigned sf = (unsigned)bits(raw, 34, 2);
+    unsigned ctl = (unsigned)((m->ar[AR_FPSR] >> (6 + 13 * sf)) & 0x7F);
+    bool wre = (ctl >> 1) & 1u;
+    unsigned dpc = (ctl >> 2) & 3u, rc = (ctl >> 4) & 3u;
+    /* Odd major is double precision, even major with x=1 single, and an
+     * even major with x=0 takes its precision from the status field. */
+    unsigned prec, exp_bits;
+    if (major & 1)    { prec = 53; exp_bits = wre ? 17u : 11u; }
+    else if (xbit)    { prec = 24; exp_bits = wre ? 17u : 8u; }
+    else {
+        prec = dpc == 0 ? 24u : dpc == 2 ? 53u : 64u;   /* 1 is reserved */
+        exp_bits = wre ? 17u : 15u;
+    }
+    unsigned status;
+    MercedFpReg res = merced_fp_fma(fa, fb, fc, major >= 0xC,
+                                    major == 0xA || major == 0xB, prec,
+                                    exp_bits, rc, &status);
+    fr_write(m, f1, res);
+    return fp_report(m, raw, status);
+}
+
 static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     /* fcmp.unc and fclass.unc clear both destinations even when qp is
@@ -6550,43 +6611,8 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         return MERCED_OK;
     }
 
-    if (major >= 8 && major <= 0xD) {               /* F1 fma family */
-        if (!qp) return MERCED_OK;
-        unsigned xbit = (unsigned)bits(raw, 36, 1);
-        if (xbit && (major & 1)) {
-            /* fpma (parallel) - unimplemented */
-            return mhalt(m, "unimpl F-unit fpma/parallel major %u", major);
-        }
-        MercedFpReg fa = fr_read(m, f3), fb = fr_read(m, f4), fc = fr_read(m, f2);
-        if (fa.nat || fb.nat || fc.nat) {
-            MercedFpReg nat = {0, 0, 0, 1};
-            fr_write(m, f1, nat);
-            return MERCED_OK;
-        }
-        MercedStatus fst;
-        if (fp_fault_check(m, raw, fp_fault_fma(&fa, &fb, &fc, major >= 0xC,
-                                                major == 0xA || major == 0xB), &fst))
-            return fst;
-        unsigned sf = (unsigned)bits(raw, 34, 2);
-        unsigned ctl = (unsigned)((m->ar[AR_FPSR] >> (6 + 13 * sf)) & 0x7F);
-        bool wre = (ctl >> 1) & 1u;
-        unsigned dpc = (ctl >> 2) & 3u, rc = (ctl >> 4) & 3u;
-        /* Odd major is double precision, even major with x=1 single, and an
-         * even major with x=0 takes its precision from the status field. */
-        unsigned prec, exp_bits;
-        if (major & 1)    { prec = 53; exp_bits = wre ? 17u : 11u; }
-        else if (xbit)    { prec = 24; exp_bits = wre ? 17u : 8u; }
-        else {
-            prec = dpc == 0 ? 24u : dpc == 2 ? 53u : 64u;   /* 1 is reserved */
-            exp_bits = wre ? 17u : 15u;
-        }
-        unsigned status;
-        MercedFpReg res = merced_fp_fma(fa, fb, fc, major >= 0xC,
-                                        major == 0xA || major == 0xB, prec,
-                                        exp_bits, rc, &status);
-        fr_write(m, f1, res);
-        return fp_report(m, raw, status);
-    }
+    if (major >= 8 && major <= 0xD)               /* F1 fma family */
+        return exec_fma(m, raw, qp);
 
     if (major == 0xE) {
         unsigned xbit = (unsigned)bits(raw, 36, 1);
@@ -7107,7 +7133,8 @@ static void tb_decode(MercedTbEntry *tb) {
             break;
         case 'I': tb->fn[i] = exec_i; break;
         case 'B': tb->fn[i] = exec_b; break;
-        default:  tb->fn[i] = exec_f; break;
+        default:  tb->fn[i] = major >= 8 && major <= 0xD ? exec_fma : exec_f;
+                  break;
         }
     }
     bool fill = units[0] == 'M' && units[1] == 'M' && units[2] == 'B' &&
