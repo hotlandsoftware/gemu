@@ -1056,6 +1056,65 @@ static void test_receive_unit(void) {
     CHECK((csr_r(CSR_STATUS, 1) & 0x3C) == 0);
 }
 
+/* Flexible mode (HP-UX's intl100): size-0 RFDs with SF, the data in a chain
+ * of receive buffer descriptors. */
+static void test_receive_flexible(void) {
+    power_on();
+    map_card();
+    link_up_and_configure();
+    m32(0x3000, 1u << 19);                              /* SF */
+    m32(0x3004, 0x100);                                 /* links: from the RU base, 0x3000 */
+    m32(0x3008, 0x4000);                                /* first RBD */
+    m32(0x300C, 0);                                     /* no data space of its own */
+    m32(0x3100, 1u << 31 | 1u << 19);                   /* EL, SF */
+    m32(0x3104, 0);
+    m32(0x3108, 0xFFFFFFFFu);                           /* filled in by the RU */
+    m32(0x310C, 0);
+    for (unsigned i = 0; i < 3; i++) {                  /* three 40-byte buffers */
+        m32(0x4000 + 16 * i, 0);
+        m32(0x4004 + 16 * i, 0x4010 + 16 * i);
+        m32(0x4008 + 16 * i, 0x5000 + 0x100 * i);
+        m32(0x400C + 16 * i, 40u | (i == 2 ? 0x8000u : 0));     /* the last: EL */
+    }
+    load_gp(0);
+    scb(0x01);
+    CHECK((csr_r(CSR_STATUS, 1) & 0x3C) == 0x10);
+
+    uint8_t frame[64];
+    make_frame(frame, 64, MAC, DEST);
+    memcpy(env.rx[0], frame, 64);
+    env.rxlen[0] = 64;
+    env.rx_head = 0;
+    env.nrx = 1;
+    advance_us(100);
+    CHECK(env.nrx == 0);
+    CHECK(g16(0x3000) == 0xA020 && g16(0x300C) == 0xC040);  /* the whole frame */
+    CHECK(g16(0x4000) == (0x4000 | 40));                    /* F, 40 */
+    CHECK(g16(0x4010) == (0xC000 | 24));                    /* EOF, F, the rest */
+    CHECK(g16(0x4020) == 0);
+    CHECK(!memcmp(env.mem + 0x5000, frame, 40) && !memcmp(env.mem + 0x5100, frame + 40, 24));
+    CHECK(g32(0x3108) == 0x4020);                           /* where the next frame starts */
+    CHECK((csr_r(CSR_STATUS, 1) & 0x3C) == 0x10);
+    csr_w(CSR_ACK, 1, 0xFF);
+
+    /* One 40-byte buffer left for a 64-byte frame: out of resources once.  The
+     * frame is dropped and its RBD reclaimed - not held to run the restarted
+     * RU out of resources again (HP-UX looped in its ISR on that). */
+    memcpy(env.rx[1], frame, 64);
+    env.rxlen[1] = 64;
+    env.rx_head = 1;
+    env.nrx = 1;
+    advance_us(100);
+    CHECK(env.nrx == 0);
+    CHECK(g16(0x3100) == 0 && g16(0x4020) == 0);
+    CHECK((csr_r(CSR_STATUS, 1) & 0x3C) == 0x08 && (csr_r(CSR_ACK, 1) & ST_RNR));
+    csr_w(CSR_ACK, 1, 0xFF);
+    load_gp(0);
+    scb(0x01);
+    advance_us(100);
+    CHECK((csr_r(CSR_STATUS, 1) & 0x3C) == 0x10 && !(csr_r(CSR_ACK, 1) & ST_RNR));
+}
+
 static void test_port_and_reset(void) {
     power_on();
     map_card();
@@ -1243,6 +1302,7 @@ int main(void) {
     test_interrupts();
     test_command_unit();
     test_receive_unit();
+    test_receive_flexible();
     test_port_and_reset();
     test_rebind();
     test_pci_rom();

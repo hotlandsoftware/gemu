@@ -1201,14 +1201,11 @@ static int rx_deliver(E100 *n)
     const uint32_t w0 = get_le32(hdr);
     const uint32_t link = get_le32(hdr + 4);
     const uint32_t size = (get_le32(hdr + 12) >> 16) & 0x3FFFu;
-    if (w0 & RFD_SF) {
-        unimpl("rfd-flex", "flexible-mode RFD (SF=1): only the simplified memory "
-               "model is supported (SDM 6.0 note); treated as simplified");
-    }
+    const bool flex = (w0 & RFD_SF) != 0;
     if ((w0 & RFD_H) && n->hds) {
         unimpl("rfd-header", "header RFD (H=1 after Load HDS) treated as a plain RFD");
     }
-    if (size == 0) {
+    if (size == 0 && !flex) {
         /* No data space at all: the RU runs out of resources without touching
          * the descriptor -- Intel's Linux driver parks the RU on a size-0 RFD
          * with EL because "hardware will not write to a size 0 descriptor"
@@ -1242,14 +1239,50 @@ static int rx_deliver(E100 *n)
         put_le16(post + total, (uint16_t)sum);
         total += 2;
     }
-    uint32_t count = total;
-    if (total > size) { st |= RS_NOSPACE; count = size; }
+    uint32_t count = total < size ? total : size;   /* into the RFD's own data area */
+    /* Flexible mode (SF=1): the rest goes to the receive buffer descriptors
+     * chained from the RFD's RBD address (SDM 6.4.3.2): count (13:0), F 14,
+     * EOF 15 | link | buffer address | size (13:0), EL 15.  The RBD the next
+     * frame starts with is handed on in the next RFD's RBD address, so the
+     * chain position needs no state of its own. */
+    uint32_t rbd = get_le32(hdr + 8), used[64], nused = 0, last_rbd = 0;
+    uint16_t last_count = 0;
+    uint32_t placed = count;
+    while (flex && placed < total && rbd != 0xFFFFFFFFu && nused < 64) {
+        uint8_t d[16];
+        dma_rd(n, rbd, d, sizeof d);
+        const uint32_t cap = get_le32(d + 12) & 0x3FFFu;
+        if (cap == 0 || (get_le32(d) & 0x4000u)) { break; }  /* none, or still in use */
+        const uint32_t len = total - placed < cap ? total - placed : cap;
+        dma_wr(n, get_le32(d + 8), post + placed, len);
+        placed += len;
+        last_rbd = rbd;
+        last_count = (uint16_t)(len | 0x4000u);
+        wr16(n, rbd, last_count);
+        used[nused++] = rbd;
+        rbd = (get_le32(d + 12) & 0x8000u) ? 0xFFFFFFFFu : get_le32(d + 4);
+    }
+    if (nused) { wr16(n, last_rbd, (uint16_t)(last_count | 0x8000u)); }
+    const bool rbd_short = flex && placed < total;
+    if (placed < total) { st |= RS_NOSPACE; }
     const bool ok = !(st & (RS_NOSPACE | RS_SHORT | RS_OVERRUN | RS_CRC | RS_ALIGN | RS_RXERR));
     if (!ok && !(n->cfgb[6] & 0x80)) {
-        /* Bad frame, Save Bad Frames off: the RFD is reclaimed (SDM 6.4.3.3.2 step 3). */
+        /* Bad frame, Save Bad Frames off: the RFD is reclaimed (SDM 6.4.3.3.2
+         * step 3), and so are the RBDs it took. */
+        for (uint32_t i = 0; i < nused; i++) { wr16(n, used[i], 0); }
+        if (rbd_short) {
+            /* Out of RBDs: no resources until the driver supplies more.  The
+             * frame is dropped, not held - held, it would run the RU out of
+             * resources again as soon as the driver restarted it. */
+            n->sc[SC_RX_RESOURCE]++;
+            n->rus = RU_NORES;
+            n->stat |= ST_RNR;
+        }
         return RX_TAKEN;
     }
     dma_wr(n, a + 16, post, count);
+    if (flex && link != 0xFFFFFFFFu) { wr32(n, n->ru_base + link + 8, rbd); }
+    if (flex) { count = placed; }                   /* the frame's whole length */
     wr16(n, a + 12, (uint16_t)(count | 0xC000u));   /* EOF | F | actual count */
     wr16(n, a, (uint16_t)(CBS_C | (ok ? CBS_OK : 0) | st));
     if (ok) { n->sc[SC_RX_GOOD]++; }
