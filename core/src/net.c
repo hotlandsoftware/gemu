@@ -45,6 +45,21 @@ typedef int net_sock;
 #    include <slirp/libslirp.h>
 #  endif
 typedef SOCKET net_sock;
+#  if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+/* Windows XP/2003 targets (the i686 build): winsock2.h declares these only
+ * from Vista on.  They never reach Winsock - net_poll() turns them into
+ * select() sets - so these are simply ours, with Winsock's values. */
+struct pollfd { SOCKET fd; short events, revents; };
+#    define POLLRDNORM 0x0100
+#    define POLLRDBAND 0x0200
+#    define POLLIN     (POLLRDNORM | POLLRDBAND)
+#    define POLLPRI    0x0400
+#    define POLLWRNORM 0x0010
+#    define POLLOUT    POLLWRNORM
+#    define POLLERR    0x0001
+#    define POLLHUP    0x0002
+#    define POLLNVAL   0x0004
+#  endif
 #endif
 
 #define MAX_BACKENDS 16
@@ -197,7 +212,7 @@ static bool parse_mac(const char *s, uint8_t mac[6]) {
 }
 
 static bool parse_ip4(const char *s, uint32_t *out) {
-#ifdef NET_HOST_IO
+#if defined(NET_HOST_IO) && !defined(_WIN32)   /* XP's Winsock has no inet_pton */
     struct in_addr a;
     if (inet_pton(AF_INET, s, &a) != 1) return false;
     *out = a.s_addr;
