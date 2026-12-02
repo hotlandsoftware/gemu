@@ -8,6 +8,7 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/state.h"
 #include "vga_ibm.h"
+#include "storage/lsi53c895a.h"
 #include "vgafont16.h"
 #include "gemu/gemu_display.h"
 #include "gemu/drive.h"
@@ -86,6 +87,10 @@ struct Ia64GenericState {
 
     VgaIbm    vga;
     uint32_t  fb[FB_W * FB_H];
+    /* With the QEMU firmware fb is the guest's GOP framebuffer; once the OS
+     * programs the legacy VGA (Windows Setup's text mode) that is drawn
+     * here instead.  Derived each frame, not state. */
+    uint32_t  vga_out[FB_W * FB_H];
 
 
     uint32_t iosapic_select;
@@ -95,6 +100,14 @@ struct Ia64GenericState {
     uint8_t  ide_cfg[256];
     uint8_t  qemu_ide_cfg[256];
     uint8_t  qemu_vga_cfg[256];
+    /* LSI53C895A on PCI 0:4.0 (the slot QEMU's ia64-vpc and its firmware
+     * use), with -drive if=scsi disks and CD-ROMs on IDs 0-6. */
+    bool        lsi_enabled;
+    unsigned    lsi_poll_count;
+    Lsi53c895a  lsi;
+    ScsiTarget  scsi[LSI_MAX_TARGETS];
+    GemuDrive  *scsi_drive[LSI_MAX_TARGETS];
+    bool     warned_sal_unimpl;
     uint8_t  qemu_nvram[GENERIC_QEMU_NVRAM_SIZE];
 
     /* The primary IDE channel: the -cdrom drive as device 0 (when there is
@@ -282,6 +295,8 @@ static uint64_t qemu_pci_cfg_read(Ia64GenericState *s, uint64_t addr,
     unsigned dev = (unsigned)(off >> 15) & 0x1f;
     unsigned fun = (unsigned)(off >> 12) & 7;
     unsigned reg = (unsigned)off & 0xfff;
+    if (s->lsi_enabled && bus == 0 && dev == GENERIC_LSI_PCI_DEV && fun == 0)
+        return reg + size <= 256 ? lsi53c895a_cfg_read(&s->lsi, reg, size) : 0;
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
     if (getenv("IDE_DEBUG")) {
         static unsigned n;
@@ -323,10 +338,110 @@ static void qemu_pci_cfg_write(Ia64GenericState *s, uint64_t addr,
     unsigned dev = (unsigned)(off >> 15) & 0x1f;
     unsigned fun = (unsigned)(off >> 12) & 7;
     unsigned reg = (unsigned)off & 0xfff;
+    if (s->lsi_enabled && bus == 0 && dev == GENERIC_LSI_PCI_DEV && fun == 0) {
+        if (reg + size <= 256) lsi53c895a_cfg_write(&s->lsi, reg, size, (uint32_t)val);
+        return;
+    }
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
     if (!cfg || reg + size > 256 || reg < 4)
         return;
     memcpy(cfg + reg, &val, size);
+}
+
+/* ── SAL_PROC for QEMU's ia64-firmware.bin ──────────────────────────────────
+ * That firmware's SAL entry (the SAL system table's entrypoint descriptor)
+ * is the stub "break.m 0x100005; br.ret": the platform answers SAL calls,
+ * as its reference emulator does.  Arguments are the stacked in0-in7
+ * (r32 = function, r33-r39), results r8-r11 (status, value 0-2).  Values
+ * follow the reference firmware's own C SAL (reference/qemu-system-ia64/
+ * roms/ia64-firmware/firmware.c) for a machine with no RAS records:
+ * SAL 3.0, 100 MHz platform base clock (PAL_FREQ_RATIOS' ITC 2/1 is the
+ * 200 MHz GENERIC_ITC_HZ), PCI configuration through the ECAM window.
+ * Windows' HAL calls it in virtual mode once it is up; before this, every
+ * call was a Break fault and Windows stopped with 0x8E (C000001D). */
+#define SAL_OK              UINT64_C(0)
+#define SAL_NOT_IMPLEMENTED ((uint64_t)-1)
+#define SAL_INVALID_ARG     ((uint64_t)-2)
+#define SAL_NO_INFORMATION  ((uint64_t)-5)
+
+static bool sal_pci_decode(uint64_t addr, uint64_t size, uint64_t type,
+                           uint64_t *ecam) {
+    uint64_t seg, bus, dev, fn, off;
+    if ((size != 1 && size != 2 && size != 4) || type > 1)
+        return false;
+    if (type == 0) {
+        if (addr >> 32) return false;
+        off = addr & 0xff; fn = (addr >> 8) & 7; dev = (addr >> 11) & 0x1f;
+        bus = (addr >> 16) & 0xff; seg = (addr >> 24) & 0xff;
+    } else {
+        if (addr >> 44) return false;
+        off = (addr & 0xff) | (((addr >> 8) & 0xf) << 8); fn = (addr >> 12) & 7;
+        dev = (addr >> 15) & 0x1f; bus = (addr >> 20) & 0xff;
+        seg = (addr >> 28) & 0xffff;
+    }
+    if ((off & (size - 1)) || off + size > 0x1000 || seg != 0)
+        return false;
+    *ecam = GENERIC_QEMU_PCI_ECAM_BASE + (bus << 20) + (dev << 15) + (fn << 12) + off;
+    return true;
+}
+
+static bool generic_firmware_call(void *ud, Merced *m, uint64_t imm) {
+    Ia64GenericState *s = ud;
+    if (!s->qemu_firmware || imm != UINT64_C(0x100005))
+        return false;
+    uint64_t fid = (uint32_t)merced_gr(m, 32), a[8];
+    for (unsigned i = 1; i < 8; i++)
+        a[i] = merced_gr(m, 32 + i);
+    uint64_t st = SAL_OK, v0 = 0, v1 = 0, v2 = 0;
+    uint64_t ecam;
+    switch (fid) {
+    case 0x01000000:                    /* SAL_SET_VECTORS */
+    case 0x01000005:                    /* SAL_MC_SET_PARAMS */
+    case 0x01000006:                    /* SAL_REGISTER_PHYSICAL_ADDR */
+    case 0x01000009:                    /* SAL_CACHE_INIT */
+        break;
+    case 0x01000008:                    /* SAL_CACHE_FLUSH: no caches modeled */
+        if (a[1] < 1 || a[1] > 4) st = SAL_INVALID_ARG;
+        break;
+    case 0x01000001:                    /* SAL_GET_STATE_INFO: no records */
+        st = a[1] > 4 ? SAL_INVALID_ARG : SAL_NO_INFORMATION;
+        break;
+    case 0x01000002:                    /* SAL_GET_STATE_INFO_SIZE */
+        if (a[1] > 4) st = SAL_INVALID_ARG;
+        else v0 = 512;                  /* IA64_RAS_MAX_RECORD_SIZE */
+        break;
+    case 0x01000003:                    /* SAL_CLEAR_STATE_INFO */
+        if (a[1] > 4) st = SAL_INVALID_ARG;
+        break;
+    case 0x01000010:                    /* SAL_PCI_CONFIG_READ */
+        if (!sal_pci_decode(a[1], a[2], a[3], &ecam)) st = SAL_INVALID_ARG;
+        else v0 = qemu_pci_cfg_read(s, ecam, (unsigned)a[2]);
+        break;
+    case 0x01000011:                    /* SAL_PCI_CONFIG_WRITE */
+        if (!sal_pci_decode(a[1], a[2], a[4], &ecam)) st = SAL_INVALID_ARG;
+        else qemu_pci_cfg_write(s, ecam, a[3], (unsigned)a[2]);
+        break;
+    case 0x01000012:                    /* SAL_FREQ_BASE */
+        if (a[1] > 2) { st = SAL_INVALID_ARG; v0 = v1 = UINT64_MAX; }
+        else { v0 = a[1] == 0 ? UINT64_C(100000000) : UINT64_MAX; v1 = UINT64_MAX; }
+        break;
+    default:                            /* MC_RENDEZ, UPDATE_PAL, ... */
+        st = SAL_NOT_IMPLEMENTED;
+        if (!s->warned_sal_unimpl) {
+            s->warned_sal_unimpl = true;
+            fprintf(stderr, "generic-ia64: SAL function %#" PRIx64
+                    " not implemented\n", fid);
+        }
+        break;
+    }
+    if (getenv("GENERIC_SAL_DEBUG"))
+        fprintf(stderr, "SAL %#" PRIx64 "(%#" PRIx64 ", %#" PRIx64 ", %#" PRIx64
+                ") -> %#" PRIx64 " %#" PRIx64 "\n", fid, a[1], a[2], a[3], st, v0);
+    merced_ia32_gr_write(m, 8, st);
+    merced_ia32_gr_write(m, 9, v0);
+    merced_ia32_gr_write(m, 10, v1);
+    merced_ia32_gr_write(m, 11, v2);
+    return true;
 }
 
 static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size) {
@@ -342,6 +457,11 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
                     port, size, s->cpu->ip, s->cpu->ninsts);
     }
     if (port == 0xCF8 && size == 4) return s->pci_cfg_addr;
+    if (s->lsi_enabled) {
+        uint64_t v;
+        if (lsi53c895a_io_access(&s->lsi, false, (uint16_t)port, size, &v))
+            return v;
+    }
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
@@ -385,6 +505,8 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
                     port, size, val, s->cpu->ip, s->cpu->ninsts);
     }
     if (port == 0xCF8 && size == 4) { s->pci_cfg_addr = (uint32_t)val; return; }
+    if (s->lsi_enabled && lsi53c895a_io_access(&s->lsi, true, (uint16_t)port, size, &val))
+        return;
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         for (unsigned i = 0; i < size; i++)
             vga_ibm_io_write(&s->vga, (uint16_t)(port + i),
@@ -665,10 +787,80 @@ static bool generic_claim_drives(Ia64GenericState *s) {
         gemu_drive_set_change_cb(s->cdrom, generic_cdrom_changed, s);
         generic_cdrom_changed(s, gemu_drive_inserted(s->cdrom));
     }
+    /* if=scsi: the LSI53C895A's bus, unit = SCSI ID (7 is the adapter). */
+    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
+        s->scsi_drive[id] = gemu_drive_get(GEMU_DRIVE_IF_SCSI, 0, (int)id);
+        if (s->scsi_drive[id]) s->lsi_enabled = true;
+    }
     return true;
 }
 
+/* ── LSI53C895A ────────────────────────────────────────────────────────────
+ * INTA# of slot 4 is GSI 16 in the firmware's _PRT, level triggered; the
+ * I/O SAPIC model delivers edges, so a rising edge raises it. */
+static inline bool generic_in_vga_hole(uint64_t addr, unsigned size);
+
+static void generic_lsi_irq(void *opaque, bool level) {
+    if (level)
+        generic_raise_irq(opaque, GENERIC_LSI_GSI);
+}
+
+static bool generic_lsi_dma_read(void *opaque, uint64_t addr, void *buf, uint32_t len) {
+    Ia64GenericState *s = opaque;
+    uint8_t *p = buf;
+    if (addr + len <= s->ram_size && !generic_in_vga_hole(addr, len)) {
+        memcpy(p, s->ram + addr, len);
+        return true;
+    }
+    for (uint32_t i = 0; i < len; i++)
+        p[i] = (uint8_t)merced_bus_read(s->cpu, addr + i, 1);
+    return true;
+}
+
+/* Through the CPU's bus write, which retires decoded code the data replaces
+ * (drivers loaded from disk). */
+static bool generic_lsi_dma_write(void *opaque, uint64_t addr, const void *buf, uint32_t len) {
+    Ia64GenericState *s = opaque;
+    const uint8_t *p = buf;
+    while (len) {
+        unsigned n = (len >= 8 && !(addr & 7)) ? 8 : 1;
+        uint64_t v = 0;
+        memcpy(&v, p, n);
+        merced_bus_write(s->cpu, addr, v, n);
+        p += n; addr += n; len -= n;
+    }
+    return true;
+}
+
+static void generic_lsi_setup(Ia64GenericState *s) {
+    LsiWiring w = {
+        .irq = generic_lsi_irq, .dma_read = generic_lsi_dma_read,
+        .dma_write = generic_lsi_dma_write, .opaque = s,
+    };
+    lsi53c895a_init(&s->lsi, &w);
+    s->lsi.debug = getenv("LSI_DEBUG") != NULL;
+    for (unsigned id = 0; id < LSI_MAX_TARGETS; id++) {
+        if (!s->scsi_drive[id]) continue;
+        scsi_target_init(&s->scsi[id], s->scsi_drive[id],
+                         gemu_drive_media(s->scsi_drive[id]) == GEMU_DRIVE_MEDIA_CDROM,
+                         (uint8_t)id);
+        s->scsi[id].debug = s->lsi.debug;
+        s->lsi.targets[id] = &s->scsi[id];
+    }
+    /* Assigned as QEMU's ia64-vpc does: the firmware reads BAR1 and expects
+     * it at its fixed address. */
+    lsi53c895a_assign(&s->lsi, GENERIC_LSI_IO_BASE, GENERIC_LSI_MMIO_BASE,
+                      GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
+}
+
 /* ── Physical address space ─────────────────────────────────────────────── */
+
+/* The legacy VGA memory hole (A0000-BFFFF): the RAM fast paths must leave
+ * it to vga_mem_window(), or Windows' text-mode writes (B8000) land in
+ * plain RAM and never reach the VGA. */
+static inline bool generic_in_vga_hole(uint64_t addr, unsigned size) {
+    return addr < 0xC0000 && addr + size > 0xA0000;
+}
 
 static bool vga_mem_window(Ia64GenericState *s, uint64_t addr, unsigned size,
                            uint32_t *voff) {
@@ -701,7 +893,7 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     {
         uint64_t ram_fast_max = s->ram_size < GENERIC_IOSAPIC_BASE
                                ? s->ram_size : GENERIC_IOSAPIC_BASE;
-        if (addr + size <= ram_fast_max) {
+        if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size)) {
             uint64_t v = 0;
             memcpy(&v, s->ram + addr, size);
             return v;
@@ -738,6 +930,11 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
         return 0;
+    if (s->lsi_enabled) {
+        uint64_t v;
+        if (lsi53c895a_mem_access(&s->lsi, false, addr, size, &v))
+            return v;
+    }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_UART_BASE &&
         addr + size <= GENERIC_QEMU_UART_BASE + GENERIC_QEMU_UART_SIZE)
         return legacy_io_read(s, (unsigned)(GENERIC_COM1_PORT + (addr - GENERIC_QEMU_UART_BASE)), size);
@@ -826,7 +1023,7 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
     {
         uint64_t ram_fast_max = s->ram_size < GENERIC_IOSAPIC_BASE
                                ? s->ram_size : GENERIC_IOSAPIC_BASE;
-        if (addr + size <= ram_fast_max) {
+        if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size)) {
             memcpy(s->ram + addr, &val, size);
             return;
         }
@@ -855,6 +1052,8 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
+        return;
+    if (s->lsi_enabled && lsi53c895a_mem_access(&s->lsi, true, addr, size, &val))
         return;
     if (s->qemu_firmware && addr >= GENERIC_QEMU_UART_BASE &&
         addr + size <= GENERIC_QEMU_UART_BASE + GENERIC_QEMU_UART_SIZE) {
@@ -1027,15 +1226,24 @@ static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
     merced_dump_state(s->cpu, buf, buf_len);
 }
 
-static void generic_render_frame(Ia64GenericState *s) {
-    if (!s->qemu_firmware)
+/* The picture to show: our firmware draws through the legacy VGA; the
+ * QEMU firmware draws into its GOP framebuffer (fb) until the OS sets a
+ * legacy VGA mode - Windows' HAL and Setup do, and write B8000/A0000 - after
+ * which the VGA is what's on screen. */
+static const uint32_t *generic_render_frame(Ia64GenericState *s) {
+    if (!s->qemu_firmware) {
         vga_ibm_render(&s->vga, s->fb, FB_W, FB_H, vgafont16);
+        return s->fb;
+    }
+    if (!vga_ibm_mode_set(&s->vga))
+        return s->fb;
+    vga_ibm_render(&s->vga, s->vga_out, FB_W, FB_H, vgafont16);
+    return s->vga_out;
 }
 
 static bool generic_screendump(void *ud, const char *path) {
     Ia64GenericState *s = ud;
-    generic_render_frame(s);
-    return gemu_screendump_argb(path, s->fb, FB_W, FB_H);
+    return gemu_screendump_argb(path, generic_render_frame(s), FB_W, FB_H);
 }
 
 /* ── Monitor memory view and commands ────────────────────────────────────── */
@@ -1301,6 +1509,7 @@ GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) proces
 GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
+GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
 
 #define B(field) ok &= GEMU_STATE_MEMBER(d, "", s, field)
 /* The board's state.  Not saved: the firmware (loaded), the host side of
@@ -1327,6 +1536,16 @@ static bool generic_state_register(Ia64GenericState *s) {
           vga_ibm_state_add(c->vga, "", &s->vga);
     ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
           ins8250_state_add(c->com1, "", &s->uart);
+    if (s->lsi_enabled) {
+        GemuDevice *d = generic_part(s, &generic_lsi_type, "lsi");
+        ok &= d && lsi53c895a_state_add(d, "", &s->lsi);
+        for (unsigned id = 0; id < LSI_MAX_TARGETS; id++)
+            if (s->scsi_drive[id]) {
+                char name[16];
+                snprintf(name, sizeof name, "scsi%u", id);
+                ok &= d && gemu_drive_add_state(d, name, &s->scsi_drive[id]);
+            }
+    }
     if (s->cdrom) {
         ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
               ide_channel_state_add(c->ide, "", &s->ide) &&
@@ -1362,6 +1581,8 @@ static void generic_run_slice(Ia64GenericState *s) {
             unsigned n = 0;
             if (!generic_after_step(s, merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
                 break;
+            if (s->lsi_enabled && !(++s->lsi_poll_count & 63))
+                lsi53c895a_poll(&s->lsi);
             continue;
         }
         if (check_exec && gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
@@ -1477,7 +1698,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     MercedBus bus = {
         .ud = s, .ram_size = s->ram_size,
         .read = bus_read, .fetch = bus_fetch, .write = bus_write,
-        .fill = bus_fill
+        .fill = bus_fill, .firmware_call = generic_firmware_call
     };
     s->cpu = merced_create(&bus);
     if (!s->cpu) {
@@ -1503,6 +1724,10 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         return NULL;
     }
     gemu_drive_attach_monitor(s->cdrom, s->monitor);
+    for (unsigned id = 0; id < LSI_MAX_TARGETS; id++)
+        if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
+    if (s->lsi_enabled)
+        generic_lsi_setup(s);
     if (s->cdrom) {
         /* PCI bus 0, device 4, function 0: a compatibility-mode PIIX IDE
          * controller matching the device path exported by our EFI ROM. */
@@ -1676,8 +1901,7 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                     uart_rx_push(s, (uint8_t)cp);
             }
             gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor) || s->halted);
-            generic_render_frame(s);
-            gemu_display_render(s->display, s->fb, FB_W, FB_H);
+            gemu_display_render(s->display, generic_render_frame(s), FB_W, FB_H);
             gemu_sleep_ms(s->halted ? 30 : 1);
         } else {
             gemu_sleep_ms(s->halted ? 30 : 0);

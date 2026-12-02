@@ -68,6 +68,15 @@
 #define GENERIC_QEMU_NVRAM_BASE 0x00000000FFF00000ull
 #define GENERIC_QEMU_NVRAM_SIZE 0x10000u
 
+/* The LSI53C895A SCSI controller where QEMU's ia64-vpc puts it: PCI 0:4.0,
+ * BARs at fixed addresses (its firmware reads BAR1 and requires this one),
+ * INTA# routed to GSI 16 by the firmware's _PRT. */
+#define GENERIC_LSI_PCI_DEV    4u
+#define GENERIC_LSI_IO_BASE    0xC200u
+#define GENERIC_LSI_MMIO_BASE  0xC1030000u
+#define GENERIC_LSI_RAM_BASE   0xC1032000u
+#define GENERIC_LSI_GSI        16u
+
 #define GENERIC_QEMU_UART_BASE 0x00000047F0000000ull
 #define GENERIC_QEMU_UART_SIZE 0x8u
 
@@ -82,9 +91,9 @@
  * offset - it uses the architectural "sparse I/O space" encoding (see
  * sparse_io_decode() in machine_generic_ia64.c), which needs ~4 bytes of
  * address space per port bit rather than 1. Sized to comfortably cover
- * every port we implement (COM1, ATAPI, PCI config) once sparse-encoded,
+ * every port (the LSI53C895A's BAR0 sits at 0xC200) once sparse-encoded,
  * matching reference/qemu-system-ia64's IA64_PCI_IO_SIZE convention. */
-#define GENERIC_LEGACY_IO_SPARSE_SIZE 0x1000000ull
+#define GENERIC_LEGACY_IO_SPARSE_SIZE 0x4000000ull   /* all 64K ports */
 
 typedef struct {
     uint64_t        ram_size;

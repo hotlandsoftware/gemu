@@ -9,4 +9,5 @@
     <part name="vga" type="generic-vga"/>
     <part name="com1" type="generic-com1"/>
     <part name="ide" type="generic-ide" optional="yes"/>
+    <part name="lsi" type="lsi53c895a" optional="yes"/>
 </machine>

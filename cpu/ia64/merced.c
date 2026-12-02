@@ -4666,6 +4666,10 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                  * the trampoline's own br.many b0 instead of faulting. */
                 if (imm == UINT64_C(0x100000))
                     return pal_dispatch(m);
+                if ((imm & ~UINT64_C(0xFF)) == UINT64_C(0x100000) &&
+                    m->bus.firmware_call &&
+                    m->bus.firmware_call(m->bus.ud, m, imm))
+                    return MERCED_OK;
                 if (getenv("BREAK_DEBUG")) {
                     static unsigned break_debug_count;
                     if (break_debug_count++ < 16) {

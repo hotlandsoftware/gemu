@@ -78,6 +78,12 @@ typedef struct {
      * aliases of one memory (a processor cache is indexed by the decoded
      * address, so every name of a line must reach it as the same one). */
     uint64_t (*canonical)(void *ud, uint64_t addr);
+    /* Optional: a firmware-private break.m 0x1000xx that the platform's
+     * firmware hands to the emulator (QEMU's ia64-firmware.bin enters its
+     * SAL_PROC this way).  Return true once handled - results in r8-r11 -
+     * and execution goes on after the break; false delivers the
+     * architectural Break Instruction fault. */
+    bool     (*firmware_call)(void *ud, struct Merced *m, uint64_t imm);
 } MercedBus;
 
 typedef enum {

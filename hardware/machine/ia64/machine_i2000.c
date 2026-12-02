@@ -19,6 +19,7 @@
 #include "input_menu.h"
 #include "rage128.h"
 #include "network/e100.h"
+#include "storage/lsi53c895a.h"
 #include "network/pci_rom.h"
 #include "input/i8042.h"
 #include "input/ps2_keyboard.h"
@@ -252,6 +253,7 @@ _Static_assert(sizeof(i2000_keyboard_keysyms) / sizeof(i2000_keyboard_keysyms[0]
 #define I2000_IDE_PCI_GSI     46u   /* 00:03 INTA# (the CMD649), per PCI0._PRT */
 #define NIC_PCI_DEV             5u
 #define AUDIO_PCI_DEV           4u
+#define LSI_PCI_DEV             1u  /* an add-in slot: INTA# is GSI 35 in PCI0._PRT */
 
 
 /* The board's interrupt lines: each source, and where its line is wired -
@@ -264,7 +266,7 @@ _Static_assert(sizeof(i2000_keyboard_keysyms) / sizeof(i2000_keyboard_keysyms[0]
 typedef enum {
     I2000_IRQ_PIT, I2000_IRQ_KBD, I2000_IRQ_RTC, I2000_IRQ_MOUSE,
     I2000_IRQ_ATA, I2000_IRQ_ATAPI, I2000_IRQ_RAGE, I2000_IRQ_NIC,
-    I2000_IRQ_AUDIO, I2000_IRQS
+    I2000_IRQ_AUDIO, I2000_IRQ_SCSI, I2000_IRQS
 } I2000Irq;
 
 static const struct { const char *name; int8_t pic; uint8_t gsi; }
@@ -278,6 +280,7 @@ i2000_irq_lines[I2000_IRQS] = {
     [I2000_IRQ_RAGE]  = { "rage128",  -1, 39 },
     [I2000_IRQ_NIC]   = { "lan",      -1, 44 },
     [I2000_IRQ_AUDIO] = { "audio",    -1, 45 },
+    [I2000_IRQ_SCSI]  = { "scsi",     -1, 35 },
 };
 
 /* A line's delivery state.  legacy: the request its legacy path latched
@@ -402,6 +405,13 @@ struct Ia64I2000State {
      * plain state; its EFI UNDI ROM is a host-owned image. */
     bool      nic_enabled;
     E100      nic;
+    /* An LSI53C895A in slot 00:01 when -drive if=scsi gives it targets
+     * (IDs 0-6; the adapter is 7).  The firmware has no driver for it, so
+     * it doesn't boot from it; the operating systems do use it. */
+    bool        lsi_enabled;
+    Lsi53c895a  lsi;
+    ScsiTarget  scsi[LSI_MAX_TARGETS];
+    GemuDrive  *scsi_drive[LSI_MAX_TARGETS];
     uint8_t  *nic_rom;
     uint32_t  nic_rom_len;
     PciAudio  audio;
@@ -1358,6 +1368,7 @@ I2000_DEVICE_TYPE(i2000_ide_type, "i2000-ide", "CMD649 IDE, disk and CD-ROM");
 I2000_DEVICE_TYPE(i2000_smbus_type, "i2000-smbus", "SMBus: SPD, cartridge ROMs, LM87");
 I2000_DEVICE_TYPE(i2000_video_type, "rage128", "ATI Rage 128 (VGA)");
 I2000_DEVICE_TYPE(i2000_nic_type, "e100", "Intel 82559 LAN");
+I2000_DEVICE_TYPE(i2000_scsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
 I2000_DEVICE_TYPE(i2000_audio_type, "i2000-audio", "PCI audio");
 
 /* The sound card's model is fixed by -soundhw: a state from another is
@@ -1493,6 +1504,15 @@ static bool i2000_state_register(Ia64I2000State *s, const Ia64Config *cfg) {
               gemu_state_add(d, "vram", s->vram, 1, RAGE128_VRAM_SIZE);
     if (s->nic_enabled)
         ok &= (d = i2000_part(s, &i2000_nic_type, "lan")) && e100_state_add(d, "", &s->nic);
+    if (s->lsi_enabled) {
+        ok &= (d = i2000_part(s, &i2000_scsi_type, "scsi")) && lsi53c895a_state_add(d, "", &s->lsi);
+        for (unsigned id = 0; id < LSI_MAX_TARGETS && d; id++)
+            if (s->scsi_drive[id]) {
+                char name[16];
+                snprintf(name, sizeof name, "scsi%u", id);
+                ok &= gemu_drive_add_state(d, name, &s->scsi_drive[id]);
+            }
+    }
     /* Always there (an empty card without -soundhw): "card" refuses a state
      * from another model, or from none. */
     (void)cfg;
@@ -1832,6 +1852,8 @@ static void i2000_pci_wire(Ia64I2000State *s) {
     pci_bus_add(&s->pci, 0, AUDIO_PCI_DEV, 0, &pci_audio_pci_ops, &s->audio);
     if (s->nic_enabled)
         pci_bus_add(&s->pci, 0, NIC_PCI_DEV, 0, &e100_pci_ops, &s->nic);
+    if (s->lsi_enabled)
+        pci_bus_add(&s->pci, 0, LSI_PCI_DEV, 0, &lsi53c895a_pci_ops, &s->lsi);
 }
 
 /* The JIT's direct-RAM pages: those the space holds directly both ways -
@@ -2450,6 +2472,48 @@ static void i2000_nic_irq(void *opaque, bool level) {
         i2000_irq_gsi(opaque, I2000_IRQ_NIC);
 }
 
+/* The SCSI controller, a bus master like the LAN.  Its writes go through
+ * the processor's bus write, which retires decoded code they replace
+ * (drivers and programs read from disk). */
+static void i2000_lsi_irq(void *opaque, bool level) {
+    if (level)
+        i2000_irq_gsi(opaque, I2000_IRQ_SCSI);
+}
+
+static bool i2000_lsi_dma_read(void *opaque, uint64_t addr, void *buf, uint32_t len) {
+    return i2000_nic_dma_read(opaque, addr, buf, len);
+}
+
+static bool i2000_lsi_dma_write(void *opaque, uint64_t addr, const void *buf, uint32_t len) {
+    Ia64I2000State *s = opaque;
+    const uint8_t *p = buf;
+    while (len) {
+        unsigned n = (len >= 8 && !(addr & 7)) ? 8 : 1;
+        uint64_t v = 0;
+        memcpy(&v, p, n);
+        merced_bus_write(s->cpu, addr, v, n);
+        p += n; addr += n; len -= n;
+    }
+    return true;
+}
+
+static void i2000_lsi_setup(Ia64I2000State *s) {
+    LsiWiring w = {
+        .irq = i2000_lsi_irq, .dma_read = i2000_lsi_dma_read,
+        .dma_write = i2000_lsi_dma_write, .opaque = s,
+    };
+    lsi53c895a_init(&s->lsi, &w);
+    s->lsi.debug = getenv("LSI_DEBUG") != NULL;
+    for (unsigned id = 0; id < LSI_MAX_TARGETS; id++) {
+        if (!s->scsi_drive[id]) continue;
+        scsi_target_init(&s->scsi[id], s->scsi_drive[id],
+                         gemu_drive_media(s->scsi_drive[id]) == GEMU_DRIVE_MEDIA_CDROM,
+                         (uint8_t)id);
+        s->scsi[id].debug = s->lsi.debug;
+        s->lsi.targets[id] = &s->scsi[id];
+    }
+}
+
 /* The host side of the LAN (gemu/net.h). */
 static GemuNic *i2000_net;
 
@@ -2891,6 +2955,11 @@ static bool i2000_claim_drives(Ia64I2000State *s) {
                     gemu_drive_filename(s->cdrom));
             return false;
         }
+    }
+    /* if=scsi: the LSI53C895A's bus, unit = SCSI ID */
+    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
+        s->scsi_drive[id] = gemu_drive_get(GEMU_DRIVE_IF_SCSI, 0, (int)id);
+        if (s->scsi_drive[id]) s->lsi_enabled = true;
     }
     gemu_drive_set_change_cb(s->cdrom, i2000_cdrom_changed, s);
     ata_disk_init(&s->hd, &(AtaDiskConfig){0});
@@ -3989,6 +4058,8 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
         ia64_i2000_destroy(s);
         return NULL;
     }
+    if (s->lsi_enabled)
+        i2000_lsi_setup(s);
     i2000_chipset_init(s);
     i2000_devices_reset(s, false);
 
@@ -4021,6 +4092,8 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
     gemu_monitor_set_screendump_cb(s->monitor, i2000_screendump, s);
     gemu_drive_attach_monitor(s->hda, s->monitor);
     gemu_drive_attach_monitor(s->cdrom, s->monitor);
+    for (unsigned id = 0; id < LSI_MAX_TARGETS; id++)
+        if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
 
     if (gemu_display_wanted(cfg->display_type)) {
         GemuDisplayConfig dc = {
@@ -4092,6 +4165,8 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
     }
     if (s->nic_enabled)
         e100_poll(&s->nic);
+    if (s->lsi_enabled)
+        lsi53c895a_poll(&s->lsi);
     if (s->mouse_wait_return && !merced_in_external_interrupt(s->cpu)) {
         s->mouse_wait_return = 0;
         i2000_quiet(s, s->core->mouse_quiet, I2000_PS2_BYTE_TIME);
@@ -4510,6 +4585,8 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
         rage128_reset(&s->rage128);
     if (s->nic_enabled)
         e100_reset(&s->nic);
+    if (s->lsi_enabled)
+        lsi53c895a_reset(&s->lsi);
     pci_audio_reset(&s->audio);
     gemu_audio_flush(s->audio_out);
     memset(&s->mouse_enabled, 0,
