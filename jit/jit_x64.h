@@ -249,6 +249,12 @@ static inline void x64_not(X64Buf *b, int r) {
 static inline void x64_neg(X64Buf *b, int r) {
     x64_op_rr(b, 1, 0xF7, -1, 3, r, false);
 }
+/* bswap r64 (w) / bswap r32 (zero-extends) */
+static inline void x64_bswap(X64Buf *b, int w, int r) {
+    x64_rex(b, w, -1, -1, r, false);
+    x64_b(b, 0x0F);
+    x64_b(b, (uint8_t)(0xC8 + (r & 7)));
+}
 /* shl r64, imm8 */
 static inline void x64_shl_ri(X64Buf *b, int r, uint8_t n) {
     x64_op_rr(b, 1, 0xC1, -1, 4, r, false);

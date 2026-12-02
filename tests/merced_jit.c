@@ -63,6 +63,7 @@ static unsigned rn(unsigned n) { return (unsigned)(rnd() % n); }
 static bool chain_mode;      /* gen_chain_program() instead of random code */
 static bool call_mode;       /* gen_call_program(): calls, alloc, returns */
 static bool alat_mode;       /* destinations mostly r40/r41: ld.a, writes, ld.c */
+static bool be_mode;         /* PSR.be: big-endian data references (HP-UX) */
 static uint64_t prime_raw;   /* instruction mode: an M slot run first (fills the host TLB) */
 
 /* ── encoders ─────────────────────────────────────────────────────────── */
@@ -104,7 +105,18 @@ static unsigned rpr(void) { return rn(64); }
 /* A-unit instruction (valid in M and I slots) */
 static uint64_t gen_alu(void) {
     unsigned qp = rqp();
-    switch (rn(9)) {
+    switch (rn(12)) {
+    case 9:                                     /* A1 addp4 */
+        return F(8,37,4) | F(2,29,4) | F(rsrc(),20,7) | F(rsrc(),13,7) |
+               F(rdst(),6,7) | F(qp,0,6);
+    case 10:                                    /* A2 shladdp4 */
+        return F(8,37,4) | F(6,29,4) | F(rn(4),27,2) |
+               F(rsrc(),20,7) | F(rsrc(),13,7) | F(rdst(),6,7) | F(qp,0,6);
+    case 11: {                                  /* A4 addp4 imm14 */
+        unsigned imm = rn(1u << 14);
+        return F(8,37,4) | F(imm >> 13,36,1) | F(3,34,2) | F(imm >> 7,27,6) |
+               F(rsrc(),20,7) | F(imm,13,7) | F(rdst(),6,7) | F(qp,0,6);
+    }
     case 0: {                                   /* A1 add/sub/logic */
         static const uint8_t x4x2b[][2] = { {0,0},{0,1},{1,1},{1,0},
                                             {3,0},{3,1},{3,2},{3,3} };
@@ -150,7 +162,12 @@ static uint64_t gen_alu(void) {
 /* I-unit-only instructions, including native bit fields and transfers. */
 static uint64_t gen_i(void) {
     unsigned qp = rqp();
-    switch (rn(11)) {
+    switch (rn(12)) {
+    case 10: {                                  /* chk.s.i r2, a few bundles on */
+        unsigned imm = 1 + rn(4);
+        return F(1,33,3) | F(imm >> 7,20,13) | F(rsrc(),13,7) | F(imm,6,7) |
+               F(qp,0,6);
+    }
     case 0: {                                   /* zxt/sxt */
         static const uint8_t x6[] = { 0x10, 0x11, 0x12, 0x14, 0x15, 0x16 };
         return F(x6[rn(6)],27,6) | F(rsrc(),20,7) | F(rdst(),6,7) | F(qp,0,6);
@@ -204,9 +221,27 @@ static uint64_t gen_i(void) {
 static uint64_t gen_m(void) {
     unsigned qp = rqp();
     unsigned base = alat_mode ? 3 : 2 + rn(2);
-    unsigned pick = rn(16);
+    unsigned pick = rn(18);
     if (alat_mode && rn(2)) pick = 11 + rn(2);
     switch (pick) {
+    case 16: {                                  /* lfetch (.excl/.fault) */
+        unsigned x6 = 0x2C + rn(4), imm = rn(512);
+        switch (rn(3)) {
+        case 0:                                 /* no update */
+            return F(6,37,4) | F(x6,30,6) | F(base,20,7) | F(qp,0,6);
+        case 1:                                 /* register update */
+            return F(6,37,4) | F(1,36,1) | F(x6,30,6) | F(rsrc(),20,7) |
+                   F(rsrc(),13,7) | F(qp,0,6);
+        default:                                /* imm9 update */
+            return F(7,37,4) | F(imm >> 8,36,1) | F(x6,30,6) |
+                   F(imm >> 7,27,1) | F(rsrc(),20,7) | F(imm,13,7) | F(qp,0,6);
+        }
+    }
+    case 17: {                                  /* chk.s.m r2, a few bundles on */
+        unsigned imm = 1 + rn(4);
+        return F(1,37,4) | F(1,33,3) | F(imm >> 7,20,13) | F(rsrc(),13,7) |
+               F(imm,6,7) | F(qp,0,6);
+    }
     case 14: case 15: {                         /* stf.spill / ldf.fill */
         bool st = pick == 14;
         unsigned fr = rn(128), x6 = st ? 0x3B : 0x1B;
@@ -429,6 +464,7 @@ static void init_state(Merced *m, uint64_t seed) {
     if (rn(4) == 0) m->psr |= UINT64_C(1) << 18;      /* dfl */
     if (rn(4) == 0) m->psr |= UINT64_C(1) << 19;      /* dfh */
     if (rn(8) == 0) m->psr |= UINT64_C(1) << 43;      /* ed: speculative loads defer */
+    if (be_mode) m->psr |= UINT64_C(1) << 1;           /* be */
     m->ar[32] = rnd();                                 /* ar.ccv */
     m->ar[36] = rnd();                                 /* ar.unat */
     m->ar[40] = rnd();                                 /* ar.fpsr */
@@ -1242,8 +1278,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* stf.spill / ldf.fill in each addressing form, one at a time from
-     * random state (FR values and NaTVals, disabled banks, alignment) */
-    {
+     * random state (FR values and NaTVals, disabled banks, alignment),
+     * little- and big-endian */
+    for (be_mode = false;; be_mode = true) {
         static const char *names[6] = { "stf.spill", "stf.spill reg-inc",
             "stf.spill imm-inc", "ldf.fill", "ldf.fill reg-inc", "ldf.fill imm-inc" };
         for (unsigned form = 0; form < 6; form++) {
@@ -1268,13 +1305,27 @@ int main(int argc, char **argv) {
                 int bad1 = run_one(first + 300000 + 1000 * form + k, false, raw, true);
                 prime_raw = 0;
                 if (bad1) {
-                    fprintf(stderr, "merced_jit: %s differs\n", names[form]);
+                    fprintf(stderr, "merced_jit: %s%s differs\n", names[form],
+                            be_mode ? " (big-endian)" : "");
                     return 1;
                 }
             }
         }
-        printf("merced_jit: 1800 stf.spill / ldf.fill cases identical\n");
+        printf("merced_jit: 1800 stf.spill / ldf.fill cases identical%s\n",
+               be_mode ? " (big-endian)" : "");
+        if (be_mode) break;
     }
+    be_mode = false;
+    /* PSR.be: inline loads and stores byte-swap (HP-UX runs this way) */
+    be_mode = true;
+    for (unsigned i = 0; i < 1000; i++)
+        if (run_one(first + 500000 + i, false, 0, false)) return 1;
+    alat_mode = true;
+    for (unsigned i = 0; i < 300; i++)
+        if (run_one(first + 510000 + i, false, 0, false)) return 1;
+    alat_mode = false;
+    be_mode = false;
+    printf("merced_jit: 1300 big-endian programs identical\n");
     alat_mode = true;
     for (unsigned i = 0; i < 1000; i++)
         if (run_one(first + 200000 + i, false, 0, false)) return 1;

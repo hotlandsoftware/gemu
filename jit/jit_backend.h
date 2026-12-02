@@ -111,6 +111,8 @@ void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c);     /* low 64 bits */
 void jit_not(JitBackend *b, JitReg d, JitReg a);
 void jit_neg(JitBackend *b, JitReg d, JitReg a);
 void jit_ext(JitBackend *b, JitExt ext, JitReg d, JitReg s);
+/* d = s's low `size` bytes (2, 4, 8) reversed, zero-extended */
+void jit_bswap(JitBackend *b, JitReg d, JitReg s, unsigned size);
 /* d |= 1 << bit, d &= ~(1 << bit): bit number (0-63) in a register */
 void jit_bitset(JitBackend *b, JitReg d, JitReg bit);
 void jit_bitclr(JitBackend *b, JitReg d, JitReg bit);

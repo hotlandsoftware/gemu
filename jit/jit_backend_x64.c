@@ -336,6 +336,13 @@ void jit_neg(JitBackend *b, JitReg d, JitReg a) {
     x64_neg(&b->buf, R(d));
 }
 
+void jit_bswap(JitBackend *b, JitReg d, JitReg s, unsigned size) {
+    jit_mov(b, d, s);
+    x64_bswap(&b->buf, size == 8, R(d));
+    if (size == 2)
+        x64_shr_ri(&b->buf, R(d), 16);
+}
+
 void jit_ext(JitBackend *b, JitExt ext, JitReg d, JitReg s) {
     X64Buf *x = &b->buf;
     switch (ext) {
@@ -480,6 +487,7 @@ void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c) { (void)d; (void)a; (v
 void jit_not(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
 void jit_neg(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
 void jit_ext(JitBackend *b, JitExt e, JitReg d, JitReg s) { (void)e; (void)d; (void)s; NOHOST() }
+void jit_bswap(JitBackend *b, JitReg d, JitReg s, unsigned n) { (void)d; (void)s; (void)n; NOHOST() }
 void jit_setcond(JitBackend *b, JitCond c, JitReg d, JitReg a, JitReg r, unsigned n)
     { (void)c; (void)d; (void)a; (void)r; (void)n; NOHOST() }
 void jit_ld_env(JitBackend *b, JitReg d, int32_t o, unsigned s) { (void)d; (void)o; (void)s; NOHOST() }

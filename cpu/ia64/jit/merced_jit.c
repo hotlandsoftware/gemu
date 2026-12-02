@@ -178,6 +178,9 @@ typedef struct MercedJit {
 #define MJ_CFM_FRAME_MASK  (UINT64_C(0xF) << 14)
 #define MJ_CFM_RRB_MASK    ((UINT64_C(0x7F) << 18) | (UINT64_C(0x3F) << 32))
 #define MJ_KEY_STATIC_RRB  (UINT64_C(1) << 62)
+/* PSR.be: translated loads and stores swap bytes (mj_gen_mem()) */
+#define MJ_KEY_BE          (UINT64_C(1) << 61)
+#define MJ_KEY_BN          (UINT64_C(1) << 63)
 #define MJ_CFM_KEY_MASK    (MJ_CFM_FRAME_MASK | MJ_CFM_RRB_MASK)
 
 static inline uint64_t mj_key(const Merced *m) {
@@ -186,7 +189,8 @@ static inline uint64_t mj_key(const Merced *m) {
     bool normal = (sor8 == 0 || CFM_RRB_GR(cfm) < sor8) &&
                   CFM_RRB_PR(cfm) < 48;
     uint64_t key = (cfm & MJ_CFM_FRAME_MASK) |
-                   ((m->psr & PSR_BN) ? UINT64_C(1) << 63 : 0);
+                   ((m->psr & PSR_BN) ? MJ_KEY_BN : 0) |
+                   ((m->psr & PSR_BE) ? MJ_KEY_BE : 0);
     if (!normal)
         key |= (cfm & MJ_CFM_RRB_MASK) | MJ_KEY_STATIC_RRB;
     return key;
@@ -315,9 +319,8 @@ static void mj_htlb_fill(Merced *m, MercedJit *j, uint64_t va, bool write);
  * registers, uncached fetch).  No block is entered then, and a slot that
  * brings one about ends its block. */
 static inline bool mj_extras(const Merced *m) {
-    /* PSR.be: translated loads and stores are little-endian only; the
-     * interpreter's (data_read/data_write) swap */
-    return (m->psr & (PSR_IS | PSR_ONE_SHOT | PSR_LP | PSR_TB | PSR_SS | PSR_BE)) ||
+    /* (PSR.be is in the block key instead: HP-UX runs big-endian) */
+    return (m->psr & (PSR_IS | PSR_ONE_SHOT | PSR_LP | PSR_TB | PSR_SS)) ||
            debug_active(m) ||
            pmu_count_on || m->cache.observe || fetch_uncached(m);
 }
@@ -1209,6 +1212,86 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
     mj_end_skip(g, skip);
 }
 
+/* A-unit and M-unit operations HP-UX's ILP32 code runs constantly, with
+ * exec_alu()/exec_mem()'s semantics: addp4 (A1 register, A4 imm14) and
+ * shladdp4 (A2) - the 32-bit pointer swizzles - and the non-faulting
+ * lfetch forms with a base update (M14/M15; only the update is visible). */
+enum { MJ_A_NONE, MJ_A_P4, MJ_A_LFETCH };
+
+static unsigned mj_native_a(const MercedTbEntry *tb, unsigned s) {
+    char u = bundle_units[tb->tmpl][s];
+    if (tb->kind[s] != SLOT_EXEC || (u != 'M' && u != 'I'))
+        return MJ_A_NONE;
+    uint64_t raw = tb->slots[s];
+    unsigned major = (unsigned)bits(raw, 37, 4);
+    if (major == 8) {
+        unsigned x2a = (unsigned)bits(raw, 34, 2), ve = (unsigned)bits(raw, 33, 1);
+        unsigned x4 = (unsigned)bits(raw, 29, 4), x2b = (unsigned)bits(raw, 27, 2);
+        if (x2a == 3 || (x2a == 0 && !ve && ((x4 == 2 && x2b == 0) || x4 == 6)))
+            return MJ_A_P4;
+        return MJ_A_NONE;
+    }
+    if (u == 'M' && (major == 6 || major == 7)) {
+        unsigned x6 = (unsigned)bits(raw, 30, 6);
+        bool update = major == 7 || bits(raw, 36, 1);
+        if ((x6 == 0x2C || x6 == 0x2D) && update && !(major == 6 && bits(raw, 27, 1)))
+            return MJ_A_LFETCH;
+    }
+    return MJ_A_NONE;
+}
+
+static void mj_gen_a(MJGen *g, const MercedTbEntry *tb, unsigned s) {
+    JitBackend *b = g->b;
+    uint64_t raw = tb->slots[s];
+    unsigned r2 = tb->a2[s], r3 = tb->a3[s];
+    JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
+    JitReg nat = mj_gr_read_nat(g, r3, JIT_T0, JIT_T1);   /* b = r3 */
+    if (mj_native_a(tb, s) == MJ_A_LFETCH) {
+        if (bits(raw, 37, 4) == 7) {                        /* r3 += imm9 */
+            int64_t i9 = sext((bits(raw, 36, 1) << 8) | (bits(raw, 27, 1) << 7) |
+                              bits(raw, 13, 7), 9);
+            jit_opi(b, JIT_ADD, JIT_T0, JIT_T0, i9);
+        } else {                                            /* r3 += r2 */
+            JitReg nat2 = mj_gr_read_nat(g, r2, JIT_T2, JIT_T3);
+            jit_op(b, JIT_ADD, JIT_T0, JIT_T0, JIT_T2);
+            nat = mj_nat_or(g, nat, nat2);
+        }
+        mj_gr_write(g, r3, JIT_T0, nat);
+        mj_end_skip(g, skip);
+        return;
+    }
+    if (bits(raw, 34, 2) == 3) {                            /* addp4 imm14 */
+        int64_t imm = sext((bits(raw, 36, 1) << 13) | (bits(raw, 27, 6) << 7) |
+                           bits(raw, 13, 7), 14);
+        jit_opi(b, JIT_ADD, JIT_T2, JIT_T0, imm);
+    } else {                                                /* addp4 / shladdp4 */
+        JitReg nat2 = mj_gr_read_nat(g, r2, JIT_T2, JIT_T3);
+        if (bits(raw, 29, 4) == 6)
+            jit_shli(b, JIT_T2, JIT_T2, (unsigned)bits(raw, 27, 2) + 1);
+        jit_op(b, JIT_ADD, JIT_T2, JIT_T2, JIT_T0);
+        nat = mj_nat_or(g, nat, nat2);
+    }
+    /* the low 32 bits, in the region b's bits 31:30 select */
+    jit_ext(b, JIT_ZX32, JIT_T2, JIT_T2);
+    jit_shli(b, JIT_T0, JIT_T0, 32);
+    jit_shri(b, JIT_T0, JIT_T0, 62);
+    jit_shli(b, JIT_T0, JIT_T0, 61);
+    jit_op(b, JIT_OR, JIT_T0, JIT_T0, JIT_T2);
+    mj_gr_write(g, tb->a1[s], JIT_T0, nat);
+    mj_end_skip(g, skip);
+}
+
+/* chk.s.m / chk.s.i on a GR (M20 major 1 x3 1, I20 major 0 x3 1): nothing
+ * unless the register's NaT is set, when mj_slot() takes the recovery
+ * branch or Speculative Operation fault (chk_recover()). */
+static bool mj_chk_s(const MercedTbEntry *tb, unsigned s) {
+    char u = bundle_units[tb->tmpl][s];
+    if (tb->kind[s] != SLOT_EXEC) return false;
+    uint64_t raw = tb->slots[s];
+    unsigned major = (unsigned)bits(raw, 37, 4), x3 = (unsigned)bits(raw, 33, 3);
+    return x3 == 1 && ((u == 'M' && major == 1) || (u == 'I' && major == 0));
+}
+
 /* How a slot is translated:
  *   MJ_NOP      nothing;
  *   MJ_NATIVE   inline host code;
@@ -1219,12 +1302,13 @@ static void mj_gen_i(MJGen *g, const MercedTbEntry *tb, unsigned s) {
  *   MJ_AR       simple application-register transfers, with NaT writes
  *               falling back to mj_slot() to raise the fault;
  *   MJ_SYS      guarded PSR.i changes and empty data serialization;
+ *   MJ_CHK      chk.s on a GR: mj_slot() only when its NaT is set;
  *   MJ_FMA      shared FMA arithmetic with a batched successful epilogue;
  *   MJ_CALL     mj_slot(): fast_slot(), then the block's re-checks.
  * A native slot that writes a stacked register first checks it is inside
  * the current frame (mj_gen_oof_guard()); otherwise the block ends before
  * the slot and the interpreter raises the Illegal Operation fault. */
-typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_XMA, MJ_AR, MJ_BRCALL, MJ_ALLOC, MJ_SYS, MJ_FMA, MJ_CALL } MJHow;
+typedef enum { MJ_NOP, MJ_NATIVE, MJ_MEM, MJ_FPX, MJ_XMA, MJ_AR, MJ_BRCALL, MJ_ALLOC, MJ_SYS, MJ_CHK, MJ_FMA, MJ_CALL } MJHow;
 
 enum { MJ_SYS_NONE, MJ_SYS_SSM_I, MJ_SYS_RSM_I, MJ_SYS_SRLZD };
 
@@ -1330,7 +1414,8 @@ static MJHow mj_classify(const MercedTbEntry *tb, unsigned s) {
     case FOP_GENERIC: {
         MjMem d;
         if (mj_mem_desc(tb, s, &d)) return MJ_MEM;
-        return mj_native_i(tb, s) ? MJ_NATIVE : MJ_CALL;
+        if (mj_chk_s(tb, s)) return MJ_CHK;
+        return mj_native_i(tb, s) || mj_native_a(tb, s) ? MJ_NATIVE : MJ_CALL;
     }
     case FOP_SETF_SIG: case FOP_GETF_SIG:
         return MJ_FPX;
@@ -1359,6 +1444,10 @@ static unsigned mj_stacked_dest(const MercedTbEntry *tb, unsigned s) {
     }
         if (mj_ar_kind(tb, s) && mj_ar_kind(tb, s) != MJ_AR_READ)
             return 0;
+        if (mj_native_a(tb, s) == MJ_A_LFETCH) {  /* the base update */
+            r = tb->a3[s];
+            return r >= 32 ? r : 0;
+        }
         if (mj_native_i(tb, s)) {
             uint64_t raw = tb->slots[s];
             if ((bits(raw, 37, 4) == 5 && bits(raw, 34, 2) == 0) ||
@@ -1621,13 +1710,11 @@ static uintptr_t mj_fp_spill(Merced *m, uintptr_t raw, uintptr_t unused) {
     MercedTranslationCache *tc = m->translation_cache;
     uint64_t pa = tc->jit->alat_pa;
     MercedFpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
-    if (f.nat) {                                /* NaTVal's spill image */
-        phys_write(m, pa, 0, 8);
-        phys_write(m, pa + 8, 0x1FFFE, 8);
-    } else {
-        phys_write(m, pa, f.sig, 8);
-        phys_write(m, pa + 8, ((uint64_t)f.sign << 17) | f.exp, 8);
-    }
+    uint64_t sig = f.nat ? 0 : f.sig;           /* NaTVal's spill image */
+    uint64_t se = f.nat ? 0x1FFFE : ((uint64_t)f.sign << 17) | f.exp;
+    bool be = (m->psr & PSR_BE) != 0;           /* as exec_mem() */
+    data_write(m, pa + (be ? 8 : 0), sig, 8);
+    data_write(m, pa + (be ? 0 : 8), se, 8);
     return 0;
 }
 
@@ -1640,8 +1727,9 @@ static uintptr_t mj_fp_fill(Merced *m, uintptr_t raw, uintptr_t unused) {
     unsigned f1 = (unsigned)bits(raw, 6, 7);
     alat_invalidate_reg(m, ALAT_FP_KEY + fr_phys(m, f1));
     MercedFpReg f = {0, 0, 0, 0};
-    f.sig = phys_read(m, pa, 8);
-    uint64_t se = phys_read(m, pa + 8, 8);
+    bool be = (m->psr & PSR_BE) != 0;           /* as exec_mem() */
+    f.sig = data_read(m, pa + (be ? 8 : 0), 8);
+    uint64_t se = data_read(m, pa + (be ? 0 : 8), 8);
     f.exp = (uint32_t)(se & 0x1FFFF);
     f.sign = (uint8_t)((se >> 17) & 1);
     if (!f.sign && f.exp == 0x1FFFE && f.sig == 0)
@@ -1749,6 +1837,8 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     unsigned r1 = tb->a1[s], r2 = tb->a2[s], r3 = tb->a3[s];
     int64_t imm = d.imm;
     bool store = d.store;
+    /* PSR.be (in the key): 2-8 byte values are byte-reversed in memory */
+    bool be = (g->key & MJ_KEY_BE) && size > 1;
     MercedTranslationCache *tc = j->tc;
     JitLabel miss = jit_label(b), done = jit_label(b);
 
@@ -1788,6 +1878,7 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
         jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->mem_host);
         jit_ld(b, JIT_T3, JIT_T4, 0, 8);
         jit_ld(b, JIT_T1, JIT_T3, 0, size);
+        if (be) jit_bswap(b, JIT_T1, JIT_T1, size);
         MJFacts before_write = g->facts;
         mj_gr_write(g, r1, JIT_T1, JIT_NREGS);
         /* An ALAT hit skips the write and its dirty-boundary update.
@@ -1806,6 +1897,7 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
         }
     } else if (!store) {
         jit_ld(b, JIT_T1, JIT_T3, 0, size);
+        if (be) jit_bswap(b, JIT_T1, JIT_T1, size);
         /* reg_inc is read before r1 is written (r2 may be r1) */
         if (x & LDST_INC_REG) mj_gr_read(g, r2, JIT_S1, JIT_S0);
         bool adv = d.kind == MJM_ADV || d.kind == MJM_SPEC_ADV;
@@ -1831,6 +1923,7 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
             mj_gr_write(g, r3, JIT_T0, JIT_T1);
         }
     } else {
+        if (be) jit_bswap(b, JIT_S1, JIT_S1, size);     /* S1 is dead after */
         jit_st(b, JIT_T3, 0, JIT_S1, size);
         /* ALAT entries the store overlaps are invalidated (phys_write()).
          * Windows keeps advanced loads live nearly all the time, so this
@@ -2085,7 +2178,7 @@ static void mj_gen_brcall(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     JitLabel skip = mj_skip_unless_qp(g, tb->qpr[s]);
     jit_call(g->b, (const void *)mj_call_native, js->ip, target | bits(raw, 6, 3));
     uint64_t key = g->key;
-    g->key = key & (UINT64_C(1) << 63);
+    g->key = key & (MJ_KEY_BN | MJ_KEY_BE);
     mj_exit(g, i, g->pending + 1, bva, true, 1, target);
     g->key = key;
     mj_end_skip(g, skip);
@@ -2194,6 +2287,31 @@ static void mj_gen_sys(MJGen *g, const MercedJitBlock *blk, unsigned i) {
     jit_bind(b, done);
 }
 
+static void mj_gen_chk(MJGen *g, const MercedJitBlock *blk, unsigned i) {
+    JitBackend *b = g->b;
+    const MercedJitSlot *js = &blk->slots[i];
+    const MercedTbEntry *tb = &blk->tbs[js->bundle];
+    JitLabel slow = jit_label(b), done = jit_label(b);
+    if (tb->qpr[js->slot]) mj_br_pred_false(g, tb->qpr[js->slot], done);
+    JitReg nat = mj_gr_read_nat(g, tb->a2[js->slot], JIT_T0, JIT_T1);
+    if (nat == JIT_NREGS) {            /* known clear: never taken */
+        jit_bind(b, slow);
+        jit_bind(b, done);
+        return;
+    }
+    jit_bri(b, JIT_NE, nat, 0, 64, slow);
+    jit_jmp(b, done);
+    jit_bind(b, slow);
+    unsigned pending = g->pending;
+    MJFacts facts = g->facts;
+    mj_gen_sync(g, blk, i);
+    mj_gen_call(g, blk, i, false);
+    jit_reti(b, i + 1);
+    g->pending = pending;
+    g->facts = facts;           /* the recovery branch leaves the block */
+    jit_bind(b, done);
+}
+
 /* FMA's arithmetic is the interpreter's. Only a fault/trap needs the
  * per-slot epilogue here; successful execution joins the native accounting
  * batch. The block excludes PMU/cache observation and post-slot PSR traps. */
@@ -2293,7 +2411,7 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
     g->b = j->be;
     g->j = j;
     g->key = blk->key;
-    g->bn = (blk->key >> 63) & 1;
+    g->bn = (blk->key & MJ_KEY_BN) != 0;
     uint64_t cfm = blk->key & MJ_CFM_KEY_MASK;
     g->sor8 = CFM_SOR(cfm) * 8;
     g->rrb_gr = CFM_RRB_GR(cfm);
@@ -2311,7 +2429,8 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         g->last_stop = tb->stop[s];
         g->qp = tb->qpr[s];
         MJHow how = mj_classify(tb, s);
-        unsigned oof_r = how == MJ_NOP || how == MJ_CALL || how == MJ_SYS || how == MJ_FMA ? 0
+        unsigned oof_r = how == MJ_NOP || how == MJ_CALL || how == MJ_SYS ||
+                         how == MJ_CHK || how == MJ_FMA ? 0
                        : mj_stacked_dest(tb, s);
         switch (how) {
         case MJ_NOP:
@@ -2322,6 +2441,12 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
         case MJ_SYS:
             j->stats.native_slots++;
             mj_gen_sys(g, blk, i);
+            g->pending++;
+            break;
+
+        case MJ_CHK:
+            j->stats.native_slots++;
+            mj_gen_chk(g, blk, i);
             g->pending++;
             break;
 
@@ -2387,7 +2512,10 @@ static JitFn mj_codegen(MercedJit *j, MercedJitBlock *blk) {
             if (tb->kind[s] == SLOT_X) {
                 mj_gen_movl(g, tb, s);
             } else switch (tb->op[s]) {
-            case FOP_GENERIC: mj_gen_i(g, tb, s); break;
+            case FOP_GENERIC:
+                if (mj_native_a(tb, s)) mj_gen_a(g, tb, s);
+                else                    mj_gen_i(g, tb, s);
+                break;
             case FOP_CMP: mj_gen_cmp(g, tb, s); break;
             case FOP_EXT: mj_gen_ext(g, tb, s); break;
             case FOP_BR_COND: {
