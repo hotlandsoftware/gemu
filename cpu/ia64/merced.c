@@ -501,9 +501,14 @@ static bool translation_insert_fields_valid(uint64_t pte, uint64_t itir);
 static bool firmware_identity_pa(Merced *m, uint64_t va, uint64_t *pa);
 static void xlate_flush(Merced *m);
 static bool xlate_cacheable(const Merced *m, uint64_t va);
+static bool ami_runtime_ip(const Merced *m, uint64_t ip);
+static bool firmware_runtime_ip(const Merced *m, uint64_t ip);
 static uint64_t xlate_kind(const Merced *m, bool ifetch, uint64_t isr_access);
 static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa);
-static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa);
+static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
+                        const MercedTlbEntry *src);
+static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot);
+static unsigned tc_slot_src(const Merced *m, const MercedTlbEntry *e);
 static void tlb_serialize_data(Merced *m);
 static void tlb_serialize_instruction(Merced *m);
 
@@ -1542,7 +1547,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
     if (ifetch) code_page_ed_set(m, (e->pte & (UINT64_C(1) << 52)) != 0);
     if (observed && !ifetch)
         m->cache.access_uc = ((e->pte >> PTE_MA_SHIFT) & 7) != 0;   /* ma 0 = WB */
-    if (cacheable) xlate_store(m, va, kind, *pa);
+    if (cacheable) xlate_store(m, va, kind, *pa, e);
     return true;
 }
 
@@ -1721,8 +1726,10 @@ enum { LDST_SIZE = 0x0F, LDST_INC_IMM = 0x10, LDST_INC_REG = 0x20 };
  * page per entry (IA-64's smallest page), so ordinary loads and stores skip
  * the TR/TC scans.  Entries are keyed by page, access kind, the PSR bits the
  * permission checks read and the region register; anything else that can
- * change a translation (TLB inserts and purges, PKR writes) bumps
- * xlate_generation, which invalidates every entry at once. */
+ * change a translation (TR inserts, purges, PKR writes) bumps
+ * xlate_generation, which invalidates every entry at once.  An entry made
+ * from a TC slot also records the slot and its epoch: a TC insert retires
+ * just the slots it evicts or overlaps (tc_slot_retire()). */
 #define MERCED_XLATE_ENTRIES 4096u
 
 typedef struct {
@@ -1731,6 +1738,8 @@ typedef struct {
     uint64_t rr;
     uint64_t pa_page;
     uint32_t generation;
+    uint32_t src_epoch;  /* tc_epoch[src] when made */
+    uint16_t src;        /* 0: not from a TC slot; 1 + ITC slot; 1 + N_TC + DTC slot */
     bool code_ed;
 } MercedXlateEntry;
 
@@ -1740,6 +1749,7 @@ typedef struct {
     uint32_t translation_generation;
     MercedXlateEntry xlate[MERCED_XLATE_ENTRIES];
     uint32_t xlate_generation;
+    uint32_t tc_epoch[1 + 2 * MERCED_N_TC];   /* [0] stays 0 */
     /* Attribute of the currently executing fetch and of the CPU's bundle
      * cache. Host-only, like the decoded/JIT translations that retain it. */
     bool fetch_ed, bundle_ed;
@@ -1845,6 +1855,16 @@ static void tb_flush(Merced *m) {
     m->bundle_cache_translation_valid = false;
 }
 
+/* The translations cached from TC slot `slot` (soft TLB, JIT host TLB) are
+ * no longer valid: it is being replaced or purged. */
+static void mj_htlb_invalidate(Merced *m, uint64_t va_start, uint64_t va_end);
+static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot) {
+    MercedTranslationCache *tc = m->translation_cache;
+    if (!tc) return;
+    tc->tc_epoch[tc_slot_src(m, slot)]++;
+    mj_htlb_invalidate(m, slot->va_start, slot->va_end);
+}
+
 /* Drop every soft-TLB entry: a TLB entry, PKR or region register changed. */
 static void xlate_flush(Merced *m) {
     MercedTranslationCache *tc = m->translation_cache;
@@ -1862,14 +1882,28 @@ static void xlate_flush(Merced *m) {
  * IVA and on where it is executing (firmware_identity_pa() and the SAL
  * identity fallback in va_translate_ex()).  Those addresses are never cached:
  * all of them while a firmware IVA is installed, otherwise the ranges that
- * firmware_identity_pa() can claim based on the IP. */
+ * firmware_identity_pa() can claim, while the IP is one that lets it claim
+ * them (an OS's own region-4 and low references are cached).  Every lookup
+ * asks again, so an entry made for the OS is ignored while firmware runs;
+ * the JIT keeps blocks at firmware IPs off its host TLB (mj_translate()). */
 static bool xlate_cacheable(const Merced *m, uint64_t va) {
     uint64_t iva = m->cr[CR_IVA];
     if (iva == 0 || iva == UINT64_C(0x00010000) || iva == UINT64_C(0xFFF80000))
         return false;
+    if (m->psr & (UINT64_C(3) << PSR_CPL_SHIFT))
+        return true;
     if (va >= UINT64_C(0x00100000) && va < UINT64_C(0x00200000))
-        return false;
-    return !((va >> 61) == 4 && (va & ((UINT64_C(1) << 61) - 1)) <= UINT32_MAX);
+        return !(m->ip >= UINT64_C(0x00100000) && m->ip < UINT64_C(0x00200000));
+    if ((va >> 61) == 4 && (va & ((UINT64_C(1) << 61) - 1)) <= UINT32_MAX)
+        return !ami_runtime_ip(m, m->ip);
+    return true;
+}
+
+/* An IP at which firmware_identity_pa() may claim addresses with an OS IVA
+ * installed. */
+static bool firmware_runtime_ip(const Merced *m, uint64_t ip) {
+    return (ip >= UINT64_C(0x00100000) && ip < UINT64_C(0x00200000)) ||
+           ami_runtime_ip(m, ip);
 }
 
 /* The access kind, plus whether IVA is in region 0: data references then
@@ -1896,6 +1930,7 @@ static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa) {
     const MercedXlateEntry *x = xlate_slot(m, va, kind);
     if (x->tag == ((va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID) &&
         x->generation == tc->xlate_generation &&
+        x->src_epoch == tc->tc_epoch[x->src] &&
         x->psr_key == (m->psr & XLATE_PSR_KEY) &&
         x->rr == m->rr[va >> 61]) {
         *pa = x->pa_page | (va & 0xFFF);
@@ -1905,12 +1940,24 @@ static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa) {
     return false;
 }
 
-static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa) {
+/* The tc_epoch[] index of a TC slot, 0 for anything else (a TR). */
+static unsigned tc_slot_src(const Merced *m, const MercedTlbEntry *e) {
+    if (e >= m->itc && e < m->itc + MERCED_N_TC)
+        return 1 + (unsigned)(e - m->itc);
+    if (e >= m->dtc && e < m->dtc + MERCED_N_TC)
+        return 1 + MERCED_N_TC + (unsigned)(e - m->dtc);
+    return 0;
+}
+
+static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
+                        const MercedTlbEntry *src) {
     MercedTranslationCache *tc = m->translation_cache;
     if (!tc) return;
     MercedXlateEntry *x = xlate_slot(m, va, kind);
     x->tag = (va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID;
     x->generation = tc->xlate_generation;
+    x->src = (uint16_t)tc_slot_src(m, src);
+    x->src_epoch = tc->tc_epoch[x->src];
     x->psr_key = m->psr & XLATE_PSR_KEY;
     x->rr = m->rr[va >> 61];
     x->pa_page = pa & ~UINT64_C(0xFFF);
@@ -3316,14 +3363,33 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     /* An ITC insertion replaces any overlapping TC translation for the
      * same region ID.  Keeping both is not harmless: lookup order would
      * keep selecting an older VHPT-backing page after NT installed its
-     * corrected mapping, producing a permanent not-present fault. */
-    xlate_flush(m);
+     * corrected mapping, producing a permanent not-present fault.
+     *
+     * The soft TLB (and the JIT's host TLB) cache translations made from a
+     * TC slot until that slot is retired: the entry this insert evicts,
+     * those it purges, and those on the other side it overlaps (data
+     * references can fall back to the ITC, and the DTC now comes first).
+     * Windows' VHPT refills insert constantly; flushing everything on each
+     * one kept the caches empty.  A TR insert still flushes everything. */
     MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
+    MercedTlbEntry *other = instruction ? m->dtc : m->itc;
+    if (!tc_slot_src(m, e)) {
+        xlate_flush(m);
+    } else {
+        tc_slot_retire(m, e);
+        for (unsigned i = 0; i < MERCED_N_TC; i++)
+            if (other[i].valid && other[i].rid == rid &&
+                tlb_payload_overlaps(other[i].va_start, other[i].va_end,
+                                     new_start, new_len))
+                tc_slot_retire(m, &other[i]);
+    }
     for (unsigned i = 0; i < MERCED_N_TC; i++) {
         if (&tc[i] != e && tc[i].valid && tc[i].rid == rid &&
             tlb_payload_overlaps(tc[i].va_start, tc[i].va_end,
-                                 new_start, new_len))
+                                 new_start, new_len)) {
+            tc_slot_retire(m, &tc[i]);
             tc[i].valid = 0;
+        }
     }
     /* TC occupancy and PTE.p are distinct architectural state.  A VHPT
      * walk may cache a non-present translation; subsequent references hit
@@ -6782,12 +6848,46 @@ static bool ia32_operand_addresses(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
+/* The JIT's host TLB serves IA-32 data references too (merced_jit.c). */
+static uint8_t *mj_ia32_host(Merced *m, uint64_t va, unsigned size, bool write,
+                             uint64_t *pa);
+static void mj_ia32_fill(Merced *m, uint64_t va, unsigned size, bool write);
+static const uint8_t *mj_fetch_host(Merced *m, uint64_t pa);
+
+/* Fixed-size host accesses: a memcpy() of a variable size is a byte loop. */
+static inline uint64_t host_load(const uint8_t *p, unsigned size) {
+    switch (size) {
+    case 1: return *p;
+    case 2: { uint16_t v; memcpy(&v, p, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, p, 4); return v; }
+    case 8: { uint64_t v; memcpy(&v, p, 8); return v; }
+    default: { uint64_t v = 0; memcpy(&v, p, size); return v; }
+    }
+}
+static inline void host_store(uint8_t *p, uint64_t v, unsigned size) {
+    switch (size) {
+    case 1: *p = (uint8_t)v; break;
+    case 2: { uint16_t w = (uint16_t)v; memcpy(p, &w, 2); break; }
+    case 4: { uint32_t w = (uint32_t)v; memcpy(p, &w, 4); break; }
+    case 8: memcpy(p, &v, 8); break;
+    default: memcpy(p, &v, size); break;
+    }
+}
+
 static bool ia32_read_access(Merced *m, uint64_t va, unsigned size,
                               bool ifetch, uint64_t access, uint64_t *value) {
     uint64_t pa[8];
     bool contiguous;
+    if (!ifetch && access == ISR_R) {
+        uint8_t *host = mj_ia32_host(m, va, size, false, &pa[0]);
+        if (host) {
+            *value = host_load(host, size);
+            return true;
+        }
+    }
     if (!ia32_operand_addresses(m, va, size, ifetch, access,
                                   pa, &contiguous)) return false;
+    if (!ifetch && access == ISR_R) mj_ia32_fill(m, va, size, false);
     if (contiguous) {
         *value = ifetch ? phys_fetch(m, pa[0], size) : phys_read(m, pa[0], size);
     } else {
@@ -6816,6 +6916,10 @@ uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size) {
     return phys_fetch(m, pa, size);
 }
 
+const uint8_t *merced_ia32_fetch_host(Merced *m, uint64_t pa) {
+    return mj_fetch_host(m, pa);
+}
+
 bool merced_ia32_read_for_write(Merced *m, uint64_t va, unsigned size,
                                 uint64_t *value) {
     return ia32_read_access(m, va, size, false, ISR_R | ISR_W, value);
@@ -6831,7 +6935,14 @@ bool merced_ia32_write(Merced *m, uint64_t va, unsigned size,
                        uint64_t value) {
     uint64_t pa[8];
     bool contiguous;
+    uint8_t *host = mj_ia32_host(m, va, size, true, &pa[0]);
+    if (host) {
+        phys_write_effects(m, pa[0], value, size);
+        host_store(host, value, size);
+        return true;
+    }
     if (!ia32_operand_addresses(m, va, size, false, ISR_W, pa, &contiguous)) return false;
+    mj_ia32_fill(m, va, size, true);
     if (contiguous) {
         phys_write(m, pa[0], value, size);
     } else {

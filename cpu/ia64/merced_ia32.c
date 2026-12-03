@@ -43,6 +43,7 @@ typedef struct {
     bool fpage_ok;
     uint32_t fpage;
     uint64_t fpa;
+    const uint8_t *fhost;   /* its host bytes, or NULL: fetch over the bus */
 } X86;
 
 typedef struct {
@@ -198,8 +199,16 @@ static bool fetch(X86 *x, unsigned size, uint32_t *v) {
         x->fpage_ok = true;
         x->fpage = a & ~0xfffu;
         x->fpa = pa & ~UINT64_C(0xfff);
+        x->fhost = merced_ia32_fetch_host(x->m, x->fpa);
     }
-    *v = (uint32_t)merced_ia32_fetch_phys(x->m, x->fpa | (a & 0xfffu), size);
+    if (x->fhost) {
+        const uint8_t *p = x->fhost + (a & 0xfffu);
+        if (size == 1)      *v = *p;
+        else if (size == 2) { uint16_t w; memcpy(&w, p, 2); *v = w; }
+        else                memcpy(v, p, 4);
+    } else {
+        *v = (uint32_t)merced_ia32_fetch_phys(x->m, x->fpa | (a & 0xfffu), size);
+    }
     x->pc += size;
     return true;
 }

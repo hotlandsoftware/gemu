@@ -450,6 +450,9 @@ MercedStatus merced_ia32_step(Merced *m);
 void merced_nt_identify(Merced *m, uint64_t va);
 bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa);
 uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size);
+/* The host bytes of the RAM page holding pa when the machine maps it
+ * directly (merced_set_direct_ram()), else NULL: fetch from them instead. */
+const uint8_t *merced_ia32_fetch_host(Merced *m, uint64_t pa);
 bool merced_ia32_read(Merced *m, uint64_t va, unsigned size,
                       bool ifetch, uint64_t *value);
 bool merced_ia32_read_for_write(Merced *m, uint64_t va, unsigned size,

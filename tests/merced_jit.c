@@ -221,9 +221,15 @@ static uint64_t gen_i(void) {
 static uint64_t gen_m(void) {
     unsigned qp = rqp();
     unsigned base = alat_mode ? 3 : 2 + rn(2);
-    unsigned pick = rn(18);
+    unsigned pick = rn(19);
     if (alat_mode && rn(2)) pick = 11 + rn(2);
     switch (pick) {
+    case 18: {                                  /* mov r1 = cr3 / mov r1 = psr */
+        static const unsigned crs[] = { 0, 1, 2, 8, 16, 17, 20, 21, 64, 66, 72, 65 };
+        unsigned cr = crs[rn(rn(8) ? 11 : 12)];     /* cr.ivr now and then */
+        unsigned x6 = rn(4) ? 0x24 : 0x25;
+        return F(1,37,4) | F(x6,27,6) | F(cr,20,7) | F(rdst(),6,7) | F(qp,0,6);
+    }
     case 16: {                                  /* lfetch (.excl/.fault) */
         unsigned x6 = 0x2C + rn(4), imm = rn(512);
         switch (rn(3)) {
@@ -474,6 +480,10 @@ static void init_state(Merced *m, uint64_t seed) {
     m->ar[44] = rnd() >> 8;                            /* ar.itc */
     m->cr[1] = rn(2) ? m->ar[44] + 20 + rn(300) : 0;   /* cr.itm */
     m->cr[2] = 0;                                      /* cr.iva */
+    m->cr[0] = rnd() & ~UINT64_C(0x3F);                /* dcr etc.: read back */
+    m->cr[8] = rnd();
+    m->cr[64] = rnd() & UINT64_C(0xFFFF0000);          /* lid */
+    if (rn(16) == 0) m->psr |= UINT64_C(3) << 32;      /* cpl 3: privileged faults */
     /* Debug breakpoints: PSR.db with every pair disarmed (as Windows runs)
      * must not change anything; armed pairs must fault identically. */
     if (rn(4) == 0) {

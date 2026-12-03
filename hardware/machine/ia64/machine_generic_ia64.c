@@ -118,6 +118,11 @@ struct Ia64GenericState {
     ScsiTarget  scsi[LSI_MAX_TARGETS];
     GemuDrive  *scsi_drive[LSI_MAX_TARGETS];
     bool     warned_sal_unimpl;
+    bool     direct_ram_off;    /* memory watches set: no JIT direct RAM */
+    /* generic_idle_check() */
+    int      idle_skip;         /* -1: not yet read from GEMU_IDLE_SKIP */
+    uint64_t idle_dirty, idle_seen[16];
+    unsigned idle_n_seen;
     /* Asked for through the ACPI PM block; the run loop acts on them. */
     bool     reset_requested, poweroff_requested;
     /* The firmware's NVRAM window (EFI variables: the boot entries) kept in
@@ -1053,6 +1058,18 @@ static inline bool generic_in_vga_hole(uint64_t addr, unsigned size) {
     return addr < 0xC0000 && addr + size > 0xA0000;
 }
 
+/* The JIT's direct-RAM pages: all of RAM below the MMIO windows except the
+ * VGA hole, unless memory watches want every access through bus_write(). */
+static uint8_t *generic_direct_page(void *ud, uint64_t pa_page, uint16_t *slow_off) {
+    Ia64GenericState *s = ud;
+    if (s->direct_ram_off || pa_page + 0x1000 > s->ram_size ||
+        pa_page + 0x1000 > GENERIC_IOSAPIC_BASE ||
+        (pa_page >= 0xA0000 && pa_page < 0xC0000))
+        return NULL;
+    *slow_off = 0xFFFF;
+    return s->ram + pa_page;
+}
+
 static bool vga_mem_window(Ia64GenericState *s, uint64_t addr, unsigned size,
                            uint32_t *voff) {
     uint32_t base, wsize;
@@ -1109,6 +1126,27 @@ static bool acpi_pm_window(uint64_t addr, unsigned size, uint32_t *off) {
     return true;
 }
 
+/* RAM accesses of the bus's sizes; a memcpy() of a variable size would be a
+ * byte loop. */
+static inline uint64_t ram_load(const uint8_t *p, unsigned size) {
+    switch (size) {
+    case 1: return *p;
+    case 2: { uint16_t v; memcpy(&v, p, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, p, 4); return v; }
+    case 8: { uint64_t v; memcpy(&v, p, 8); return v; }
+    default: { uint64_t v = 0; memcpy(&v, p, size); return v; }
+    }
+}
+static inline void ram_store(uint8_t *p, uint64_t v, unsigned size) {
+    switch (size) {
+    case 1: *p = (uint8_t)v; break;
+    case 2: { uint16_t w = (uint16_t)v; memcpy(p, &w, 2); break; }
+    case 4: { uint32_t w = (uint32_t)v; memcpy(p, &w, 4); break; }
+    case 8: memcpy(p, &v, 8); break;
+    default: memcpy(p, &v, size); break;
+    }
+}
+
 static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     Ia64GenericState *s = ud;
     uint32_t voff;
@@ -1119,11 +1157,8 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     {
         uint64_t ram_fast_max = s->ram_size < GENERIC_IOSAPIC_BASE
                                ? s->ram_size : GENERIC_IOSAPIC_BASE;
-        if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size)) {
-            uint64_t v = 0;
-            memcpy(&v, s->ram + addr, size);
-            return v;
-        }
+        if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size))
+            return ram_load(s->ram + addr, size);
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_PCI_ECAM_BASE &&
         addr + size <= GENERIC_QEMU_PCI_ECAM_BASE + GENERIC_QEMU_PCI_ECAM_SIZE)
@@ -1242,7 +1277,7 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         uint64_t ram_fast_max = s->ram_size < GENERIC_IOSAPIC_BASE
                                ? s->ram_size : GENERIC_IOSAPIC_BASE;
         if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size)) {
-            memcpy(s->ram + addr, &val, size);
+            ram_store(s->ram + addr, val, size);
             return;
         }
     }
@@ -1726,7 +1761,11 @@ static void generic_report_halt(Ia64GenericState *s) {
  * fast path (the JIT with -accel jit), slot by slot only while breakpoints
  * or watchpoints are set. */
 #define GENERIC_ITC_HZ        UINT64_C(200000000)
-#define GENERIC_IRQ_QUANTUM   64u
+/* Slots per fast-path run: devices raise their interrupts as they happen
+ * and the timer is the processor's own, so this only paces the polled
+ * work (a SCSI script waiting on memory) - long enough that the JIT stays
+ * in translated code. */
+#define GENERIC_IRQ_QUANTUM   2048u
 
 typedef struct GenericCore {
     GemuMachine  *machine;
@@ -1836,10 +1875,16 @@ static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
 
 /* Slots until the run's budget is spent: the fast path, or slot by slot
  * while breakpoints or watchpoints are set. */
+static void generic_idle_check(Ia64GenericState *s, uint64_t limit);
+
 static void generic_run_slice(Ia64GenericState *s) {
     GenericCore *c = s->core;
     bool check_exec = gemu_monitor_has_exec_breakpoints(s->monitor);
     bool check_mem = gemu_monitor_has_mem_breakpoints(s->monitor);
+    if (check_mem != s->direct_ram_off) {       /* watches need every access on the bus */
+        s->direct_ram_off = check_mem;
+        merced_direct_ram_changed(s->cpu);
+    }
     for (;;) {
         uint64_t ran = merced_get_time_base(s->cpu) - c->run_tb;
         uint64_t budget = gemu_executor_budget(c->exec);
@@ -1851,7 +1896,9 @@ static void generic_run_slice(Ia64GenericState *s) {
             unsigned n = 0;
             if (!generic_after_step(s, merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
                 break;
-            if (s->lsi_enabled && !(++s->lsi_poll_count & 63))
+            generic_idle_check(s, budget - ran > (uint64_t)n * c->slot_ticks
+                                  ? budget - ran - (uint64_t)n * c->slot_ticks : 0);
+            if (s->lsi_enabled && !(++s->lsi_poll_count & 7))
                 lsi53c895a_poll(&s->lsi);
             continue;
         }
@@ -1863,6 +1910,45 @@ static void generic_run_slice(Ia64GenericState *s) {
             break;
     }
     gemu_machine_stop(c->machine);
+}
+
+/* Idle skipping (as the i2000's GEMU_IDLE_SKIP, but on by default: this
+ * machine models no particular hardware's timing).  Windows idles in a busy
+ * loop, so a guest waiting for its timer burns host time at wall-clock
+ * speed.  A quantum that wrote no memory and ended in an architectural state
+ * already seen at the end of another such quantum is in a loop only an
+ * interrupt can end: the time base moves straight on to the timer deadline,
+ * at most `limit` ticks (the rest of the run).  Guest time then runs ahead
+ * of the host's.  GEMU_IDLE_SKIP=0 turns it off. */
+static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
+    if (s->idle_skip < 0) {
+        const char *e = getenv("GEMU_IDLE_SKIP");
+        s->idle_skip = !e || strcmp(e, "0") != 0;
+    }
+    if (!s->idle_skip) return;
+    Merced *cpu = s->cpu;
+    uint64_t dirty = merced_idle_dirty(cpu);
+    if (dirty != s->idle_dirty || cpu->ext_pending_count || cpu->timer_pending) {
+        s->idle_dirty = dirty;
+        s->idle_n_seen = 0;
+        return;
+    }
+    uint64_t h = merced_state_hash(cpu);
+    bool repeat = false;
+    for (unsigned i = 0; i < s->idle_n_seen && i < 16; i++)
+        repeat |= s->idle_seen[i] == h;
+    if (!repeat) {
+        s->idle_seen[s->idle_n_seen++ % 16] = h;
+        return;
+    }
+    s->idle_n_seen = 0;
+    /* The interval timer must be armed, unmasked and still ahead. */
+    uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = merced_get_itc(cpu);
+    if (!itm || (itv & (UINT64_C(1) << 16)) || (int64_t)(itm - itc) <= 0) return;
+    uint64_t delta = itm - itc;
+    if (delta > GENERIC_ITC_HZ) delta = GENERIC_ITC_HZ;
+    if (delta > limit) delta = limit;
+    if (delta) merced_advance_itc(cpu, delta);
 }
 
 static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
@@ -1904,6 +1990,8 @@ static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
     merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
     merced_set_external_itc(s->cpu, false);
     merced_set_accel(s->cpu, cfg->jit ? MERCED_ACCEL_JIT : MERCED_ACCEL_INTERPRETER);
+    if (cfg->jit)
+        merced_set_direct_ram(s->cpu, generic_direct_page);
     const char *fixed = getenv("GEMU_FIXED_TIME");
     time_t now = time(NULL);
     c->rtc_epoch = fixed ? strtoull(fixed, NULL, 0) : (now < 0 ? 0 : (uint64_t)now);
@@ -1949,8 +2037,10 @@ static void generic_frame(Ia64GenericState *s) {
 
 Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     Ia64GenericState *s = calloc(1, sizeof(*s));
-    if (s)
+    if (s) {
         generic_uart_init(s);
+        s->idle_skip = -1;
+    }
     if (!s)
         return NULL;
 
@@ -2231,14 +2321,24 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                 generic_machine_reset(s);
                 gemu_display_clear_flags(s->display);
             }
-            gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor) || s->halted);
-            const uint32_t *px = generic_render_frame(s);
-            gemu_display_set_size(s->display, s->pic_w, s->pic_h, 0, 0);
-            gemu_display_render(s->display, px, s->pic_w, s->pic_h);
-            gemu_sleep_ms(s->halted ? 30 : 1);
-        } else {
-            gemu_sleep_ms(s->halted ? 30 : 0);
         }
+        /* A frame is a few ms of guest time: draw at 60 Hz, not per frame,
+         * and only sleep when the CPU isn't running (a 1 ms sleep a frame
+         * was a quarter of the time). */
+        bool idle = s->halted || gemu_monitor_is_paused(s->monitor);
+        if (s->display) {
+            static uint64_t last_frame_ns;
+            uint64_t frame_ns = gemu_host_ns();
+            if (idle || frame_ns - last_frame_ns >= UINT64_C(16666667)) {
+                last_frame_ns = frame_ns;
+                gemu_display_set_paused(s->display, idle);
+                const uint32_t *px = generic_render_frame(s);
+                gemu_display_set_size(s->display, s->pic_w, s->pic_h, 0, 0);
+                gemu_display_render(s->display, px, s->pic_w, s->pic_h);
+            }
+        }
+        if (idle)
+            gemu_sleep_ms(30);
     }
     gemu_monitor_stop(s->monitor);
 }
