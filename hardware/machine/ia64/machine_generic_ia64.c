@@ -52,6 +52,10 @@ typedef int generic_sock_t;
 
 #define FB_W 640
 #define FB_H 400
+/* The legacy VGA's picture follows its mode (640x480 for Windows' boot
+ * screen and its VGA driver); at most this. */
+#define GENERIC_VGA_MAX_W 1024
+#define GENERIC_VGA_MAX_H 768
 #define INSTR_PER_FRAME 500000
 #define GENERIC_ACPI_PM_HZ UINT64_C(3579545)
 #define GENERIC_QEMU_RTC_BASE UINT64_C(0x00000000ffef0000)
@@ -95,7 +99,8 @@ struct Ia64GenericState {
     /* With the QEMU firmware fb is the guest's GOP framebuffer; once the OS
      * programs the legacy VGA (Windows Setup's text mode) that is drawn
      * here instead.  Derived each frame, not state. */
-    uint32_t  vga_out[FB_W * FB_H];
+    uint32_t  vga_out[GENERIC_VGA_MAX_W * GENERIC_VGA_MAX_H];
+    int       pic_w, pic_h;     /* the picture last rendered (window size) */
 
 
     uint32_t iosapic_select;
@@ -629,6 +634,7 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
     if (port == 0xCF8 && size == 4) return s->pci_cfg_addr;
     if (port >= 0x2000 && port + size <= 0x2000 + GENERIC_ACPI_PM_SIZE)
         return generic_acpi_pm_read(s, port - 0x2000);
+
     if (port == 0x60 || port == 0x64) {
         uint8_t v;
         if (port == 0x60) {
@@ -692,6 +698,7 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         generic_acpi_pm_write(s, port - 0x2000, val, size);
         return;
     }
+
     if (port == 0x60 || port == 0x64) {
         if (port == 0x60) i8042_write_data(&s->kbc, (uint8_t)val);
         else              i8042_write_command(&s->kbc, (uint8_t)val);
@@ -1444,19 +1451,26 @@ static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
  * legacy VGA mode - Windows' HAL and Setup do, and write B8000/A0000 - after
  * which the VGA is what's on screen. */
 static const uint32_t *generic_render_frame(Ia64GenericState *s) {
+    s->pic_w = FB_W;
+    s->pic_h = FB_H;
     if (!s->qemu_firmware) {
         vga_ibm_render(&s->vga, s->fb, FB_W, FB_H, vgafont16);
         return s->fb;
     }
     if (!vga_ibm_mode_set(&s->vga))
         return s->fb;
-    vga_ibm_render(&s->vga, s->vga_out, FB_W, FB_H, vgafont16);
+    int w, h;
+    vga_ibm_picture_size(&s->vga, &w, &h);
+    s->pic_w = w < 64 ? 64 : w > GENERIC_VGA_MAX_W ? GENERIC_VGA_MAX_W : w;
+    s->pic_h = h < 64 ? 64 : h > GENERIC_VGA_MAX_H ? GENERIC_VGA_MAX_H : h;
+    vga_ibm_render(&s->vga, s->vga_out, s->pic_w, s->pic_h, vgafont16);
     return s->vga_out;
 }
 
 static bool generic_screendump(void *ud, const char *path) {
     Ia64GenericState *s = ud;
-    return gemu_screendump_argb(path, generic_render_frame(s), FB_W, FB_H);
+    const uint32_t *px = generic_render_frame(s);
+    return gemu_screendump_argb(path, px, s->pic_w, s->pic_h);
 }
 
 /* ── Monitor memory view and commands ────────────────────────────────────── */
@@ -2218,7 +2232,9 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                 gemu_display_clear_flags(s->display);
             }
             gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor) || s->halted);
-            gemu_display_render(s->display, generic_render_frame(s), FB_W, FB_H);
+            const uint32_t *px = generic_render_frame(s);
+            gemu_display_set_size(s->display, s->pic_w, s->pic_h, 0, 0);
+            gemu_display_render(s->display, px, s->pic_w, s->pic_h);
             gemu_sleep_ms(s->halted ? 30 : 1);
         } else {
             gemu_sleep_ms(s->halted ? 30 : 0);

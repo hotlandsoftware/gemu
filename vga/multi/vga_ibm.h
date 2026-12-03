@@ -65,3 +65,9 @@ bool    vga_ibm_is_text_mode(const VgaIbm *v);
  * layout. */
 void vga_ibm_render(const VgaIbm *v, uint32_t *argb, int fb_w, int fb_h,
                     const uint8_t *font8x16);
+
+/* The current mode's picture, as vga_ibm_render() draws it without
+ * borders: text cols*8 x rows*cell height, graphics the CRTC's displayed
+ * width x height.  A machine whose window follows the mode renders into a
+ * buffer of this size. */
+void vga_ibm_picture_size(const VgaIbm *v, int *w, int *h);

@@ -172,7 +172,16 @@ void vga_ibm_io_write(VgaIbm *v, uint16_t port, uint8_t val) {
         }
         break;
     case 0x3CE: v->gc_index = val; break;
-    case 0x3CF: v->gc[v->gc_index & 0xF] = val; break;
+    case 0x3CF:
+        /* Text to graphics (GC6 bit 0): clear display memory, as the video
+         * BIOS mode set behind such a switch would.  This VGA has no BIOS,
+         * so an OS that programs the registers itself (Windows' boot
+         * driver) would otherwise show the text mode's characters and font
+         * wherever it draws nothing. */
+        if ((v->gc_index & 0xF) == 6 && !(v->gc[6] & 1) && (val & 1))
+            memset(v->vram, 0, sizeof v->vram);
+        v->gc[v->gc_index & 0xF] = val;
+        break;
     case 0x3B4: case 0x3D4: v->crtc_index = val; break;
     case 0x3B5: case 0x3D5: v->crtc[v->crtc_index & 0x1F] = val; break;
     default: break;
@@ -216,6 +225,27 @@ static uint32_t palette_argb(const VgaIbm *v, unsigned attr_index) {
         pal = (pal & 0x0F) | ((v->attr[0x14] & 3u) << 4);
     pal |= (v->attr[0x14] & 0x0Cu) << 4;
     return dac_to_argb(v, pal);
+}
+
+void vga_ibm_picture_size(const VgaIbm *v, int *w, int *h) {
+    if (vga_ibm_is_text_mode(v)) {
+        int cols = v->crtc[0x01] + 1;
+        if (cols <= 0 || cols > 132) cols = 80;
+        int max_scan = (v->crtc[0x09] & 0x1F) + 1;
+        int rows = (int)((v->crtc[0x12] | ((v->crtc[7] & 2) << 7) |
+                          ((v->crtc[7] & 0x40) << 3)) + 1) / max_scan;
+        if (rows <= 0 || rows > 60) rows = 25;
+        *w = cols * 8;
+        *h = rows * max_scan;
+        return;
+    }
+    int gw = (v->crtc[0x01] + 1) * 8;
+    int gh = (int)((v->crtc[0x12] | ((v->crtc[0x07] & 0x02) << 7) |
+                    ((v->crtc[0x07] & 0x40) << 3)) + 1);
+    if (gw <= 0 || gw > 2048) gw = 320;
+    if (gh <= 0 || gh > 1536) gh = 200;
+    *w = gw;
+    *h = gh;
 }
 
 void vga_ibm_render(const VgaIbm *v, uint32_t *argb, int fb_w, int fb_h,
