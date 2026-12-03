@@ -43,6 +43,9 @@ static const GemuArgsDef def = {
     .extra_help =
         "\nOther machines:\n"
         "  -M baby         Manchester Baby (SSEM, 1948)\n"
+        "\nBaby options:\n"
+        "  FILE, -rom FILE Load a store snapshot (.snp: \"NNNN:\" and 32 bits per\n"
+        "                  line, bit 0 first) and run it from line 1\n"
         "\nBaby panel (or click it):\n"
         "  1 / 2 / 3       Display the store / accumulator / control\n"
         "  Space           Stop/Run switch\n"
@@ -73,7 +76,13 @@ int other_setup(int argc, char *argv[]) {
         fprintf(stderr, "gemu: -M machine feature options are not supported by other machines\n");
         return 1;
     }
+    cfg.program = args.rom_path;
     for (int i = 0; i < nrem; i++) {
+        if (strcmp(rem[i], "-rom") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
+            cfg.program = rem[++i];
+            continue;
+        }
         fprintf(stderr, "gemu: unknown option '%s' (try -h)\n", rem[i]);
         return 1;
     }

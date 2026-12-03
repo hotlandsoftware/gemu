@@ -19,6 +19,7 @@ typedef struct {
     GemuDisplayType  display_type;
     int              display_scale;
     bool             no_shutdown;
+    const char      *program;      /* a store snapshot (.snp) to load, or NULL */
 } OtherConfig;
 
 #define BABY_STORE_WORDS 32

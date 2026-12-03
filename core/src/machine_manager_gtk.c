@@ -187,7 +187,7 @@ static const SlotInfo slot_info[] = {
     { "cpm", "-cpm", "CP/M Program", "CP/M", "", "application-x-executable",
       "CP/M programs", "*.com", false },
     { "program", "", "Program", "Program Memory", "", "application-x-executable",
-      "CHIP-8 programs", "*.ch8;*.c8;*.rom;*.bin", false },
+      "Programs (CHIP-8, Baby snapshots)", "*.ch8;*.c8;*.snp;*.rom;*.bin", false },
 };
 #define N_SLOT_INFO ((int)(sizeof slot_info / sizeof *slot_info))
 #define MAX_SLOTS 8

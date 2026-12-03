@@ -545,6 +545,87 @@ static bool baby_core_build(BabyState *s) {
     return ok;
 }
 
+/* A store snapshot (.snp, as the Baby simulators save them): an optional
+ * first line with the number of entries, then one line per store line,
+ *   NNNN:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+ * the line number in decimal and its 32 bits, bit 0 first - the order the
+ * monitor tube shows them.  Lines a snapshot leaves out are 0; text after
+ * the bits, blank lines and ';' comments are ignored. */
+static bool baby_load_snp(BabyState *s, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "gemu: cannot open '%s'\n", path);
+        return false;
+    }
+    uint32_t store[BABY_STORE_WORDS] = { 0 };
+    char line[256];
+    int lineno = 0, entries = 0;
+    bool seen_content = false, ok = true;
+    while (ok && fgets(line, sizeof line, f)) {
+        lineno++;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (lineno == 1 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+            (unsigned char)p[2] == 0xBF)
+            p += 3;                                   /* a UTF-8 byte order mark */
+        if (*p == '\0' || *p == '\r' || *p == '\n' || *p == ';')
+            continue;
+        char *end;
+        long n = strtol(p, &end, 10);
+        if (end == p) {
+            ok = false;
+        } else if (*end != ':') {
+            /* only the first content line may be a bare number: the count */
+            ok = !seen_content && (*end == '\0' || *end == '\r' || *end == '\n' ||
+                                   *end == ' ' || *end == '\t');
+        } else if (n < 0 || n >= BABY_STORE_WORDS) {
+            fprintf(stderr, "gemu: %s:%d: line number %ld is outside the store (0-%d)\n",
+                    path, lineno, n, BABY_STORE_WORDS - 1);
+            fclose(f);
+            return false;
+        } else {
+            const char *b = end + 1;
+            while (*b == ' ' || *b == '\t') b++;
+            uint32_t w = 0;
+            for (int bit = 0; ok && bit < 32; bit++) {
+                if (b[bit] == '1')      w |= 1u << bit;
+                else if (b[bit] != '0') ok = false;
+            }
+            if (ok && b[32] != '\0' && b[32] != '\r' && b[32] != '\n' &&
+                b[32] != ' ' && b[32] != '\t' && b[32] != ';')
+                ok = false;                           /* more than 32 bits */
+            if (ok) {
+                store[n] = w;
+                entries++;
+            }
+        }
+        if (!ok)
+            fprintf(stderr, "gemu: %s:%d: expected NNNN: and 32 binary digits\n",
+                    path, lineno);
+        seen_content = true;
+    }
+    fclose(f);
+    if (!ok) return false;
+    if (!entries) {
+        fprintf(stderr, "gemu: %s: no store lines in the snapshot\n", path);
+        return false;
+    }
+    memcpy(s->m->store, store, sizeof store);
+    return true;
+}
+
+/* Loads a program file into the store, by its extension. */
+static bool baby_load_program(BabyState *s, const char *path) {
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/'), *bslash = strrchr(path, '\\');
+    if (bslash > slash) slash = bslash;
+    if (dot && (!slash || dot > slash) && strlen(dot) == 4 &&
+        (dot[1] | 0x20) == 's' && (dot[2] | 0x20) == 'n' && (dot[3] | 0x20) == 'p')
+        return baby_load_snp(s, path);
+    fprintf(stderr, "gemu: '%s': the Baby loads store snapshots (.snp)\n", path);
+    return false;
+}
+
 BabyState *other_baby_create(const OtherConfig *cfg) {
     BabyState *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
@@ -556,6 +637,16 @@ BabyState *other_baby_create(const OtherConfig *cfg) {
         return NULL;
     }
     baby_reset(s);
+    if (cfg->program) {
+        if (!baby_load_program(s, cfg->program)) {
+            gemu_machine_free(s->machine);
+            free(s);
+            return NULL;
+        }
+        /* As an operator would: CI cleared (the program starts at line 1,
+         * baby_reset did that), then Stop/Run to Run. */
+        set_run(s, true);
+    }
 
     s->monitor = gemu_monitor_create();
     gemu_monitor_set_cpu_state_cb(s->monitor, baby_cpu_state, s);
