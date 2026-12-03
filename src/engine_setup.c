@@ -1,6 +1,6 @@
 /*
  * gemu-engine: game engines reimplemented as machines - for now Zelda
- * Classic 2.10 (a quest level viewer, on the way to playing quests).
+ * Classic 2.10 (Link walking a quest, on the way to playing them).
  */
 #include "engine.h"
 #include "gemu/args.h"
@@ -42,15 +42,24 @@ static const GemuArgsDef def = {
     ,
     .extra_help =
         "\nGame engines:\n"
-        "  -M zclassic-2.10  Zelda Classic 2.10 (quest viewer)\n"
+        "  -M zclassic-2.10  Zelda Classic 2.10\n"
         "\nZelda Classic options:\n"
-        "  FILE, -rom FILE   The quest (.qst) to load; quests saved by later\n"
+        "  FILE, -rom FILE   The quest (.qst) to play; quests saved by later\n"
         "                    versions (2.11, 2.50) are refused\n"
-        "\nZelda Classic viewer keys:\n"
-        "  Arrow keys        The next screen of the map\n"
-        "  Page Up / Down    The previous / next DMap (map, level, palette)\n"
-        "  Home              Back to where the quest starts\n"
-        "\nMonitor: 'quest' shows the quest, 'warp <dmap> [screen]' goes there\n",
+        "  -L DIR            Where Zelda Classic's fonts.dat, zelda.dat and\n"
+        "                    sfx.dat are (font, colours, tunes, sounds), and\n"
+        "                    sf2/default.sf2; else beside the quest, or in\n"
+        "                    the current directory\n"
+        "  -soundfont FILE   The SoundFont (.sf2) the MIDI music plays with\n"
+        "\nZelda Classic keys:\n"
+        "  Arrow keys        Walk\n"
+        "  X, Z              A, B (the sword, the B item)\n"
+        "  A, S              Choose the B item (L, R)\n"
+        "  Enter, Space, M   Start, Select, Map (not yet)\n"
+        "  Page Up / Down    Jump to the previous / next DMap\n"
+        "  Home              Start again\n"
+        "\nMonitor: 'quest' shows the quest and where Link is, 'warp <dmap> [screen]'\n"
+        "takes him there\n",
 };
 
 int engine_setup(int argc, char *argv[]) {
@@ -75,6 +84,16 @@ int engine_setup(int argc, char *argv[]) {
     }
     cfg.rom = args.rom_path;
     for (int i = 0; i < nrem; i++) {
+        if (strcmp(rem[i], "-L") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -L requires an argument\n"); return 1; }
+            cfg.sysdir = rem[++i];
+            continue;
+        }
+        if (strcmp(rem[i], "-soundfont") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundfont requires an argument\n"); return 1; }
+            cfg.soundfont = rem[++i];
+            continue;
+        }
         if (strcmp(rem[i], "-rom") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
             cfg.rom = rem[++i];

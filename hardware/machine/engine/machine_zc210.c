@@ -2,18 +2,18 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 /*
- * -M zclassic-2.10: Zelda Classic 2.10 as a GEMU machine, for now a quest
- * level viewer.  -rom QUEST.qst loads a quest; the arrow keys walk its
- * screens, Page Up/Down step through its DMaps (each a map with a level
- * number and palette), Home returns to where the quest starts.
- *
- * The engine (hardware/engine/zc210.c) draws the screen as the game would on arriving there: the combos, the
- * layers, the doors, animated combos moving.  The band above the playfield,
- * where the game has its passive subscreen, says where you are.
+ * -M zclassic-2.10: Zelda Classic 2.10 as a GEMU machine.  -rom QUEST.qst
+ * loads a quest and plays it (hardware/engine/zc210/ is the engine).  ZC's
+ * own fonts.dat, zelda.dat (the subscreen's font and colours, the built-in
+ * tunes) and sfx.dat (the sound effects) are found with -L DIR, else beside
+ * the quest; the music's SoundFont is -soundfont FILE, else
+ * sf2/default.sf2 there.
  *
  * The core machine: the engine is a device ("engine", type zc210) whose
- * state is what it shows - the DMap and the screen - and a 60 Hz timer
- * runs its frames; the board's screen is the picture.
+ * state is the game's, all of it; a 60 Hz timer runs its frames; the
+ * board's screen is the picture, and a 48 kHz stereo stream the sound
+ * (the engine's sfx voices and MIDI synth).  Page Up/Down and Home (and the monitor's
+ * warp) jump about the quest, for trying things.
  */
 #include "engine.h"
 #include "zc210.h"
@@ -21,11 +21,12 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/screen.h"
 #include "gemu/dev/state.h"
+#include "gemu/dev/stream.h"
+#include "gemu/audio_out.h"
 #include "gemu/gemu_display.h"
 #include "gemu/monitor.h"
 #include "gemu/screendump.h"
 #include "gemu/util.h"
-#include "vgafont16.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,36 +35,41 @@
 #define FB_W ZC210_W
 #define FB_H ZC210_H
 
+/* ZC's buttons, then the jumps about the quest */
 enum {
-    ACT_UP        = GEMU_ACTION(0),
-    ACT_DOWN      = GEMU_ACTION(1),
-    ACT_LEFT      = GEMU_ACTION(2),
-    ACT_RIGHT     = GEMU_ACTION(3),
-    ACT_DMAP_PREV = GEMU_ACTION(4),
-    ACT_DMAP_NEXT = GEMU_ACTION(5),
-    ACT_START     = GEMU_ACTION(6),
+    ACT_DMAP_PREV = GEMU_ACTION(11),
+    ACT_DMAP_NEXT = GEMU_ACTION(12),
+    ACT_RESTART   = GEMU_ACTION(13),
 };
-#define ACT_ALL (ACT_UP | ACT_DOWN | ACT_LEFT | ACT_RIGHT | ACT_DMAP_PREV | ACT_DMAP_NEXT | ACT_START)
+#define ACT_GAME (GEMU_ACTION(11) - 1)    /* bits 0-10: ZC210_UP ... ZC210_MAP */
 
 static const GemuActionDef zc210_actions[] = {
-    { "up",        ACT_UP,        "Up" },
-    { "down",      ACT_DOWN,      "Down" },
-    { "left",      ACT_LEFT,      "Left" },
-    { "right",     ACT_RIGHT,     "Right" },
+    { "up",        ZC210_UP,      "Up" },
+    { "down",      ZC210_DOWN,    "Down" },
+    { "left",      ZC210_LEFT,    "Left" },
+    { "right",     ZC210_RIGHT,   "Right" },
+    { "a",         ZC210_A,       "x" },
+    { "b",         ZC210_B,       "z" },
+    { "start",     ZC210_START,   "Return" },
+    { "select",    ZC210_SELECT,  "Space" },
+    { "l",         ZC210_L,       "a" },
+    { "r",         ZC210_R,       "s" },
+    { "map",       ZC210_MAP,     "m" },
     { "dmap_prev", ACT_DMAP_PREV, "PageUp" },
     { "dmap_next", ACT_DMAP_NEXT, "PageDown" },
-    { "start",     ACT_START,     "Home" },
+    { "restart",   ACT_RESTART,   "Home" },
 };
 
-/* A held key repeats after this many frames, then every REPEAT_RATE. */
-#define REPEAT_DELAY 18
-#define REPEAT_RATE  6
+#define AUDIO_HZ 48000
+/* With sound, the run loop keeps this much queued (3 frames' worth): the
+ * device never runs dry, and the game runs at the audio's clock */
+#define AUDIO_QUEUE_MAX (3u * (AUDIO_HZ / 60) * 2 * (unsigned)sizeof(float))
 
-/* The engine device's state: what it shows, and the controls. */
+/* The engine device: the buttons (the game's state is the engine's); its
+ * sound (not state: the game's is) */
 typedef struct {
-    int32_t  dmap, screen;
     uint32_t actions, prev_actions;
-    uint32_t held;            /* frames the current keys have been held */
+    GemuStream *sound;
 } Zc210Engine;
 
 struct Zc210State {
@@ -74,6 +80,7 @@ struct Zc210State {
     Zc210Engine *e;
     GemuDisplay *display;
     GemuMonitor *monitor;
+    GemuAudioOut *audio;
     uint32_t     fb[FB_W * FB_H];
 };
 
@@ -81,105 +88,70 @@ static void trim(char *dst, size_t n, const char *src);
 
 /* ── The engine device ───────────────────────────────────────────────────── */
 
-static void engine_show(Zc210Engine *e)
+/* The game's sound to now (as it was since the last frame) */
+static void engine_sound(void *ud, float *const *out, unsigned n)
 {
-    zc210_view(e->dmap, e->screen);
-    Zc210View v;
-    zc210_view_info(&v);          /* clamped to what the quest has */
-    e->dmap = v.dmap;
-    e->screen = v.screen;
-}
-
-static void engine_go(Zc210Engine *e, int dmap, int screen)
-{
-    e->dmap = dmap;
-    e->screen = screen;
-    engine_show(e);
-}
-
-/* The keys pressed this frame, or repeating. */
-static uint32_t engine_strobe(Zc210Engine *e)
-{
-    uint32_t now = e->actions & ACT_ALL;
-    uint32_t pressed = now & ~e->prev_actions;
-    if (now && now == e->prev_actions) {
-        e->held++;
-        if (e->held >= REPEAT_DELAY && (e->held - REPEAT_DELAY) % REPEAT_RATE == 0)
-            pressed = now;
-    } else {
-        e->held = 0;
-    }
-    e->prev_actions = now;
-    return pressed;
+    (void)ud;
+    zc210_audio(out[0], out[1], n);
 }
 
 static void engine_frame(Zc210Engine *e)
 {
-    uint32_t p = engine_strobe(e);
-    if (p) {
+    if (e->sound)
+        gemu_stream_update(e->sound);
+    uint32_t pressed = e->actions & ~e->prev_actions;
+    e->prev_actions = e->actions;
+    if (pressed & (ACT_DMAP_PREV | ACT_DMAP_NEXT)) {
         Zc210View v;
-        zc210_view_info(&v);
-        int col = e->screen & 15, row = e->screen >> 4;
-        if ((p & ACT_LEFT) && col > 0) col--;
-        if ((p & ACT_RIGHT) && col < 15) col++;
-        if ((p & ACT_UP) && row > 0) row--;
-        if ((p & ACT_DOWN) && row < 7) row++;
-        if (p & (ACT_DMAP_PREV | ACT_DMAP_NEXT | ACT_START)) {
-            int d = e->dmap;
-            if (p & ACT_DMAP_PREV) d = d > 0 ? d - 1 : v.dmaps - 1;
-            if (p & ACT_DMAP_NEXT) d = d + 1 < v.dmaps ? d + 1 : 0;
-            if (p & ACT_START) {
-                Zc210Quest q;
-                zc210_quest(&q);
-                d = q.start_dmap;
-            }
-            engine_go(e, d, -1);      /* the DMap's own starting screen */
-        } else if (row * 16 + col != e->screen) {
-            engine_go(e, e->dmap, row * 16 + col);
-        }
+        zc210_info(&v);
+        int d = v.dmap;
+        if (pressed & ACT_DMAP_PREV) d = d > 0 ? d - 1 : v.dmaps - 1;
+        if (pressed & ACT_DMAP_NEXT) d = d + 1 < v.dmaps ? d + 1 : 0;
+        zc210_warp(d, -1);                /* the DMap's own starting screen */
     }
-    zc210_view_frame();
+    if (pressed & ACT_RESTART)
+        zc210_new_game();
+    zc210_frame(e->actions & ACT_GAME);
 }
 
-#define M(member) (ok &= GEMU_STATE_MEMBER(d, "", e, member))
 static bool engine_init(GemuDevice *d)
 {
     Zc210Engine *e = d->priv;
-    bool ok = true;
-    M(dmap); M(screen); M(actions); M(prev_actions); M(held);
-    return ok;
+    size_t n;
+    void *game = zc210_state(&n);
+    return GEMU_STATE_MEMBER(d, "", e, actions) && GEMU_STATE_MEMBER(d, "", e, prev_actions) &&
+           gemu_state_add(d, "game", game, 1, n);
 }
-#undef M
 
 static void engine_reset(GemuDevice *d, GemuResetKind kind)
 {
     Zc210Engine *e = d->priv;
-    Zc210Quest q;
     (void)kind;
-    zc210_quest(&q);
-    e->actions = e->prev_actions = e->held = 0;
-    engine_go(e, q.start_dmap, -1);
+    e->actions = e->prev_actions = 0;
+    zc210_new_game();
 }
 
 static void engine_post_load(GemuDevice *d)
 {
-    engine_show(d->priv);
+    (void)d;
+    zc210_post_load();
 }
+
+static const char *const dmap_types[] = { "dungeon", "overworld", "cave", "BS overworld" };
+static const char *const dirs[] = { "up", "down", "left", "right" };
 
 static void engine_describe(GemuDevice *d, char *buf, size_t len)
 {
     (void)d;
     Zc210View v;
-    zc210_view_info(&v);
-    snprintf(buf, len, "quest viewer: DMap %d of %d (map %d, level %d), screen %02X%s",
-             v.dmap, v.dmaps, v.map + 1, v.level, v.screen, v.valid ? "" : " (empty)");
+    zc210_info(&v);
+    snprintf(buf, len, "DMap %d of %d (map %d, level %d), screen %02X%s; Link at %d,%d facing %s%s",
+             v.dmap, v.dmaps, v.map + 1, v.level, v.screen, v.valid ? "" : " (empty)",
+             v.link_x, v.link_y, dirs[v.link_dir & 3], v.scrolling ? ", scrolling" : "");
 }
-
-static const char *const dmap_types[] = { "dungeon", "overworld", "cave", "BS overworld" };
 
 static void cmd_warp(GemuDevice *d, GemuMonitor *mon, const char *args)
 {
-    Zc210Engine *e = d->priv;
     char *end;
     long dmap = strtol(args, &end, 0);
     if (end == args) {
@@ -196,8 +168,8 @@ static void cmd_warp(GemuDevice *d, GemuMonitor *mon, const char *args)
             return;
         }
     }
-    engine_go(e, (int)dmap, (int)screen);
-    char buf[160];
+    zc210_warp((int)dmap, (int)screen);
+    char buf[200];
     engine_describe(d, buf, sizeof buf);
     gemu_monitor_printf(mon, "%s\n", buf);
 }
@@ -208,27 +180,29 @@ static void cmd_quest(GemuDevice *d, GemuMonitor *mon, const char *args)
     Zc210Quest q;
     Zc210View v;
     zc210_quest(&q);
-    zc210_view_info(&v);
+    zc210_info(&v);
     char title[80], author[80];
     trim(title, sizeof title, q.title);
     trim(author, sizeof author, q.author);
     gemu_monitor_printf(mon, "title   %s\nauthor  %s\nsaved   by Zelda Classic %x.%02x (build %d)\n"
                         "DMaps   %d, maps %d, starting DMap %d\n",
                         title, author, q.zelda_version >> 8, q.zelda_version & 0xFF,
-                        q.build, v.dmaps, v.maps, q.start_dmap);
-    gemu_monitor_printf(mon, "showing DMap %d \"%s\" (%s, map %d, level %d), screen %02X%s\n",
+                        q.build, q.dmaps, q.maps, q.start_dmap);
+    gemu_monitor_printf(mon, "now     DMap %d \"%s\" (%s, map %d, level %d), screen %02X%s\n"
+                        "Link    at %d,%d facing %s; life %d/%d hearts\n",
                         v.dmap, v.dmap_name, v.type < 4 ? dmap_types[v.type] : "?",
-                        v.map + 1, v.level, v.screen, v.valid ? "" : " (empty)");
+                        v.map + 1, v.level, v.screen, v.valid ? "" : " (empty)",
+                        v.link_x, v.link_y, dirs[v.link_dir & 3], v.life / 16, v.maxlife / 16);
 }
 
 static const GemuDeviceCmd engine_cmds[] = {
-    { "warp",  "<dmap> [screen]", "show a DMap's screen (hex 00-7F: row, column)", cmd_warp },
-    { "quest", "",                "show the quest and where the viewer is",      cmd_quest },
+    { "warp",  "<dmap> [screen]", "Link to a DMap's screen (hex 00-7F: row, column)", cmd_warp },
+    { "quest", "",                "show the quest and where Link is",               cmd_quest },
     { NULL, NULL, NULL, NULL },
 };
 
 static const GemuDeviceType zc210_type = {
-    .name = "zc210", .desc = "Zelda Classic 2.10 engine (quest viewer)",
+    .name = "zc210", .desc = "Zelda Classic 2.10 engine",
     .size = sizeof(Zc210Engine), .commands = engine_cmds,
     .init = engine_init, .reset = engine_reset, .describe = engine_describe,
     .post_load = engine_post_load,
@@ -240,17 +214,6 @@ static const GemuDeviceType zc210_board_type = {
 };
 
 /* ── The picture ─────────────────────────────────────────────────────────── */
-
-static void draw_text(uint32_t *fb, int x, int y, const char *s, uint32_t fg)
-{
-    for (; *s && x + 8 <= FB_W; s++, x += 8) {
-        const uint8_t *g = &vgafont16[(uint8_t)*s * FONT_HEIGHT];
-        for (int r = 0; r < FONT_HEIGHT && y + r < FB_H; r++)
-            for (int c = 0; c < 8; c++)
-                if (g[r] & (0x80 >> c))
-                    fb[(y + r) * FB_W + x + c] = fg;
-    }
-}
 
 /* Trailing (and, for titles centred with spaces, leading) blanks off. */
 static void trim(char *dst, size_t n, const char *src)
@@ -273,27 +236,6 @@ static void render(Zc210State *s)
     for (int i = 0; i < FB_W * FB_H; i++)
         s->fb[i] = pal[px[i]];
 
-    /* where you are, in the subscreen's band */
-    Zc210View v;
-    zc210_view_info(&v);
-    char line[64], name[32];
-    snprintf(line, sizeof line, "DMap %03d/%03d  Map %d  Scr %02X", v.dmap, v.dmaps - 1,
-             v.map + 1, v.screen);
-    draw_text(s->fb, 4, 2, line, 0xFFFFFFFF);
-    trim(name, sizeof name, v.dmap_name[0] ? v.dmap_name : v.dmap_title);
-    char kind[24];
-    if (v.level)
-        snprintf(kind, sizeof kind, "Level %d", v.level);
-    else
-        snprintf(kind, sizeof kind, "%s", v.type < 4 ? dmap_types[v.type] : "?");
-    if (strcmp(name, kind) == 0)      /* "Level 1" named "Level 1" */
-        name[0] = 0;
-    snprintf(line, sizeof line, "%s%s%s", kind, name[0] ? "  " : "", name);
-    draw_text(s->fb, 4, 20, line, 0xFFC0C0C0);
-    if (!v.valid)
-        draw_text(s->fb, 4, 38, "(no screen here)", 0xFFFF8080);
-    else
-        draw_text(s->fb, 4, 38, "\x18\x19\x1B\x1A screen  PgUp/Dn DMap", 0xFF808080);
 }
 
 static void zc210_tick(void *ud, int param)
@@ -314,7 +256,7 @@ static void zc210_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip)
 static void zc210_cpu_state(void *ud, char *buf, size_t len)
 {
     Zc210State *s = ud;
-    char d[160];
+    char d[200];
     engine_describe(s->engine, d, sizeof d);
     snprintf(buf, len, "Zelda Classic 2.10 engine (no CPU)\n  %s\n", d);
 }
@@ -324,6 +266,11 @@ static bool zc210_screendump(void *ud, const char *path)
     Zc210State *s = ud;
     render(s);
     return gemu_screendump_argb(path, s->fb, FB_W, FB_H);
+}
+
+static void zc210_sound_out(void *ud, const float *samples, size_t frames)
+{
+    gemu_audio_queue(ud, samples, frames * 2);   /* (interleaved stereo: samples, not frames) */
 }
 
 /* ── The machine ─────────────────────────────────────────────────────────── */
@@ -341,6 +288,11 @@ static bool zc210_core_build(Zc210State *s)
              gemu_screen_set_size(s->screen, FB_W, FB_H);
     }
     if (ok) {
+        zc210_audio_rate(AUDIO_HZ);
+        ok = (s->e->sound = gemu_stream_new(s->engine, "sound", 2, AUDIO_HZ, engine_sound, NULL)) != NULL;
+    }
+    if (ok) {
+        gemu_mixer_set_output(s->machine, AUDIO_HZ, 2, s->audio ? zc210_sound_out : NULL, s->audio);
         gemu_screen_set_update(s->screen, zc210_screen_update, s);
         ok = gemu_machine_start(s->machine);
     }
@@ -357,24 +309,30 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
         return NULL;
     }
     char err[1024];
-    if (!zc210_load(cfg->rom, err, sizeof err)) {
+    zc210_set_soundfont(cfg->soundfont);
+    if (!zc210_load(cfg->rom, cfg->sysdir, err, sizeof err)) {
         fprintf(stderr, "gemu: %s\n", err);
         return NULL;
     }
+    if (zc210_warning())
+        fprintf(stderr, "gemu: %s\n", zc210_warning());
     Zc210State *s = calloc(1, sizeof(*s));
     if (!s) {
         zc210_unload();
         return NULL;
     }
+    if (gemu_display_wanted(cfg->display_type))
+        s->audio = gemu_audio_open_channels("zclassic-2.10", AUDIO_HZ, 2);
     if (!zc210_core_build(s)) {
+        gemu_audio_close(s->audio);
         gemu_machine_free(s->machine);
         zc210_unload();
         free(s);
         return NULL;
     }
+    zc210_new_game();
     Zc210Quest q;
     zc210_quest(&q);
-    engine_go(s->e, q.start_dmap, -1);
     char title[80];
     trim(title, sizeof title, q.title);
     printf("gemu-engine: Zelda Classic 2.10: \"%s\" (saved by %x.%02x)\n", title,
@@ -411,6 +369,7 @@ void engine_zc210_destroy(Zc210State *s)
     gemu_display_destroy(s->display);
     gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
+    gemu_audio_close(s->audio);
     zc210_unload();
     free(s);
 }
@@ -451,13 +410,17 @@ void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
         if (!paused) {
             s->e->actions = actions;
             gemu_machine_run_until(s->machine, gemu_timer_expires(s->frame));
+            gemu_mixer_run(s->machine);
         }
         if (s->display) {
             gemu_display_set_paused(s->display, paused);
             const GemuBitmap *b = gemu_screen_render(s->screen);
             gemu_display_render(s->display, b->pix, b->width, b->height);
         }
-        if (!paused) {
+        if (!paused && s->audio) {
+            while (gemu_audio_queued(s->audio) > AUDIO_QUEUE_MAX)
+                gemu_sleep_ms(1);
+        } else if (!paused) {
             gemu_machine_pace(s->machine, 0);
         } else {
             gemu_machine_pace_reset(s->machine);

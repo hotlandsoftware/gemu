@@ -13,6 +13,7 @@
  *    version, a size and that much data (qst.cpp, loadquest).
  */
 #include "zc210_qst.h"
+#include "zc210_defs.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,6 +189,15 @@ static bool unpack(uint8_t *in, size_t n, Buf *out)
 {
     if (n < 4)
         return false;
+    uint32_t raw = (uint32_t)in[0] << 24 | (uint32_t)in[1] << 16 | (uint32_t)in[2] << 8 | in[3];
+    if (raw == F_PACK_MAGIC)                  /* no password (sfx.dat) */
+        return lzss_unpack(in + 4, n - 4, false, out);
+    if (raw == F_NOPACK_MAGIC) {
+        for (size_t i = 4; i < n; i++)
+            if (!buf_put(out, in[i]))
+                return false;
+        return true;
+    }
     uint8_t x[4];
     for (int i = 0; i < 4; i++)
         x[i] = in[i] ^ (uint8_t)PASSWORD[i % (sizeof PASSWORD - 1)];
@@ -235,6 +245,7 @@ static const uint8_t *rd_take(Rd *r, size_t k)
 
 static uint8_t  rd8(Rd *r)  { return *rd_take(r, 1); }
 static uint16_t rd16(Rd *r) { const uint8_t *p = rd_take(r, 2); return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(Rd *r) { const uint8_t *p = rd_take(r, 4); return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint32_t rd32be(Rd *r) { const uint8_t *p = rd_take(r, 4); return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static void rd_skip(Rd *r, size_t k) { while (k) { size_t c = k > 512 ? 512 : k; rd_take(r, c); k -= c; } }
 static void rd_str(Rd *r, char *dst, size_t k)   /* k bytes, kept NUL-terminated */
@@ -292,6 +303,10 @@ static void read_dmaps(Rd *r, ZcQuest *q)
         const uint8_t *maps = rd_take(r, 4 * 3);  /* the map tiles and csets */
         for (int j = 0; j < 12; j++)
             used |= maps[j] != 0;
+        for (int j = 0; j < 2; j++) {             /* the minimaps (then the large maps) */
+            d->minimap_tile[j] = (uint16_t)(maps[j * 3] | maps[j * 3 + 1] << 8);
+            d->minimap_cset[j] = maps[j * 3 + 2];
+        }
         used |= *rd_take(r, 56) != 0;             /* title music */
         d->used = used;
     }
@@ -300,22 +315,54 @@ static void read_dmaps(Rd *r, ZcQuest *q)
 static void read_screen(Rd *r, ZcScreen *s)
 {
     s->valid = rd8(r);
-    rd_skip(r, 1 + 2 + 1 + 1 + 1);            /* guy, string, room, item, tile warp type */
+    s->guy = rd8(r);
+    s->str = rd16(r);
+    s->room = rd8(r);
+    s->item = rd8(r);
+    s->tilewarptype = rd8(r);
     s->door_combo_set = rd16(r);
-    rd_skip(r, 8);                            /* warp return, stairs, item x/y, colour, enemy flags */
+    s->warpreturnx = rd8(r);
+    s->warpreturny = rd8(r);
+    s->stairx = rd8(r);
+    s->stairy = rd8(r);
+    s->itemx = rd8(r);
+    s->itemy = rd8(r);
+    s->color = rd8(r);
+    s->enemyflags = rd8(r);
     for (int k = 0; k < 4; k++)
         s->door[k] = rd8(r);
-    rd_skip(r, 3);                            /* tile warp DMap and screen, exit direction */
-    rd_skip(r, 10 * 2 + 4 + 4 + 2);           /* enemies, pattern, side warp, paths */
-    rd_skip(r, 2 + 1 + 2 + 3);                /* under combo/cset, catch-all, flags */
+    s->tilewarpdmap = rd8(r);
+    s->tilewarpscr = rd8(r);
+    s->exitdir = rd8(r);
+    for (int k = 0; k < 10; k++)
+        s->enemy[k] = rd16(r);
+    s->pattern = rd8(r);
+    s->sidewarptype = rd8(r);
+    s->warparrivalx = rd8(r);
+    s->warparrivaly = rd8(r);
+    for (int k = 0; k < 4; k++)
+        s->path[k] = rd8(r);
+    s->sidewarpscr = rd8(r);
+    s->sidewarpdmap = rd8(r);
+    s->undercombo = rd16(r);
+    s->undercset = rd8(r);
+    s->catchall = rd16(r);
+    s->flags = rd8(r);
+    s->flags2 = rd8(r);
+    s->flags3 = rd8(r);
     for (int k = 0; k < 6; k++)
         s->layermap[k] = rd8(r);
     for (int k = 0; k < 6; k++)
         s->layerscreen[k] = rd8(r);
     for (int k = 0; k < 6; k++)
         s->layeropacity[k] = rd8(r);
-    rd_skip(r, 2);                            /* timed warp */
-    rd_skip(r, 128 * 2 + 128 + 128);          /* secret combos, csets, flags */
+    s->timedwarptics = rd16(r);
+    for (int k = 0; k < 128; k++)
+        s->secretcombo[k] = rd16(r);
+    for (int k = 0; k < 128; k++)
+        s->secretcset[k] = rd8(r);
+    for (int k = 0; k < 128; k++)
+        s->secretflag[k] = rd8(r);
     for (int k = 0; k < 176; k++)
         s->data[k] = rd16(r);
     for (int k = 0; k < 176; k++)
@@ -400,47 +447,163 @@ static void read_doors(Rd *r, ZcQuest *q)
     }
 }
 
-/* Sections read only to pass them: strings, misc data, items, weapons,
- * MIDIs and cheats.  (The enemies section is empty: 2.10 uses its own.) */
-static void pass_strings(Rd *r)
+/* The messages: each 73 characters and the one it goes on to */
+static bool read_strings(Rd *r, ZcQuest *q)
 {
-    rd_skip(r, (size_t)rd16(r) * (73 + 2));
+    int n = rd16(r);
+    free(q->msgs);
+    q->msgs = calloc((size_t)(n > 0 ? n : 1), sizeof *q->msgs);
+    if (!q->msgs)
+        return false;
+    q->msg_count = n;
+    for (int i = 0; i < n && !r->short_; i++) {
+        memcpy(q->msgs[i].s, rd_take(r, 73), 73);
+        q->msgs[i].nextstring = rd16(r);
+    }
+    if (n > 0)
+        strcpy(q->msgs[0].s, "(None)");
+    return true;
 }
 
-static void pass_misc(Rd *r)
+/* Sections read only to pass them: MIDIs and cheats.  (The enemies section is empty: 2.10 uses its own.) */
+
+static void read_misc(Rd *r, ZcQuest *q)
 {
-    rd_skip(r, (size_t)rd16(r) * (3 + 3 * 2));        /* shops */
-    rd_skip(r, (size_t)rd16(r) * (3 * 2 + 3 * 2));    /* info rooms */
-    rd_skip(r, (size_t)rd16(r) * (8 + 8 + 1));        /* warp rings */
-    rd_skip(r, (size_t)rd16(r) * 2);                  /* whistle warps */
-    rd_skip(r, 8);                                    /* triforce pieces */
-    rd_skip(r, 20 + 6 * 2 + 1);                       /* subscreen colours and tiles */
-    rd_skip(r, 4 * 2 + 2);                            /* save file icons, end string */
+    int n = rd16(r);
+    for (int i = 0; i < n; i++) {                     /* shops */
+        ZcShop s;
+        for (int k = 0; k < 3; k++)
+            s.item[k] = rd8(r);
+        for (int k = 0; k < 3; k++)
+            s.price[k] = rd16(r);
+        if (i < 16)
+            q->shops[i] = s;
+    }
+    n = rd16(r);
+    for (int i = 0; i < n; i++) {                     /* info rooms */
+        ZcInfo f;
+        for (int k = 0; k < 3; k++)
+            f.str[k] = rd16(r);
+        for (int k = 0; k < 3; k++)
+            f.price[k] = rd16(r);
+        if (i < 16)
+            q->infos[i] = f;
+    }
+    n = rd16(r);
+    for (int i = 0; i < n; i++) {                     /* warp rings */
+        ZcWarpRing w;
+        memcpy(w.dmap, rd_take(r, 8), 8);
+        memcpy(w.scr, rd_take(r, 8), 8);
+        w.size = rd8(r);
+        if (i < 8)
+            q->warprings[i] = w;
+    }
+    n = rd16(r);
+    for (int i = 0; i < n; i++) {                     /* whistle warps */
+        uint8_t d = rd8(r), sc = rd8(r);
+        if (i < 9) {
+            q->windwarp[i][0] = d;
+            q->windwarp[i][1] = sc;
+        }
+    }
+    memcpy(q->triforce, rd_take(r, 8), 8);            /* triforce pieces */
+    ZcColors *c = &q->colors;                         /* the subscreen's colours and tiles */
+    uint8_t *b[20] = { &c->text, &c->caption, &c->overw_bg, &c->dngn_bg, &c->dngn_fg,
+        &c->cave_fg, &c->bs_dk, &c->bs_goal, &c->compass_lt, &c->compass_dk, &c->subscr_bg,
+        &c->triframe_color, &c->link_dot, &c->bmap_bg, &c->bmap_fg, &c->triforce_cset,
+        &c->triframe_cset, &c->overworld_map_cset, &c->dungeon_map_cset, &c->blueframe_cset };
+    for (int i = 0; i < 20; i++)
+        *b[i] = rd8(r);
+    uint16_t *w[6] = { &c->triforce_tile, &c->triframe_tile, &c->overworld_map_tile,
+        &c->dungeon_map_tile, &c->blueframe_tile, &c->hcpieces_tile };
+    for (int i = 0; i < 6; i++)
+        *w[i] = rd16(r);
+    c->hcpieces_cset = rd8(r);
+    rd_skip(r, 4 * 2);                                /* save file icons */
+    q->endstring = rd16(r);
 }
 
-static void pass_midis(Rd *r)
+static void read_items(Rd *r, ZcItemData *it, int max, bool items)
+{
+    int n = rd16(r);
+    for (int i = 0; i < n && !r->short_; i++) {
+        ZcItemData d = { 0 };
+        d.tile = rd16(r);
+        d.misc = rd8(r); d.csets = rd8(r); d.frames = rd8(r); d.speed = rd8(r);
+        if (items) {
+            d.delay = rd8(r);
+            d.ltm = (int32_t)(rd16(r) | (uint32_t)rd16(r) << 16);
+        } else {
+            d.type = rd8(r);
+        }
+        if (i < max)
+            it[i] = d;
+    }
+}
+
+static void read_init(Rd *r, ZcInit *z)
+{
+    uint8_t *items[30] = { &z->raft, &z->ladder, &z->book, &z->key, &z->flippers, &z->boots,
+        &z->ring, &z->sword, &z->shield, &z->wallet, &z->bracelet, &z->amulet, &z->bow,
+        &z->candle, &z->boomerang, &z->arrow, &z->potion, &z->whistle, &z->bombs,
+        &z->super_bombs, &z->wand, &z->letter, &z->lens, &z->hookshot, &z->bait, &z->hammer,
+        &z->dins_fire, &z->farores_wind, &z->nayrus_love, &z->cloak };
+    for (int i = 0; i < 30; i++)
+        *items[i] = rd8(r);
+    z->hc = rd8(r); z->start_heart = rd8(r); z->cont_heart = rd8(r); z->hcp = rd8(r);
+    z->max_bombs = rd8(r); z->keys = rd8(r);
+    z->rupies = rd16(r);
+    z->triforce = rd8(r);
+    memcpy(z->map, rd_take(r, 32), 32);
+    memcpy(z->compass, rd_take(r, 32), 32);
+    memcpy(z->boss_key, rd_take(r, 32), 32);
+    memcpy(z->misc, rd_take(r, 16), 16);
+    memcpy(z->sword_hearts, rd_take(r, 4), 4);
+    z->last_map = rd8(r); z->last_screen = rd8(r);
+    z->max_magic = rd8(r); z->magic = rd8(r);
+    memcpy(z->beam_hearts, rd_take(r, 4), 4);
+    z->beam_percent = rd8(r);
+    memcpy(z->beam_power, rd_take(r, 4), 4);
+    z->hookshot_links = rd8(r);
+    rd_skip(r, 2);                    /* the "more..." arrow's position */
+    z->subscreen = rd8(r);
+    z->start_dmap = rd8(r);
+    z->linkwalkstyle = rd8(r);
+}
+
+/* The quest's MIDIs: which there are (bits), then each one's title,
+ * start, loop points, loop and volume, and Allegro's MIDI */
+static void read_midis(Rd *r, ZcQuest *q)
 {
     uint8_t flags[32];
     memcpy(flags, rd_take(r, 32), 32);
-    for (int i = 0; i < 252 && !r->short_; i++) {
+    for (int i = 0; i < ZC_MAXMIDIS && !r->short_; i++) {
         if (!(flags[i >> 3] >> (i & 7) & 1))
             continue;
-        rd_skip(r, 20 + 3 * 4 + 2 + 2);              /* title, loop points, volume */
+        ZcTune *t = &q->tunes[i];
+        memcpy(t->title, rd_take(r, 20), 20);
+        t->title[20] = 0;
+        t->start = (int32_t)rd32(r);
+        t->loop_start = (int32_t)rd32(r);
+        t->loop_end = (int32_t)rd32(r);
+        t->loop = rd16(r) != 0;
+        t->volume = rd16(r);
+        size_t start = r->pos;
         rd_skip(r, 2);                                /* Allegro's MIDI: divisions, */
-        for (int t = 0; t < 32 && !r->short_; t++) {  /* 32 tracks */
+        for (int k = 0; k < 32 && !r->short_; k++) {  /* 32 tracks */
             int32_t len = (int32_t)rd32be(r);
             if (len > 0)
                 rd_skip(r, (size_t)len);
+        }
+        if (!r->short_) {
+            free(t->smf);
+            t->smf = zc_allegro_midi_to_smf(r->p + start, r->pos - start, &t->smf_len, NULL);
         }
     }
 }
 
 /* A section's versions and size (which the readers don't go by) */
 #define SECTION_HEAD (2 + 2 + 4)
-
-/* Where the init data keeps the starting DMap: after the items, the
- * counters, the level maps and compasses, and the rest */
-#define INIT_START_DMAP 172
 
 /* The sections, after the ID string, as loadquest reads them: each by what
  * it holds (their sizes aren't to be trusted); after a tag it doesn't know,
@@ -480,15 +643,30 @@ static bool read_sections(Rd *r, ZcQuest *q, const char *path, char *err, size_t
         case ID('D', 'M', 'A', 'P'): rd_skip(r, SECTION_HEAD); read_dmaps(r, q); break;
         case ID('D', 'O', 'O', 'R'): rd_skip(r, SECTION_HEAD); read_doors(r, q); break;
         case ID('I', 'N', 'I', 'T'):
-            rd_skip(r, SECTION_HEAD + INIT_START_DMAP);
-            q->start_dmap = rd8(r);
-            rd_skip(r, 1);                    /* Link's walking style */
+            rd_skip(r, SECTION_HEAD);
+            read_init(r, &q->init);
+            q->start_dmap = q->init.start_dmap;
+            if (q->version < 0x192 || (q->version == 0x192 && q->build < 129)) {
+                /* before the beams were set: by the rules they were */
+                ZcInit *z = &q->init;
+                memset(z->beam_hearts, 100, 4);
+                z->beam_percent = 0;
+                for (int i = 0; i < idBP_MAX; i++) {
+                    int b = qr_LENSHINTS + i;
+                    if (!(q->rules[b >> 3] >> (b & 7) & 1))
+                        z->beam_percent |= (uint8_t)(1 << i);
+                    q->rules[b >> 3] &= (uint8_t)~(1 << (b & 7));
+                }
+                memset(z->beam_power, zc_rule(q, qr_HIDECARRIEDITEMS) ? 50 : 100, 4);
+                q->rules[qr_HIDECARRIEDITEMS >> 3] &= (uint8_t)~(1 << (qr_HIDECARRIEDITEMS & 7));
+                z->hookshot_links = 100;
+            }
             break;
-        case ID('S', 'T', 'R', ' '): rd_skip(r, SECTION_HEAD); pass_strings(r); break;
-        case ID('M', 'I', 'S', 'C'): rd_skip(r, SECTION_HEAD); pass_misc(r); break;
-        case ID('I', 'T', 'E', 'M'): rd_skip(r, SECTION_HEAD); rd_skip(r, (size_t)rd16(r) * (2 + 5 + 4)); break;
-        case ID('W', 'P', 'N', ' '): rd_skip(r, SECTION_HEAD); rd_skip(r, (size_t)rd16(r) * (2 + 5)); break;
-        case ID('M', 'I', 'D', 'I'): rd_skip(r, SECTION_HEAD); pass_midis(r); break;
+        case ID('S', 'T', 'R', ' '): rd_skip(r, SECTION_HEAD); ok = read_strings(r, q); break;
+        case ID('M', 'I', 'S', 'C'): rd_skip(r, SECTION_HEAD); read_misc(r, q); break;
+        case ID('I', 'T', 'E', 'M'): rd_skip(r, SECTION_HEAD); read_items(r, q->items, ZC_MAXITEMS, true); break;
+        case ID('W', 'P', 'N', ' '): rd_skip(r, SECTION_HEAD); read_items(r, q->weapons, ZC_MAXWPNS, false); break;
+        case ID('M', 'I', 'D', 'I'): rd_skip(r, SECTION_HEAD); read_midis(r, q); break;
         case ID('C', 'H', 'T', ' '):
             rd_skip(r, SECTION_HEAD + 1);
             if (hf.cheats)
@@ -541,6 +719,35 @@ static uint8_t *read_file(const char *path, size_t *n)
     }
     fclose(f);
     return p;
+}
+
+bool zc_lzss(const uint8_t *in, size_t n, uint8_t **out, size_t *outn)
+{
+    Buf b = { 0 };
+    if (!lzss_unpack(in, n, false, &b)) {
+        free(b.p);
+        return false;
+    }
+    *out = b.p;
+    *outn = b.n;
+    return true;
+}
+
+bool zc_unpack(uint8_t *in, size_t n, uint8_t **out, size_t *outn)
+{
+    Buf b = { 0 };
+    if (!unpack(in, n, &b)) {
+        free(b.p);
+        return false;
+    }
+    *out = b.p;
+    *outn = b.n;
+    return true;
+}
+
+uint8_t *zc_read_file(const char *path, size_t *n)
+{
+    return read_file(path, n);
 }
 
 ZcQuest *zc_quest_load(const char *path, char *err, size_t errlen)
@@ -621,5 +828,8 @@ void zc_quest_free(ZcQuest *q)
     free(q->combos);
     free(q->doorsets);
     free(q->tiles);
+    free(q->msgs);
+    for (int i = 0; i < ZC_MAXMIDIS; i++)
+        free(q->tunes[i].smf);
     free(q);
 }
