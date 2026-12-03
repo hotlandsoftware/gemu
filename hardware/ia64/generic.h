@@ -100,8 +100,9 @@ typedef struct {
     GemuDisplayType display_type;
     int             display_scale;
     bool            no_shutdown;
-    /* Disks come from the shared drive table (gemu/drive.h): the HDD is
-     * ide0-hd0 (-hda), the CD-ROM ide1-cd0 (-cdrom). */
+    /* Disks come from the shared drive table (gemu/drive.h): SCSI by
+     * default (-hda is scsi0-hd0, -cdrom scsi0-cd2, on the LSI53C895A);
+     * if=ide index=2 is the CD-ROM on the CMD646-compatible IDE port. */
     const char     *cpu;        /* NULL or "merced" (default), "mckinley" */
     /* -serial SPEC: attach a 16550-style COM1 UART (port 0x3F8, inside
      * the legacy I/O window - see GENERIC_LEGACY_IO_BASE) to a host
@@ -115,6 +116,10 @@ typedef struct {
      *                     debugger at */
     const char     *serial_spec;
     bool            menu_disabled; /* machine XML's menu="disabled" */
+    bool            mouse_enabled; /* PS/2 mouse on the 8042's aux port (default) */
+    /* -nvram FILE: the firmware's NVRAM store (EFI variables, so the boot
+     * entries); NULL = ~/.gemu/generic-ia64.nvram, "none" = memory only. */
+    const char     *nvram;
     bool            jit;           /* -accel jit: the dynamic translator for the
                                     * processor's fast path */
 } GenericConfig;

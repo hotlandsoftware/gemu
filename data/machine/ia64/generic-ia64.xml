@@ -10,4 +10,7 @@
     <part name="com1" type="generic-com1"/>
     <part name="ide" type="generic-ide" optional="yes"/>
     <part name="lsi" type="lsi53c895a" optional="yes"/>
+    <part name="kbc" type="generic-8042"/>
+    <part name="keyboard" type="ps2-keyboard"/>
+    <part name="mouse" type="ps2-mouse" optional="yes"/>
 </machine>

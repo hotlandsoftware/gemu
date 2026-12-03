@@ -9,6 +9,9 @@
 #include "gemu/dev/state.h"
 #include "vga_ibm.h"
 #include "storage/lsi53c895a.h"
+#include "input/i8042.h"
+#include "input/ps2_host.h"
+#include "input/ps2_state.h"
 #include "vgafont16.h"
 #include "gemu/gemu_display.h"
 #include "gemu/drive.h"
@@ -66,6 +69,8 @@ typedef enum {
 
 struct GenericCore;
 static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s);
+static uint64_t generic_acpi_pm_read(Ia64GenericState *s, uint32_t off);
+static void generic_acpi_pm_write(Ia64GenericState *s, uint32_t off, uint64_t val, unsigned size);
 static uint64_t generic_rtc_seconds(Ia64GenericState *s);
 
 struct Ia64GenericState {
@@ -108,6 +113,27 @@ struct Ia64GenericState {
     ScsiTarget  scsi[LSI_MAX_TARGETS];
     GemuDrive  *scsi_drive[LSI_MAX_TARGETS];
     bool     warned_sal_unimpl;
+    /* Asked for through the ACPI PM block; the run loop acts on them. */
+    bool     reset_requested, poweroff_requested;
+    /* The firmware's NVRAM window (EFI variables: the boot entries) kept in
+     * a file, saved when the firmware commits it.  "" = volatile. */
+    char     nvram_path[512];
+    bool     nvram_warned;
+    /* PS/2: an 8042 at 60h/64h with the keyboard (IRQ1) and, by default,
+     * the mouse (IRQ12) - what the firmware's ACPI tables describe when the
+     * handoff block says an i8042 is there. */
+    I8042       kbc;
+    Ps2Keyboard kbd;
+    Ps2Mouse    mouse;
+    bool        kbd_irq_sent, aux_irq_sent;  /* the pending byte's edge was raised */
+    /* Host side, not state: */
+    bool        mouse_enabled;
+    uint32_t    keys_held;                    /* ps2_host_actions held */
+    uint32_t    key_ring[64];                 /* typed keys, paced into the keyboard */
+    uint8_t     key_head, key_tail;
+    uint64_t    key_next_tb;
+    int         mouse_dx, mouse_dy;           /* motion not yet reported (PS/2 y up) */
+    bool        mouse_left, mouse_right;
     uint8_t  qemu_nvram[GENERIC_QEMU_NVRAM_SIZE];
 
     /* The primary IDE channel: the -cdrom drive as device 0 (when there is
@@ -185,15 +211,86 @@ static void generic_qemu_firmware_reset(Ia64GenericState *s) {
     m->gr_static[12] = UINT64_C(0x07FFFFF0);
 }
 
+/* ── NVRAM file ─────────────────────────────────────────────────────────────
+ * As QEMU's ia64-vpc keeps it: the 64 KiB window, saved when the firmware
+ * writes "NVCOMMIT" to its last eight bytes, in a file of 64 KiB or of
+ * 512 KiB (whose tail is kept as found). */
+#define GENERIC_NVRAM_COMMIT_OFFSET (GENERIC_QEMU_NVRAM_SIZE - 8u)
+#define GENERIC_NVRAM_COMMIT_MAGIC  UINT64_C(0x54494d4d4f43564e)     /* "NVCOMMIT" */
+#define GENERIC_NVRAM_FILE_SIZE     (512u * 1024u)
+
+static long generic_file_size(FILE *f) {
+    if (fseek(f, 0, SEEK_END) != 0) return -1;
+    long n = ftell(f);
+    rewind(f);
+    return n;
+}
+
+static void generic_nvram_load(Ia64GenericState *s) {
+    if (!s->nvram_path[0]) return;
+    FILE *f = fopen(s->nvram_path, "rb");
+    if (!f) return;                             /* not created yet */
+    long n = generic_file_size(f);
+    if (n == GENERIC_QEMU_NVRAM_SIZE || n == GENERIC_NVRAM_FILE_SIZE) {
+        if (fread(s->qemu_nvram, 1, GENERIC_QEMU_NVRAM_SIZE, f) != GENERIC_QEMU_NVRAM_SIZE)
+            memset(s->qemu_nvram, 0, GENERIC_QEMU_NVRAM_SIZE);
+    } else if (n > 0) {
+        fprintf(stderr, "gemu: ignoring NVRAM '%s': %ld bytes, expected %u or %u\n",
+                s->nvram_path, n, GENERIC_QEMU_NVRAM_SIZE, GENERIC_NVRAM_FILE_SIZE);
+    }
+    fclose(f);
+}
+
+static void generic_nvram_commit(Ia64GenericState *s) {
+    if (!s->nvram_path[0]) return;
+    static uint8_t file[GENERIC_NVRAM_FILE_SIZE];
+    size_t len = GENERIC_NVRAM_FILE_SIZE;
+    memset(file, 0, sizeof file);
+    FILE *f = fopen(s->nvram_path, "rb");
+    if (f) {
+        long n = generic_file_size(f);
+        if (n == GENERIC_NVRAM_FILE_SIZE) {
+            if (fread(file, 1, len, f) != len) memset(file, 0, sizeof file);
+        } else if (n == GENERIC_QEMU_NVRAM_SIZE) {
+            len = GENERIC_QEMU_NVRAM_SIZE;
+        } else if (n > 0) {
+            if (!s->nvram_warned)
+                fprintf(stderr, "gemu: not saving NVRAM over '%s': %ld bytes, expected %u or %u\n",
+                        s->nvram_path, n, GENERIC_QEMU_NVRAM_SIZE, GENERIC_NVRAM_FILE_SIZE);
+            s->nvram_warned = true;
+            fclose(f);
+            return;
+        }
+        fclose(f);
+    }
+    memcpy(file, s->qemu_nvram, GENERIC_QEMU_NVRAM_SIZE);
+    /* Written aside and renamed over, so a crash can't leave half a store. */
+    char tmp[sizeof s->nvram_path + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", s->nvram_path);
+    f = fopen(tmp, "wb");
+    bool ok = f && fwrite(file, 1, len, f) == len;
+    if (f && fclose(f) != 0) ok = false;
+    if (ok && rename(tmp, s->nvram_path) != 0) {
+        remove(s->nvram_path);                  /* Windows won't rename over a file */
+        ok = rename(tmp, s->nvram_path) == 0;
+    }
+    if (!ok) {
+        remove(tmp);
+        if (!s->nvram_warned)
+            fprintf(stderr, "gemu: failed to save NVRAM '%s'\n", s->nvram_path);
+        s->nvram_warned = true;
+    }
+}
+
 static void generic_write_qemu_handoff(Ia64GenericState *s) {
     uint64_t words[10] = {
         QEMU_IA64_HANDOFF_MAGIC, 9, s->ram_size,
         1, /* VGA console */
         0, /* IDE DMA disabled until the generic BMDMA model is complete */
         0, 0, /* no separate debug UART */
-        0, /* generic keyboard is not an i8042 */
+        1, /* an i8042: PS/2 keyboard and mouse at 60h/64h */
         1, /* one processor */
-        0, /* volatile NVRAM */
+        s->nvram_path[0] != 0, /* NVRAM persistent: kept in a file */
     };
     memcpy(s->ram + QEMU_IA64_HANDOFF_BASE, words, sizeof(words));
 }
@@ -444,6 +541,79 @@ static bool generic_firmware_call(void *ud, Merced *m, uint64_t imm) {
     return true;
 }
 
+/* ── PS/2 ──────────────────────────────────────────────────────────────────
+ * IRQ1 and IRQ12 (ISA, edge, GSIs 1 and 12) rise once for each byte the
+ * 8042 has ready for that port, with its interrupt enabled in the command
+ * byte; reading the data port makes the next byte a new edge. */
+static void generic_kbc_update(Ia64GenericState *s) {
+    i8042_sync_translate(&s->kbc);
+    bool k = i8042_kbd_pending(&s->kbc) && (s->kbc.command_byte & 0x01);
+    if (k && !s->kbd_irq_sent) generic_raise_irq(s, 1);
+    s->kbd_irq_sent = k;
+    bool a = i8042_aux_pending(&s->kbc) && i8042_aux_irq_enabled(&s->kbc);
+    if (a && !s->aux_irq_sent) generic_raise_irq(s, 12);
+    s->aux_irq_sent = a;
+}
+
+static void generic_kbc_wire(Ia64GenericState *s) {
+    s->kbc.kbd = &s->kbd;
+    s->kbc.aux = s->mouse_enabled ? &s->mouse : NULL;
+    i8042_sync_translate(&s->kbc);
+}
+
+static void generic_ps2_reset(Ia64GenericState *s) {
+    ps2_keyboard_init(&s->kbd);
+    ps2_mouse_init(&s->mouse);
+    i8042_init(&s->kbc, NULL, NULL);
+    generic_kbc_wire(s);
+    s->kbd_irq_sent = s->aux_irq_sent = false;
+    s->key_head = s->key_tail = 0;
+    s->mouse_dx = s->mouse_dy = 0;
+    s->mouse_left = s->mouse_right = false;
+}
+
+/* A typed key (ASCII, or a keysym from the monitor): queued, and tapped on
+ * the keyboard no faster than a quick typist - Windows' keyboard class
+ * driver drops keys past its 100-event buffer otherwise. */
+static void generic_key_queue(Ia64GenericState *s, uint32_t keysym) {
+    uint8_t next = (uint8_t)((s->key_tail + 1) % 64);
+    if (next == s->key_head) return;
+    s->key_ring[s->key_tail] = keysym;
+    s->key_tail = next;
+}
+
+#define GENERIC_KEY_TAP_TICKS (UINT64_C(200000000) / 50)   /* 20 ms of the 200 MHz ITC */
+static void generic_ps2_feed(Ia64GenericState *s) {
+    uint64_t now = merced_get_time_base(s->cpu);
+    while (s->key_head != s->key_tail && ps2_keyboard_room(&s->kbd) >= 12 &&
+           now >= s->key_next_tb) {
+        uint32_t k = s->key_ring[s->key_head];
+        s->key_head = (uint8_t)((s->key_head + 1) % 64);
+        ps2_keyboard_tap(&s->kbd, k);
+        /* A tapped capital brings its own Shift make/break: re-assert a
+         * Shift the user is still holding. */
+        if (s->keys_held & GEMU_ACTION(PS2_HOST_KEY_LSHIFT))
+            ps2_keyboard_key(&s->kbd, 0xffe1, true);
+        if (s->keys_held & GEMU_ACTION(PS2_HOST_KEY_RSHIFT))
+            ps2_keyboard_key(&s->kbd, 0xffe2, true);
+        s->key_next_tb = now + GENERIC_KEY_TAP_TICKS;
+    }
+    /* One mouse packet at a time, sent when the 8042 is empty: motion
+     * arriving meanwhile accumulates. */
+    if (s->mouse_enabled && !s->mouse.streaming)
+        s->mouse_dx = s->mouse_dy = 0;          /* not reporting: drop the backlog */
+    if (s->mouse_enabled && s->mouse.streaming && i8042_empty(&s->kbc) &&
+        (s->mouse_dx || s->mouse_dy || s->mouse_left != s->mouse.left ||
+         s->mouse_right != s->mouse.right)) {
+        int dx = s->mouse_dx < -127 ? -127 : s->mouse_dx > 127 ? 127 : s->mouse_dx;
+        int dy = s->mouse_dy < -127 ? -127 : s->mouse_dy > 127 ? 127 : s->mouse_dy;
+        ps2_mouse_report(&s->mouse, dx, dy, s->mouse_left, s->mouse_right, NULL, NULL);
+        s->mouse_dx -= dx;
+        s->mouse_dy -= dy;
+    }
+    generic_kbc_update(s);
+}
+
 static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size) {
     static unsigned debug_reads;
     if (getenv("GENERIC_DEBUG") && debug_reads++ < 128)
@@ -457,6 +627,19 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
                     port, size, s->cpu->ip, s->cpu->ninsts);
     }
     if (port == 0xCF8 && size == 4) return s->pci_cfg_addr;
+    if (port >= 0x2000 && port + size <= 0x2000 + GENERIC_ACPI_PM_SIZE)
+        return generic_acpi_pm_read(s, port - 0x2000);
+    if (port == 0x60 || port == 0x64) {
+        uint8_t v;
+        if (port == 0x60) {
+            v = i8042_read_data(&s->kbc);
+            s->kbd_irq_sent = s->aux_irq_sent = false;   /* the next byte is a new edge */
+        } else {
+            v = i8042_read_status(&s->kbc);
+        }
+        generic_kbc_update(s);
+        return v;
+    }
     if (s->lsi_enabled) {
         uint64_t v;
         if (lsi53c895a_io_access(&s->lsi, false, (uint16_t)port, size, &v))
@@ -505,6 +688,16 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
                     port, size, val, s->cpu->ip, s->cpu->ninsts);
     }
     if (port == 0xCF8 && size == 4) { s->pci_cfg_addr = (uint32_t)val; return; }
+    if (port >= 0x2000 && port + size <= 0x2000 + GENERIC_ACPI_PM_SIZE) {
+        generic_acpi_pm_write(s, port - 0x2000, val, size);
+        return;
+    }
+    if (port == 0x60 || port == 0x64) {
+        if (port == 0x60) i8042_write_data(&s->kbc, (uint8_t)val);
+        else              i8042_write_command(&s->kbc, (uint8_t)val);
+        generic_kbc_update(s);
+        return;
+    }
     if (s->lsi_enabled && lsi53c895a_io_access(&s->lsi, true, (uint16_t)port, size, &val))
         return;
     if (port >= 0x3B0 && port + size <= 0x3E0) {
@@ -534,15 +727,6 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         ins8250_write(&s->uart, port - GENERIC_COM1_PORT, (uint8_t)val);
         return;
     }
-}
-
-static void uart_rx_push(Ia64GenericState *s, uint8_t byte) {
-    uint8_t next = (uint8_t)(s->uart_rx_tail + 1);
-    if (next != s->uart_rx_head)
-        s->uart_rx[s->uart_rx_tail++] = byte;
-    if (getenv("GENERIC_DEBUG_UARTRX"))
-        fprintf(stderr, "generic: uart_rx_push byte=0x%02x head=%u tail=%u\n",
-                byte, s->uart_rx_head, s->uart_rx_tail);
 }
 
 static void generic_sock_set_nonblocking(generic_sock_t fd) {
@@ -872,6 +1056,41 @@ static bool vga_mem_window(Ia64GenericState *s, uint64_t addr, unsigned size,
     return true;
 }
 
+/* The ACPI PM block (the firmware's ports 2000h-200Fh): PM1 status/enable,
+ * PM1 control, the PM timer, and the reset register at +0Ch.  The
+ * firmware's ResetSystem writes 1 to the reset register (cold/warm reset)
+ * or sets SLP_EN in PM1 control (shutdown) and then spins until the
+ * hardware acts; so does Windows' own shutdown through the FADT. */
+static uint64_t generic_acpi_pm_read(Ia64GenericState *s, uint32_t off) {
+    if (off < 4)
+        return 0;                               /* PM1 status/enable */
+    if (off < 6)
+        return s->acpi_pm1_control | 1u;        /* SCI_EN: ACPI mode active */
+    if (off >= 8 && off < 12)
+        return generic_acpi_pm_ticks(s);
+    return 0;
+}
+
+static void generic_acpi_pm_write(Ia64GenericState *s, uint32_t off, uint64_t val,
+                                  unsigned size) {
+    for (unsigned i = 0; i < size; i++, off++) {
+        uint8_t b = (uint8_t)(val >> (8 * i));
+        if (off == 4 || off == 5) {
+            unsigned sh = (off - 4) * 8;
+            uint16_t v = (uint16_t)((s->acpi_pm1_control & ~(0xFFu << sh)) | ((unsigned)b << sh));
+            if (v & 0x2000u) {                  /* SLP_EN: S5, the only state offered */
+                s->poweroff_requested = true;
+                merced_request_exit(s->cpu);
+                v &= (uint16_t)~0x2000u;
+            }
+            s->acpi_pm1_control = v | 1u;
+        } else if (off == 0x0C && b == 0x01) {  /* reset register */
+            s->reset_requested = true;
+            merced_request_exit(s->cpu);
+        }
+    }
+}
+
 static bool acpi_pm_window(uint64_t addr, unsigned size, uint32_t *off) {
     uint64_t base = GENERIC_ACPI_PM_BASE;
     if (addr >= GENERIC_LEGACY_IO_BASE + 0x2000 &&
@@ -941,16 +1160,8 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     if (addr >= GENERIC_LEGACY_IO_BASE &&
         addr + size <= GENERIC_LEGACY_IO_BASE + GENERIC_LEGACY_IO_SPARSE_SIZE)
         return legacy_io_read(s, (unsigned)sparse_io_decode(addr - GENERIC_LEGACY_IO_BASE), size);
-    if (acpi_pm_window(addr, size, &voff)) {
-        uint32_t off = voff;
-        if (off < 4)
-            return 0;                         /* PM1 status/enable */
-        if (off < 6)
-            return s->acpi_pm1_control | 1u; /* SCI_EN: ACPI mode active */
-        if (off >= 8 && off < 12)
-            return generic_acpi_pm_ticks(s);
-        return 0;
-    }
+    if (acpi_pm_window(addr, size, &voff))
+        return generic_acpi_pm_read(s, voff);
     if (addr >= GENERIC_IOSAPIC_BASE &&
         addr + size <= GENERIC_IOSAPIC_BASE + GENERIC_IOSAPIC_SIZE) {
         uint32_t off = (uint32_t)(addr - GENERIC_IOSAPIC_BASE);
@@ -1035,8 +1246,12 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_NVRAM_BASE &&
         addr + size <= GENERIC_QEMU_NVRAM_BASE + GENERIC_QEMU_NVRAM_SIZE) {
-        /* The handoff advertises volatile NVRAM, so the commit sentinel is
-         * intentionally just another in-memory write. */
+        /* The commit sentinel saves the store (not itself stored). */
+        if (addr == GENERIC_QEMU_NVRAM_BASE + GENERIC_NVRAM_COMMIT_OFFSET && size == 8 &&
+            val == GENERIC_NVRAM_COMMIT_MAGIC) {
+            generic_nvram_commit(s);
+            return;
+        }
         memcpy(s->qemu_nvram + (addr - GENERIC_QEMU_NVRAM_BASE), &val, size);
         return;
     }
@@ -1066,9 +1281,7 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         return;
     }
     if (acpi_pm_window(addr, size, &voff)) {
-        uint32_t off = voff;
-        if (off >= 4 && off < 6)
-            s->acpi_pm1_control = (uint16_t)val | 1u;
+        generic_acpi_pm_write(s, voff, val, size);
         return;
     }
     if (addr >= GENERIC_IOSAPIC_BASE &&
@@ -1296,17 +1509,43 @@ static GemuMonCmd generic_cmd_calls(GemuMonitor *mon, const char *args, void *ud
     return GEMU_MON_NONE;
 }
 
+/* monitor "input": the 8042, the mouse, and the host input waiting */
+static GemuMonCmd generic_cmd_input(GemuMonitor *mon, const char *args, void *ud) {
+    Ia64GenericState *s = ud;
+    (void)args;
+    i8042_monitor_print(mon, &s->kbc);
+    gemu_monitor_printf(mon, "mouse: attached=%d streaming=%d host motion=(%d,%d) "
+                        "keys queued=%u held=%08x\n",
+                        s->mouse_enabled, s->mouse.streaming, s->mouse_dx, s->mouse_dy,
+                        (unsigned)((s->key_tail - s->key_head + 64) % 64), s->keys_held);
+    return GEMU_MON_NONE;
+}
+
 static GemuMonCmd generic_cmd_key(GemuMonitor *mon, const char *args, void *ud) {
     Ia64GenericState *s = ud;
     const char *arg = args;
-    /* The console is COM1 (see the run loop's raw-key feed). */
-    if (strcmp(arg, "enter") == 0) uart_rx_push(s, '\r');
-    else if (strcmp(arg, "space") == 0) uart_rx_push(s, ' ');
-    else if (strcmp(arg, "escape") == 0) uart_rx_push(s, 0x1b);
-    else if (arg[0] != '\0' && arg[1] == '\0')
-        uart_rx_push(s, (uint8_t)arg[0]);
+    /* The PS/2 keyboard, as typed in the window: a character or a key name
+     * (X11 keysyms for those without ASCII). */
+    static const struct { const char *name; uint32_t keysym; } names[] = {
+        { "enter", '\r' }, { "ret", '\r' }, { "space", ' ' }, { "spc", ' ' },
+        { "escape", 0x1b }, { "esc", 0x1b }, { "tab", '\t' }, { "backspace", '\b' },
+        { "delete", 0xffff }, { "insert", 0xff63 }, { "home", 0xff50 }, { "end", 0xff57 },
+        { "pgup", 0xff55 }, { "pgdn", 0xff56 },
+        { "up", 0xff52 }, { "down", 0xff54 }, { "left", 0xff51 }, { "right", 0xff53 },
+        { "f1", 0xffbe }, { "f2", 0xffbf }, { "f3", 0xffc0 }, { "f4", 0xffc1 },
+        { "f5", 0xffc2 }, { "f6", 0xffc3 }, { "f7", 0xffc4 }, { "f8", 0xffc5 },
+        { "f9", 0xffc6 }, { "f10", 0xffc7 }, { "f11", 0xffc8 }, { "f12", 0xffc9 },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(arg, names[i].name) == 0) {
+            generic_key_queue(s, names[i].keysym);
+            return GEMU_MON_NONE;
+        }
+    if (arg[0] != '\0' && arg[1] == '\0')
+        generic_key_queue(s, (uint8_t)arg[0]);
     else
-        gemu_monitor_printf(mon, "usage: key <character|space|enter|escape>\n");
+        gemu_monitor_printf(mon, "usage: key <character|enter|space|escape|tab|f1-f12|"
+                            "up|down|left|right|...>\n");
     return GEMU_MON_NONE;
 }
 
@@ -1426,6 +1665,7 @@ static void generic_monitor_setup(Ia64GenericState *s) {
     gemu_monitor_bind(mon, "history",    generic_cmd_history, s);
     gemu_monitor_bind(mon, "calls",      generic_cmd_calls, s);
     gemu_monitor_bind(mon, "key",        generic_cmd_key, s);
+    gemu_monitor_bind(mon, "input",      generic_cmd_input, s);
     gemu_monitor_bind(mon, "regpoke",    generic_cmd_regpoke, s);
     gemu_monitor_bind(mon, "dump",       generic_cmd_dump, s);
     gemu_monitor_bind(mon, "vhptstats",  generic_cmd_vhptstats, s);
@@ -1510,6 +1750,9 @@ GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
 GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
+GENERIC_DEVICE_TYPE(generic_kbc_type, "generic-8042", "keyboard controller");
+GENERIC_DEVICE_TYPE(generic_keyboard_type, "ps2-keyboard", "PS/2 keyboard");
+GENERIC_DEVICE_TYPE(generic_mouse_type, "ps2-mouse", "PS/2 mouse");
 
 #define B(field) ok &= GEMU_STATE_MEMBER(d, "", s, field)
 /* The board's state.  Not saved: the firmware (loaded), the host side of
@@ -1536,6 +1779,16 @@ static bool generic_state_register(Ia64GenericState *s) {
           vga_ibm_state_add(c->vga, "", &s->vga);
     ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
           ins8250_state_add(c->com1, "", &s->uart);
+    GemuDevice *d;
+    ok &= (d = generic_part(s, &generic_kbc_type, "kbc")) &&
+          i8042_state_add(d, "", &s->kbc) &&
+          GEMU_STATE_MEMBER(d, "", s, kbd_irq_sent) &&
+          GEMU_STATE_MEMBER(d, "", s, aux_irq_sent);
+    ok &= (d = generic_part(s, &generic_keyboard_type, "keyboard")) &&
+          ps2_keyboard_state_add(d, "", &s->kbd);
+    if (s->mouse_enabled)
+        ok &= (d = generic_part(s, &generic_mouse_type, "mouse")) &&
+              ps2_mouse_state_add(d, "", &s->mouse);
     if (s->lsi_enabled) {
         GemuDevice *d = generic_part(s, &generic_lsi_type, "lsi");
         ok &= d && lsi53c895a_state_add(d, "", &s->lsi);
@@ -1557,6 +1810,9 @@ static bool generic_state_register(Ia64GenericState *s) {
 
 /* A halt: the CPU stopped at an instruction it can't run. */
 static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
+    /* Reset or power off asked for: the firmware now spins waiting for it
+     * (not a dead loop to report); leave the slice so the run loop acts. */
+    if (s->reset_requested || s->poweroff_requested) return false;
     if (st == MERCED_OK) return true;
     s->halted = true;
     s->halt_status = st;
@@ -1694,6 +1950,15 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     }
     memset(s->rom, 0xFF, sizeof(s->rom));
     vga_ibm_reset(&s->vga);
+    s->mouse_enabled = cfg->mouse_enabled;
+    generic_ps2_reset(s);
+    /* -nvram FILE, or the default in the config directory; "none" keeps
+     * the store in memory only. */
+    if (!cfg->nvram)
+        gemu_config_path(s->nvram_path, sizeof(s->nvram_path), "generic-ia64.nvram");
+    else if (strcmp(cfg->nvram, "none") != 0)
+        snprintf(s->nvram_path, sizeof(s->nvram_path), "%s", cfg->nvram);
+    generic_nvram_load(s);
 
     MercedBus bus = {
         .ud = s, .ram_size = s->ram_size,
@@ -1765,8 +2030,14 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
             .monitor = s->monitor,
             .fb_height = FB_H,
             .scale = cfg->display_scale,
-            .ini_section = "generic",
+            /* Keys without ASCII, as the i2000 takes them (input/ps2_host.h);
+             * typed text arrives as raw keys. */
+            .actions = ps2_host_actions,
+            .n_actions = PS2_HOST_KEY_COUNT,
             .no_menu = cfg->menu_disabled,
+            /* Click-to-capture, as on the i2000: the guest draws its own
+             * pointer. */
+            .capture_pointer = cfg->mouse_enabled,
         };
         s->display = gemu_display_create(cfg->display_type, &dc);
         if (!s->display) {
@@ -1792,8 +2063,27 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     free(s);
 }
 
+/* The reset button (monitor system_reset, the window's Reset). */
+static void generic_machine_reset(Ia64GenericState *s) {
+    s->reset_requested = s->poweroff_requested = false;
+    if (s->qemu_firmware) {
+        generic_write_qemu_handoff(s);
+        generic_qemu_firmware_reset(s);
+    } else {
+        merced_reset(s->cpu);
+    }
+    vga_ibm_reset(&s->vga);
+    generic_ps2_reset(s);
+    if (s->lsi_enabled) {
+        lsi53c895a_reset(&s->lsi);
+        lsi53c895a_assign(&s->lsi, GENERIC_LSI_IO_BASE, GENERIC_LSI_MMIO_BASE,
+                          GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
+    }
+    s->halted = false;
+    printf("generic: processor reset, IP=0x%016" PRIX64 "\n", s->cpu->ip);
+}
+
 void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
-    (void)cfg;
     gemu_monitor_start(s->monitor);
     /* The time base follows host time (see the core machine's comment):
      * each frame works out the ticks elapsed host time has added and owes
@@ -1813,16 +2103,7 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                 running = false;
                 break;
             case GEMU_MON_RESET:
-                if (s->qemu_firmware) {
-                    generic_write_qemu_handoff(s);
-                    generic_qemu_firmware_reset(s);
-                } else {
-                    merced_reset(s->cpu);
-                }
-                vga_ibm_reset(&s->vga);
-                s->halted = false;
-                printf("generic: processor reset, IP=0x%016" PRIX64 "\n",
-                       s->cpu->ip);
+                generic_machine_reset(s);
                 break;
             case GEMU_MON_STEP: {
                 uint32_t n = gemu_monitor_step_count(s->monitor);
@@ -1885,20 +2166,56 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                 itc_target = time_base;
         }
 
-        if (!gemu_monitor_is_paused(s->monitor) && !s->halted)
+        if (!gemu_monitor_is_paused(s->monitor) && !s->halted) {
+            generic_ps2_feed(s);
             generic_frame(s);
+        }
+        if (s->reset_requested)
+            generic_machine_reset(s);
+        if (s->poweroff_requested) {
+            s->poweroff_requested = false;
+            if (cfg->no_shutdown) {
+                gemu_monitor_shutdown_or_pause(s->monitor, true);
+            } else {
+                printf("generic: powered off\n");
+                break;
+            }
+        }
 
         generic_serial_poll(s);
 
         if (s->display) {
-            gemu_display_poll(s->display);
-            /* The console is COM1 (the firmware's UART at
-             * GENERIC_QEMU_UART_BASE is the same port): the window's typing,
-             * Delete and Escape included, goes into its receive queue. */
+            uint32_t held = gemu_display_poll(s->display);
+            /* The keyboard is the PS/2 one (the firmware reads it too, with
+             * the handoff's i8042 flag): held keys without ASCII as they
+             * change, typed text paced in. */
+            ps2_host_keys_update(&s->kbd, s->keys_held, held);
+            s->keys_held = held;
             uint32_t cp;
             while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
                 if (cp <= 0x7F)
-                    uart_rx_push(s, (uint8_t)cp);
+                    generic_key_queue(s, cp);
+            }
+            if (s->mouse_enabled) {
+                GemuPointerState p = gemu_display_get_pointer(s->display);
+                /* Bounded so a long stall can't build up a flood; host y is
+                 * down, PS/2 y is up. */
+                s->mouse_dx += p.rel_x;
+                s->mouse_dy -= p.rel_y;
+                if (s->mouse_dx > 1000) s->mouse_dx = 1000;
+                if (s->mouse_dx < -1000) s->mouse_dx = -1000;
+                if (s->mouse_dy > 1000) s->mouse_dy = 1000;
+                if (s->mouse_dy < -1000) s->mouse_dy = -1000;
+                s->mouse_left = p.button;
+                s->mouse_right = p.right_button;
+            }
+            if (gemu_display_should_quit(s->display)) {
+                if (cfg->no_shutdown) gemu_display_clear_flags(s->display);
+                else running = false;
+            }
+            if (gemu_display_reset_requested(s->display)) {
+                generic_machine_reset(s);
+                gemu_display_clear_flags(s->display);
             }
             gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor) || s->halted);
             gemu_display_render(s->display, generic_render_frame(s), FB_W, FB_H);

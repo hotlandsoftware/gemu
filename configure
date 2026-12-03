@@ -104,6 +104,7 @@ FAMILY_SRC = {
         'hardware/device/input/ps2_keyboard.c',
         'hardware/device/input/ps2_mouse.c',
         'hardware/device/input/ps2_state.c',
+        'hardware/device/input/ps2_host.c',
         'hardware/device/network/e100.c',
         'hardware/device/network/e100_state.c',
         'hardware/device/network/pci_rom.c',

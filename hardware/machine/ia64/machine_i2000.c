@@ -20,6 +20,7 @@
 #include "rage128.h"
 #include "network/e100.h"
 #include "storage/lsi53c895a.h"
+#include "input/ps2_host.h"
 #include "network/pci_rom.h"
 #include "input/i8042.h"
 #include "input/ps2_keyboard.h"
@@ -157,71 +158,15 @@ static unsigned irq_poll_quantum = IRQ_POLL_QUANTUM;
  * instructions. */
 #define I2000_REPRESENT_TIME GEMU_USEC(27)
 
-enum {
-    I2000_KEY_UP,
-    I2000_KEY_DOWN,
-    I2000_KEY_LEFT,
-    I2000_KEY_RIGHT,
-    I2000_KEY_HOME,
-    I2000_KEY_END,
-    I2000_KEY_PAGEUP,
-    I2000_KEY_PAGEDOWN,
-    I2000_KEY_INSERT,
-    I2000_KEY_DELETE,
-    I2000_KEY_F1,       /* F1-F12 follow in order: Windows Setup uses F3,
-                         * F6, F8 ... and they have no ASCII code for the
-                         * window's typed-text path. */
-    I2000_KEY_LSHIFT = I2000_KEY_F1 + 12,
-    I2000_KEY_RSHIFT,
-    I2000_KEY_LCTRL,
-    I2000_KEY_RCTRL,
-    I2000_KEY_LALT,
-    I2000_KEY_RALT,
-};
-
-static const GemuActionDef i2000_keyboard_actions[] = {
-    { "key_up",       GEMU_ACTION(I2000_KEY_UP),       "Up" },
-    { "key_down",     GEMU_ACTION(I2000_KEY_DOWN),     "Down" },
-    { "key_left",     GEMU_ACTION(I2000_KEY_LEFT),     "Left" },
-    { "key_right",    GEMU_ACTION(I2000_KEY_RIGHT),    "Right" },
-    { "key_home",     GEMU_ACTION(I2000_KEY_HOME),     "Home" },
-    { "key_end",      GEMU_ACTION(I2000_KEY_END),      "End" },
-    { "key_page_up",  GEMU_ACTION(I2000_KEY_PAGEUP),   "PageUp" },
-    { "key_page_down",GEMU_ACTION(I2000_KEY_PAGEDOWN), "PageDown" },
-    { "key_insert",   GEMU_ACTION(I2000_KEY_INSERT),   "Insert" },
-    { "key_delete",   GEMU_ACTION(I2000_KEY_DELETE),   "Delete" },
-    { "key_f1",         GEMU_ACTION(I2000_KEY_F1 + 0), "F1" },
-    { "key_f2",         GEMU_ACTION(I2000_KEY_F1 + 1), "F2" },
-    { "key_f3",         GEMU_ACTION(I2000_KEY_F1 + 2), "F3" },
-    { "key_f4",         GEMU_ACTION(I2000_KEY_F1 + 3), "F4" },
-    { "key_f5",         GEMU_ACTION(I2000_KEY_F1 + 4), "F5" },
-    { "key_f6",         GEMU_ACTION(I2000_KEY_F1 + 5), "F6" },
-    { "key_f7",         GEMU_ACTION(I2000_KEY_F1 + 6), "F7" },
-    { "key_f8",         GEMU_ACTION(I2000_KEY_F1 + 7), "F8" },
-    { "key_f9",         GEMU_ACTION(I2000_KEY_F1 + 8), "F9" },
-    { "key_f10",        GEMU_ACTION(I2000_KEY_F1 + 9), "F10" },
-    { "key_f11",        GEMU_ACTION(I2000_KEY_F1 + 10), "F11" },
-    { "key_f12",        GEMU_ACTION(I2000_KEY_F1 + 11), "F12" },
-    /* Modifiers are held keys too: Setup's Shift+F10 console, Ctrl/Alt
-     * combinations.  Typed text only ever carried its own synthetic Shift. */
-    { "key_lshift",     GEMU_ACTION(I2000_KEY_LSHIFT), "Left Shift" },
-    { "key_rshift",     GEMU_ACTION(I2000_KEY_RSHIFT), "Right Shift" },
-    { "key_lctrl",      GEMU_ACTION(I2000_KEY_LCTRL),  "Left Ctrl" },
-    { "key_rctrl",      GEMU_ACTION(I2000_KEY_RCTRL),  "Right Ctrl" },
-    { "key_lalt",       GEMU_ACTION(I2000_KEY_LALT),   "Left Alt" },
-    { "key_ralt",       GEMU_ACTION(I2000_KEY_RALT),   "Right Alt" },
-};
-
-static const uint32_t i2000_keyboard_keysyms[] = {
-    0xff52, 0xff54, 0xff51, 0xff53, 0xff50,
-    0xff57, 0xff55, 0xff56, 0xff63, 0xffff,
-    0xffbe, 0xffbf, 0xffc0, 0xffc1, 0xffc2, 0xffc3,     /* F1-F6 */
-    0xffc4, 0xffc5, 0xffc6, 0xffc7, 0xffc8, 0xffc9,     /* F7-F12 */
-    0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea,     /* Shift/Ctrl/Alt L,R */
-};
-_Static_assert(sizeof(i2000_keyboard_keysyms) / sizeof(i2000_keyboard_keysyms[0]) ==
-               sizeof(i2000_keyboard_actions) / sizeof(i2000_keyboard_actions[0]),
-               "one keysym per keyboard action");
+/* The window's keys without ASCII (arrows, F1-F12 - Windows Setup uses F3,
+ * F6, F8 ... - and the modifiers, for Setup's Shift+F10 console and Ctrl/Alt
+ * combinations) as held-key actions: input/ps2_host.h's table, shared with
+ * generic-ia64.  No ini_section on the display: a fixed PC keyboard
+ * mapping, not user-rebindable controls. */
+#define i2000_keyboard_actions ps2_host_actions
+#define i2000_keyboard_keysyms ps2_host_keysyms
+#define I2000_KEY_LSHIFT PS2_HOST_KEY_LSHIFT
+#define I2000_KEY_RSHIFT PS2_HOST_KEY_RSHIFT
 #define MOUSE_BACKLOG_MAX       254
 /* The processor runs at 11/2 of the 133.288 MHz front-side bus (ratio strap
  * code 3), and the ITC counts at the processor clock: 733.084 MHz. */

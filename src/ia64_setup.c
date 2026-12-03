@@ -232,10 +232,10 @@ int ia64_setup(int argc, char *argv[]) {
         return 1;
     }
 
-    /* The i2000 has a PS/2 mouse port, so like a real machine it comes with
-     * a mouse attached; -device none (or -nodefaults) leaves it off, and
-     * -device mouse puts it back. */
-    cfg.mouse_enabled = strcmp(alias, "i2000") == 0 && gemu_drive_defaults();
+    /* Both machines have a PS/2 mouse port, so like a real machine they come
+     * with a mouse attached; -device none (or -nodefaults) leaves it off,
+     * and -device mouse puts it back.  (The keyboard is always there.) */
+    cfg.mouse_enabled = gemu_drive_defaults();
     cfg.sound = strcmp(alias, "i2000") == 0 && gemu_drive_defaults()
               ? PCI_AUDIO_CS4281 : PCI_AUDIO_NONE;
 
@@ -257,10 +257,6 @@ int ia64_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-nvram") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -nvram requires an argument\n"); return 1; }
             cfg.nvram = rem[++i];
-            if (strcmp(alias, "i2000") != 0) {
-                fprintf(stderr, "gemu: -nvram is supported by i2000 only\n");
-                return 1;
-            }
         } else if (strcmp(rem[i], "-soundhw") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundhw requires an argument\n"); return 1; }
             const char *hw = rem[++i];
@@ -299,10 +295,6 @@ int ia64_setup(int argc, char *argv[]) {
                 /* no default devices (as on the other families): the mouse */
                 cfg.mouse_enabled = false;
             } else if (strcmp(dev, "mouse") == 0) {
-                if (strcmp(alias, "i2000") != 0) {
-                    fprintf(stderr, "gemu: -device mouse is supported by i2000 only\n");
-                    return 1;
-                }
                 cfg.mouse_enabled = true;
             } else {
                 fprintf(stderr, "gemu: unknown device '%s' (use -device ? to list)\n", dev);
@@ -401,7 +393,13 @@ int ia64_setup(int argc, char *argv[]) {
             .cpu = args.cpu,
             .serial_spec = serial_spec,
             .menu_disabled = cfg.menu_disabled,
+            .mouse_enabled = cfg.mouse_enabled,
+            .nvram = cfg.nvram,
         };
+        /* Its disks are SCSI (the LSI53C895A): -hda/-cdrom and -drive
+         * without if= go there. */
+        if (!gemu_drive_resolve_default_if(GEMU_DRIVE_IF_SCSI))
+            return 1;
         Ia64GenericState *g = ia64_generic_create(&gcfg);
         if (!g)
             return 1;

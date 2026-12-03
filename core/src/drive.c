@@ -31,6 +31,11 @@ struct GemuDrive {
     bool           snapshot;
     bool           medium_ro;       /* this medium: a floppy image we may not write */
     bool           claimed;
+    /* No if= (or a legacy -hda..-hdd, -cdrom): the machine may move it to its own
+     * default interface (gemu_drive_resolve_default_if), re-placed from
+     * the bus/unit/index asked for (-1: not given). */
+    bool           iface_default, named;
+    int            req_bus, req_unit, req_index;
     char           name[64];        /* id= or QEMU's default (ide0-hd0, ...) */
     char           file[512];       /* current medium, "" = empty */
 
@@ -530,6 +535,61 @@ static bool parse_bool(const char *v, bool *out) {
     return false;
 }
 
+/* bus / unit from what was asked for (req_*), as QEMU's drive_new()
+ * resolves them, on d->iface; false with a message if it can't go there. */
+static bool place(GemuDrive *d, char *err, size_t err_len) {
+    int max = if_info[d->iface].max_devs;
+    int bus = d->req_bus, unit = d->req_unit, index = d->req_index;
+    if (index >= 0) {
+        bus  = max ? index / max : 0;
+        unit = max ? index % max : index;
+    }
+    if (bus < 0) bus = 0;
+    if (unit < 0) {
+        unit = 0;
+        while (find(d->iface, bus, unit)) {
+            unit++;
+            if (max && unit >= max) { unit -= max; bus++; }
+        }
+    }
+    if (max && unit >= max) {
+        snprintf(err, err_len, "unit %d too big (max is %d)", unit, max - 1);
+        return false;
+    }
+    if (find(d->iface, bus, unit)) {
+        snprintf(err, err_len, "drive with bus=%d, unit=%d (index=%d) exists", bus, unit,
+                 max ? bus * max + unit : unit);
+        return false;
+    }
+    d->bus = bus;
+    d->unit = unit;
+    d->index = max ? bus * max + unit : unit;
+    return true;
+}
+
+bool gemu_drive_resolve_default_if(GemuDriveInterface iface) {
+    /* Off the table while moving, so a drive doesn't collide with itself
+     * and later ones see where earlier ones went. */
+    for (int i = 0; i < n_drives; i++) {
+        GemuDrive *d = drives[i];
+        if (!d->iface_default || d->iface == iface) continue;
+        d->iface = GEMU_DRIVE_IF_COUNT;          /* matches nothing in find() */
+    }
+    for (int i = 0; i < n_drives; i++) {
+        GemuDrive *d = drives[i];
+        if (d->iface != GEMU_DRIVE_IF_COUNT) continue;
+        d->iface = iface;
+        d->bus = d->unit = -1;                  /* not where it would collide with itself */
+        char err[128];
+        if (!place(d, err, sizeof err)) {
+            fprintf(stderr, "gemu: %s: %s\n", d->file[0] ? d->file : d->name, err);
+            return false;
+        }
+        if (!d->named) default_name(d);
+    }
+    return true;
+}
+
 #define DRIVE_ERR(...) do { fprintf(stderr, "gemu: -drive %s: ", opts); \
                             fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); \
                             free(d); return false; } while (0)
@@ -541,7 +601,7 @@ bool gemu_drive_add(const char *opts) {
     d->media = GEMU_DRIVE_MEDIA_DISK;
     d->snapshot = snapshot_all;
     int bus = -1, unit = -1, index = -1;
-    bool have_file = false, readonly_set = false;
+    bool have_file = false, readonly_set = false, if_given = false;
     char file[512] = "", id[64] = "";
 
     char buf[1024];
@@ -557,6 +617,7 @@ bool gemu_drive_add(const char *opts) {
             for (i = 0; i < GEMU_DRIVE_IF_COUNT && (!val || strcmp(val, if_info[i].name)); i++) {}
             if (i == GEMU_DRIVE_IF_COUNT) DRIVE_ERR("unsupported interface name: '%s'", val ? val : "");
             d->iface = (GemuDriveInterface)i;
+            if_given = true;
         } else if (!strcmp(key, "bus")) {
             if (!val || !parse_int(val, &bus)) DRIVE_ERR("invalid bus '%s'", val ? val : "");
         } else if (!strcmp(key, "unit")) {
@@ -598,30 +659,16 @@ bool gemu_drive_add(const char *opts) {
         DRIVE_ERR("a %s drive needs file= (only removable drives can be empty)",
                   if_info[d->iface].name);
 
-    /* index / bus / unit, as QEMU's drive_new() resolves them */
-    int max = if_info[d->iface].max_devs;
-    if (index >= 0) {
-        if (bus >= 0 || unit >= 0) DRIVE_ERR("index cannot be used with bus and unit");
-        bus  = max ? index / max : 0;
-        unit = max ? index % max : index;
-    }
-    if (bus < 0) bus = 0;
-    if (unit < 0) {
-        unit = 0;
-        while (find(d->iface, bus, unit)) {
-            unit++;
-            if (max && unit >= max) { unit -= max; bus++; }
-        }
-    }
-    if (max && unit >= max) DRIVE_ERR("unit %d too big (max is %d)", unit, max - 1);
-    if (find(d->iface, bus, unit))
-        DRIVE_ERR("drive with bus=%d, unit=%d (index=%d) exists", bus, unit,
-                  max ? bus * max + unit : unit);
+    if (index >= 0 && (bus >= 0 || unit >= 0)) DRIVE_ERR("index cannot be used with bus and unit");
+    d->iface_default = !if_given;
+    d->req_bus = bus;
+    d->req_unit = unit;
+    d->req_index = index;
+    char perr[128];
+    if (!place(d, perr, sizeof perr)) DRIVE_ERR("%s", perr);
     if (n_drives == MAX_DRIVES) DRIVE_ERR("too many drives");
-    d->bus = bus;
-    d->unit = unit;
-    d->index = max ? bus * max + unit : unit;
 
+    d->named = id[0] != 0;
     if (id[0]) {
         for (int i = 0; i < n_drives; i++)
             if (!strcmp(drives[i]->name, id)) DRIVE_ERR("Duplicate ID '%s' for drive", id);
@@ -653,5 +700,10 @@ bool gemu_drive_add_legacy(GemuDriveInterface iface, int index,
     char opts[1200];
     snprintf(opts, sizeof(opts), "file=%s,if=%s,index=%d,media=%s", esc,
              if_info[iface].name, index, media == GEMU_DRIVE_MEDIA_CDROM ? "cdrom" : "disk");
-    return gemu_drive_add(opts);
+    if (!gemu_drive_add(opts)) return false;
+    /* QEMU gives -hda..-hdd and -cdrom the machine's default interface:
+     * IDE here unless the machine resolves it otherwise. */
+    if (iface == GEMU_DRIVE_IF_IDE)
+        drives[n_drives - 1]->iface_default = true;
+    return true;
 }

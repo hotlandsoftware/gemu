@@ -62,6 +62,11 @@ typedef struct GemuMonitor GemuMonitor;
 /* Interface used when -drive has no if= (the machine family's default;
  * QEMU's PC default is ide). */
 void        gemu_drive_set_default_if(GemuDriveInterface iface);
+/* The machine's own default interface, once it is known: drives given
+ * without if= and the legacy -hda..-hdd/-cdrom (IDE until now) move to it,
+ * placed by the index/bus/unit they asked for, and get its default names.
+ * False (after a message) when one doesn't fit there. */
+bool        gemu_drive_resolve_default_if(GemuDriveInterface iface);
 
 /* -drive OPTS.  Opens the image; prints a QEMU-style error and returns
  * false on bad options or an unreadable file. */
