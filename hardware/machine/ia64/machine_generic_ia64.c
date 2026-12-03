@@ -9,6 +9,12 @@
 #include "gemu/dev/state.h"
 #include "vga_ibm.h"
 #include "storage/lsi53c895a.h"
+#include "network/e100.h"
+#include "network/e100_state.h"
+#include "audio/pci_audio.h"
+#include "audio/pci_audio_state.h"
+#include "gemu/audio_out.h"
+#include "gemu/net.h"
 #include "input/i8042.h"
 #include "input/ps2_host.h"
 #include "input/ps2_state.h"
@@ -27,6 +33,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* The processor's time base: 200 MHz, what the firmware advertises (see the
+ * core machine's comment). */
+#define GENERIC_ITC_HZ        UINT64_C(200000000)
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <winsock2.h>
@@ -114,6 +124,12 @@ struct Ia64GenericState {
      * use), with -drive if=scsi disks and CD-ROMs on IDs 0-6. */
     bool        lsi_enabled;
     unsigned    lsi_poll_count;
+    /* The 82559 LAN (PCI 0:1.0) and the sound card (0:2.0): see generic.h. */
+    bool          nic_enabled;
+    E100          nic;
+    GemuNic      *net;          /* HOST POINTER: the backend */
+    PciAudio      audio;        /* model PCI_AUDIO_NONE: no card */
+    GemuAudioOut *audio_out;
     Lsi53c895a  lsi;
     ScsiTarget  scsi[LSI_MAX_TARGETS];
     GemuDrive  *scsi_drive[LSI_MAX_TARGETS];
@@ -404,6 +420,12 @@ static uint64_t qemu_pci_cfg_read(Ia64GenericState *s, uint64_t addr,
     unsigned reg = (unsigned)off & 0xfff;
     if (s->lsi_enabled && bus == 0 && dev == GENERIC_LSI_PCI_DEV && fun == 0)
         return reg + size <= 256 ? lsi53c895a_cfg_read(&s->lsi, reg, size) : 0;
+    if (bus == 0 && fun == 0 && dev == GENERIC_NIC_PCI_DEV)
+        return s->nic_enabled && reg + size <= 256 ? e100_cfg_read(&s->nic, reg, size)
+                                                   : size_mask(size);
+    if (bus == 0 && fun == 0 && dev == GENERIC_AUDIO_PCI_DEV)
+        return reg + size <= 256 ? pci_audio_cfg_read(&s->audio, reg, size)
+                                 : size_mask(size);
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
     if (getenv("IDE_DEBUG")) {
         static unsigned n;
@@ -447,6 +469,15 @@ static void qemu_pci_cfg_write(Ia64GenericState *s, uint64_t addr,
     unsigned reg = (unsigned)off & 0xfff;
     if (s->lsi_enabled && bus == 0 && dev == GENERIC_LSI_PCI_DEV && fun == 0) {
         if (reg + size <= 256) lsi53c895a_cfg_write(&s->lsi, reg, size, (uint32_t)val);
+        return;
+    }
+    if (bus == 0 && fun == 0 && dev == GENERIC_NIC_PCI_DEV) {
+        if (s->nic_enabled && reg + size <= 256)
+            e100_cfg_write(&s->nic, reg, size, (uint32_t)val);
+        return;
+    }
+    if (bus == 0 && fun == 0 && dev == GENERIC_AUDIO_PCI_DEV) {
+        if (reg + size <= 256) pci_audio_cfg_write(&s->audio, reg, size, (uint32_t)val);
         return;
     }
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
@@ -656,6 +687,13 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         if (lsi53c895a_io_access(&s->lsi, false, (uint16_t)port, size, &v))
             return v;
     }
+    {
+        uint64_t v;
+        if (s->nic_enabled && e100_io_access(&s->nic, false, (uint16_t)port, size, &v))
+            return v;
+        if (pci_audio_io_access(&s->audio, false, (uint16_t)port, size, &v))
+            return v;
+    }
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
@@ -711,6 +749,10 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         return;
     }
     if (s->lsi_enabled && lsi53c895a_io_access(&s->lsi, true, (uint16_t)port, size, &val))
+        return;
+    if (s->nic_enabled && e100_io_access(&s->nic, true, (uint16_t)port, size, &val))
+        return;
+    if (pci_audio_io_access(&s->audio, true, (uint16_t)port, size, &val))
         return;
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         for (unsigned i = 0; i < size; i++)
@@ -1049,6 +1091,133 @@ static void generic_lsi_setup(Ia64GenericState *s) {
                       GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
 }
 
+/* ── 82559 LAN and PCI sound card ──────────────────────────────────────────
+ * Both are the i2000's models (hardware/device/network/e100.c,
+ * hardware/device/audio/pci_audio.c), clocked by the time base, bus masters
+ * through the LSI's DMA path. */
+static uint64_t generic_dev_clock(void *opaque) {
+    Ia64GenericState *s = opaque;
+    return s->cpu ? merced_get_time_base(s->cpu) : 0;
+}
+static bool generic_dev_dma_read(void *opaque, uint64_t addr, void *buf, unsigned len) {
+    return generic_lsi_dma_read(opaque, addr, buf, len);
+}
+static bool generic_dev_dma_write(void *opaque, uint64_t addr, const void *buf, unsigned len) {
+    return generic_lsi_dma_write(opaque, addr, buf, len);
+}
+
+static void generic_nic_irq(void *opaque, bool level) {
+    if (level)
+        generic_raise_irq(opaque, GENERIC_NIC_GSI);
+}
+static bool generic_nic_tx(void *opaque, const uint8_t *frame, size_t len) {
+    Ia64GenericState *s = opaque;
+    return s->net ? gemu_nic_send(s->net, frame, len) : true;
+}
+static size_t generic_nic_rx(void *opaque, uint8_t *frame, size_t cap) {
+    Ia64GenericState *s = opaque;
+    return s->net ? gemu_nic_recv(s->net, frame, cap) : 0;
+}
+/* Monitor "set_link": plug or unplug the cable. */
+static void generic_nic_link(void *opaque, bool up) {
+    Ia64GenericState *s = opaque;
+    if (s->nic_enabled)
+        e100_set_link(&s->nic, up);
+}
+
+static void generic_audio_irq(void *opaque, bool level) {
+    if (level)
+        generic_raise_irq(opaque, GENERIC_AUDIO_GSI);
+}
+static bool generic_audio_read(void *opaque, uint64_t addr, void *buf, unsigned len) {
+    Ia64GenericState *s = opaque;
+    return addr <= s->ram_size && len <= s->ram_size - addr &&
+           generic_dev_dma_read(s, addr, buf, len);
+}
+static bool generic_audio_write(void *opaque, uint64_t addr, const void *buf, unsigned len) {
+    Ia64GenericState *s = opaque;
+    return addr <= s->ram_size && len <= s->ram_size - addr &&
+           generic_dev_dma_write(s, addr, buf, len);
+}
+static void generic_audio_output(void *opaque, const float *samples, size_t frames) {
+    Ia64GenericState *s = opaque;
+    gemu_audio_queue(s->audio_out, samples, frames * 2);
+}
+
+/* BARs, interrupt line and decode as firmware would set them (see generic.h:
+ * this firmware leaves devices it has no driver for unprogrammed). */
+static void generic_nic_assign(Ia64GenericState *s) {
+    if (!s->nic_enabled) return;
+    e100_cfg_write(&s->nic, 0x10, 4, GENERIC_NIC_MMIO_BASE);
+    e100_cfg_write(&s->nic, 0x14, 4, GENERIC_NIC_IO_BASE);
+    e100_cfg_write(&s->nic, 0x18, 4, GENERIC_NIC_FLASH_BASE);
+    e100_cfg_write(&s->nic, 0x3C, 1, GENERIC_NIC_GSI);
+    e100_cfg_write(&s->nic, 0x04, 2, 0x0007);         /* I/O, memory, bus master */
+}
+static void generic_audio_assign(Ia64GenericState *s) {
+    if (s->audio.model == PCI_AUDIO_NONE) return;
+    bool cs = s->audio.model == PCI_AUDIO_CS4281;
+    pci_audio_cfg_write(&s->audio, 0x10, 4, cs ? GENERIC_AUDIO_MMIO_BASE : GENERIC_AUDIO_MIXER_IO);
+    pci_audio_cfg_write(&s->audio, 0x14, 4, cs ? GENERIC_AUDIO_FIFO_BASE : GENERIC_AUDIO_BM_IO);
+    pci_audio_cfg_write(&s->audio, 0x3C, 1, GENERIC_AUDIO_GSI);
+    pci_audio_cfg_write(&s->audio, 0x04, 1, 0x07);
+}
+
+static void generic_devices_setup(Ia64GenericState *s, const GenericConfig *cfg) {
+    if (cfg->nic) {
+        s->nic_enabled = true;
+        s->net = cfg->nic;
+        E100Config nic_cfg = {0};
+        gemu_nic_mac(cfg->nic, nic_cfg.mac);
+        E100Wiring w = { .clock = generic_dev_clock, .clock_hz = GENERIC_ITC_HZ,
+                         .irq = generic_nic_irq, .dma_read = generic_dev_dma_read,
+                         .dma_write = generic_dev_dma_write, .tx = generic_nic_tx,
+                         .rx = generic_nic_rx, .opaque = s };
+        e100_init(&s->nic, &nic_cfg, &w);
+        e100_set_link(&s->nic, gemu_nic_link_up(cfg->nic));
+        gemu_nic_set_link_cb(cfg->nic, generic_nic_link, s);
+        generic_nic_assign(s);
+    }
+    PciAudioWiring aw = { .opaque = s, .clock = generic_dev_clock,
+                          .clock_hz = GENERIC_ITC_HZ, .read = generic_audio_read,
+                          .write = generic_audio_write, .irq = generic_audio_irq,
+                          .output = generic_audio_output };
+    pci_audio_init(&s->audio, cfg->sound, &aw);
+    generic_audio_assign(s);
+    if (cfg->sound != PCI_AUDIO_NONE)
+        s->audio_out = gemu_audio_open_channels(pci_audio_name(cfg->sound), 48000, 2);
+}
+
+/* Regular device work: received frames and timers, audio DMA.  Their INTA#
+ * is level triggered but this I/O SAPIC model takes edges, so an interrupt
+ * still asserted (raised while masked, or a new event before the driver's
+ * acknowledge) is raised again; PCI drivers expect shared lines and ignore
+ * an interrupt that isn't theirs. */
+static void generic_devices_poll(Ia64GenericState *s) {
+    if (s->nic_enabled) {
+        e100_poll(&s->nic);
+        if (e100_irq(&s->nic))
+            generic_raise_irq(s, GENERIC_NIC_GSI);
+    }
+    if (s->audio.model != PCI_AUDIO_NONE) {
+        pci_audio_poll(&s->audio);
+        if (s->audio.irq_level)
+            generic_raise_irq(s, GENERIC_AUDIO_GSI);
+    }
+}
+
+static void generic_devices_reset(Ia64GenericState *s) {
+    if (s->nic_enabled) {
+        e100_reset(&s->nic);
+        generic_nic_assign(s);
+    }
+    if (s->audio.model != PCI_AUDIO_NONE) {
+        pci_audio_reset(&s->audio);
+        generic_audio_assign(s);
+        gemu_audio_flush(s->audio_out);
+    }
+}
+
 /* ── Physical address space ─────────────────────────────────────────────── */
 
 /* The legacy VGA memory hole (A0000-BFFFF): the RAM fast paths must leave
@@ -1196,6 +1365,13 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         if (lsi53c895a_mem_access(&s->lsi, false, addr, size, &v))
             return v;
     }
+    {
+        uint64_t v;
+        if (s->nic_enabled && e100_mem_access(&s->nic, false, addr, size, &v))
+            return v;
+        if (pci_audio_mem_access(&s->audio, false, addr, size, &v))
+            return v;
+    }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_UART_BASE &&
         addr + size <= GENERIC_QEMU_UART_BASE + GENERIC_QEMU_UART_SIZE)
         return legacy_io_read(s, (unsigned)(GENERIC_COM1_PORT + (addr - GENERIC_QEMU_UART_BASE)), size);
@@ -1311,6 +1487,10 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
         return;
     if (s->lsi_enabled && lsi53c895a_mem_access(&s->lsi, true, addr, size, &val))
+        return;
+    if (s->nic_enabled && e100_mem_access(&s->nic, true, addr, size, &val))
+        return;
+    if (pci_audio_mem_access(&s->audio, true, addr, size, &val))
         return;
     if (s->qemu_firmware && addr >= GENERIC_QEMU_UART_BASE &&
         addr + size <= GENERIC_QEMU_UART_BASE + GENERIC_QEMU_UART_SIZE) {
@@ -1708,6 +1888,16 @@ static GemuMonCmd generic_cmd_vgapeek(GemuMonitor *mon, const char *args, void *
     return GEMU_MON_NONE;
 }
 
+static GemuMonCmd generic_cmd_audio(GemuMonitor *mon, const char *args, void *ud) {
+    Ia64GenericState *s = ud;
+    (void)args;
+    pci_audio_monitor_print(mon, &s->audio);
+    gemu_monitor_printf(mon, "  host=%s queued=%u underruns=%u\n",
+        s->audio_out ? "open" : "closed",
+        gemu_audio_queued(s->audio_out), gemu_audio_underruns(s->audio_out));
+    return GEMU_MON_NONE;
+}
+
 static void generic_monitor_setup(Ia64GenericState *s) {
     GemuMonitor *mon = s->monitor;
     gemu_monitor_bind(mon, "trace",      generic_cmd_trace, s);
@@ -1720,6 +1910,7 @@ static void generic_monitor_setup(Ia64GenericState *s) {
     gemu_monitor_bind(mon, "vhptstats",  generic_cmd_vhptstats, s);
     gemu_monitor_bind(mon, "faultstats", generic_cmd_faultstats, s);
     gemu_monitor_bind(mon, "vgareg",     generic_cmd_vgareg, s);
+    gemu_monitor_bind(mon, "audio",      generic_cmd_audio, s);
     gemu_monitor_bind(mon, "vgapeek",    generic_cmd_vgapeek, s);
     gemu_monitor_set_memory(mon, &(GemuMonMemory){
         .read = generic_mon_read, .write = generic_mon_write, .ud = s,
@@ -1760,7 +1951,7 @@ static void generic_report_halt(Ia64GenericState *s) {
  * time through the interpreter; now the slots run through the processor's
  * fast path (the JIT with -accel jit), slot by slot only while breakpoints
  * or watchpoints are set. */
-#define GENERIC_ITC_HZ        UINT64_C(200000000)
+/* GENERIC_ITC_HZ (the time base's rate) is defined at the top of the file. */
 /* Slots per fast-path run: devices raise their interrupts as they happen
  * and the timer is the processor's own, so this only paces the polled
  * work (a SCSI script waiting on memory) - long enough that the JIT stays
@@ -1803,6 +1994,25 @@ GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
 GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
+GENERIC_DEVICE_TYPE(generic_nic_type, "e100", "Intel 82559 LAN");
+GENERIC_DEVICE_TYPE(generic_audio_type, "pci-audio", "PCI sound card");
+
+/* The sound card's model is fixed by -soundhw: a state from another is
+ * refused rather than loaded into the wrong register file. */
+static void generic_audio_model_save(void *ud, GemuStateWriter *w) {
+    gemu_state_write_u32(w, (uint32_t)((PciAudio *)ud)->model);
+}
+static bool generic_audio_model_check(void *ud, GemuStateReader *r) {
+    uint32_t model;
+    if (!gemu_state_read_u32(r, &model) || model != (uint32_t)((PciAudio *)ud)->model) {
+        gemu_state_refuse(r, "the snapshot's sound card differs from -soundhw");
+        return false;
+    }
+    return true;
+}
+static bool generic_audio_model_load(void *ud, GemuStateReader *r) {
+    return generic_audio_model_check(ud, r);
+}
 GENERIC_DEVICE_TYPE(generic_kbc_type, "generic-8042", "keyboard controller");
 GENERIC_DEVICE_TYPE(generic_keyboard_type, "ps2-keyboard", "PS/2 keyboard");
 GENERIC_DEVICE_TYPE(generic_mouse_type, "ps2-mouse", "PS/2 mouse");
@@ -1852,6 +2062,14 @@ static bool generic_state_register(Ia64GenericState *s) {
                 ok &= d && gemu_drive_add_state(d, name, &s->scsi_drive[id]);
             }
     }
+    if (s->nic_enabled)
+        ok &= (d = generic_part(s, &generic_nic_type, "lan")) && e100_state_add(d, "", &s->nic);
+    if (s->audio.model != PCI_AUDIO_NONE)
+        ok &= (d = generic_part(s, &generic_audio_type, "audio")) &&
+              gemu_state_add_custom(d, "card", generic_audio_model_save,
+                                    generic_audio_model_check, generic_audio_model_load,
+                                    &s->audio) &&
+              pci_audio_state_add(d, "", &s->audio);
     if (s->cdrom) {
         ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
               ide_channel_state_add(c->ide, "", &s->ide) &&
@@ -1898,8 +2116,10 @@ static void generic_run_slice(Ia64GenericState *s) {
                 break;
             generic_idle_check(s, budget - ran > (uint64_t)n * c->slot_ticks
                                   ? budget - ran - (uint64_t)n * c->slot_ticks : 0);
-            if (s->lsi_enabled && !(++s->lsi_poll_count & 7))
-                lsi53c895a_poll(&s->lsi);
+            if (!(++s->lsi_poll_count & 7)) {
+                if (s->lsi_enabled) lsi53c895a_poll(&s->lsi);
+                generic_devices_poll(s);
+            }
             continue;
         }
         if (check_exec && gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
@@ -1926,6 +2146,9 @@ static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
         s->idle_skip = !e || strcmp(e, "0") != 0;
     }
     if (!s->idle_skip) return;
+    /* Sound still playing: skipping time would play the card's buffers
+     * faster than the host does. */
+    if (s->audio_out && gemu_audio_queued(s->audio_out)) return;
     Merced *cpu = s->cpu;
     uint64_t dirty = merced_idle_dirty(cpu);
     if (dirty != s->idle_dirty || cpu->ext_pending_count || cpu->timer_pending) {
@@ -2097,6 +2320,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
     if (s->lsi_enabled)
         generic_lsi_setup(s);
+    generic_devices_setup(s, cfg);
     if (s->cdrom) {
         /* PCI bus 0, device 4, function 0: a compatibility-mode PIIX IDE
          * controller matching the device path exported by our EFI ROM. */
@@ -2158,6 +2382,8 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     if (s->serial_enabled) generic_serial_disable(s);
     if (s->display) gemu_display_destroy(s->display);
     generic_core_free(s);
+    gemu_audio_close(s->audio_out);
+    if (s->net) gemu_nic_set_link_cb(s->net, NULL, NULL);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     if (s->cpu) merced_destroy(s->cpu);
     /* The drive table owns the drives; just stop them calling back here. */
@@ -2183,6 +2409,7 @@ static void generic_machine_reset(Ia64GenericState *s) {
         lsi53c895a_assign(&s->lsi, GENERIC_LSI_IO_BASE, GENERIC_LSI_MMIO_BASE,
                           GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
     }
+    generic_devices_reset(s);
     s->halted = false;
     printf("generic: processor reset, IP=0x%016" PRIX64 "\n", s->cpu->ip);
 }

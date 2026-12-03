@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <machine name="generic-ia64" media="cdrom" ram-min="64M" ram-max="4G" family="ia64" description="Generic Itanium-compatible PC"
-        cpu="merced" ram="2G" status="preliminary" menu="disabled">
+        cpu="merced" ram="2G" soundhw="cs4281" status="preliminary" menu="disabled">
     <description description="A generic Itanium-compatible computer, not based on any particular model. This machine is compatible with GEMU's custom EFI as well the custom EFI in syunnPC's qemu-system-ia64 fork (ia64-firmware.bin)."/>
     <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
     <part name="board" type="generic-board"/>
@@ -13,4 +13,6 @@
     <part name="kbc" type="generic-8042"/>
     <part name="keyboard" type="ps2-keyboard"/>
     <part name="mouse" type="ps2-mouse" optional="yes"/>
+    <part name="lan" type="e100" optional="yes"/>
+    <part name="audio" type="pci-audio" optional="yes"/>
 </machine>

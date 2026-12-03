@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gemu/display.h"
+#include "audio/pci_audio.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -76,6 +77,24 @@
 #define GENERIC_LSI_MMIO_BASE  0xC1030000u
 #define GENERIC_LSI_RAM_BASE   0xC1032000u
 #define GENERIC_LSI_GSI        16u
+/* The Intel 82559 LAN (-nic, default on a user-mode backend) and the PCI
+ * sound card (-soundhw, default CS4281) - the i2000's onboard pair, which
+ * XP/2003 64-bit drive with inbox drivers (net557.inf, wdma_cwr.inf).  The
+ * firmware's _PRT routes slot N INTA# to GSI 16 + N % 4 and lists slots 0-6
+ * (0 the CMD646, 4 the LSI, 5 the VGA); it doesn't program the BARs of
+ * devices it has no driver for, so they are assigned as the LSI's are,
+ * inside its PCI0 _CRS window (C1000000-D0FFFFFF, I/O 0-FFFF). */
+#define GENERIC_NIC_PCI_DEV     1u
+#define GENERIC_NIC_GSI         17u
+#define GENERIC_NIC_MMIO_BASE   0xC1040000u     /* CSRs, 4 KiB */
+#define GENERIC_NIC_IO_BASE     0xC300u         /* CSRs, 64 ports */
+#define GENERIC_NIC_FLASH_BASE  0xC1100000u     /* flash window, 1 MiB */
+#define GENERIC_AUDIO_PCI_DEV   2u
+#define GENERIC_AUDIO_GSI       18u
+#define GENERIC_AUDIO_MMIO_BASE 0xC1050000u     /* CS4281 registers, 4 KiB */
+#define GENERIC_AUDIO_FIFO_BASE 0xC1060000u     /* CS4281 FIFO RAM, 64 KiB */
+#define GENERIC_AUDIO_MIXER_IO  0xC400u         /* AC'97: mixer, 256 ports */
+#define GENERIC_AUDIO_BM_IO     0xC500u         /* AC'97: bus master, 64 ports */
 
 #define GENERIC_QEMU_UART_BASE 0x00000047F0000000ull
 #define GENERIC_QEMU_UART_SIZE 0x8u
@@ -122,6 +141,8 @@ typedef struct {
     const char     *nvram;
     bool            jit;           /* -accel jit: the dynamic translator for the
                                     * processor's fast path */
+    struct GemuNic *nic;           /* the 82559 LAN (gemu/net.h), NULL = -nic none */
+    PciAudioModel   sound;         /* -soundhw: CS4281 (default), AC'97 or none */
 } GenericConfig;
 
 typedef struct Ia64GenericState Ia64GenericState;

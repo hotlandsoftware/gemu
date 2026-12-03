@@ -75,10 +75,14 @@ static const GemuArgsDef def = {
         "\nIA64 options:\n"
         "  -rom FILE       Load firmware flash image (top-aligned, max 4 MiB)\n"
         "  -rom DIR|ZIP    Scan for known firmware by SHA-256\n"
+        "  -bios FILE      Use FILE as the firmware (as QEMU's -bios); with\n"
+        "                  -rom DIR the folder still supplies option ROMs\n"
         "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512)\n"
-        "  -nvram FILE     i2000: load and save the firmware's NVRAM (flash\n"
-        "                  configuration database and RTC battery RAM) in FILE\n"
-        "                  (default: i2000-<firmware hash>.nvram in the config dir)\n"
+        "  -nvram FILE     Load and save the firmware's NVRAM in FILE: i2000's\n"
+        "                  flash configuration database and RTC battery RAM\n"
+        "                  (default: i2000-<firmware hash>.nvram in the config dir),\n"
+        "                  generic's EFI variables (default: generic-ia64.nvram;\n"
+        "                  'none' keeps them in memory only)\n"
         "  -microprogram F Run an architectural microprogram on a bare core\n"
         "                  and print the resulting state (conformance testing;\n"
         "                  see tools/ia64_conformance.py)\n"
@@ -236,8 +240,9 @@ int ia64_setup(int argc, char *argv[]) {
      * with a mouse attached; -device none (or -nodefaults) leaves it off,
      * and -device mouse puts it back.  (The keyboard is always there.) */
     cfg.mouse_enabled = gemu_drive_defaults();
-    cfg.sound = strcmp(alias, "i2000") == 0 && gemu_drive_defaults()
-              ? PCI_AUDIO_CS4281 : PCI_AUDIO_NONE;
+    /* Both machines come with the i2000's CS4281 (generic carries it on
+     * PCI 0:2.0); -soundhw ac97 / none choose otherwise. */
+    cfg.sound = gemu_drive_defaults() ? PCI_AUDIO_CS4281 : PCI_AUDIO_NONE;
 
     RomScanCtx roms = {0};
     const char *firmware_file = NULL;
@@ -249,6 +254,17 @@ int ia64_setup(int argc, char *argv[]) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
             if (!ia64_rom_arg(rem[++i], alias, &roms, &firmware_file))
                 return 1;
+        } else if (strcmp(rem[i], "-bios") == 0) {
+            /* QEMU's spelling of -rom FILE: always a firmware image, never a
+             * folder to scan, and it wins over whatever -rom DIR found. */
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -bios requires an argument\n"); return 1; }
+            const char *bios = rem[++i];
+            struct stat st;
+            if (stat(bios, &st) != 0 || !S_ISREG(st.st_mode)) {
+                fprintf(stderr, "gemu: -bios: '%s' is not a firmware file\n", bios);
+                return 1;
+            }
+            firmware_file = bios;
         } else if (strcmp(rem[i], "-m") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -m requires an argument\n"); return 1; }
             uint64_t sz = parse_size(rem[++i]);
@@ -264,11 +280,7 @@ int ia64_setup(int argc, char *argv[]) {
             else if (strcmp(hw, "cs4281") == 0) cfg.sound = PCI_AUDIO_CS4281;
             else if (strcmp(hw, "ac97") == 0) cfg.sound = PCI_AUDIO_AC97;
             else {
-                fprintf(stderr, "gemu: unknown -soundhw '%s' (i2000: cs4281, ac97, none; use -soundhw ?)\n", hw);
-                return 1;
-            }
-            if (strcmp(alias, "i2000") != 0 && cfg.sound != PCI_AUDIO_NONE) {
-                fprintf(stderr, "gemu: PCI sound cards are supported by i2000 only\n");
+                fprintf(stderr, "gemu: unknown -soundhw '%s' (cs4281, ac97, none; use -soundhw ?)\n", hw);
                 return 1;
             }
         } else if (strcmp(rem[i], "-microprogram") == 0) {
@@ -327,28 +339,27 @@ int ia64_setup(int argc, char *argv[]) {
         rom_arg = roms.firmware[0];
         for (int i = 1; i < roms.n_firmware; i++)
             fprintf(stderr, "gemu: %s: using firmware '%s', not '%s' "
-                    "(-rom FILE selects one)\n", alias, rom_arg, roms.firmware[i]);
+                    "(-bios FILE selects one)\n", alias, rom_arg, roms.firmware[i]);
     }
     cfg.video_rom = roms.video_rom;
     cfg.nic_rom = roms.nic_rom;
 
-    /* Networking, QEMU-style: the i2000's onboard 82559 is its one adapter
-     * and its default (on a user-mode backend); -nic none / -nodefaults
-     * leave it out. */
+    /* Networking, QEMU-style: an 82559 is each machine's one adapter (the
+     * i2000's onboard LAN; generic carries it on PCI 0:1.0) and its default
+     * (on a user-mode backend); -nic none / -nodefaults leave it out. */
     {
-        static const GemuDevDesc i2000_nics[] = {
-            { "i82559", "Intel 82559 PRO/100 (the onboard LAN)" },
+        static const GemuDevDesc ia64_nics[] = {
+            { "i82559", "Intel 82559 PRO/100" },
         };
-        bool has_nics = strcmp(alias, "i2000") == 0;
         GemuNic **nics;
         int n_nics;
-        if (!gemu_net_resolve(has_nics ? i2000_nics : NULL, has_nics ? 1 : 0,
+        if (!gemu_net_resolve(ia64_nics, 1,
                               gemu_drive_defaults() ? "i82559" : NULL,
                               &nics, &n_nics))
             return 1;
         if (n_nics > 1) {
-            fprintf(stderr, "gemu: %s has one network adapter (the onboard "
-                    "i82559); %d were asked for\n", alias, n_nics);
+            fprintf(stderr, "gemu: %s has one network adapter (an i82559); "
+                    "%d were asked for\n", alias, n_nics);
             return 1;
         }
         cfg.nic = n_nics ? nics[0] : NULL;
@@ -395,6 +406,8 @@ int ia64_setup(int argc, char *argv[]) {
             .menu_disabled = cfg.menu_disabled,
             .mouse_enabled = cfg.mouse_enabled,
             .nvram = cfg.nvram,
+            .nic = cfg.nic,
+            .sound = cfg.sound,
         };
         /* Its disks are SCSI (the LSI53C895A): -hda/-cdrom and -drive
          * without if= go there. */
@@ -408,7 +421,7 @@ int ia64_setup(int argc, char *argv[]) {
             return 1;
         }
         if (!rom_arg || !ia64_generic_load_firmware(g, rom_arg)) {
-            fprintf(stderr, "gemu: generic needs a firmware image (-rom FILE)\n");
+            fprintf(stderr, "gemu: generic needs a firmware image (-bios FILE)\n");
             ia64_generic_destroy(g);
             return 1;
         }
@@ -437,7 +450,7 @@ int ia64_setup(int argc, char *argv[]) {
     }
 
     if (!have_fw) {
-        fprintf(stderr, "gemu: %s needs a firmware image (-rom FILE, or -rom DIR to scan)\n", alias);
+        fprintf(stderr, "gemu: %s needs a firmware image (-bios FILE, or -rom DIR to scan)\n", alias);
         romdb_print_needed(alias);
         ia64_i2000_destroy(s);
         return 1;
