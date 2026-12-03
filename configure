@@ -8,7 +8,7 @@ Usage:
 
 Options:
   --target-list=LIST   comma-separated families to include (default: all)
-                       valid families: chip8, ia64, mitsu, mos, other, rca, x86, z80
+                       valid families: chip8, engine, ia64, mitsu, mos, other, rca, x86, z80
   --enable-gtk         build GTK3 UI (default: no)
   --disable-sdl        do not link SDL2 (rarely useful)
   --disable-ttf        skip SDL2_ttf
@@ -143,6 +143,12 @@ FAMILY_SRC = {
     'mitsu': [
         'hardware/machine/other/machine_tvgame6.c',
         'src/mitsu_setup.c',
+    ],
+    # Game engines, reimplemented as machines
+    'engine': [
+        'hardware/engine/zc210.c', 'hardware/engine/zc210_qst.c',
+        'hardware/machine/engine/machine_zc210.c',
+        'src/engine_setup.c',
     ],
     'other': [
         'cpu/other/ssem.c', 'cpu/other/ssem_dev.c',
@@ -450,8 +456,8 @@ def die(msg):
 
 # ── Data-file generation ───────────────────────────────────────────────────────
 
-FAMILY_SETUP  = {'mos': 'mos_setup', 'rca': 'rca_setup', 'chip8': 'chip8_setup', 'mitsu': 'mitsu_setup', 'other': 'other_setup', 'ia64': 'ia64_setup', 'x86': 'x86_setup', 'z80': 'z80_setup'}
-FAMILY_DEFINE = {'mos': 'HAVE_MOS',  'rca': 'HAVE_RCA',  'chip8': 'HAVE_CHIP8', 'mitsu': 'HAVE_MITSU', 'other': 'HAVE_OTHER',  'ia64': 'HAVE_IA64',  'x86': 'HAVE_X86', 'z80': 'HAVE_Z80'}
+FAMILY_SETUP  = {'engine': 'engine_setup', 'mos': 'mos_setup', 'rca': 'rca_setup', 'chip8': 'chip8_setup', 'mitsu': 'mitsu_setup', 'other': 'other_setup', 'ia64': 'ia64_setup', 'x86': 'x86_setup', 'z80': 'z80_setup'}
+FAMILY_DEFINE = {'engine': 'HAVE_ENGINE', 'mos': 'HAVE_MOS',  'rca': 'HAVE_RCA',  'chip8': 'HAVE_CHIP8', 'mitsu': 'HAVE_MITSU', 'other': 'HAVE_OTHER',  'ia64': 'HAVE_IA64',  'x86': 'HAVE_X86', 'z80': 'HAVE_Z80'}
 
 def _xml_files(*patterns):
     paths = []
@@ -1086,6 +1092,7 @@ def main():
                 'hardware/machine/mos', 'hardware/machine/mos/nes',
                 'hardware/machine/mos/a2600', 'hardware/machine/other',
                 'hardware/machine/rca', 'hardware/machine/x86', 'hardware/machine/z80',
+                'hardware/engine', 'hardware/machine/engine',
                 'vga/ia64', 'vga/mos', 'vga/rca', 'vga/multi', 'vga/x86',
                 'cpu/chip8', 'cpu/ia64', 'cpu/mos', 'cpu/other', 'cpu/rca', 'cpu/x86', 'cpu/z80',
                 'src', 'compat/86box', 'compat/86box/include',

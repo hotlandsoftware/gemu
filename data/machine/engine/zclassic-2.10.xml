@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<machine name="zclassic-2.10" family="engine" media="rom" description="Zelda Classic 2.10"
+         status="preliminary">
+    <description description="Engine reimplementation of Zelda Classic 2.10 by Armageddon Games (2005). This only reimplements the Quest Player, not the Quest Editor. This can play .qst files up to v2.10."/>
+    <!-- The parts the machine builds (stage H2; see gemu/dev/device.h) -->
+    <part name="board" type="zc210-board"/>
+    <part name="engine" type="zc210"/>
+</machine>

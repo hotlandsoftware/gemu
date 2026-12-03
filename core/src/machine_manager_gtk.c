@@ -139,6 +139,7 @@ static const FamilyInfo families[] = {
     { "chip8", "CHIP-8",        false, false, 1u << 10 },
     { "mitsu", "Mitsubishi",    false, false, 1u << 10 },
     { "other", "Other",         false, false, 1u << 10 },
+    { "engine", "Game engines", false, false, 1u << 10 },
 };
 #define N_FAMILIES ((int)(sizeof families / sizeof *families))
 
@@ -183,7 +184,7 @@ static const SlotInfo slot_info[] = {
     { "cdrom", "-cdrom", "CD/DVD Drive", "IDE Controller", "Secondary Master", "media-optical,drive-optical",
       "CD/DVD images", "*.iso;*.img", false },
     { "rom", "-rom", "ROM Image", "ROM Socket", "", "media-flash,drive-removable-media",
-      "ROM images", "*.bin;*.rom;*.hex", false },
+      "ROM images", "*.bin;*.rom;*.hex;*.qst", false },
     { "cpm", "-cpm", "CP/M Program", "CP/M", "", "application-x-executable",
       "CP/M programs", "*.com", false },
     { "program", "", "Program", "Program Memory", "", "application-x-executable",
