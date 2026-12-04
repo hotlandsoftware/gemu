@@ -171,6 +171,7 @@ static unsigned irq_poll_quantum = IRQ_POLL_QUANTUM;
 /* The processor runs at 11/2 of the 133.288 MHz front-side bus (ratio strap
  * code 3), and the ITC counts at the processor clock: 733.084 MHz. */
 #define I2000_ITC_HZ UINT64_C(733084000)
+#define I2000_RATIO_CODE       3        /* (8 + 3) / 2 of the 133 MHz bus */
 #define I8254_INPUT_HZ UINT64_C(1193182)
 /* The IDE devices' busy time, command to completion, in time-base ticks
  * (2.7 us).  Completion must not be visible in the same CPU instant as the
@@ -931,6 +932,17 @@ static int64_t rtc_naive_seconds(Ia64I2000State *s) {
     return tm_to_seconds(&tm);
 }
 
+/* Extended byte 1 is the firmware's stored processor clock ratio: its low
+ * nibble is the strap code it wants.  At POST C6 it compares the code with
+ * the ratio latch and, if they differ, writes the latch, shows "New CPU
+ * frequency is set. System resets in three seconds..." and resets - the
+ * whole early firmware again, about 15 s.  The latch powers on at the
+ * board's strap (I2000_RATIO_CODE), so a stored 0 costs that reset on every
+ * boot and leaves the processor at ratio 4 (a "183 MHz" bus).  An unset byte
+ * (FFh) gets the firmware's own default, F3h: code 3, the strap. */
+#define I2000_CMOS_CPU_RATIO     (128 + 1)
+#define I2000_CMOS_CPU_RATIO_DEF (0xF0 | I2000_RATIO_CODE)
+
 /* A cell with no stored state: the clock starts at the host's time, in BCD
  * with 24-hour mode. Extended byte 3 bit 3 is the firmware's "previous boot
  * completed" flag; the bootstrap takes its recovery path whenever it is
@@ -940,6 +952,7 @@ static void i2000_rtc_initialise(Ia64I2000State *s) {
     mc146818_set_defaults(&s->rtc);
     rtc_set_naive_seconds(s, host_naive_seconds());
     s->rtc.nv[128 + 3] = 0x08;
+    s->rtc.nv[I2000_CMOS_CPU_RATIO] = I2000_CMOS_CPU_RATIO_DEF;
 }
 
 /* The two IDE channels' INTRQ lines as the 8259 sees them: asserted while
@@ -2323,6 +2336,11 @@ static void i2000_nvram_load(Ia64I2000State *s) {
         for (unsigned i = 0; i < 8; i++)
             offset |= (int64_t)rtc_offset[i] << (8 * i);
         memcpy(s->rtc.nv, rtc_ram, sizeof(rtc_ram));
+        /* GEMU's CMOS used to start zeroed, and the firmware takes the 0
+         * as ratio code 0 (see I2000_CMOS_CPU_RATIO); it never stores 0
+         * itself, so a 0 is that. */
+        if (s->rtc.nv[I2000_CMOS_CPU_RATIO] == 0)
+            s->rtc.nv[I2000_CMOS_CPU_RATIO] = I2000_CMOS_CPU_RATIO_DEF;
         s->rtc.battery = true;
         mc146818_power_up(&s->rtc);
         rtc_set_naive_seconds(s, host_naive_seconds() + offset);
@@ -3744,7 +3762,6 @@ static void spd_init(Ia64I2000State *s) {
  * ratio strap code the processor samples at the next reset; a receive-byte
  * returns it. The emulated clock does not follow it. */
 #define I2000_RATIO_LATCH_ADDR 0x4e
-#define I2000_RATIO_CODE       3        /* (8 + 3) / 2 of the 133 MHz bus */
 #define I2000_HARDWARE_MONITOR_ADDR 0x2c
 
 /* The J29 boot jumper's levels on the IFB's GPIO inputs, in GP register
