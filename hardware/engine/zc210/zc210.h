@@ -91,3 +91,18 @@ void zc210_palette(uint32_t argb[256]);
 void zc210_view(int dmap, int screen);
 void zc210_view_frame(void);
 #define zc210_view_info zc210_info
+
+/* Netplay (zc210_net.c; not in ZC): a game for up to ZC210_NP_MAX players,
+ * each with their own Link and sharing what they find.  Every machine runs
+ * every player's copy of the game, in lockstep, from everyone's buttons
+ * (zc210_np_frame instead of zc210_frame); the picture and sound are this
+ * machine's player's (local, 0-based), or whoever they watch while down.
+ * The player's own game is left as it was, and back after zc210_np_end. */
+#define ZC210_NP_MAX 8
+bool zc210_np_begin(int players, int local);    /* a new game of the quest for everyone */
+void zc210_np_frame(const uint32_t *buttons);   /* each player's, [players] */
+void zc210_np_end(void);
+bool zc210_np_active(void);
+void zc210_np_set_name(int player, const char *name);   /* shown over their Link */
+bool zc210_np_quit(void);       /* this machine's player chose QUIT (leave the game) */
+uint32_t zc210_np_hash(void);   /* every copy's state, for desync checks */

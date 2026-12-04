@@ -96,7 +96,8 @@ enum { DC_BUSHLEAVES, DC_FLOWERCLIPPINGS, DC_GRASSCLIPPINGS, DC_HAMMERSMACK, DC_
        DC_RIPPLES, DC_NAYRUSLOVESHIELD, DC_MAX };
 
 typedef struct ZcSprite {
-    uint8_t used, kind, cls, pad_;
+    uint8_t used, kind, cls;
+    uint8_t owner;              /* Lwpns: the player whose (netplay; 0 alone) */
 
     /* sprite */
     zfix    x, y;
@@ -166,6 +167,11 @@ void spr_free(ZcSprite *s);
 
 ZcSprite *list_spr(const ZcList *l, int i);                 /* NULL out of range */
 bool list_add(ZcList *l, ZcSprite *s);                      /* false: full, s freed */
+/* netplay, several Links on the screen: animate each by the Link nearest
+ * it (enemies, their weapons); a player's weapons only (owner -1: those
+ * whose player isn't here) */
+void list_animate_near(ZcList *l);
+void list_animate_owned(ZcList *l, int owner);
 bool list_remove(ZcList *l, ZcSprite *s);                   /* out, not freed */
 bool list_del(ZcList *l, int i);                            /* out and freed */
 void list_clear(ZcList *l);

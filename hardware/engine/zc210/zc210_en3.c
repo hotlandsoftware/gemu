@@ -1263,21 +1263,21 @@ static bool ePatra_animate(ZcSprite *e, int index)
 
             if (e->id == ePATRA1 || e->id == ePATRAL2 || e->id == ePATRAL3) {
                 if (e->loopcnt > 0) {
-                    s->x = fx_d(cos(a + PI / 2) * 56 * size - sin(pos * PI / 4) * 28 * size);
-                    s->y = fx_d(-sin(a + PI / 2) * 56 * size + cos(pos * PI / 4) * 28 * size);
+                    s->x = fx_d(zc_cos(a + PI / 2) * 56 * size - zc_sin(pos * PI / 4) * 28 * size);
+                    s->y = fx_d(-zc_sin(a + PI / 2) * 56 * size + zc_cos(pos * PI / 4) * 28 * size);
                 } else {
-                    s->x = fx_d(cos(a + PI / 2) * 28 * size);
-                    s->y = fx_d(-sin(a + PI / 2) * 28 * size);
+                    s->x = fx_d(zc_cos(a + PI / 2) * 28 * size);
+                    s->y = fx_d(-zc_sin(a + PI / 2) * 28 * size);
                 }
                 e->temp_x = fx_tod(s->x);
                 e->temp_y = fx_tod(s->y);
             } else {
-                e->circle_x = cos(a + PI / 2) * 42;
-                e->circle_y = -sin(a + PI / 2) * 42;
+                e->circle_x = zc_cos(a + PI / 2) * 42;
+                e->circle_y = -zc_sin(a + PI / 2) * 42;
 
                 if (e->loopcnt > 0) {
-                    s->x = fx_d(cos(a + PI / 2) * 42);
-                    s->y = fx_d((-sin(a + PI / 2) - cos(pos * PI / 4)) * 21);
+                    s->x = fx_d(zc_cos(a + PI / 2) * 42);
+                    s->y = fx_d((-zc_sin(a + PI / 2) - zc_cos(pos * PI / 4)) * 21);
                 } else {
                     s->x = fx_d(e->circle_x);
                     s->y = fx_d(e->circle_y);
@@ -1285,7 +1285,7 @@ static bool ePatra_animate(ZcSprite *e, int index)
                 e->temp_x = e->circle_x;
                 e->temp_y = e->circle_y;
             }
-            double ddir = atan2(e->temp_y, e->temp_x);
+            double ddir = zc_atan2(e->temp_y, e->temp_x);
             s->dir = patra_segdir(ddir);
             s->x += e->x;
             s->y += e->y;
@@ -1332,17 +1332,17 @@ static bool ePatra_animate(ZcSprite *e, int index)
                 double a = ((e->clk2 - pos * 10.5) * PI / (42));
 
                 if (e->loopcnt > 0) {
-                    s->x = fx_d(cos(a + PI / 2) * 56 * size - sin(pos * PI / 4) * 28 * size);
-                    s->y = fx_d(-sin(a + PI / 2) * 56 * size + cos(pos * PI / 4) * 28 * size);
+                    s->x = fx_d(zc_cos(a + PI / 2) * 56 * size - zc_sin(pos * PI / 4) * 28 * size);
+                    s->y = fx_d(-zc_sin(a + PI / 2) * 56 * size + zc_cos(pos * PI / 4) * 28 * size);
                 } else {
-                    s->x = fx_d(cos(a + PI / 2) * 28 * size);
-                    s->y = fx_d(-sin(a + PI / 2) * 28 * size);
+                    s->x = fx_d(zc_cos(a + PI / 2) * 28 * size);
+                    s->y = fx_d(-zc_sin(a + PI / 2) * 28 * size);
                 }
 
                 e->temp_x = fx_tod(s->x);
                 e->temp_y = fx_tod(s->y);
 
-                double ddir = atan2(e->temp_y, e->temp_x);
+                double ddir = zc_atan2(e->temp_y, e->temp_x);
                 s->dir = patra_segdir(ddir);
                 s->x += e->x;
                 s->y = e->y - s->y;
@@ -1357,7 +1357,7 @@ static void ePatra_draw(ZcSprite *e, const ZcBmp *b)
 {
     e->tile = e->dummy_int[0];
     if (newtiles()) {
-        double ddir = atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
+        double ddir = zc_atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
         e->lookat = patra_lookat(ddir);
         switch (e->lookat) {                // directions get screwed up after 8.  *shrug*
         case UP:                            // u
@@ -1599,17 +1599,17 @@ static bool ePatraBS_animate(ZcSprite *e, int index)
         } else {
             int pos = s->misc;
             double a = (e->clk2 - pos * 15) * PI / 45;
-            e->temp_x = cos(a + PI / 2) * 45;
-            e->temp_y = -sin(a + PI / 2) * 45;
+            e->temp_x = zc_cos(a + PI / 2) * 45;
+            e->temp_y = -zc_sin(a + PI / 2) * 45;
 
             if (e->loopcnt > 0) {
-                s->x = fx_d(cos(a + PI / 2) * 45);
-                s->y = fx_d((-sin(a + PI / 2) - cos(pos * PI / 3)) * 22.5);
+                s->x = fx_d(zc_cos(a + PI / 2) * 45);
+                s->y = fx_d((-zc_sin(a + PI / 2) - zc_cos(pos * PI / 3)) * 22.5);
             } else {
                 s->x = fx_d(e->temp_x);
                 s->y = fx_d(e->temp_y);
             }
-            double ddir = atan2(e->temp_y, e->temp_x);
+            double ddir = zc_atan2(e->temp_y, e->temp_x);
             s->dir = patra_segdir(ddir);
             s->x += e->x;
             s->y += e->y;
@@ -1624,7 +1624,7 @@ static void ePatraBS_draw(ZcSprite *e, const ZcBmp *b)
 {
     e->tile = e->dummy_int[0];
     if (newtiles()) {
-        double ddir = atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
+        double ddir = zc_atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
         e->lookat = patra_lookat(ddir);
         switch (e->lookat) {                // directions get screwed up after 8.  *shrug*
         case UP:                            // u

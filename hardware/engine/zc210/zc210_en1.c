@@ -15,7 +15,7 @@
 
 /* NEEDED from elsewhere (not yet in the headers) */
 int pan(int x);                     /* zc_sys.cpp: the sound's pan for an x */
-extern const ZcBmp sb_bmp;          /* zelda.cpp's scrollbuf (zc210.c's, static there) */
+
 
 /* ── helpers ─────────────────────────────────────────────────────────── */
 
@@ -77,10 +77,10 @@ static bool iswater_safe(int combo)
     return combo < ZC_MAXCOMBOS && iswater(combo);
 }
 
-/* the 8 directions from atan2(y - Link.y, Link.x - x) */
+/* the 8 directions from zc_atan2(y - Link.y, Link.x - x) */
 static int dir8_to_link(const ZcSprite *e)
 {
-    double ddir = atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
+    double ddir = zc_atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
     if ((ddir <= (((-5) * PI) / 8)) && (ddir > (((-7) * PI) / 8)))
         return L_DOWN;
     else if ((ddir <= (((-3) * PI) / 8)) && (ddir > (((-5) * PI) / 8)))
@@ -1327,7 +1327,7 @@ static bool eTrap_animate(ZcSprite *e, int index)
         return en_animate(e, index);
 
     if (e->misc == 0) {                             // waiting
-        double ddir = atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
+        double ddir = zc_atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
         if ((ddir <= (((-1) * PI) / 4)) && (ddir > (((-3) * PI) / 4)))
             e->dir = DOWN;
         else if ((ddir <= (((1) * PI) / 4)) && (ddir > (((-1) * PI) / 4)))
@@ -1691,7 +1691,7 @@ static bool eNPC_animate(ZcSprite *e, int index)
     case eNPCSTAND4:
     case eNPCSTAND5:
     case eNPCSTAND6: {
-        double ddir = atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
+        double ddir = zc_atan2(fx_tod(e->y - G.link.y), fx_tod(G.link.x - e->x));
         if ((ddir <= (((-1) * PI) / 4)) && (ddir > (((-3) * PI) / 4)))
             e->dir = DOWN;
         else if ((ddir <= (((1) * PI) / 4)) && (ddir > (((-1) * PI) / 4)))

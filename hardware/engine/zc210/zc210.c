@@ -20,21 +20,51 @@
 #include <string.h>
 
 ZcQuest *Q;
-ZcGame G;
+static ZcGame game_store;
+ZcGame *zc_g = &game_store;
 static int dmap_count;
 
-uint8_t framebuf[ZC210_W * ZC210_H];
-ZcBmp fb_bmp = { framebuf, ZC210_W, 0, 0, ZC210_W, ZC210_H };
+static uint8_t framebuf_store[ZC210_W * ZC210_H];
+uint8_t *framebuf = framebuf_store;
+ZcBmp fb_bmp = { framebuf_store, ZC210_W, 0, 0, ZC210_W, ZC210_H };
 
 /* ZC's scrollbuf: the screen's combos are drawn here, then copied to the
  * picture; when scrolling, the two screens side by side */
 #define SB_W 512
 #define SB_H 352
-static uint8_t scrollbuf[SB_W * SB_H];
-const ZcBmp sb_bmp = { scrollbuf, SB_W, 0, 0, SB_W, SB_H };
+static uint8_t scrollbuf_store[SB_W * SB_H];
+static uint8_t *scrollbuf = scrollbuf_store;
+ZcBmp sb_bmp = { scrollbuf_store, SB_W, 0, 0, SB_W, SB_H };
 
-static uint8_t trans[256][256]; /* translucency: [under][over], for G.trans_pal */
+/* Translucency, [under][over] for G.trans_pal: a few tables kept by palette
+ * (netplay switches between copies every frame, each with its own) */
+#define TRANS_CACHE 8
+static struct {
+    uint8_t pal[256][3];
+    uint8_t t[256][256];
+    unsigned used;
+    bool ok;
+} trans_cache[TRANS_CACHE];
+static unsigned trans_tick;
+static uint8_t (*trans)[256] = trans_cache[0].t;
 static bool trans_ok;
+static void make_trans(void);
+
+void zc_select(ZcGame *g, uint8_t *fb, uint8_t *sb)
+{
+    if (!g) {                   /* the player's own */
+        g = &game_store;
+        fb = framebuf_store;
+        sb = scrollbuf_store;
+    }
+    if (g != zc_g)
+        trans_ok = false;       /* (its palette's own) */
+    zc_g = g;
+    msg_bmp.p = g->msgbuf;
+    prices_bmp.p = g->pricesbuf;
+    framebuf = fb_bmp.p = fb;
+    scrollbuf = sb_bmp.p = sb;
+}
 
 /* ── Buttons ─────────────────────────────────────────────────────────────── */
 
@@ -158,8 +188,11 @@ void draw_tile16(const ZcBmp *b, int tile, int x, int y, int cset, int flip, int
         return;
     }
     cset = (cset & 15) << 4;
-    if (mode == TRANS)
+    if (mode == TRANS) {
         flip &= 3;
+        if (!trans_ok)
+            make_trans();
+    }
     for (int dy = 0; dy < 16; dy++) {
         int r = flip & 2 ? 15 - dy : dy;
         for (int dx = 0; dx < 16; dx++) {
@@ -190,6 +223,8 @@ void draw_tile8(const ZcBmp *b, int qtile, int x, int y, int cset, int flip, int
 {
     int tile = qtile >> 2, ox = (qtile & 1) * 8, oy = (qtile & 2) * 4;
     cset = (cset & 15) << 4;
+    if (mode == TRANS && !trans_ok)
+        make_trans();
     for (int dy = 0; dy < 8; dy++)
         for (int dx = 0; dx < 8; dx++)
             plot(b, x + dx, y + dy,
@@ -215,7 +250,7 @@ static void draw_combo(const ZcBmp *b, int x, int y, int cmb, int cset, int mode
         static const int dir_tile[7] = { 5, 4, 3, 2, 1, 0, 7 };    /* dl d dr r ur u ul */
         int lx = G.viewer ? 120 : link_modified_x();
         int ly = G.viewer ? 80 : link_modified_y();
-        double a = atan2((double)(y - ly), (double)(lx - x));
+        double a = zc_atan2((double)(y - ly), (double)(lx - x));
         int start = c->type == ZC_C_EYEBALL_A ? -7 : -8, d = 6;     /* l */
         for (int k = 0; k < 7; k++)
             if (a <= ((start + 2 * k + 2) * ZC_PI) / 8 && a > ((start + 2 * k) * ZC_PI) / 8) {
@@ -480,6 +515,21 @@ static void make_rgb_map(void)
 /* Half and half, through the RGB map (create_zc_trans_table with 128) */
 static void make_trans(void)
 {
+    int lru = 0;
+    trans_ok = true;
+    for (int i = 0; i < TRANS_CACHE; i++) {
+        if (trans_cache[i].ok && !memcmp(trans_cache[i].pal, G.trans_pal, sizeof G.trans_pal)) {
+            trans_cache[i].used = ++trans_tick;
+            trans = trans_cache[i].t;
+            return;
+        }
+        if (trans_cache[lru].ok && (!trans_cache[i].ok || trans_cache[i].used < trans_cache[lru].used))
+            lru = i;
+    }
+    trans_cache[lru].ok = true;
+    trans_cache[lru].used = ++trans_tick;
+    memcpy(trans_cache[lru].pal, G.trans_pal, sizeof G.trans_pal);
+    trans = trans_cache[lru].t;
     make_rgb_map();
     for (int a = 0; a < 256; a++)
         for (int b = 0; b < 256; b++) {
@@ -488,7 +538,6 @@ static void make_trans(void)
                 c[k] = (G.trans_pal[a][k] * 128 / 255 + G.trans_pal[b][k] * (255 - 128) / 255) >> 1;
             trans[a][b] = rgb_map[c[0] * 32 * 32 + c[1] * 32 + c[2]];
         }
-    trans_ok = true;
 }
 
 /* ── The screen (maps.cpp) ─────────────────────────────────────────────── */
@@ -1120,8 +1169,8 @@ void overtilecloaked16(const ZcBmp *b, int tile, int x, int y, int flip)
 }
 
 /* msgdisplaybuf and pricesdisplaybuf */
-ZcBmp msg_bmp = { G.msgbuf, 256, 0, 0, 256, 168 };
-ZcBmp prices_bmp = { G.pricesbuf, 256, 0, 0, 256, 168 };
+ZcBmp msg_bmp = { game_store.msgbuf, 256, 0, 0, 256, 168 };
+ZcBmp prices_bmp = { game_store.pricesbuf, 256, 0, 0, 256, 168 };
 
 void clear_msgbuf(void)
 {
@@ -1156,7 +1205,7 @@ void draw_screen(void)
         int cmby2 = act == LA_CLIMBCOVERTOP ? 16 : -16;
         int cx = fx_toi(G.L.climb_cover_x), cy = fx_toi(G.L.climb_cover_y);
         list_draw2(&G.decorations, &fb_bmp, true);
-        link_draw(&fb_bmp);
+        link_draw_all(&fb_bmp);
         list_draw(&G.decorations, &fb_bmp, true);
         overcombo(&fb_bmp, cx, cy + cmby2 + Y, MAPDATA(cx, cy + cmby2), MAPCSET(cx, cy + cmby2));
         putcombo(&fb_bmp, cx, cy + Y, MAPDATA(cx, cy), MAPCSET(cx, cy));
@@ -1176,11 +1225,11 @@ void draw_screen(void)
     if (G.anyprice)
         over_playfield(G.pricesbuf);
     if (!climbing) {
-        link_draw_under(&fb_bmp);
+        link_draw_under_all(&fb_bmp);
         mblock_draw(&G.mblock2, &fb_bmp);
         if (LinkIsSwimming()) {
             list_draw2(&G.decorations, &fb_bmp, true);
-            link_draw(&fb_bmp);
+            link_draw_all(&fb_bmp);
             list_draw(&G.decorations, &fb_bmp, true);
         }
     }
@@ -1209,7 +1258,7 @@ void draw_screen(void)
     }
     if (!climbing && !LinkIsSwimming()) {
         list_draw2(&G.decorations, &fb_bmp, true);
-        link_draw(&fb_bmp);
+        link_draw_all(&fb_bmp);
         list_draw(&G.decorations, &fb_bmp, true);
     }
     /* like likes and wall masters holding Link: over him */
@@ -1280,7 +1329,7 @@ void draw_screen(void)
  * scroll buffer, nothing else */
 void draw_view(void)
 {
-    memset(framebuf, 0, sizeof framebuf);
+    memset(framebuf, 0, ZC210_W * ZC210_H);
     if (!G.tmpscr0.valid)
         return;
     put_screen(&G.tmpscr0, 0, 0);
@@ -1525,11 +1574,28 @@ void *zc210_state(size_t *n)
     return &G;
 }
 
+static void post_load(void);
+
 void zc210_post_load(void)
 {
     trans_ok = false;
     if (!Q)
         return;
+    if (zc210_np_active()) {
+        /* the state is the player's own game's (kept aside): that's what
+         * to fix up, not the netplay copy being shown */
+        ZcGame *g = zc_g;
+        uint8_t *fb = framebuf, *sb = scrollbuf;
+        zc_select(NULL, NULL, NULL);
+        post_load();
+        zc_select(g, fb, sb);
+        return;
+    }
+    post_load();
+}
+
+static void post_load(void)
+{
     if (G.dmap < 0 || G.dmap >= ZC_MAXDMAPS)
         G.dmap = 0;
     if (G.ntask < 0 || G.ntask > ZC_TASKS)
@@ -1567,6 +1633,8 @@ const uint8_t *zc210_pixels(void)
 {
     if (!Q)
         return NULL;
+    if (zc210_np_active())
+        return zc_np_pixels();
     if (G.started && !G.viewer && (G.tmpscr0.flags3 & ZC_F_NOSUBSCR)) {
         /* no subscreen: the playfield in the middle (update_video_frame) */
         static uint8_t out[ZC210_W * ZC210_H];
@@ -1590,5 +1658,6 @@ void zc210_palette(uint32_t argb[256])
             r = (uint32_t)c[0]; g = (uint32_t)c[1]; b = (uint32_t)c[2];
         }
         argb[i] = 0xFF000000u | (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
-    }
+    }    if (zc210_np_active())
+        zc_np_palette(argb);
 }

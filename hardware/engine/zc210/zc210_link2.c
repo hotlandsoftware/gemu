@@ -262,15 +262,56 @@ void link_resetflags(bool all)
     G.L.conveyor_flags = 0;
 }
 
+/* (netplay: every Link on the screen - a message is for them all) */
 void LinkFreeze(void)
 {
-    G.L.action = LA_FREEZE;
+    int n = zc_nlinks(), cur = zc_link_cur();
+    for (int i = 0; i < n; i++) {
+        zc_link_load(i);
+        G.L.action = LA_FREEZE;
+    }
+    zc_link_load(cur);
 }
 
 void LinkUnfreeze(void)
 {
-    if (G.L.action == LA_FREEZE)
-        G.L.action = LA_NONE;
+    int n = zc_nlinks(), cur = zc_link_cur();
+    for (int i = 0; i < n; i++) {
+        zc_link_load(i);
+        if (G.L.action == LA_FREEZE)
+            G.L.action = LA_NONE;
+    }
+    zc_link_load(cur);
+}
+
+void link_draw_all(const ZcBmp *b)
+{
+    int n = zc_nlinks(), cur = zc_link_cur();
+    if (n <= 1) {
+        link_draw(b);
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        if (i != cur) {
+            zc_link_load(i);
+            link_draw(b);
+        }
+    zc_link_load(cur);
+    link_draw(b);
+}
+
+void link_draw_under_all(const ZcBmp *b)
+{
+    int n = zc_nlinks(), cur = zc_link_cur();
+    if (n <= 1) {
+        link_draw_under(b);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        zc_link_load(i);
+        link_draw_under(b);
+    }
+    zc_link_load(cur);
 }
 
 void LinkBeatLikeLike(void)
@@ -749,8 +790,8 @@ void link_draw(const ZcBmp *b)
         int ny = 88;
         if (zc_rule(Q, qr_HEARTRINGFIX))
             ny = iy();
-        double tx = cos(a) * 53 + nx;
-        double ty = -sin(a) * 53 + ny + 56;
+        double tx = zc_cos(a) * 53 + nx;
+        double ty = -zc_sin(a) * 53 + ny + 56;
         overtile8(b, htile, (int)tx, (int)ty, 1, 0);
         a -= ZC_PI / 4;
         ++hearts;
@@ -2931,6 +2972,7 @@ void getitem(int id)
     case iFairyStill:
     case iFairyMoving:
         G.life = imin(G.life + 3 * HP_PER_HEART, G.maxlife);
+        G.np_heal += 3 * HP_PER_HEART;      /* (netplay: everyone's healed) */
         break;
     case iAmulet:     get_level(itype_amulet, i_amulet1); break;
     case iL2Amulet:   get_level(itype_amulet, i_amulet2); break;
@@ -2963,6 +3005,7 @@ void getitem(int id)
         /* fall through */
     case iHeart:
         G.life = imin(G.life + HP_PER_HEART, G.maxlife);
+        G.np_heal += HP_PER_HEART;
         break;
     case iKillAll:
         kill_em_all();
@@ -3150,6 +3193,7 @@ bool link_refill(void)
         switch (G.refill_what) {
         case REFILL_LIFE:
             G.life = imin(G.maxlife, G.life + HP_PER_HEART / 2);
+            G.np_heal += HP_PER_HEART / 2;
             if (G.life >= G.maxlife) {
                 G.life = G.maxlife;
                 kill_sfx();
@@ -3170,6 +3214,7 @@ bool link_refill(void)
             break;
         case REFILL_ALL:
             G.life = imin(G.maxlife, G.life + HP_PER_HEART / 2);
+            G.np_heal += HP_PER_HEART / 2;
             G.magic = imin(G.maxmagic, G.magic + MAGICPERBLOCK / 2);
             if (G.life >= G.maxlife && G.magic >= G.maxmagic) {
                 G.life = G.maxlife;

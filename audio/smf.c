@@ -257,6 +257,26 @@ void smf_free(SmfSong *s)
 }
 
 uint32_t smf_length_ticks(const SmfSong *s) { return s->length; }
+
+/* The time (microseconds) at a tick, by the song's tempos (as the player
+ * goes: a fixed tempo for SMPTE timing) */
+uint64_t smf_us_at(const SmfSong *s, uint32_t tick)
+{
+    if (s->ppqn <= 0)
+        return 0;
+    uint64_t us = 0;
+    uint32_t tempo = s->smpte ? 1000000u : DEFAULT_TEMPO, at = 0;
+    for (uint32_t i = 0; i < s->nev && s->ev[i].tick < tick; i++) {
+        const SmfEvent *e = &s->ev[i];
+        if (e->kind != EV_TEMPO || s->smpte)
+            continue;
+        us += (uint64_t)(e->tick - at) * tempo / (uint64_t)s->ppqn;
+        at = e->tick;
+        tempo = e->off ? e->off : DEFAULT_TEMPO;
+    }
+    us += (uint64_t)(tick - at) * tempo / (uint64_t)s->ppqn;
+    return us;
+}
 int smf_ppqn(const SmfSong *s) { return s->ppqn; }
 uint32_t smf_tick(const SmfPlayer *p) { return p->tick; }
 bool smf_playing(const SmfPlayer *p) { return p->playing != 0; }
@@ -432,6 +452,8 @@ void smf_stop(SmfPlayer *p, MidiSynth *syn)
 {
     p->playing = 0;
     p->fresh = 0;
+    if (!syn)
+        return;
     for (int i = 0; i < 16; i++) {
         msynth_msg(syn, (uint8_t)(0xb0 | i), 64, 0);
         msynth_msg(syn, (uint8_t)(0xb0 | i), 120, 0);

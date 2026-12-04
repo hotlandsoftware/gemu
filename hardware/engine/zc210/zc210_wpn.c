@@ -61,7 +61,7 @@ static void dir_from_angle(ZcSprite *w)
 static void seekLink(ZcSprite *w)
 {
     w->angular = true;
-    w->angle = atan2(fx_tod(LinkY() - w->y), fx_tod(LinkX() - w->x));
+    w->angle = zc_atan2(fx_tod(LinkY() - w->y), fx_tod(LinkX() - w->x));
     dir_from_angle(w);
 }
 
@@ -83,7 +83,7 @@ static __attribute__((unused)) void seekEnemy(ZcSprite *w, int j)
     }
     if (j == -1)
         return;
-    w->angle = atan2(fx_tod(GuyY(j) - w->y), fx_tod(GuyX(j) - w->x));
+    w->angle = zc_atan2(fx_tod(GuyY(j) - w->y), fx_tod(GuyX(j) - w->x));
     dir_from_angle(w);
 }
 
@@ -1947,5 +1947,6 @@ void add_grenade(int wx, int wy, int size)
 
 zfix distance(int x1, int y1, int x2, int y2)
 {
-    return fx_d(sqrt(pow(abs(x1 - x2), 2) + pow(abs(y1 - y2), 2)));
+    double dx = x1 - x2, dy = y1 - y2;
+    return fx_d(sqrt(dx * dx + dy * dy));
 }

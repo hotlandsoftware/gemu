@@ -510,7 +510,7 @@ static void putsubscr_to(const ZcBmp *b);
 
 void putsubscr(void)
 {
-    static const ZcBmp b = { framebuf, ZC210_W, 0, 0, ZC210_W, ZC210_PLAYFIELD_Y };
+    const ZcBmp b = { framebuf, ZC210_W, 0, 0, ZC210_W, ZC210_PLAYFIELD_Y };
     putsubscr_to(&b);
 }
 
@@ -548,6 +548,16 @@ static void putsubscr_to(const ZcBmp *b)
     }
 
     if (col->link_dot != 255 && !G.nolinkdot) {
+        for (int p = 0; p < G.np_players; p++) {    /* netplay: the others', under his */
+            const ZcGame *o = zc_np_peer(p);
+            if (!o || o->dmap != G.dmap)
+                continue;
+            if (type == ZC_DM_OVERWORLD)
+                putdot(((o->homescr & 15) << 2) + 17, ((o->homescr & 0xF0) >> 2) + 16, NP_COLOR(p));
+            else if (type == ZC_DM_BSOVERWORLD || ((type == ZC_DM_DUNGEON || type == ZC_DM_CAVE) && o->scr < 128))
+                putdot((((o->homescr & 15) - d->xoff) << 3) + 18, ((o->homescr & 0xF0) >> 2) + 16,
+                       NP_COLOR(p));
+        }
         if (type == ZC_DM_OVERWORLD)
             putdot(((G.homescr & 15) << 2) + 17, ((G.homescr & 0xF0) >> 2) + 16, col->link_dot);
         else if (type == ZC_DM_BSOVERWORLD || ((type == ZC_DM_DUNGEON || type == ZC_DM_CAVE) && G.scr < 128))
@@ -736,6 +746,12 @@ static void putBmap(void)
                 if (m & 4) rectfill(sub, x, y + 3, x, y + 4, fg);
                 if (m & 8) rectfill(sub, x + 7, y + 3, x + 7, y + 4, fg);
             }
+    }
+    for (int p = 0; p < G.np_players; p++) {        /* netplay: the others' */
+        const ZcGame *o = zc_np_peer(p);
+        if (o && o->dmap == G.dmap && o->scr < 128)
+            putdot((((o->homescr & 15) - d->xoff) << 3) + 130 + ox, ((o->homescr & 0xF0) >> 1) + 99,
+                   NP_COLOR(p));
     }
     if (G.scr < 128)
         putdot((((G.homescr & 15) - d->xoff) << 3) + 130 + ox, ((G.homescr & 0xF0) >> 1) + 99,

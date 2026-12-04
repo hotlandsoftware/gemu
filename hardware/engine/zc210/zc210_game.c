@@ -341,8 +341,11 @@ static void draw_game(void)
     }
 }
 
+/* a: [0] Link's animate says game over, [1] the Link animating (netplay:
+ * several on the screen, each in turn; zc210_net.c) */
 static int t_game(ZcTask *t)
 {
+    int n = zc_nlinks();
     switch (t->pc) {
     case 0:
         if (G.fadeclk >= 0) {
@@ -354,30 +357,68 @@ static int t_game(ZcTask *t)
         mblock_animate(&G.mblock2);
         list_animate(&G.items_list);
         list_check_conveyor(&G.items_list);
-        list_animate(&G.guys);
+        if (n > 1)
+            list_animate_near(&G.guys);     /* (each after the Link nearest it) */
+        else
+            list_animate(&G.guys);
+        if (n > 1)
+            zc_link_load(0);
         roaming_item();
         dragging_item();
-        list_animate(&G.Ewpns);
+        if (n > 1)
+            list_animate_near(&G.Ewpns);
+        else
+            list_animate(&G.Ewpns);
         G.checklink = true;
+        t->a[1] = 0;
         t->pc = 1;
         if (called(t))
             return CALL;
         /* fall through */
     case 1:
+        if (n > 1) {
+            if (t->a[1] >= n)       /* (the last one left the screen: split) */
+                goto links_done;
+            zc_link_load(t->a[1]);
+            zc_link_split_point();
+            G.np_lctx = true;
+        }
         t->pc = 2;
         push(T_ANIMATE);
         return CALL;
     case 2:
+        G.np_lctx = false;
         if (t->a[0]) {               /* Link's animate says game over: it's begun */
             t->a[0] = 0;
             t->pc = 0;
             return YIELD;
         }
+        if (n > 1 && ++t->a[1] < n) {
+            t->pc = 1;
+            return t_game(t);
+        }
+    links_done:
+        t->a[1] = 0;
         G.checklink = false;
-        do_magic_casting();
-        list_animate(&G.Lwpns);
-        list_animate(&G.decorations);
-        update_hookshot();
+        if (n > 1) {
+            /* each Link's casting, weapons and hookshot, as his */
+            for (int i = 0; i < n; i++) {
+                zc_link_load(i);
+                G.np_lctx = true;
+                do_magic_casting();
+                list_animate_owned(&G.Lwpns, G.np_player);
+                update_hookshot();
+                G.np_lctx = false;
+            }
+            zc_link_load(0);
+            list_animate_owned(&G.Lwpns, -1);   /* (theirs who've left) */
+            list_animate(&G.decorations);
+        } else {
+            do_magic_casting();
+            list_animate(&G.Lwpns);
+            list_animate(&G.decorations);
+            update_hookshot();
+        }
         if (G.conveyclk <= 0)
             G.conveyclk = 3;
         --G.conveyclk;
@@ -579,7 +620,8 @@ static int t_animate(ZcTask *t)
         if (G.L.hopclk)
             G.L.action = LA_HOPPING;
 
-        G.freeze_guys = false;      /* set again if holding */
+        if (zc_link_cur() == 0)
+            G.freeze_guys = false;  /* set again if holding (by any of them) */
         switch (G.L.action) {
         case LA_GOTHIT:
             if (G.L.attackclk && !link_doattack())
@@ -1194,7 +1236,7 @@ static int t_black(ZcTask *t)
 {
     if (t->a[0] <= 0)
         return DONE;
-    memset(framebuf, 0, sizeof framebuf);
+    memset(framebuf, 0, ZC210_W * ZC210_H);
     if (t->a[1])
         putsubscr();
     --t->a[0];
@@ -1355,7 +1397,7 @@ static int t_wavy(ZcTask *t)
     for (int j = 0; j < 168; j++) {
         int ofs = 0;
         if ((a[0] ? j < 167 - i : j < i) && (j & 1))
-            ofs = (int)(sin((double)(i + j) * 2 * 3.14159265358979323846 / 168.0) * 8);
+            ofs = (int)(zc_sin((double)(i + j) * 2 * 3.14159265358979323846 / 168.0) * 8);
         uint8_t *d = &framebuf[(j + 56) * ZC210_W];
         const uint8_t *src = &G.fxbuf[(j + 56) * 256];
         for (int k = 0; k < 256; k++) {
@@ -2182,7 +2224,8 @@ static void reset_some(void)
     G.add_nl2asparkle = G.add_nl2bsparkle = false;
 }
 
-/* T_START: a: 0 init_game, 1 cont_game, 2 restart_level */
+/* T_START: a: 0 init_game, 1 cont_game, 2 restart_level, 3 netplay's
+ * respawn (beside another player: no step forward into the room) */
 static int t_start(ZcTask *t)
 {
     switch (t->pc) {
@@ -2201,7 +2244,7 @@ static int t_start(ZcTask *t)
         dointro();
         loadguys();
         t->pc = 3;
-        if (isdungeon() && (t->a[0] != 0 || G.dmap > 0)) {
+        if (isdungeon() && t->a[0] != 3 && (t->a[0] != 0 || G.dmap > 0)) {
             stepforward(12);
             return CALL;
         }
@@ -2230,6 +2273,8 @@ static void set_life_on_continue(void)
 void cont_game(void)
 {
     reset_some();
+    G.np_dead = false;
+    G.np_respawn = -1;
     G.dmap = G.lastentrance_dmap;
     G.homescr = G.scr = G.lastentrance;
     G.map = Q->dmaps[G.dmap].map;
@@ -2358,7 +2403,9 @@ static int t_gameover(ZcTask *t)
         G.L.dontdraw = false;
         if (t->pc == 1) {           /* (game_over: the menu) */
             t->pc = 2;
-            task_push(T_GOMENU);
+            /* netplay: watch the others till respawned (or they're all
+             * down too: then the menu, zc210_net.c) */
+            task_push(G.np_players ? T_SPECTATE : T_GOMENU);
             return CALL;
         }
         return DONE;
@@ -2453,11 +2500,11 @@ static int t_gameover(ZcTask *t)
             }
         }
     } else if (f < 350) {
-        memset(framebuf, 0, sizeof framebuf);
+        memset(framebuf, 0, ZC210_W * ZC210_H);
         gameover_subscr();
         textout(&fb_bmp, "GAME OVER", 96, 136, 1, -1);
     } else {
-        memset(framebuf, 0, sizeof framebuf);
+        memset(framebuf, 0, ZC210_W * ZC210_H);
     }
     switch (f) {
     case 0:   sfx(SFX_OUCH, pan(fx_toi(L->x))); break;
@@ -2795,6 +2842,86 @@ void zc_init_game(void)
     push(T_START)->a[0] = 0;
 }
 
+/* ── Netplay: down, watching; back beside another player ─────────────── */
+
+/* the next player alive after from (step 1) or before it (-1), not this one */
+static int next_alive(int from, int step)
+{
+    int n = G.np_players;
+    if (from < 0)
+        from = G.np_player;
+    for (int k = 1; k <= n; k++) {
+        int p = ((from + step * k) % n + n) % n;
+        if (p != G.np_player && (G.np_alive >> p & 1))
+            return p;
+    }
+    return -1;
+}
+
+/* T_SPECTATE: the machine shows the watched player's picture (np_target);
+ * Left/Right another, A respawns beside them (zc210_net.c, between the
+ * copies' frames, with zc_np_respawn) */
+static int t_spectate(ZcTask *t)
+{
+    if (t->pc == 0) {
+        G.np_dead = true;
+        G.np_respawn = -1;
+        G.np_target = next_alive(G.np_player, 1);
+        G.L.dontdraw = true;
+        eat_buttons();
+        t->pc = 1;
+    }
+    if (G.np_target < 0 || !(G.np_alive >> G.np_target & 1))
+        G.np_target = next_alive(G.np_target, 1);
+    if (rbtn(ZC210_LEFT))
+        G.np_target = next_alive(G.np_target, -1);
+    if (rbtn(ZC210_RIGHT))
+        G.np_target = next_alive(G.np_target, 1);
+    if (G.np_target >= 0 && (rbtn(ZC210_A) || rbtn(ZC210_START)))
+        G.np_respawn = G.np_target;
+    memset(framebuf, 0, ZC210_W * ZC210_H);
+    gameover_subscr();
+    return YIELD;
+}
+
+/* Back in, on dmap's screen at x, y (x < 0: where the screen puts him),
+ * with cont_game's life */
+void zc_np_respawn(int dmap, int scr, int x, int y)
+{
+    const ZcDMap *D = &Q->dmaps[dmap];
+    reset_some();
+    G.np_dead = false;
+    G.np_respawn = -1;
+    G.dmap = dmap;
+    G.map = D->map;
+    G.level = D->level;
+    G.homescr = G.scr = scr;
+    for (int i = 0; i < 4; i++)
+        G.L.lastdir[i] = -1;
+    start_screen();
+    loadfullpal();
+    ringcolor();
+    loadlvlpal(D->color);
+    link_init();
+    if (x >= 0) {
+        G.link.x = FX(x);
+        G.link.y = FX(y);
+    } else if (G.link.x == 0 && G.link.y == 0) {
+        G.link.x = FX(120);
+        G.link.y = FX(80);
+        G.link.dir = UP;
+    }
+    set_life_on_continue();
+    if (zc_rule(Q, qr_CONTFULL))
+        G.life = G.maxlife;
+    G.L.dontdraw = false;
+    G.L.action = LA_NONE;
+    G.is_playing = true;
+    G.ntask = 0;
+    push(T_GAME);
+    push(T_START)->a[0] = 3;
+}
+
 /* Straight onto a screen, playing (the monitor's warp) */
 void zc_play_at(int dmap, int scr)
 {
@@ -2835,7 +2962,7 @@ static int (*const task_fn[T_MAX])(ZcTask *) = {
     [T_START] = t_restart, [T_BIGTRI] = t_bigtri, [T_WAIT] = t_wait,
     [T_POTION] = t_potion, [T_TRIFORCE] = t_triforce, [T_SUBSCR] = t_subscr,
     [T_SELECT] = t_select, [T_REGISTER] = t_register, [T_DETAILS] = t_details,
-    [T_GOMENU] = t_gomenu,
+    [T_GOMENU] = t_gomenu, [T_SPECTATE] = t_spectate,
 };
 
 /* A frame of the game: the tasks run till one shows it */

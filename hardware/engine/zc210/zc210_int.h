@@ -270,9 +270,27 @@ typedef struct {
     bool     curtain_guys;      /* draw_screen_clip_rect_show_guys */
     bool     nolinkdot;         /* the ending's QMisc.colors.link_dot = 255 */
     uint8_t  pad9_[2];
+    /* netplay (zc210_net.c): this copy's player, and what it did this
+     * frame that the others share; set and read between the copies' frames */
+    int32_t  np_player;         /* 0-based */
+    int32_t  np_players;        /* 0: not netplay */
+    uint32_t np_alive;          /* the players alive (bits), as of the frame before */
+    int32_t  np_heal;           /* life it gained this frame (pickups, refills) */
+    int32_t  np_target;         /* dead: the player watched */
+    int32_t  np_respawn;        /* dead: respawn by this player (-1: not yet) */
+    bool     np_dead;           /* down: watching the others */
+    bool     np_money_done;     /* domoney's/domagic's step taken this frame (by any copy) */
+    bool     np_magic_done;
+    bool     np_quit;           /* chose QUIT after everyone was down */
+    int32_t  music_start;       /* the frame the tune started (netplay: whether it's still on) */
+    bool     np_lctx;           /* a Link's own code running (several on the screen) */
+    uint8_t  pad11_[3];
 } ZcGame;
 
-extern ZcGame G;
+/* The game being run: ZC's globals.  A pointer, so netplay can run a copy
+ * of the game for each player (zc_select) */
+extern ZcGame *zc_g;
+#define G (*zc_g)
 
 static inline bool btn(uint32_t b) { return (G.buttons & b) != 0; }
 bool rbtn(uint32_t b);           /* pressed since last seen (rButton) */
@@ -288,8 +306,15 @@ typedef struct ZcBmp {
 
 enum { PUT, OVER, TRANS };       /* opaque; colour 0 transparent; and translucent */
 
-extern uint8_t framebuf[ZC210_W * ZC210_H];
+extern uint8_t *framebuf;       /* (ZC210_W * ZC210_H, the game's being run: zc_select) */
 extern ZcBmp fb_bmp;             /* framebuf, all of it */
+#define ZC_SB_SIZE (512 * 352)    /* scrollbuf's */
+/* Run another game (netplay's copies): its G, picture and scroll buffer */
+void zc_select(ZcGame *g, uint8_t *fb, uint8_t *sb);
+/* zc210_math.c: the same on every machine, for netplay */
+double zc_sin(double x);
+double zc_cos(double x);
+double zc_atan2(double y, double x);
 
 void draw_tile16(const ZcBmp *b, int tile, int x, int y, int cset, int flip, int mode);
 void draw_tile8(const ZcBmp *b, int qtile, int x, int y, int cset, int flip, int mode);
@@ -318,7 +343,7 @@ void sb_to_frame(int sx, int sy);
 void draw_layer(const ZcBmp *b, int type, const ZcScreen *s, const ZcScreen *lay, int x, int y, int yofs);
 void putdoor(int tmp, int side, int door);
 void openshutters(void);
-extern const ZcBmp sb_bmp;
+extern ZcBmp sb_bmp;
 
 /* tiles.cpp's: draw_tile16/8 by another name */
 static inline void overtile16(const ZcBmp *b, int t, int x, int y, int cs, int f) { draw_tile16(b, t, x, y, cs, f, OVER); }
@@ -354,6 +379,9 @@ void jukebox(int index);
 void play_DmapMusic(void);
 void map_bkgsfx(void);           /* (maps.cpp's) */
 bool zc_music_playing(void);     /* midi_isplaying */
+/* The copy heard (netplay; NULL: whichever runs): only it drives the synth */
+extern ZcGame *zc_audible;
+void zc_sound_set_audible(ZcGame *g);
 void zc_sound_load(const char *sf2, const char *dir, const char *qst, char *warn, size_t wl);
 void zc_sound_unload(void);
 void zc_sound_post_load(void);
@@ -550,6 +578,7 @@ enum {
     T_ENDING,       /* saved_Zelda's ending (zc_ending) */
     T_ZAP,          /* zapout (a[0] 0) and zapin (1) */
     T_WAVY,         /* wavyout (0) and wavyin (1) */
+    T_SPECTATE,     /* netplay: down, watching the others till respawned */
     T_MAX
 };
 
@@ -559,6 +588,31 @@ int t_register(ZcTask *t);
 int t_details(ZcTask *t);
 int t_gomenu(ZcTask *t);
 void cont_game(void);
+void zc_np_respawn(int dmap, int scr, int x, int y);   /* netplay: back, beside another */
+/* zc210_net.c: another player's copy (not this one's), alive: where */
+const ZcGame *zc_np_peer(int player);
+ZcGame *zc_np_copy(int player);         /* (tests) */
+/* The Links on this screen (zc210_net.c): one, unless netplay's players
+ * share it.  G's Link fields (link, L, life, the B item, bombs, the
+ * hookshot's, magic's ...) are one of them's, the current one; load
+ * another (the others' are kept aside); before each one's animate, where
+ * to go back to should it leave the screen (a split); the alive one
+ * nearest a place; which of them is a player's (-1: not here) */
+int  zc_nlinks(void);
+int  zc_link_cur(void);
+void zc_link_load(int i);
+void zc_link_split_point(void);
+int  zc_link_nearest(zfix x, zfix y);
+int  zc_link_of(int player);
+void link_draw_all(const ZcBmp *b);       /* every Link's (link_draw) */
+void link_draw_under_all(const ZcBmp *b);
+void zc_np_select(int player);          /* (tests: -1 the shown one) */
+int  zc_np_worlds(void);                /* (tests) */
+void zc_np_test_local(int player);      /* (tests: be this player's machine) */   /* NULL: this one's, or down, or none */
+#define NP_COLOR(p) (241 + (p))   /* the players' colours (the GUI palette's, in netplay) */
+#define NP_BLACK    249
+const uint8_t *zc_np_pixels(void);       /* the picture, with the others on it */
+void zc_np_palette(uint32_t argb[256]);  /* the players' colours */
 void reset_status(void);
 void dointro(void);
 int t_ganon(ZcTask *t);         /* zc210_ending.c */

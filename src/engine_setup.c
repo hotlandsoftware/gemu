@@ -65,7 +65,16 @@ static const GemuArgsDef def = {
         "its details.  Saves go in ~/.gemu/zclassic-2.10/QUEST.sav (on Windows\n"
         "%LOCALAPPDATA%\\gemu\\zclassic-2.10\\)\n"
         "\nMonitor: 'quest' shows the quest and where Link is, 'warp <dmap> [screen]'\n"
-        "takes him there\n",
+        "takes him there\n"
+        "\nNetplay (Netplay > Connect..., or the monitor's 'netplay'): up to 8\n"
+        "players over Kaillera, each with their own Link, starting the quest\n"
+        "afresh.  Players on the same screen share it: the same enemies, doors\n"
+        "and each other's swords, boomerangs and other weapons.  Items, rupees,\n"
+        "keys, magic, heart containers, dungeons and secrets are everyone's;\n"
+        "bombs and hearts are each player's own, but what heals one heals all.\n"
+        "Someone who's down watches the others (Left/Right) and comes back\n"
+        "beside the one watched (A); when everyone's down it's CONTINUE or\n"
+        "QUIT.  Everyone needs the same quest file.\n",
 };
 
 int engine_setup(int argc, char *argv[]) {

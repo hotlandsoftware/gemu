@@ -2792,8 +2792,13 @@ void domoney(void)
         return;
     }
 
-    if (G.frame & 1) {
+    /* (netplay: the rupies are everyone's, so only one copy a frame counts them) */
+    if ((G.frame & 1) && G.np_money_done)
         sfxon = true;
+    else if (G.frame & 1) {
+        sfxon = true;
+        if (G.np_players)
+            G.np_money_done = true;
         if (G.drupy > 0) {
             int max = 255;
             if (current_item(itype_wallet) == 1)
@@ -2831,9 +2836,14 @@ void domagic(void)      //basically a copy of domoney()
         return;
     }
 
+    /* (netplay: as domoney's) */
+    bool step = (G.frame & 1) && !G.np_magic_done;
+    if ((G.frame & 1) && G.np_players)
+        G.np_magic_done = true;
     if (G.dmagic > 0) {
-        if (G.frame & 1) {
+        if (G.frame & 1)
             sfxon = true;
+        if (step) {
             if (G.magic < G.maxmagic) {
                 G.magic += MAGICPERBLOCK / 4;
                 G.dmagic -= MAGICPERBLOCK / 4;
@@ -2845,8 +2855,9 @@ void domagic(void)      //basically a copy of domoney()
         if (sfxon && !G.lensclk)
             sfx1(SFX_MSG);
     } else {
-        if (G.frame & 1) {
+        if (G.frame & 1)
             sfxon = true;
+        if (step) {
             if (G.magic > 0) {
                 G.magic -= 2 * G.magicdrainrate;
                 G.dmagic += 2 * G.magicdrainrate;

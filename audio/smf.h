@@ -20,6 +20,7 @@ typedef struct SmfSong SmfSong;
 SmfSong *smf_parse(const void *data, size_t n, char *err, size_t errlen);
 void     smf_free(SmfSong *s);
 uint32_t smf_length_ticks(const SmfSong *s);   /* tick of the last event */
+uint64_t smf_us_at(const SmfSong *s, uint32_t tick);  /* the time at a tick (by its tempos) */
 int      smf_ppqn(const SmfSong *s);           /* ticks per quarter note */
 
 typedef struct {

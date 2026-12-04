@@ -736,12 +736,16 @@ int t_details(ZcTask *t)
 /* ── Game over: continue, save, retry ────────────────────────────────────── */
 
 static const char *const gameover_options[3] = { "CONTINUE", "SAVE", "RETRY" };
+static const char *const np_gameover_options[2] = { "CONTINUE", "QUIT" };
 
-/* a: pos, f (-1: choosing; then the choice flashing to 65) */
+/* a: pos, f (-1: choosing; then the choice flashing to 65).  Netplay (when
+ * everyone's down): CONTINUE or QUIT (the machine leaves the game) */
 int t_gomenu(ZcTask *t)
 {
     int *a = t->a;
     const ZcColors *col = &Q->colors;
+    int n = G.np_players ? 2 : 3;
+    const char *const *opt = G.np_players ? np_gameover_options : gameover_options;
     switch (t->pc) {
     case 0:
         kill_sfx();
@@ -757,11 +761,11 @@ int t_gomenu(ZcTask *t)
         if (a[1] == -1) {
             if (rbtn(ZC210_UP)) {
                 sfx1(SFX_CHINK);
-                a[0] = a[0] == 0 ? 2 : a[0] - 1;
+                a[0] = a[0] == 0 ? n - 1 : a[0] - 1;
             }
             if (rbtn(ZC210_DOWN)) {
                 sfx1(SFX_CHINK);
-                a[0] = (a[0] + 1) % 3;
+                a[0] = (a[0] + 1) % n;
             }
             if (rbtn(ZC210_START))
                 ++a[1];
@@ -769,12 +773,12 @@ int t_gomenu(ZcTask *t)
         if (a[1] >= 0 && ++a[1] == 65)
             done = true;
         memset(framebuf, 0, ZC210_W * ZC210_H);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < n; i++) {
             int c = col->text;
             /* (the choice: redrawn every 4th frame, lit and not) */
             if (i == a[0] && a[1] >= 4)
                 c = (a[1] & ~3 & 4) ? col->text : col->caption;
-            textout(&fb_bmp, gameover_options[i], 88, 72 + i * 24, c, -1);
+            textout(&fb_bmp, opt[i], 88, 72 + i * 24, c, -1);
         }
         rectfill(&fb_bmp, 72, 72, 79, 127, 0);
         draw_tile8(&fb_bmp, 2, 72, a[0] * 24 + 72, 1, 0, PUT);
@@ -792,10 +796,18 @@ int t_gomenu(ZcTask *t)
             cont_game();
             return DONE;
         }
+        if (G.np_players) {
+            G.np_quit = true;
+            t->pc = 4;
+            return YIELD;
+        }
         if (a[0] == 1)
             save_game();
         zc_to_title();
         return CALL;
+    case 4:                         /* netplay: quit (till the machine leaves) */
+        memset(framebuf, 0, ZC210_W * ZC210_H);
+        return YIELD;
     }
     return DONE;
 }

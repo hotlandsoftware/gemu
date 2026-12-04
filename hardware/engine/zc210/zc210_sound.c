@@ -43,6 +43,37 @@ static MidiSynth *new_synth(int rate)
     return m;
 }
 
+/* Netplay runs a copy of the game for each player: the one watched is
+ * heard, the others' music and sounds go on in their G, silently.  (The
+ * synth isn't the game's state: only the copy heard touches it.) */
+ZcGame *zc_audible;
+
+static bool audible(void)
+{
+    return !zc_audible || zc_g == zc_audible;
+}
+
+static MidiSynth *synth(void)
+{
+    return audible() ? S.synth : NULL;
+}
+
+void zc_sound_set_audible(ZcGame *g)
+{
+    if (g == zc_audible)
+        return;
+    zc_audible = g;
+    S.loaded_for = -1;          /* (the synth's channels as that copy's music has them) */
+    if (S.synth)
+        msynth_reset(S.synth);
+    /* what that copy started while unheard never moved on: only its loops
+     * (the sea, the boss's roar) carry on (cosmetic: no hash, no logic) */
+    if (g)
+        for (int i = 0; i < SFX_COUNT; i++)
+            if (!g->voice[i].loop)
+                g->voice[i].on = 0;
+}
+
 static SmfPlayer *player(void)
 {
     return (SmfPlayer *)(void *)G.music_player;
@@ -218,13 +249,29 @@ static int32_t beats(const SmfSong *s, int32_t b)
 
 void music_stop(void)
 {
-    if (G.music_on && S.synth)
-        smf_stop(player(), S.synth);
+    if (G.music_on && (S.synth || G.np_players))
+        smf_stop(player(), synth());
     G.music_on = 0;
 }
 
 bool zc_music_playing(void)
 {
+    if (G.np_players) {
+        /* netplay: by the frames since it started, not by what's been heard
+         * (the same on every player's machine, with or without the synth) */
+        if (!G.music_on)
+            return false;
+        const ZcTune *t = tune(G.sel_music);
+        SmfSong *s = song(G.sel_music);
+        if (!t || !s)
+            return false;
+        if (t->loop)
+            return true;
+        uint64_t from = t->start > 0 ? smf_us_at(s, (uint32_t)beats(s, t->start)) : 0;
+        uint64_t len = smf_us_at(s, smf_length_ticks(s));
+        uint64_t played = (uint64_t)(uint32_t)(G.frame - G.music_start) * 1000000u / 60u;
+        return from + played < len;
+    }
     return G.music_on && smf_playing(player());
 }
 
@@ -250,10 +297,12 @@ void jukebox(int index)
     if (!s || !t)
         return;
     smf_play(player(), s, S.rate, t->loop, beats(s, t->loop_start), beats(s, t->loop_end));
-    if (t->start > 0 && S.synth)
-        smf_seek(player(), s, S.synth, (uint32_t)beats(s, t->start));
+    if (t->start > 0 && (S.synth || G.np_players))
+        smf_seek(player(), s, synth(), (uint32_t)beats(s, t->start));
     G.music_on = 1;
-    S.loaded_for = index;
+    G.music_start = G.frame;
+    if (audible())
+        S.loaded_for = index;
 }
 
 void play_DmapMusic(void)
@@ -298,7 +347,7 @@ static void mix_music(float *l, float *r, unsigned n)
         r += k;
         n -= k;
     }
-    if (!smf_playing(player()))
+    if (!smf_playing(player()) && !G.np_players)   /* (netplay: zc_music_playing's frames say) */
         G.music_on = 0;
 }
 

@@ -15,6 +15,13 @@
  * (the engine's sfx voices and MIDI synth).  Page Up/Down (and the monitor's
  * warp) jump about the quest, for trying things; Home goes back to the
  * select screen.  Typed keys go to the engine for name entry.
+ *
+ * Netplay (Netplay > Connect..., or the monitor's netplay command): a game
+ * of the quest for up to 8 players over Kaillera, each with their own Link
+ * (zc210_net.c), which isn't in ZC.  Everyone needs the same quest file:
+ * the game's name carries a hash of it, and a game of another quest (or of
+ * another emulator - the NES's) can't be joined.  The player's own game is
+ * kept aside meanwhile; the jumps, Home and the warp are off.
  */
 #include "engine.h"
 #include "zc210.h"
@@ -26,6 +33,10 @@
 #include "gemu/audio_out.h"
 #include "gemu/gemu_display.h"
 #include "gemu/monitor.h"
+#include "gemu/netplay.h"
+#include "gemu/netplay_dialog.h"
+#include "gemu/sha256.h"
+#include "gemu/gemu.h"
 #include "gemu/screendump.h"
 #include "gemu/util.h"
 #include <stdint.h>
@@ -89,6 +100,146 @@ struct Zc210State {
 
 static void trim(char *dst, size_t n, const char *src);
 
+/* ── Netplay ─────────────────────────────────────────────────────────────── */
+
+#define NP_SYNC_FRAMES 300              /* compare the games every 5 s */
+
+static Netplay       *g_np;
+static NetplayDialog *g_np_dialog;
+static uint64_t       g_np_frame;
+static uint32_t       g_np_buttons[NETPLAY_MAX_PLAYERS];
+static bool           g_np_have;        /* everyone's buttons for the next frame */
+
+/* ZC's 11 buttons in Kaillera's 2 bytes: 0-7, then 8-10 above byte 1's
+ * bit 0 (the session's reset bit, unused here) */
+static void np_pack(uint32_t b, uint8_t out[NETPLAY_INPUT_BYTES])
+{
+    out[0] = (uint8_t)b;
+    out[1] = (uint8_t)((b >> 8 & 7) << 1);
+}
+
+static uint32_t np_unpack(const uint8_t *in)
+{
+    return in[0] | (uint32_t)(in[1] >> 1 & 7) << 8;
+}
+
+static void np_begin(int player, int players)
+{
+    if (!zc210_np_begin(players, player - 1)) {
+        netplay_note(g_np, "Couldn't start the game - leaving it");
+        netplay_leave_game(g_np);
+        return;
+    }
+    /* the names over the Links: the room's players, in order */
+    NetplayUser u[NETPLAY_MAX_PLAYERS];
+    NetplayInfo in;
+    netplay_info(g_np, &in);
+    int n = netplay_room(g_np, u, NETPLAY_MAX_PLAYERS);
+    for (int p = 0; p < players; p++)
+        zc210_np_set_name(p, p < n ? u[p].name : "");
+    zc210_np_set_name(player - 1, in.user);
+    g_np_frame = 0;
+    g_np_have = false;
+    netplay_note(g_np, "Quest started - player %d of %d", player, players);
+    netplay_ready(g_np);
+}
+
+static void np_end(void)
+{
+    if (!zc210_np_active())
+        return;
+    zc210_np_end();
+    g_np_have = false;
+    netplay_note(g_np, "Netplay game over - back to your own game");
+}
+
+/* Before a frame: false while the others' buttons haven't come (run
+ * nothing this time round).  Only once the last ones have been played: a
+ * pass of the run loop needn't run a frame, and every machine has to play
+ * every one of them */
+static bool np_frame(uint32_t local)
+{
+    int player, players;
+    if (g_np && netplay_take_start(g_np, &player, &players))
+        np_begin(player, players);
+    if (!zc210_np_active())
+        return true;
+    if (zc210_np_quit()) {              /* QUIT, when everyone was down */
+        netplay_leave_game(g_np);
+        np_end();
+        return true;
+    }
+    uint8_t mine[NETPLAY_INPUT_BYTES], all[NETPLAY_MAX_PLAYERS * NETPLAY_INPUT_BYTES];
+    np_pack(local, mine);
+    int r = netplay_frame(g_np, mine, all, &players);
+    if (r < 0) {
+        np_end();
+        return true;
+    }
+    if (r == 0)
+        return false;
+    for (int p = 0; p < NETPLAY_MAX_PLAYERS; p++)
+        g_np_buttons[p] = p < players ? np_unpack(all + p * NETPLAY_INPUT_BYTES) : 0;
+    g_np_have = true;
+    return true;
+}
+
+static void np_run_frame(void)
+{
+    if (!g_np_have)
+        return;
+    g_np_have = false;
+    zc210_np_frame(g_np_buttons);
+    if (++g_np_frame % NP_SYNC_FRAMES == 0)
+        netplay_sync_hash(g_np, g_np_frame, zc210_np_hash());
+}
+
+/* "the quest [hash]": what has to match for the games to stay in step */
+static void np_game_name(const char *qst, char *out, size_t len)
+{
+    char base[256];
+    const char *b = strrchr(qst, '/');
+#ifdef _WIN32
+    const char *b2 = strrchr(qst, '\\');
+    if (b2 > b) b = b2;
+#endif
+    snprintf(base, sizeof base, "%s", b ? b + 1 : qst);
+    char *dot = strrchr(base, '.');
+    if (dot && dot != base) *dot = 0;
+    uint8_t d[GEMU_SHA256_DIGEST_LEN] = { 0 };
+    gemu_sha256_file(qst, d);
+    snprintf(out, len, "%.100s [%02x%02x%02x%02x]", base, d[0], d[1], d[2], d[3]);
+}
+
+static GemuMonCmd cmd_netplay(GemuMonitor *mon, const char *args, void *ud)
+{
+    (void)ud;
+    netplay_monitor(g_np, mon, args);
+    return GEMU_MON_NONE;
+}
+
+static bool np_offline(void *ud)
+{
+    (void)ud;
+    NetplayInfo in;
+    netplay_info(g_np, &in);
+    return in.state == NETPLAY_OFFLINE;
+}
+
+static bool np_online(void *ud) { return !np_offline(ud); }
+
+static void np_show(void *ud)
+{
+    (void)ud;
+    if (g_np_dialog) g_np_dialog->show(g_np_dialog);
+}
+
+static void np_disconnect(void *ud)
+{
+    (void)ud;
+    netplay_disconnect(g_np);
+}
+
 /* ── The engine device ───────────────────────────────────────────────────── */
 
 /* The game's sound to now (as it was since the last frame) */
@@ -104,6 +255,11 @@ static void engine_frame(Zc210Engine *e)
         gemu_stream_update(e->sound);
     uint32_t pressed = e->actions & ~e->prev_actions;
     e->prev_actions = e->actions;
+    if (zc210_np_active()) {            /* (everyone's buttons, no jumps) */
+        e->nkeys = 0;
+        np_run_frame();
+        return;
+    }
     if (pressed & (ACT_DMAP_PREV | ACT_DMAP_NEXT)) {
         Zc210View v;
         zc210_info(&v);
@@ -134,6 +290,8 @@ static void engine_reset(GemuDevice *d, GemuResetKind kind)
     Zc210Engine *e = d->priv;
     (void)kind;
     e->actions = e->prev_actions = 0;
+    if (zc210_np_active())              /* (it'd be one player's only) */
+        return;
     zc210_title();
 }
 
@@ -162,6 +320,10 @@ static void cmd_warp(GemuDevice *d, GemuMonitor *mon, const char *args)
     long dmap = strtol(args, &end, 0);
     if (end == args) {
         gemu_monitor_printf(mon, "usage: warp <dmap> [screen, hex]\n");
+        return;
+    }
+    if (zc210_np_active()) {
+        gemu_monitor_printf(mon, "warp: not during a netplay game\n");
         return;
     }
     long screen = -1;
@@ -384,6 +546,22 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
             return NULL;
         }
     }
+    /* netplay: GEMU's ZClassic only (not its NES, nor other emulators) */
+    char game[NETPLAY_GAME_LEN];
+    np_game_name(cfg->rom, game, sizeof game);
+    g_np = netplay_create("GEMU " GEMU_VERSION_STR " ZClassic 2.10", game);
+    if (g_np) {
+        gemu_monitor_bind(s->monitor, "netplay", cmd_netplay, s);
+#ifdef GEMU_GTK
+        if (s->display && cfg->display_type == GEMU_DISPLAY_GTK) g_np_dialog = netplay_dialog_gtk_create(g_np);
+#endif
+        if (s->display && cfg->display_type == GEMU_DISPLAY_SDL) g_np_dialog = netplay_dialog_sdl_create(g_np);
+        if (g_np_dialog) {
+            gemu_display_add_netplay_item(s->display, "Connect...", np_show, np_offline, s);
+            gemu_display_add_netplay_item(s->display, "Lobby...", np_show, np_online, s);
+            gemu_display_add_netplay_item(s->display, "Disconnect", np_disconnect, np_online, s);
+        }
+    }
     return s;
 }
 
@@ -391,6 +569,13 @@ void engine_zc210_destroy(Zc210State *s)
 {
     if (!s)
         return;
+    np_end();
+    if (g_np_dialog) {
+        g_np_dialog->destroy(g_np_dialog);
+        g_np_dialog = NULL;
+    }
+    netplay_destroy(g_np);
+    g_np = NULL;
     gemu_display_destroy(s->display);
     gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
@@ -436,7 +621,10 @@ void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
         if (!running)
             break;
         bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) {
+        /* netplay: everyone's buttons for this frame, or wait for them
+         * (paused: everyone waits) */
+        bool np_waiting = !paused && !g_np_have && !np_frame(actions & ACT_GAME);
+        if (!paused && !np_waiting) {
             s->e->actions = actions;
             gemu_machine_run_until(s->machine, gemu_timer_expires(s->frame));
             gemu_mixer_run(s->machine);
@@ -446,7 +634,12 @@ void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
             const GemuBitmap *b = gemu_screen_render(s->screen);
             gemu_display_render(s->display, b->pix, b->width, b->height);
         }
-        if (!paused && s->audio) {
+        if (g_np_dialog)
+            g_np_dialog->refresh(g_np_dialog);
+        if (np_waiting) {
+            gemu_sleep_ms(1);           /* (the network sets the pace) */
+            gemu_machine_pace_reset(s->machine);
+        } else if (!paused && s->audio) {
             while (gemu_audio_queued(s->audio) > AUDIO_QUEUE_MAX)
                 gemu_sleep_ms(1);
         } else if (!paused) {

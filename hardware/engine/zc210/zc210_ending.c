@@ -430,9 +430,17 @@ int t_ending(ZcTask *t)
     /* skip_ending: saved, then the select screen */
     reset_status();
     ringcolor();
-    zc_ending_save();
     kill_sfx();
     music_stop();
+    if (G.np_players) {
+        /* netplay: no save file, no select screen - on from the start,
+         * as the save would */
+        G.continue_dmap = Q->init.start_dmap;
+        G.continue_scrn = 0xFF;
+        zc_init_game();
+        return CALL;
+    }
+    zc_ending_save();
     zc_to_title();
     return CALL;
 }

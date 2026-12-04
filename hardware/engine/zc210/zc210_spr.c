@@ -108,8 +108,8 @@ void spr_move_xy(ZcSprite *s, zfix dx, zfix dy)
 void spr_move(ZcSprite *s, zfix st)
 {
     if (s->angular) {
-        s->x += fx_d(cos(s->angle) * fx_tod(st));
-        s->y += fx_d(sin(s->angle) * fx_tod(st));
+        s->x += fx_d(zc_cos(s->angle) * fx_tod(st));
+        s->y += fx_d(zc_sin(s->angle) * fx_tod(st));
         return;
     }
     switch (s->dir) {
@@ -329,6 +329,8 @@ bool list_add(ZcList *l, ZcSprite *s)
         spr_free(s);
         return false;
     }
+    if (l == &G.Lwpns)
+        s->owner = (uint8_t)G.np_player;
     l->s[l->count++] = (uint16_t)(s - G.spr);
     return true;
 }
@@ -441,6 +443,40 @@ void list_animate(ZcList *l)
     }
 }
 
+void list_animate_near(ZcList *l)
+{
+    for (int i = 0; i < l->count; i++) {
+        ZcSprite *s = &G.spr[l->s[i]];
+        if (G.freeze_guys && s->canfreeze)
+            continue;
+        zc_link_load(zc_link_nearest(s->x, s->y));
+        if (sp_animate(s, i)) {
+            list_del(l, i);
+            --i;
+        }
+    }
+}
+
+void list_animate_owned(ZcList *l, int owner)
+{
+    for (int i = 0; i < l->count; i++) {
+        ZcSprite *s = &G.spr[l->s[i]];
+        if (owner >= 0 ? s->owner != owner : zc_link_of(s->owner) >= 0)
+            continue;
+        if (!(G.freeze_guys && s->canfreeze) && sp_animate(s, i)) {
+            list_del(l, i);
+            --i;
+        }
+    }
+}
+
+/* (a Link's own code, with others on the screen, counts its own weapons:
+ * one boomerang, one sword beam ... each) */
+static inline bool mine(const ZcList *l, const ZcSprite *s)
+{
+    return l != &G.Lwpns || !G.np_lctx || s->owner == G.np_player;
+}
+
 void list_check_conveyor(ZcList *l)
 {
     for (int i = 0; i < l->count; i++)
@@ -467,7 +503,7 @@ int list_idCount_m(const ZcList *l, int id, int mask)
 {
     int c = 0;
     for (int i = 0; i < l->count; i++)
-        if ((G.spr[l->s[i]].id & mask) == (id & mask))
+        if ((G.spr[l->s[i]].id & mask) == (id & mask) && mine(l, &G.spr[l->s[i]]))
             ++c;
     return c;
 }
@@ -475,7 +511,7 @@ int list_idCount_m(const ZcList *l, int id, int mask)
 int list_idFirst_m(const ZcList *l, int id, int mask)
 {
     for (int i = 0; i < l->count; i++)
-        if ((G.spr[l->s[i]].id & mask) == (id & mask))
+        if ((G.spr[l->s[i]].id & mask) == (id & mask) && mine(l, &G.spr[l->s[i]]))
             return i;
     return -1;
 }
@@ -483,7 +519,7 @@ int list_idFirst_m(const ZcList *l, int id, int mask)
 int list_idLast_m(const ZcList *l, int id, int mask)
 {
     for (int i = l->count - 1; i >= 0; i--)
-        if ((G.spr[l->s[i]].id & mask) == (id & mask))
+        if ((G.spr[l->s[i]].id & mask) == (id & mask) && mine(l, &G.spr[l->s[i]]))
             return i;
     return -1;
 }
