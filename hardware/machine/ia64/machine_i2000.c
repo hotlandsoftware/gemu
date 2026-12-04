@@ -18,6 +18,7 @@
 #include "timer/mc146818.h"
 #include "input_menu.h"
 #include "rage128.h"
+#include "stdvga.h"
 #include "network/e100.h"
 #include "storage/lsi53c895a.h"
 #include "input/ps2_host.h"
@@ -342,9 +343,13 @@ struct Ia64I2000State {
      * frame buffer and the video BIOS image are host-owned buffers, saved
      * and restored with the machine's snapshots separately from the structs. */
     bool      video_enabled;
+    /* -vga std: QEMU's standard VGA (Bochs VBE) with SeaVGABIOS, instead
+     * of the Rage 128 and ATI's BIOS; same PCI slot. */
+    bool      video_std;
     Vga       vga;
     Rage128   rage128;
-    uint8_t  *vram;                 /* RAGE128_VRAM_SIZE bytes */
+    StdVga    stdvga;
+    uint8_t  *vram;                 /* STDVGA_ or RAGE128_VRAM_SIZE bytes */
     uint8_t  *video_rom;
     uint32_t  video_rom_len;
     /* The onboard Intel 82559 10/100 Base-T LAN (-net nic): the card is
@@ -1325,6 +1330,7 @@ I2000_DEVICE_TYPE(i2000_uart_type, "i2000-com1", "COM1 16550");
 I2000_DEVICE_TYPE(i2000_ide_type, "i2000-ide", "CMD649 IDE, disk and CD-ROM");
 I2000_DEVICE_TYPE(i2000_smbus_type, "i2000-smbus", "SMBus: SPD, cartridge ROMs, LM87");
 I2000_DEVICE_TYPE(i2000_video_type, "rage128", "ATI Rage 128 (VGA)");
+I2000_DEVICE_TYPE(i2000_stdvga_type, "stdvga", "standard VGA (Bochs VBE)");
 I2000_DEVICE_TYPE(i2000_nic_type, "e100", "Intel 82559 LAN");
 I2000_DEVICE_TYPE(i2000_scsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
 I2000_DEVICE_TYPE(i2000_audio_type, "i2000-audio", "PCI audio");
@@ -1456,7 +1462,11 @@ static bool i2000_state_register(Ia64I2000State *s, const Ia64Config *cfg) {
     } else {
         ok = false;
     }
-    if (s->video_enabled)
+    if (s->video_enabled && s->video_std)
+        ok &= (d = i2000_part(s, &i2000_stdvga_type, "stdvga")) &&
+              vga_state_add(d, "vga.", &s->vga) && stdvga_state_add(d, "", &s->stdvga) &&
+              gemu_state_add(d, "vram", s->vram, 1, STDVGA_VRAM_SIZE);
+    else if (s->video_enabled)
         ok &= (d = i2000_part(s, &i2000_video_type, "video")) &&
               vga_state_add(d, "vga.", &s->vga) && rage128_state_add(d, "", &s->rage128) &&
               gemu_state_add(d, "vram", s->vram, 1, RAGE128_VRAM_SIZE);
@@ -1804,7 +1814,9 @@ static void i2000_memory_changed(Ia64I2000State *s) {
  * cards' state but not these pointers. */
 static void i2000_pci_wire(Ia64I2000State *s) {
     pci_bus_init(&s->pci);
-    if (s->video_enabled)
+    if (s->video_enabled && s->video_std)
+        pci_bus_add(&s->pci, 0, RAGE128_PCI_DEV, 0, &stdvga_pci_ops, &s->stdvga);
+    else if (s->video_enabled)
         pci_bus_add(&s->pci, 0, RAGE128_PCI_DEV, 0, &rage128_pci_ops, &s->rage128);
     pci_bus_add(&s->pci, 0, CMD649_PCI_DEV, CMD649_PCI_FUN, &cmd649_pci_ops, &s->cmd649);
     pci_bus_add(&s->pci, 0, AUDIO_PCI_DEV, 0, &pci_audio_pci_ops, &s->audio);
@@ -2560,20 +2572,22 @@ static bool i2000_rage_dma_write(void *opaque, uint64_t addr, const void *buf,
 }
 
 static void i2000_rage_dma_poll(Ia64I2000State *s) {
-    if (!s->video_enabled) return;
+    if (!s->video_enabled || s->video_std) return;
     const Rage128Dma dma = {i2000_rage_dma_read, i2000_rage_dma_write, s};
     rage128_cce_tick(&s->rage128, &dma);
 }
 
-/* Install the card's video BIOS image (a PCI expansion ROM, at most 128 KiB). */
+/* Install the card's video BIOS image (a PCI expansion ROM, at most 128 KiB
+ * for the Rage 128, 64 KiB for the standard VGA). */
 bool ia64_i2000_load_video_rom(Ia64I2000State *s, const char *path) {
     if (!s->video_enabled)
         return false;
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
-    uint8_t *rom = malloc(RAGE128_ROM_BAR_SIZE);
-    size_t len = rom ? fread(rom, 1, RAGE128_ROM_BAR_SIZE, f) : 0;
+    const size_t max = s->video_std ? STDVGA_ROM_BAR_SIZE : RAGE128_ROM_BAR_SIZE;
+    uint8_t *rom = malloc(max);
+    size_t len = rom ? fread(rom, 1, max, f) : 0;
     bool ok = rom && len >= 0x1c && rom[0] == 0x55 && rom[1] == 0xaa &&
               fgetc(f) == EOF;
     fclose(f);
@@ -2585,7 +2599,10 @@ bool ia64_i2000_load_video_rom(Ia64I2000State *s, const char *path) {
     free(s->video_rom);
     s->video_rom = rom;
     s->video_rom_len = (uint32_t)len;
-    rage128_set_rom(&s->rage128, rom, (uint32_t)len);
+    if (s->video_std)
+        stdvga_set_rom(&s->stdvga, rom, (uint32_t)len);
+    else
+        rage128_set_rom(&s->rage128, rom, (uint32_t)len);
     return true;
 }
 
@@ -2735,7 +2752,11 @@ static uint32_t i2000_pic_w = 640, i2000_pic_h = 480;
 static void i2000_render_frame(Ia64I2000State *s) {
     uint32_t w = 0, h = 0, y0, y1;
     bool shown = false;
-    if (s->video_enabled) {
+    if (s->video_enabled && s->video_std) {
+        shown = stdvga_scanout(&s->stdvga, s->fb, FB_W, FB_H, &w, &h) ||
+                vga_blit_ex(&s->vga, s->fb, FB_W, FB_H, 640, 480, 1, &w, &h,
+                            true, &y0, &y1);
+    } else if (s->video_enabled) {
         rage128_tick(&s->rage128);
         shown = rage128_scanout(&s->rage128, s->fb, FB_W, FB_H, &w, &h,
                                 true, &y0, &y1) ||
@@ -3940,8 +3961,10 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
     /* The parts the core machine's devices save (i2000_core_create()) exist
      * before it: memory, the video card's frame buffer, the processor. */
     s->video_enabled = cfg->vga && strcmp(cfg->vga, "none") != 0;
+    s->video_std = s->video_enabled && strcmp(cfg->vga, "std") == 0;
     s->nic_enabled = cfg->nic != NULL;
-    if (s->video_enabled && !(s->vram = calloc(1, RAGE128_VRAM_SIZE))) {
+    if (s->video_enabled &&
+        !(s->vram = calloc(1, s->video_std ? STDVGA_VRAM_SIZE : RAGE128_VRAM_SIZE))) {
         fprintf(stderr, "gemu: cannot allocate video memory\n");
         ia64_i2000_destroy(s);
         return NULL;
@@ -3969,13 +3992,25 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
         /* the display card's legacy window, over RAM */
         i2000_map_window(s, false, I2000_VGA_BASE, I2000_VGA_SIZE, mem_vga, 1,
                          "legacy VGA window");
-        vga_init(&s->vga, s->vram, RAGE128_VRAM_SIZE);
-        Rage128Wiring wiring = i2000_rage_wiring(s);
-        rage128_init(&s->rage128, &s->vga, &wiring);
-        /* The card's own BIOS, found by -rom DIR's SHA-256 scan. */
-        if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom))
-            fprintf(stderr, "Rage 128 video BIOS not found - point -rom at"
-                    "folder holding it\n");
+        if (s->video_std) {
+            vga_init(&s->vga, s->vram, STDVGA_VRAM_SIZE);
+            StdVgaWiring wiring = { .max_w = FB_W, .max_h = FB_H,
+                                    .clock = i2000_rage_clock, .clock_hz = I2000_ITC_HZ,
+                                    .opaque = s };
+            stdvga_init(&s->stdvga, &s->vga, &wiring);
+            /* SeaVGABIOS (vgabios-stdvga.bin): -rom DIR's scan, else QEMU's. */
+            if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom))
+                fprintf(stderr, "gemu: no standard VGA BIOS (vgabios-stdvga.bin, from "
+                        "QEMU or SeaBIOS) - put it in the -rom folder\n");
+        } else {
+            vga_init(&s->vga, s->vram, RAGE128_VRAM_SIZE);
+            Rage128Wiring wiring = i2000_rage_wiring(s);
+            rage128_init(&s->rage128, &s->vga, &wiring);
+            /* The card's own BIOS, found by -rom DIR's SHA-256 scan. */
+            if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom))
+                fprintf(stderr, "Rage 128 video BIOS not found - point -rom at"
+                        "folder holding it\n");
+        }
     }
     if (cfg->nic) {
         /* The SDV EFI expects the integrated 82559 to supply an EFI UNDI
@@ -4543,7 +4578,9 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
     mc146818_clock_restart(&s->rtc);        /* the RTC keeps running */
     i2000_sample_ratio_latch(s);
     merced_reset(s->cpu);
-    if (s->video_enabled)
+    if (s->video_enabled && s->video_std)
+        stdvga_reset(&s->stdvga);
+    else if (s->video_enabled)
         rage128_reset(&s->rage128);
     if (s->nic_enabled)
         e100_reset(&s->nic);

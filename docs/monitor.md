@@ -221,7 +221,7 @@ Run `help` on any machine for the authoritative list: it shows the commands that
 | `mouse`, `mousemove`, `mouseclear`, `mousestate` | um6578, asobou, czdf1 (`mousemove`, `mousestate` also i2000) | drive a synthetic mouse |
 | `key`, `trace`, `history`, `calls`, `dump`, `vhptstats`, `faultstats` | i2000, generic-ia64 | IA-64 debugging |
 | `atapistate` | i2000, generic-ia64 | ATAPI CD-ROM state (the device's own) |
-| `vgareg`, `vgapeek` | i2000, generic-ia64 | VGA registers / plane bytes (on the i2000, the Rage 128's VGA core) |
+| `vgareg`, `vgapeek` | i2000, generic-ia64 | VGA registers / plane bytes (on the i2000, the display card's VGA core: the Rage 128's or, with `-vga std`, the standard VGA's) |
 | `input` | i2000, generic-ia64 | keyboard controller and key backlog (i2000: also PIT) |
 | `panel`, `mousekick`, `iosapic`, `audio` | i2000 | i2000 debugging: front panel; I/O SAPIC, PIC and CPU interrupt state; sound card and host audio |
 | `irqs` | i2000 | the interrupt lines: each one's 8259 input, GSI, I/O SAPIC entry, current route (sapic, legacy, none), legacy latch and last edge sent, plus the 8259 registers |

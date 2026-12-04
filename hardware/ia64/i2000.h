@@ -55,7 +55,7 @@ typedef struct {
     bool            jit;            /* -accel jit (default) vs interpreter */
     PciAudioModel   sound;          /* -soundhw: onboard CS4281 or alternate */
     /* Option ROMs found by -rom DIR (SHA-256 matched), or NULL. */
-    const char     *video_rom;      /* Rage 128 video BIOS */
+    const char     *video_rom;      /* the display card's video BIOS */
     const char     *nic_rom;        /* 82559 EFI UNDI driver */
     /* -nvram FILE: the firmware's flash database and RTC battery RAM, loaded
      * and saved there instead of the per-firmware default in the config

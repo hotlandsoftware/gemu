@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     const char *name;
@@ -139,6 +140,7 @@ typedef struct {
     char *firmware[IA64_MAX_FIRMWARE];
     int   n_firmware;
     char *video_rom;
+    char *std_vga_rom;      /* SeaVGABIOS, for -vga std */
     char *nic_rom;
 } RomScanCtx;
 
@@ -148,6 +150,9 @@ static bool romdb_add_ia64(const char *path, const char *region, uint32_t addr, 
     if (region && strcmp(region, "vga") == 0) {
         free(ctx->video_rom);
         ctx->video_rom = strdup(path);
+    } else if (region && strcmp(region, "vga-std") == 0) {
+        free(ctx->std_vga_rom);
+        ctx->std_vga_rom = strdup(path);
     } else if (region && strcmp(region, "nic") == 0) {
         free(ctx->nic_rom);
         ctx->nic_rom = strdup(path);
@@ -321,11 +326,14 @@ int ia64_setup(int argc, char *argv[]) {
     cfg.display_type = args.display_type;
     cfg.display_scale = args.display_scale;
     bool is_i2000 = strcmp(alias, "generic-ia64") != 0;
-    /* The i2000's display is the Rage 128 and its own video BIOS; "std" is
-     * the generic machine's plain VGA. */
+    /* The i2000's display is the Rage 128 and its own video BIOS, or with
+     * -vga std QEMU's standard VGA and SeaVGABIOS; "std" is the generic
+     * machine's plain VGA. */
     cfg.vga = args.vga ? args.vga : (is_i2000 ? "rage128" : "std");
-    if (is_i2000 && strcmp(cfg.vga, "std") == 0) {
-        fprintf(stderr, "gemu: %s has a Rage 128 display (-vga rage128) or none (-vga none)\n", alias);
+    if (is_i2000 && strcmp(cfg.vga, "rage128") != 0 && strcmp(cfg.vga, "std") != 0 &&
+        strcmp(cfg.vga, "none") != 0) {
+        fprintf(stderr, "gemu: %s has a Rage 128 display (-vga rage128), the standard "
+                "VGA (-vga std) or none (-vga none)\n", alias);
         return 1;
     }
     cfg.no_shutdown = args.no_shutdown;
@@ -342,6 +350,20 @@ int ia64_setup(int argc, char *argv[]) {
                     "(-bios FILE selects one)\n", alias, rom_arg, roms.firmware[i]);
     }
     cfg.video_rom = roms.video_rom;
+    if (is_i2000 && strcmp(cfg.vga, "std") == 0) {
+        /* SeaVGABIOS: the -rom folder's, else an installed QEMU's or
+         * SeaBIOS's (any release: it is a PCI option ROM like any other). */
+        static const char *const sys[] = {
+            "/usr/share/qemu/vgabios-stdvga.bin",
+            "/usr/share/seabios/vgabios-stdvga.bin",
+            "/usr/local/share/qemu/vgabios-stdvga.bin",
+            "/opt/homebrew/share/qemu/vgabios-stdvga.bin",
+        };
+        cfg.video_rom = roms.std_vga_rom;
+        for (size_t k = 0; !cfg.video_rom && k < sizeof sys / sizeof *sys; k++)
+            if (access(sys[k], R_OK) == 0)
+                cfg.video_rom = sys[k];
+    }
     cfg.nic_rom = roms.nic_rom;
 
     /* Networking, QEMU-style: an 82559 is each machine's one adapter (the
