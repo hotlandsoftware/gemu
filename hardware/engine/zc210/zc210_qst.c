@@ -296,6 +296,8 @@ static void read_dmaps(Rd *r, ZcQuest *q)
         rd_str(r, d->name, 21);
         rd_str(r, d->title, 21);
         const uint8_t *intro = rd_take(r, 73);
+        memcpy(d->intro, intro, 72);
+        d->intro[72] = 0;
         bool used = intro[0] || d->name[0] || d->title[0] || d->map || d->level || d->xoff ||
                     d->compass || d->color || d->midi || d->cont || d->type;
         for (int j = 0; j < 8; j++)
@@ -568,7 +570,8 @@ static void read_init(Rd *r, ZcInit *z)
     z->beam_percent = rd8(r);
     memcpy(z->beam_power, rd_take(r, 4), 4);
     z->hookshot_links = rd8(r);
-    rd_skip(r, 2);                    /* the "more..." arrow's position */
+    z->msg_more_x = rd8(r);
+    z->msg_more_y = rd8(r);
     z->subscreen = rd8(r);
     z->start_dmap = rd8(r);
     z->linkwalkstyle = rd8(r);

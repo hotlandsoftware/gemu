@@ -1169,7 +1169,8 @@ void draw_screen(void)
     draw_layer(&fb_bmp, 0, &G.tmpscr0, G.layer, 0, 0, Y);
     draw_layer(&fb_bmp, 1, &G.tmpscr0, G.layer, 0, 0, Y);
     draw_layer(&fb_bmp, -2, &G.tmpscr0, G.layer, 0, 0, Y);
-    /* (lens of truth: draw_lens_under, not yet) */
+    if (G.lensclk)
+        draw_lens_under();
     if (G.anymsg)
         over_playfield(G.msgbuf);
     if (G.anyprice)
@@ -1257,9 +1258,19 @@ void draw_screen(void)
         rectfill(&fb_bmp, 256 - c, 0, 255, 223, 0);
         for (int k = 0; k < 2; k++) {
             const ZcBmp *b = k ? &r : &l;
+            if (G.curtain_guys) {   /* draw_screen_clip_rect_show_guys (the ending's) */
+                list_draw(&G.guys, b, true);
+                list_draw2(&G.guys, b, true);
+            }
             list_draw2(&G.decorations, b, true);
             link_draw(b);
             list_draw(&G.decorations, b, true);
+            if (G.curtain_guys)
+                for (int i = 0; i < G.guys.count; i++) {
+                    ZcSprite *g = list_spr(&G.guys, i);
+                    if (isflier(g->id))
+                        sp_draw(g, b);
+                }
         }
     }
     putsubscr();
@@ -1571,6 +1582,13 @@ void zc210_palette(uint32_t argb[256])
     /* 6-bit components, widened */
     for (int i = 0; i < 256; i++) {
         uint32_t r = G.pal[i][0] & 63, g = G.pal[i][1] & 63, b = G.pal[i][2] & 63;
+        if (G.wavepal) {            /* wavyout/wavyin's wavepal */
+            double p = G.wavepal / 126.0;
+            int c[3] = { (int)(r + p * (63 - (int)r)), (int)(g + p * (63 - (int)g)), (int)(b + p * (63 - (int)b)) };
+            for (int k = 0; k < 3; k++)
+                c[k] = c[k] < 0 ? 0 : c[k] > 63 ? 63 : c[k];
+            r = (uint32_t)c[0]; g = (uint32_t)c[1]; b = (uint32_t)c[2];
+        }
         argb[i] = 0xFF000000u | (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
     }
 }

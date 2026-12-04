@@ -547,7 +547,7 @@ static void putsubscr_to(const ZcBmp *b)
         centre(t2, 48, 4, col->text, 0);
     }
 
-    if (col->link_dot != 255) {
+    if (col->link_dot != 255 && !G.nolinkdot) {
         if (type == ZC_DM_OVERWORLD)
             putdot(((G.homescr & 15) << 2) + 17, ((G.homescr & 0xF0) >> 2) + 16, col->link_dot);
         else if (type == ZC_DM_BSOVERWORLD || ((type == ZC_DM_DUNGEON || type == ZC_DM_CAVE) && G.scr < 128))

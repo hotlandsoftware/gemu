@@ -117,6 +117,7 @@ typedef struct {
     uint8_t map, level, xoff, compass, color, midi, cont, type;
     uint8_t grid[8];
     char    name[22], title[22];
+    char    intro[73];           /* shown the first time he's in the DMap */
     uint16_t minimap_tile[2];    /* the subscreen's map: without, with the level's map */
     uint8_t  minimap_cset[2];
     uint16_t largemap_tile[2];   /* the active subscreen's map of a level: the same */
@@ -178,6 +179,7 @@ typedef struct {
     uint8_t sword_hearts[4];
     uint8_t last_map, last_screen, max_magic, magic;
     uint8_t beam_hearts[4], beam_percent, beam_power[4], hookshot_links;
+    uint8_t msg_more_x, msg_more_y;  /* the "more..." arrow */
     uint8_t subscreen;           /* 0 original, 1 new, 2 revision 2 */
     uint8_t start_dmap, linkwalkstyle;
 } ZcInit;

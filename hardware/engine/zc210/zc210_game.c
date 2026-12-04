@@ -14,6 +14,7 @@
  * after the loop returns.
  */
 #include "zc210_int.h"
+#include <math.h>
 #include <string.h>
 
 static const int lsteps[8] = { 1, 1, 2, 1, 1, 2, 1, 1 };
@@ -140,7 +141,53 @@ int link_modified_y(void)
     return fx_toi(LinkModifiedY());
 }
 
-static void dointro(void) {}
+/* dointro: the DMap's intro, the first time he's in it */
+void dointro(void)
+{
+    if (G.visited_dmaps[G.dmap] != 1) {
+        G.dmapmsgclk = 0;
+        G.visited_dmaps[G.dmap] = 1;
+        G.introclk = G.intropos = 0;
+    }
+}
+
+/* putintro: the intro, a letter at a time (as putmsg) */
+static void putintro(void)
+{
+    const char *intro = Q->dmaps[G.dmap].intro;
+    if (!strcmp("                                                                        ", intro)) {
+        G.introclk = G.intropos = 72;
+        return;
+    }
+    if (G.intropos >= 72)
+        return;
+    if (((G.introclk++) % 6 < 5) && ((!btn(ZC210_A) && !btn(ZC210_B)) || !zc_rule(Q, qr_ALLOWFASTMSG)))
+        return;
+    G.dmapmsgclk = 51;
+    if (G.intropos == 0)
+        while (intro[G.intropos] == ' ')
+            ++G.intropos;
+    sfx1(SFX_MSG);
+    G.anymsg = true;
+    char ch[2] = { intro[G.intropos], 0 };
+    textout(&msg_bmp, ch, ((G.intropos % 24) << 3) + 32, ((G.intropos / 24) << 3) + 40, 1, 0);   /* (CSET(0) + 1) */
+    ++G.intropos;
+    if (intro[G.intropos] == ' ' && intro[G.intropos + 1] == ' ')
+        while (intro[G.intropos] == ' ')
+            ++G.intropos;
+    if (G.intropos >= 72)
+        G.dmapmsgclk = 50;
+}
+
+/* reset_status: everything drawn again, the intro afresh */
+void reset_status(void)
+{
+    G.L.dontdraw = false;
+    G.show_subscreen_dmap_dots = G.show_subscreen_numbers = true;
+    G.show_subscreen_items = G.show_subscreen_life = true;
+    G.introclk = G.intropos = 0;
+    reset_animations();
+}
 
 static void loadside_from_dir(void)
 {
@@ -265,9 +312,10 @@ void lighting(int funct, int dir)
 static void draw_game(void)
 {
     draw_screen();
-    if (G.linkedmsgclk == 1 && Q->weapons[iwMore].tile != 0) {
-        /* (the "more" arrow: putweapon(... wPhantom, 4 ...), not yet) */
-    }
+    if (G.linkedmsgclk == 1 && Q->weapons[iwMore].tile != 0)
+        putweapon(&fb_bmp, Q->init.msg_more_x, Q->init.msg_more_y + 56, wPhantom, 4, UP,
+                  &G.lens_hint_weapon[wPhantom][0], &G.lens_hint_weapon[wPhantom][1]);
+    putintro();
     if (G.dmapmsgclk > 0) {
         LinkFreeze();
         if (G.dmapmsgclk <= 50)
@@ -287,8 +335,10 @@ static void draw_game(void)
         putmsg();
     domoney();
     domagic();
-    if (G.lensclk)
-        --G.lensclk;              /* (draw_lens_over: not yet) */
+    if (G.lensclk) {
+        draw_lens_over();
+        --G.lensclk;
+    }
 }
 
 static int t_game(ZcTask *t)
@@ -613,14 +663,26 @@ static int t_animate(ZcTask *t)
         }
         /* fall through */
     case 2:
-        if (G.L.action == LA_WON) {
+        if (G.L.action == LA_WON) {            /* (zc_state = ZC_WON: the ending) */
             G.task[G.ntask - 2].a[0] = 1;
-            return DONE;
+            t->pc = 99;
+            push(T_ENDING);
+            return CALL;
         }
         if (!G.loaded_guys && G.frame - G.newscr_clk >= 1) {
-            /* (rGANON: ganon_intro, not yet) */
-            loadguys();
+            if (G.tmpscr0.room == rGANON) {     /* ganon_intro */
+                G.loaded_guys = true;
+                if (!(G.lvlitems[G.level] & liBOSS)) {
+                    t->pc = 20;
+                    push(T_GANON);
+                    return CALL;
+                }
+            } else {
+                loadguys();
+            }
         }
+        /* fall through */
+    case 20:
         if (!G.loaded_enemies && G.frame - G.newscr_clk >= 2)
             loadenemies();
         t->pc = 3;
@@ -932,7 +994,14 @@ static int t_scroll(ZcTask *t)
             return CALL;
     }
         /* fall through */
-    case 3:                         /* (sounds of the new screen: not yet) */
+    case 3:                         /* the old screen's sounds that the new hasn't stop looping */
+        if (!(G.tmpscr0.flags & fSEA))
+            adjust_sfx(SFX_SEA, 128, false);
+        if (!(G.tmpscr0.flags & fROAR)) {
+            adjust_sfx(SFX_ROAR, 128, false);
+            adjust_sfx(SFX_VADER, 128, false);
+            adjust_sfx(SFX_DODONGO, 128, false);
+        }
         t->pc = 4;
         /* fall through */
     case 4: {                       /* a frame of the screens moving */
@@ -1194,6 +1263,110 @@ static int t_fade(ZcTask *t)
     return YIELD;
 }
 
+/* draw_fuzzy: the screen kept (zapout's right half of scrollbuf: G.fxbuf)
+ * in blocks of fuzz pixels */
+static void draw_fuzzy(int fuzz)
+{
+    if (fuzz < 1)
+        fuzz = 1;
+    int xstep = 128 % fuzz;
+    if (xstep > 0)
+        xstep = fuzz - xstep;
+    int ystep = 112 % fuzz;
+    if (ystep > 0)
+        ystep = fuzz - ystep;
+    bool firsty = true;
+    for (int y = 0; y < 224;) {
+        const uint8_t *start = &G.fxbuf[y * 256];
+        for (int dy = 0; dy < ystep && dy + y < 224; dy++) {
+            const uint8_t *si = start;
+            uint8_t *di = &framebuf[(y + dy) * ZC210_W];
+            int i = xstep;
+            bool firstx = true;
+            for (int dx = 0; dx < 256; dx++) {
+                *(di++) = si < G.fxbuf + 256 * 224 ? *si : 0;
+                if (++i >= fuzz) {
+                    if (!firstx) {
+                        si += fuzz;
+                    } else {
+                        si += fuzz - xstep;
+                        firstx = false;
+                    }
+                    i = 0;
+                }
+            }
+        }
+        if (!firsty) {
+            y += fuzz;
+        } else {
+            y += ystep;
+            ystep = fuzz;
+            firsty = false;
+        }
+    }
+}
+
+/* zapout (a[0] 0: the screen as it is, fuzzier) and zapin (1: the new
+ * screen, less fuzzy).  a[1]: the step */
+static int t_zap(ZcTask *t)
+{
+    int *a = t->a;
+    if (t->pc == 0) {
+        if (a[0]) {
+            draw_screen();
+            putsubscr();
+        }
+        memcpy(G.fxbuf, framebuf, 256 * 224);
+        a[1] = a[0] ? 24 : 1;
+        t->pc = 1;
+    }
+    if (a[0] ? a[1] < 1 : a[1] > 24)
+        return DONE;
+    draw_fuzzy(a[1]);
+    a[1] += a[0] ? -1 : 1;
+    return YIELD;
+}
+
+/* wavyout (a[0] 0) and wavyin (1): the playfield's rows waved, the
+ * colours whiter (out) or less white (in).  a[1]: i */
+static int t_wavy(ZcTask *t)
+{
+    int *a = t->a;
+    if (t->pc == 0) {
+        draw_screen();
+        putsubscr();
+        memcpy(G.fxbuf, framebuf, 256 * 224);
+        if (a[0]) {
+            loadfullpal();
+            loadlvlpal(Q->dmaps[G.dmap].color);
+            ringcolor();
+        }
+        a[1] = 0;
+        t->pc = 1;
+    }
+    int i = a[1];
+    if (i >= 168) {
+        G.wavepal = 0;
+        return DONE;
+    }
+    /* palpos: 0, 4, ... out; 168, 164, ... in */
+    G.wavepal = a[0] ? 168 - i : i;
+    memcpy(framebuf, G.fxbuf, 256 * 224);
+    for (int j = 0; j < 168; j++) {
+        int ofs = 0;
+        if ((a[0] ? j < 167 - i : j < i) && (j & 1))
+            ofs = (int)(sin((double)(i + j) * 2 * 3.14159265358979323846 / 168.0) * 8);
+        uint8_t *d = &framebuf[(j + 56) * ZC210_W];
+        const uint8_t *src = &G.fxbuf[(j + 56) * 256];
+        for (int k = 0; k < 256; k++) {
+            int sx = k + ofs;
+            d[k] = sx >= 0 && sx < 256 ? src[sx] : 0;
+        }
+    }
+    a[1] += 4;
+    return YIELD;
+}
+
 static int t_open(ZcTask *t)
 {
     if (t->pc == 0) {
@@ -1288,8 +1461,15 @@ bool link_checkspecial(void)
         link_fairycircle();
         return false;
     }
-    if (flag == mfZELDA)
-        return false;               /* (saved_Zelda: not yet) */
+    if (flag == mfZELDA) {          /* saved_Zelda */
+        G.is_playing = false;
+        G.L.action = LA_WON;
+        G.L.hclk = 0;
+        L->x = FX(136);
+        L->y = FX(isdungeon() && G.scr < 128 ? 75 : 73);
+        L->dir = LEFT;
+        return false;
+    }
     if (x & 15) {
         if (COMBOTYPE(x, y) != COMBOTYPE(x + 8, y) && COMBOTYPE(x, y) != cPIT &&
             COMBOTYPE(x + 8, y) != cPIT)
@@ -1554,8 +1734,12 @@ static int t_warp(ZcTask *t)
                 kill_sfx();
             }
             t->pc = 70;
-            if (a[W_WTYPE] == wtIWARPZAP || a[W_WTYPE] == wtIWARPWAVE) {
-                blackscr(24, true);    /* (zapout, wavyout: drawn as black) */
+            if (a[W_WTYPE] == wtIWARPZAP) {
+                push(T_ZAP)->a[0] = 0;          /* zapout */
+                return CALL;
+            }
+            if (a[W_WTYPE] == wtIWARPWAVE) {
+                push(T_WAVY)->a[0] = 0;         /* wavyout */
                 return CALL;
             }
             if (a[W_WTYPE] != wtIWARP) {
@@ -1783,6 +1967,18 @@ static int t_warp(ZcTask *t)
         from_pit();
         face_in();
         markBmap(L->dir ^ 1);
+        t->pc = 72;
+        if (a[W_WTYPE] == wtIWARPZAP) {
+            push(T_ZAP)->a[0] = 1;              /* zapin */
+            return CALL;
+        }
+        if (a[W_WTYPE] == wtIWARPWAVE) {
+            push(T_WAVY)->a[0] = 1;             /* wavyin */
+            return CALL;
+        }
+    }
+        /* fall through */
+    case 72: {
         int x = fx_toi(L->x), y = fx_toi(L->y);
         t->pc = 71;
         if (Q->combos[MAPDATA(x, y - 16)].type == cCAVE) {
@@ -2634,7 +2830,8 @@ static int (*const task_fn[T_MAX])(ZcTask *) = {
     [T_GAME] = t_game, [T_ANIMATE] = t_animate, [T_CHECKSCROLL] = t_checkscroll,
     [T_SCROLL] = t_scroll, [T_STEP] = t_step, [T_WALK] = t_walk, [T_BLACK] = t_black,
     [T_FADE] = t_fade, [T_OPEN] = t_open, [T_SPECIAL] = t_special, [T_WARP] = t_warp,
-    [T_EXITCAVE] = t_exitcave, [T_STEPOUT] = t_stepout, [T_GAMEOVER] = t_gameover,
+    [T_EXITCAVE] = t_exitcave, [T_STEPOUT] = t_stepout, [T_GAMEOVER] = t_gameover, [T_ZAP] = t_zap, [T_WAVY] = t_wavy,
+    [T_GANON] = t_ganon, [T_ENDING] = t_ending,
     [T_START] = t_restart, [T_BIGTRI] = t_bigtri, [T_WAIT] = t_wait,
     [T_POTION] = t_potion, [T_TRIFORCE] = t_triforce, [T_SUBSCR] = t_subscr,
     [T_SELECT] = t_select, [T_REGISTER] = t_register, [T_DETAILS] = t_details,

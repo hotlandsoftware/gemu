@@ -230,6 +230,11 @@ bool zc_music_playing(void)
 
 /* jukebox: a tune, from its start (or where it starts), unless it's
  * already playing */
+bool zc_has_tune(int index)
+{
+    return song(index) != NULL;
+}
+
 void jukebox(int index)
 {
     if (index < 0)

@@ -287,6 +287,19 @@ static void save_game(void)
     write_saves();
 }
 
+const char *zc_save_name(void)
+{
+    return G.currgame >= 0 && G.currgame < savecnt ? saves[G.currgame].name : "";
+}
+
+/* zc_ending's end: he starts again from the start (saved) */
+void zc_ending_save(void)
+{
+    G.continue_dmap = Q->init.start_dmap;
+    G.continue_scrn = 0xFF;
+    save_game();
+}
+
 /* The game afresh, on the select screen (titlescreen) */
 void zc_to_title(void)
 {
@@ -770,10 +783,7 @@ int t_gomenu(ZcTask *t)
         return YIELD;
     }
     case 2:                         /* reset_status; a frame of black */
-        G.L.dontdraw = false;
-        G.show_subscreen_dmap_dots = G.show_subscreen_numbers = true;
-        G.show_subscreen_items = G.show_subscreen_life = true;
-        reset_animations();
+        reset_status();
         memset(framebuf, 0, ZC210_W * ZC210_H);
         t->pc = 3;
         return YIELD;

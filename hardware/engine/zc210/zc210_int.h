@@ -207,6 +207,8 @@ typedef struct {
     int32_t itemindex, wallm_load_clk, sle_x, sle_y, sle_cnt, sle_clk, vhead, guyindex;
     int32_t magicdrainclk, fairy_cnt, cast_tempx, cast_tempy;
     int32_t lens_hint_item[ZC_MAXITEMS][2];
+    int32_t lens_hint_weapon[256][5];   /* MAXWPNS: aclk, aframe, dir, x, y offsets (zc210_lens.c) */
+    int32_t strike_hint, strike_hint_counter, strike_hint_timer;
     int32_t curtain;            /* getTriforce's: draw_screen_clip_rect_x1 (x2 = 255 - it) */
     uint8_t screengrid[22];
     uint8_t pad5_[2];
@@ -257,6 +259,17 @@ typedef struct {
     char     regname[9];
     bool     registering;
     uint8_t  pad8_[6];
+    /* the ending's and the zap/wave warps' pictures: the screen as it was
+     * (zapout's scrollbuf), the credits' scroll (232 rows), the ending's
+     * subscreen and its 32 x 32 piece; kept here so savestates have them */
+    uint8_t  fxbuf[256 * 240];
+    uint8_t  endsub[256 * 56];
+    uint8_t  endtmp[32 * 32];
+    int32_t  wavepal;           /* wavyout/wavyin's palette: how white (0: none) */
+    int32_t  introclk, intropos; /* putintro: the DMap's intro */
+    bool     curtain_guys;      /* draw_screen_clip_rect_show_guys */
+    bool     nolinkdot;         /* the ending's QMisc.colors.link_dot = 255 */
+    uint8_t  pad9_[2];
 } ZcGame;
 
 extern ZcGame G;
@@ -319,6 +332,8 @@ static inline void overtiletranslucent8(const ZcBmp *b, int t, int x, int y, int
 void overtilecloaked16(const ZcBmp *b, int tile, int x, int y, int flip);
 void overcombo(const ZcBmp *b, int x, int y, int cmb, int cset);
 void putcombo(const ZcBmp *b, int x, int y, int cmb, int cset);
+void draw_lens_under(void);           /* the Lens of Truth (zc210_lens.c): what's hidden, */
+void draw_lens_over(void);            /* and the dark round it */
 extern ZcBmp msg_bmp, prices_bmp;     /* msgdisplaybuf, pricesdisplaybuf: G.msgbuf, G.pricesbuf */
 void clear_msgbuf(void);              /* clear_bitmap(msgdisplaybuf) */
 void clear_pricesbuf(void);
@@ -531,6 +546,10 @@ enum {
     T_REGISTER,     /* register_name */
     T_DETAILS,      /* game_details */
     T_GOMENU,       /* game_over: continue, save, retry */
+    T_GANON,        /* ganon_intro */
+    T_ENDING,       /* saved_Zelda's ending (zc_ending) */
+    T_ZAP,          /* zapout (a[0] 0) and zapin (1) */
+    T_WAVY,         /* wavyout (0) and wavyin (1) */
     T_MAX
 };
 
@@ -540,6 +559,13 @@ int t_register(ZcTask *t);
 int t_details(ZcTask *t);
 int t_gomenu(ZcTask *t);
 void cont_game(void);
+void reset_status(void);
+void dointro(void);
+int t_ganon(ZcTask *t);         /* zc210_ending.c */
+int t_ending(ZcTask *t);
+const char *zc_save_name(void); /* the game's save file's name (zc210_title.c) */
+void zc_ending_save(void);      /* the end of the game: saved, to start again */
+bool zc_has_tune(int index);    /* (zc210_sound.c: tunes[index].midi) */
 
 void zc_init_game(void);
 void zc_reset_game(void);       /* G afresh (zc210.c: the frame, the save file, the buttons kept) */
