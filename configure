@@ -153,7 +153,7 @@ FAMILY_SRC = {
         'hardware/engine/zc210/zc210_guys.c', 'hardware/engine/zc210/zc210_wpn.c',
         'hardware/engine/zc210/zc210_en1.c', 'hardware/engine/zc210/zc210_en2.c',
         'hardware/engine/zc210/zc210_en3.c',
-        'hardware/engine/zc210/zc210_sound.c',
+        'hardware/engine/zc210/zc210_sound.c', 'hardware/engine/zc210/zc210_title.c',
         'audio/sf2.c', 'audio/midisynth.c', 'audio/smf.c',
         'hardware/machine/engine/machine_zc210.c',
         'src/engine_setup.c',

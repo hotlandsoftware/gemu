@@ -218,7 +218,7 @@ typedef struct {
      * the music: what (jukebox's sel_music) and where (the sequencer's
      * player, as bytes) */
     struct {
-        uint8_t  on, loop, pan, pad_;
+        uint8_t  on, loop, pan, paused;
         uint32_t pos, frac;     /* source frame, 16-bit fraction */
     } voice[SFX_COUNT];
     int32_t  sel_music;
@@ -230,6 +230,33 @@ typedef struct {
     uint8_t msgbuf[256 * 168], pricesbuf[256 * 168];
     uint8_t temppal[256][3];    /* (wpn's tempal: the palette the lens/ice flash saves) */
     uint8_t deadsub[ZC210_W * 56];  /* the subscreen as it was at game over */
+
+    /* the active subscreen (dosubscr): its items (Sitems), the cursor, and
+     * the playfield as it was when it opened; game.bmaps: the rooms of
+     * each level's map he's been in (bit 7) and the doors (bits 0-3) */
+    struct {
+        ZcSubItem it;
+        int32_t   x, y;
+    } sitems[32];
+    int32_t   nsitems;
+    ZcSubItem sel;
+    uint8_t   subpf[ZC210_W * 168];
+    uint8_t   bmaps[ZC_MAXDMAPS * 64];
+
+    /* gamedata's rest (saved with the game), and the save it's from */
+    int32_t  deaths, wlevel, cheat;
+    uint32_t time;              /* frames played */
+    bool     timevalid;
+    uint8_t  pad7_[3];
+    int32_t  currgame, listpos; /* the save file (-1: none), the select screen's page */
+    /* what's been typed this frame (the name being registered) */
+    uint32_t keybuf[16];
+    int32_t  nkeys;
+    /* the name being registered (the new file isn't a save until it's done,
+     * so a savestate taken before can't leave a half-made one) */
+    char     regname[9];
+    bool     registering;
+    uint8_t  pad8_[6];
 } ZcGame;
 
 extern ZcGame G;
@@ -301,6 +328,8 @@ void sfx_loop(int id, int pan, bool loop);      /* sfx(index, pan, loop) */
 static inline void sfx(int id, int pan) { sfx_loop(id, pan, false); }
 static inline void sfx1(int id) { sfx_loop(id, 128, false); }     /* sfx(id) */
 void stop_sfx(int id);
+void pause_sfx(int id);
+void resume_sfx(int id);
 void cont_sfx(int id);
 void adjust_sfx(int id, int pan, bool loop);
 void kill_sfx(void);
@@ -474,7 +503,48 @@ int  anim_3_4(int clk, int speed);
 void linkstep(void);
 int  link_modified_x(void);
 int  link_modified_y(void);
+/* The tasks (zc210_game.c runs them): what each returns, and what they are */
+enum { YIELD, DONE, CALL };
+
+enum {
+    T_GAME,         /* game_loop, a frame at a time */
+    T_ANIMATE,      /* LinkClass::animate */
+    T_CHECKSCROLL,  /* LinkClass::checkscroll */
+    T_SCROLL,       /* scrollscr(dir, destscr, destdmap) */
+    T_STEP,         /* stepforward(steps) */
+    T_WALK,         /* walkdown, walkup, walkdown2, walkup2 */
+    T_BLACK,        /* blackscr(frames, show subscreen) */
+    T_FADE,         /* fade(level, blackall, fromblack, total) */
+    T_OPEN,         /* openscreen */
+    T_SPECIAL,      /* checkspecial's going into a cave or warp */
+    T_WARP,         /* dowarp(type) */
+    T_EXITCAVE,     /* exitcave */
+    T_STEPOUT,      /* stepout */
+    T_GAMEOVER,     /* gameover, then cont_game */
+    T_START,        /* init_game's and cont_game's and restart_level's ends */
+    T_BIGTRI,       /* getBigTri */
+    T_WAIT,         /* frames of nothing (the whistle's), then what's after */
+    T_POTION,       /* a potion's refill */
+    T_TRIFORCE,     /* getTriforce */
+    T_SUBSCR,       /* dosubscr */
+    T_SELECT,       /* titlescreen: select_game, then init_game (zc210_title.c) */
+    T_REGISTER,     /* register_name */
+    T_DETAILS,      /* game_details */
+    T_GOMENU,       /* game_over: continue, save, retry */
+    T_MAX
+};
+
+ZcTask *task_push(int type);
+int t_select(ZcTask *t);
+int t_register(ZcTask *t);
+int t_details(ZcTask *t);
+int t_gomenu(ZcTask *t);
+void cont_game(void);
+
 void zc_init_game(void);
+void zc_reset_game(void);       /* G afresh (zc210.c: the frame, the save file, the buttons kept) */
+void zc_saves_load(const char *qst);
+void zc_to_title(void);
 void zc_play_at(int dmap, int scr);
 void zc_game_frame(void);
 bool zc_scrolling(void);
@@ -499,3 +569,14 @@ void select_awpn(void);
 int  item_tile_mod(void);
 void ringcolor(void);
 void putsubscr(void);
+void markBmap(int dir);
+void sb_lifemeter(const ZcBmp *b, int x, int y, int life, int maxlife);
+void sb_blueframe(const ZcBmp *b, int x, int y, int xsize, int ysize);
+const char *time_str(uint32_t t);
+int TriforceCount(void);
+/* A 16x16 tile's 128 bytes (a save's icon) */
+void draw_tile16_data(const ZcBmp *b, const uint8_t *data, int x, int y, int cset, int mode);
+void load_sitems(void);
+/* The active subscreen as it is y lines into its scroll (0 or 6: open),
+ * with the cursor or not, onto framebuf */
+void draw_active_subscr(int y, bool cool, bool cursor);

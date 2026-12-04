@@ -16,31 +16,6 @@
 #include "zc210_int.h"
 #include <string.h>
 
-enum { YIELD, DONE, CALL };
-
-enum {
-    T_GAME,         /* game_loop, a frame at a time */
-    T_ANIMATE,      /* LinkClass::animate */
-    T_CHECKSCROLL,  /* LinkClass::checkscroll */
-    T_SCROLL,       /* scrollscr(dir, destscr, destdmap) */
-    T_STEP,         /* stepforward(steps) */
-    T_WALK,         /* walkdown, walkup, walkdown2, walkup2 */
-    T_BLACK,        /* blackscr(frames, show subscreen) */
-    T_FADE,         /* fade(level, blackall, fromblack, total) */
-    T_OPEN,         /* openscreen */
-    T_SPECIAL,      /* checkspecial's going into a cave or warp */
-    T_WARP,         /* dowarp(type) */
-    T_EXITCAVE,     /* exitcave */
-    T_STEPOUT,      /* stepout */
-    T_GAMEOVER,     /* gameover, then cont_game */
-    T_START,        /* init_game's and cont_game's and restart_level's ends */
-    T_BIGTRI,       /* getBigTri */
-    T_WAIT,         /* frames of nothing (the whistle's), then what's after */
-    T_POTION,       /* a potion's refill */
-    T_TRIFORCE,     /* getTriforce */
-    T_MAX
-};
-
 static const int lsteps[8] = { 1, 1, 2, 1, 1, 2, 1, 1 };
 
 /* ── The tasks ─────────────────────────────────────────────────────────── */
@@ -57,6 +32,11 @@ static ZcTask *push(int type)
     memset(t, 0, sizeof *t);
     t->type = type;
     return t;
+}
+
+ZcTask *task_push(int type)
+{
+    return push(type);
 }
 
 /* Has t started another (from somewhere in what it ran)? */
@@ -160,8 +140,6 @@ int link_modified_y(void)
     return fx_toi(LinkModifiedY());
 }
 
-/* (markBmap: the subscreen's map, not yet) */
-static void markBmap(int dir) { (void)dir; }
 static void dointro(void) {}
 
 static void loadside_from_dir(void)
@@ -670,14 +648,23 @@ static int t_animate(ZcTask *t)
     case 5:
         if (G.life > HP_PER_HEART)
             G.heart_beep_timer = -1;
-        /* the buttons: the subscreen, the pause menu and the map aren't
-         * here yet; L and R choose the B item */
-        if (rbtn(ZC210_START) || rbtn(ZC210_SELECT) || rbtn(ZC210_MAP)) {
+        /* the buttons: Start the subscreen (the pause menu and the map
+         * aren't here yet); L and R choose the B item */
+        if (rbtn(ZC210_START)) {
+            G.conveyclk = 3;
+            if (!(G.tmpscr0.flags3 & ZC_F_NOSUBSCR)) {
+                push(T_SUBSCR);
+                t->pc = 6;
+                return CALL;
+            }
+        } else if (rbtn(ZC210_SELECT) || rbtn(ZC210_MAP)) {
         } else if (rbtn(ZC210_L)) {
             select_bwpn(-1, 0);
         } else if (rbtn(ZC210_R)) {
             select_bwpn(1, 0);
         }
+        /* fall through */
+    case 6:
         link_checkstab();
         link_check_conveyor();
         return DONE;
@@ -1459,6 +1446,25 @@ static bool cave_above(void)
 }
 
 /* a: type; wtype, wdmap, wscr, intradmap */
+/* selectWlevel: the whistle's next level with a triforce piece (d: which
+ * way; 0: this one, if it has) */
+static int select_wlevel(int d)
+{
+    if (TriforceCount() == 0)
+        return 0;
+    int l = G.wlevel & 7;
+    do {
+        if (d == 0 && (G.lvlitems[l + 1] & liTRIFORCE))
+            break;
+        else if (d < 0)
+            l = l == 0 ? 7 : l - 1;
+        else
+            l = l == 7 ? 0 : l + 1;
+    } while (!(G.lvlitems[l + 1] & liTRIFORCE));
+    G.wlevel = l;
+    return l;
+}
+
 enum { W_TYPE, W_WTYPE, W_DMAP, W_SCR, W_INTRA, W_C };
 
 static int t_warp(ZcTask *t)
@@ -1474,7 +1480,12 @@ static int t_warp(ZcTask *t)
         case 1:  a[W_WTYPE] = s->sidewarptype; a[W_DMAP] = s->sidewarpdmap; a[W_SCR] = s->sidewarpscr; break;
         default: {                  /* the whistle */
             a[W_WTYPE] = wtWHISTLE;
-            int level = 0;          /* (selectWlevel: the first) */
+            int level = 0;
+            if (G.L.blowcnt == 0)
+                level = select_wlevel(0);
+            else
+                for (int i = 0; i < abs(G.L.blowcnt); i++)
+                    level = select_wlevel(G.L.blowcnt);
             a[W_DMAP] = Q->windwarp[level][0];
             a[W_SCR] = Q->windwarp[level][1];
         }
@@ -2020,7 +2031,7 @@ static void set_life_on_continue(void)
 }
 
 /* cont_game: after game over, at the last entrance */
-static void cont_game(void)
+void cont_game(void)
 {
     reset_some();
     G.dmap = G.lastentrance_dmap;
@@ -2124,6 +2135,7 @@ static int t_gameover(ZcTask *t)
     if (t->pc == 0) {
         G.L.action = LA_NONE;
         G.is_playing = false;
+        G.deaths = G.deaths + 1 < 999 ? G.deaths + 1 : 999;
         L->dir = DOWN;
         music_stop();
         kill_sfx();
@@ -2148,10 +2160,9 @@ static int t_gameover(ZcTask *t)
     if (f >= 353) {
         G.L.action = LA_NONE;
         G.L.dontdraw = false;
-        if (t->pc == 1) {
-            /* (the menu: continue, save, retry - continue) */
+        if (t->pc == 1) {           /* (game_over: the menu) */
             t->pc = 2;
-            cont_game();
+            task_push(T_GOMENU);
             return CALL;
         }
         return DONE;
@@ -2335,6 +2346,79 @@ void link_getTriforce(int id)
 }
 
 /* a: id; f, x, c */
+/* dosubscr: the subscreen scrolls down (3 lines a frame), the B item's
+ * chosen until Start, it scrolls back up; the money and a refill go on.
+ * a: y, miny (0, or 6 with the cool scroll), the frame it opened */
+static int t_subscr(ZcTask *t)
+{
+    int *a = t->a;
+    bool cool = G.COOLSCROLL;
+    switch (t->pc) {
+    case 0:
+        load_sitems();
+        pause_sfx(SFX_BRANG);
+        adjust_sfx(SFX_ER, 128, false);
+        adjust_sfx(SFX_MSG, 128, false);
+        memcpy(G.subpf, framebuf + ZC210_PLAYFIELD_Y * ZC210_W, sizeof G.subpf);
+        a[1] = cool ? 6 : 0;
+        a[0] = 174;
+        a[2] = G.frame;
+        t->pc = 1;
+        /* fall through */
+    case 1:                         /* down */
+        domoney();
+        link_refill();
+        draw_active_subscr(a[0], cool, false);
+        a[0] -= 3;
+        if (a[0] < a[1])
+            t->pc = 2;
+        return YIELD;
+    case 3:                         /* (after a frame of choosing) */
+        if (rbtn(ZC210_START)) {
+            a[0] = a[1];
+            t->pc = 4;
+            goto up;
+        }
+        /* fall through */
+    case 2: {                       /* choosing */
+        int pos = G.bpos;
+        if (rbtn(ZC210_UP))
+            select_bwpn(0, -1);
+        else if (rbtn(ZC210_DOWN))
+            select_bwpn(0, 1);
+        else if (rbtn(ZC210_LEFT))
+            select_bwpn(-1, 0);
+        else if (rbtn(ZC210_RIGHT))
+            select_bwpn(1, 0);
+        else if (rbtn(ZC210_L))
+            select_bwpn(-1, 0);
+        else if (rbtn(ZC210_R))
+            select_bwpn(1, 0);
+        if (pos != G.bpos)
+            sfx1(SFX_CHIME);
+        domoney();
+        link_refill();
+        draw_active_subscr(a[1], cool, true);
+        t->pc = 3;
+        return YIELD;
+    }
+    case 4:                         /* up */
+    up:
+        if (a[0] > 174) {
+            G.nsitems = 0;
+            resume_sfx(SFX_BRANG);
+            G.newscr_clk += G.frame - a[2];
+            return DONE;
+        }
+        domoney();
+        link_refill();
+        draw_active_subscr(a[0], cool, false);
+        a[0] += 3;
+        return YIELD;
+    }
+    return DONE;
+}
+
 static int t_triforce(ZcTask *t)
 {
     int *a = t->a;
@@ -2410,8 +2494,9 @@ static int t_triforce(ZcTask *t)
 
 /* ── init_game ───────────────────────────────────────────────────────── */
 
-/* A new game, from the quest's start (zelda.cpp's init_game, for a game
- * not played before) */
+/* zelda.cpp's init_game: the game in G's gamedata (a save's, or a new
+ * one's) - from the quest's start with its init data if it's not been
+ * played, else where it continues */
 void zc_init_game(void)
 {
     const ZcInit *z = &Q->init;
@@ -2419,13 +2504,16 @@ void zc_init_game(void)
     G.BSZ = zc_rule(Q, qr_BSZELDA);
     setuplinktiles(z->linkwalkstyle);
     G.COOLSCROLL = zc_rule(Q, qr_COOLSCROLL);
-    G.continue_dmap = z->start_dmap;
+    if (!G.hasplayed)
+        G.continue_dmap = z->start_dmap;
+    if (G.continue_dmap < 0 || G.continue_dmap >= ZC_MAXDMAPS)
+        G.continue_dmap = 0;
     G.dmap = G.warpscr = G.worldscr = G.continue_dmap;
-    if (G.dmap >= ZC_MAXDMAPS)
-        G.dmap = 0;
     const ZcDMap *D = &Q->dmaps[G.dmap];
-    G.continue_scrn = 0x80;          /* (a new game: the DMap's continue screen) */
-    G.homescr = G.scr = (D->type & dmfTYPE) == ZC_DM_OVERWORLD ? D->cont : D->cont + D->xoff;
+    if (G.continue_scrn >= 0x80)
+        G.homescr = G.scr = (D->type & dmfTYPE) == ZC_DM_OVERWORLD ? D->cont : D->cont + D->xoff;
+    else
+        G.homescr = G.scr = G.continue_scrn;
     G.lastentrance = G.scr;
     G.lastentrance_dmap = G.dmap;
     G.map = D->map;
@@ -2442,53 +2530,60 @@ void zc_init_game(void)
     ringcolor();
     loadlvlpal(D->color);
 
-    G.maxlife = z->hc * HP_PER_HEART;
-    if (z->sword > 0) G.items[itype_sword] = z->sword;
-    if (z->boomerang > 0) G.items[itype_brang] = z->boomerang;
-    G.items[itype_bomb] = z->bombs;
-    if (z->arrow > 0) G.items[itype_arrow] = z->arrow;
-    if (z->candle > 0) G.items[itype_candle] = z->candle;
-    if (z->whistle > 0) G.items[itype_whistle] = z->whistle;
-    if (z->potion > 0) G.items[itype_potion] = z->potion;
-    if (z->ring > 0) {
-        G.items[itype_ring] = z->ring;
-        ringcolor();
+    if (!G.hasplayed) {
+        G.maxlife = z->hc * HP_PER_HEART;
+        if (z->sword > 0) G.items[itype_sword] = z->sword;
+        if (z->boomerang > 0) G.items[itype_brang] = z->boomerang;
+        G.items[itype_bomb] = z->bombs;
+        if (z->arrow > 0) G.items[itype_arrow] = z->arrow;
+        if (z->candle > 0) G.items[itype_candle] = z->candle;
+        if (z->whistle > 0) G.items[itype_whistle] = z->whistle;
+        if (z->potion > 0) G.items[itype_potion] = z->potion;
+        if (z->ring > 0) {
+            G.items[itype_ring] = z->ring;
+            ringcolor();
+        }
+        G.keys = z->keys;
+        G.maxbombs = z->max_bombs;
+        G.items[itype_wallet] = z->wallet;
+        G.items[itype_sbomb] = z->super_bombs;
+        G.hcpieces = z->hcp;
+        G.rupies = z->rupies;
+        if (z->letter > 0) G.items[itype_letter] = z->letter;
+        if (z->bait) G.items[itype_bait] = z->bait;
+        if (z->wand) G.items[itype_wand] = z->wand;
+        if (z->dins_fire) G.items[itype_dinsfire] = i_dinsfire;
+        if (z->farores_wind) G.items[itype_faroreswind] = i_faroreswind;
+        if (z->nayrus_love) G.items[itype_nayruslove] = i_nayruslove;
+        if (z->bracelet > 0) G.items[itype_bracelet] = z->bracelet;
+        if (z->bow > 0) G.items[itype_bow] = z->bow;
+        if (z->shield > 0) G.items[itype_shield] = z->shield;
+        if (z->raft > 0) G.items[itype_raft] = z->raft;
+        if (z->ladder > 0) G.items[itype_ladder] = z->ladder;
+        if (z->book > 0) G.items[itype_book] = z->book;
+        if (z->key > 0) G.items[itype_magickey] = z->key;
+        if (z->amulet > 0) G.items[itype_amulet] = z->amulet;
+        if (z->flippers > 0) G.items[itype_flippers] = z->flippers;
+        if (z->boots > 0) G.items[itype_boots] = z->boots;
+        if (z->hookshot > 0) G.items[itype_hookshot] = z->hookshot;
+        if (z->lens > 0) G.items[itype_lens] = z->lens;
+        if (z->hammer > 0) G.items[itype_hammer] = z->hammer;
+        for (int i = 0; i < ZC_MAXLEVELS; i++)
+            G.lvlitems[i] = (zc_bit(z->map, i) ? liMAP : 0) | (zc_bit(z->compass, i) ? liCOMPASS : 0) |
+                            (zc_bit(z->boss_key, i) ? liBOSSKEY : 0);
+        G.maxmagic = z->max_magic * MAGICPERBLOCK;
+        G.magic = z->magic * MAGICPERBLOCK;
+        G.magicdrainrate = zc_bit(z->misc, idM_DOUBLEMAGIC) ? 1 : 2;
+        G.canslash = zc_bit(z->misc, idM_CANSLASH) ? 1 : 0;
     }
-    G.keys = z->keys;
-    G.maxbombs = z->max_bombs;
-    G.items[itype_wallet] = z->wallet;
-    G.items[itype_sbomb] = z->super_bombs;
-    G.hcpieces = z->hcp;
-    G.rupies = z->rupies;
-    if (z->letter > 0) G.items[itype_letter] = z->letter;
-    if (z->bait) G.items[itype_bait] = z->bait;
-    if (z->wand) G.items[itype_wand] = z->wand;
-    if (z->dins_fire) G.items[itype_dinsfire] = i_dinsfire;
-    if (z->farores_wind) G.items[itype_faroreswind] = i_faroreswind;
-    if (z->nayrus_love) G.items[itype_nayruslove] = i_nayruslove;
-    if (z->bracelet > 0) G.items[itype_bracelet] = z->bracelet;
-    if (z->bow > 0) G.items[itype_bow] = z->bow;
-    if (z->shield > 0) G.items[itype_shield] = z->shield;
-    if (z->raft > 0) G.items[itype_raft] = z->raft;
-    if (z->ladder > 0) G.items[itype_ladder] = z->ladder;
-    if (z->book > 0) G.items[itype_book] = z->book;
-    if (z->key > 0) G.items[itype_magickey] = z->key;
-    if (z->amulet > 0) G.items[itype_amulet] = z->amulet;
-    if (z->flippers > 0) G.items[itype_flippers] = z->flippers;
-    if (z->boots > 0) G.items[itype_boots] = z->boots;
-    if (z->hookshot > 0) G.items[itype_hookshot] = z->hookshot;
-    if (z->lens > 0) G.items[itype_lens] = z->lens;
-    if (z->hammer > 0) G.items[itype_hammer] = z->hammer;
-    for (int i = 0; i < ZC_MAXLEVELS; i++)
-        G.lvlitems[i] = (zc_bit(z->map, i) ? liMAP : 0) | (zc_bit(z->compass, i) ? liCOMPASS : 0) |
-                        (zc_bit(z->boss_key, i) ? liBOSSKEY : 0);
-    G.maxmagic = z->max_magic * MAGICPERBLOCK;
-    G.magic = z->magic * MAGICPERBLOCK;
-    G.magicdrainrate = zc_bit(z->misc, idM_DOUBLEMAGIC) ? 1 : 2;
-    G.canslash = zc_bit(z->misc, idM_CANSLASH) ? 1 : 0;
     for (int x = 0; x < 4; x++)
         G.swordhearts[x] = z->sword_hearts[x];
-    G.life = z->start_heart * HP_PER_HEART;
+    if (!G.hasplayed)
+        G.life = z->start_heart * HP_PER_HEART;
+    else if (zc_bit(z->misc, idM_CONTPERCENT))
+        G.life = ((G.maxlife * z->cont_heart / 100) / HP_PER_HEART) * HP_PER_HEART;
+    else
+        G.life = z->cont_heart * HP_PER_HEART;
     G.hasplayed = true;
     if (zc_rule(Q, qr_CONTFULL))
         G.life = G.maxlife;
@@ -2541,7 +2636,9 @@ static int (*const task_fn[T_MAX])(ZcTask *) = {
     [T_FADE] = t_fade, [T_OPEN] = t_open, [T_SPECIAL] = t_special, [T_WARP] = t_warp,
     [T_EXITCAVE] = t_exitcave, [T_STEPOUT] = t_stepout, [T_GAMEOVER] = t_gameover,
     [T_START] = t_restart, [T_BIGTRI] = t_bigtri, [T_WAIT] = t_wait,
-    [T_POTION] = t_potion, [T_TRIFORCE] = t_triforce,
+    [T_POTION] = t_potion, [T_TRIFORCE] = t_triforce, [T_SUBSCR] = t_subscr,
+    [T_SELECT] = t_select, [T_REGISTER] = t_register, [T_DETAILS] = t_details,
+    [T_GOMENU] = t_gomenu,
 };
 
 /* A frame of the game: the tasks run till one shows it */

@@ -55,9 +55,15 @@ static const GemuArgsDef def = {
         "  Arrow keys        Walk\n"
         "  X, Z              A, B (the sword, the B item)\n"
         "  A, S              Choose the B item (L, R)\n"
-        "  Enter, Space, M   Start, Select, Map (not yet)\n"
+        "  Enter             Start: the subscreen (choose the B item, Enter again\n"
+        "                    to go back)\n"
+        "  Space, M          Select, Map (not yet)\n"
         "  Page Up / Down    Jump to the previous / next DMap\n"
-        "  Home              Start again\n"
+        "  Home              Back to the select screen (the save files)\n"
+        "\nOn the select screen, type the name to register (Backspace, Delete,\n"
+        "Left/Right edit it, Enter keeps it, Escape cancels); A on a file shows\n"
+        "its details.  Saves go in ~/.gemu/zclassic-2.10/QUEST.sav (on Windows\n"
+        "%LOCALAPPDATA%\\gemu\\zclassic-2.10\\)\n"
         "\nMonitor: 'quest' shows the quest and where Link is, 'warp <dmap> [screen]'\n"
         "takes him there\n",
 };

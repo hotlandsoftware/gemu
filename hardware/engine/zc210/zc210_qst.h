@@ -119,6 +119,8 @@ typedef struct {
     char    name[22], title[22];
     uint16_t minimap_tile[2];    /* the subscreen's map: without, with the level's map */
     uint8_t  minimap_cset[2];
+    uint16_t largemap_tile[2];   /* the active subscreen's map of a level: the same */
+    uint8_t  largemap_cset[2];
     bool    used;                /* anything set (ZC's count_dmaps) */
 } ZcDMap;
 
@@ -222,6 +224,7 @@ typedef struct {
     ZcWarpRing warprings[8];
     uint8_t  windwarp[9][2];     /* dmap, screen */
     uint8_t  triforce[8];
+    uint16_t icons[4];           /* the save files' Link, by ring */
     uint16_t endstring;
     ZcTune   tunes[ZC_MAXMIDIS];     /* the quest's MIDIs (DMap music 4 on) */
     ZcMsg    *msgs;              /* msg_count of them; 0 is "(None)" */

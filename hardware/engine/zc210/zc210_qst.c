@@ -303,9 +303,11 @@ static void read_dmaps(Rd *r, ZcQuest *q)
         const uint8_t *maps = rd_take(r, 4 * 3);  /* the map tiles and csets */
         for (int j = 0; j < 12; j++)
             used |= maps[j] != 0;
-        for (int j = 0; j < 2; j++) {             /* the minimaps (then the large maps) */
+        for (int j = 0; j < 2; j++) {             /* the minimaps, then the large maps */
             d->minimap_tile[j] = (uint16_t)(maps[j * 3] | maps[j * 3 + 1] << 8);
             d->minimap_cset[j] = maps[j * 3 + 2];
+            d->largemap_tile[j] = (uint16_t)(maps[6 + j * 3] | maps[6 + j * 3 + 1] << 8);
+            d->largemap_cset[j] = maps[6 + j * 3 + 2];
         }
         used |= *rd_take(r, 56) != 0;             /* title music */
         d->used = used;
@@ -519,7 +521,8 @@ static void read_misc(Rd *r, ZcQuest *q)
     for (int i = 0; i < 6; i++)
         *w[i] = rd16(r);
     c->hcpieces_cset = rd8(r);
-    rd_skip(r, 4 * 2);                                /* save file icons */
+    for (int i = 0; i < 4; i++)                       /* the save files' icons */
+        q->icons[i] = rd16(r);
     q->endstring = rd16(r);
 }
 

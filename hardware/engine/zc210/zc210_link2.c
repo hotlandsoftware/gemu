@@ -2573,7 +2573,7 @@ void link_checklocked(void)
         }
     }
     sfx1(SFX_DOOR);
-    /* markBmap(-1): (the subscreen's map of the level: not yet) */
+    markBmap(-1);
 }
 
 void link_fairycircle(void)

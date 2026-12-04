@@ -175,6 +175,16 @@ void draw_tile16(const ZcBmp *b, int tile, int x, int y, int cset, int flip, int
     }
 }
 
+void draw_tile16_data(const ZcBmp *b, const uint8_t *data, int x, int y, int cset, int mode)
+{
+    cset = (cset & 15) << 4;
+    for (int dy = 0; dy < 16; dy++)
+        for (int dx = 0; dx < 16; dx++) {
+            uint8_t v = data[dy * 8 + (dx >> 1)];
+            plot(b, x + dx, y + dy, dx & 1 ? v >> 4 : v & 15, cset, mode);
+        }
+}
+
 /* An 8x8 quarter (tile * 4 + 0-3: top left, top right, bottom left, right) */
 void draw_tile8(const ZcBmp *b, int qtile, int x, int y, int cset, int flip, int mode)
 {
@@ -775,7 +785,7 @@ void bombdoor(int x, int y)
             putdoor(0, i, ZC_D_BOMBED);
             G.maps[((G.map << 7) + G.homescr) & 0x7FFF] |= (uint16_t)(1 << i);
             G.maps[nextscr(i) & 0x7FFF] |= (uint16_t)(1 << (i ^ 1));
-            /* (markBmap: the subscreen's map isn't kept yet) */
+            markBmap(-1);
         }
 }
 
@@ -1301,6 +1311,7 @@ bool zc210_load(const char *qst, const char *sysdir, char *err, size_t errlen)
         snprintf(sys_warning + l, sizeof sys_warning - l, "%s%s", l ? "; " : "", snd);
     }
     setup_animations();
+    zc_saves_load(qst);
     dmap_count = count_dmaps();
     if (dmap_count < 1)
         dmap_count = 1;
@@ -1346,10 +1357,15 @@ static int dmap_start_screen(int dmap)
 /* All of the game's state afresh (the viewer's flag and the frame kept) */
 static void reset_game(bool viewer)
 {
-    int frame = G.frame;
+    int frame = G.frame, currgame = G.currgame, listpos = G.listpos;
+    uint32_t buttons = G.buttons, seen = G.seen;
     memset(&G, 0, sizeof G);
     G.viewer = viewer;
     G.frame = frame;
+    G.currgame = currgame;
+    G.listpos = listpos;
+    G.buttons = buttons;
+    G.seen = seen;
     G.started = true;
     G.rand_seed = 0x2F6E2B1u;
     G.drawguys = true;
@@ -1385,20 +1401,49 @@ static void view_at(int dmap, int scr)
     loadlvlpal(d->color);
 }
 
+void zc_reset_game(void)
+{
+    reset_game(false);
+}
+
 void zc210_new_game(void)
 {
     if (!Q)
         return;
     reset_game(false);
+    G.currgame = -1;
+    G.continue_scrn = 0xFF;
     zc_init_game();
     draw_screen();
+}
+
+void zc210_title(void)
+{
+    if (!Q)
+        return;
+    zc_to_title();
+}
+
+void zc210_typed(uint32_t ch)
+{
+    if (Q && G.nkeys < (int)(sizeof G.keybuf / sizeof G.keybuf[0]))
+        G.keybuf[G.nkeys++] = ch;
+}
+
+/* Is the select screen up (not a game)? */
+static bool on_title(void)
+{
+    for (int i = 0; i < G.ntask; i++)
+        if (G.task[i].type == T_SELECT || G.task[i].type == T_REGISTER || G.task[i].type == T_DETAILS)
+            return true;
+    return false;
 }
 
 void zc210_warp(int dmap, int screen)
 {
     if (!Q)
         return;
-    if (!G.started) {
+    if (!G.started || (!G.viewer && on_title())) {
         if (G.viewer)
             reset_game(true);
         else
@@ -1428,6 +1473,13 @@ void zc210_frame(uint32_t buttons)
         draw_view();
     } else {
         zc_game_frame();
+        if (G.is_playing && G.time < 21405240u)     /* (MAXTIME) */
+            ++G.time;
+        bool registering = false;     /* (what's typed is for the name) */
+        for (int i = 0; i < G.ntask; i++)
+            registering |= G.task[i].type == T_REGISTER;
+        if (!registering)
+            G.nkeys = 0;
     }
     G.frame++;
 }

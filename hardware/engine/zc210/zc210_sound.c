@@ -68,6 +68,7 @@ void sfx_loop(int i, int pan, bool loop)
     if (!sfx_ok(i))
         return;
     G.voice[i].on = 1;
+    G.voice[i].paused = 0;
     G.voice[i].loop = loop;
     G.voice[i].pan = (uint8_t)pan;
     G.voice[i].pos = G.voice[i].frac = 0;
@@ -80,6 +81,7 @@ void cont_sfx(int i)
         return;
     if (!G.voice[i].on || (G.voice[i].pos == 0 && G.voice[i].frac == 0)) {
         G.voice[i].on = 1;
+        G.voice[i].paused = 0;
         G.voice[i].loop = 1;
         G.voice[i].pos = G.voice[i].frac = 0;
     }
@@ -97,6 +99,19 @@ void stop_sfx(int i)
 {
     if (i > 0 && i < SFX_COUNT)
         G.voice[i].on = 0;
+}
+
+/* Allegro's voice_stop / voice_start: held where it is, then on again */
+void pause_sfx(int i)
+{
+    if (i > 0 && i < SFX_COUNT && G.voice[i].on)
+        G.voice[i].paused = 1;
+}
+
+void resume_sfx(int i)
+{
+    if (i > 0 && i < SFX_COUNT)
+        G.voice[i].paused = 0;
 }
 
 void kill_sfx(void)
@@ -140,7 +155,7 @@ void map_bkgsfx(void)
 static void mix_sfx(float *l, float *r, unsigned n)
 {
     for (int i = 1; i < SFX_COUNT; i++) {
-        if (!G.voice[i].on)
+        if (!G.voice[i].on || G.voice[i].paused)
             continue;
         const ZcSample *z = &zc_sys.sfx[i];
         if (!z->data || !z->len) {

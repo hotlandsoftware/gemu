@@ -11,6 +11,7 @@
  */
 #include "zc210_int.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── Items (zc_sys.cpp) ──────────────────────────────────────────────────── */
@@ -363,13 +364,13 @@ static void drawdmap(void)
     }
 }
 
-static void lifemeter(int x, int y)
+static void lifemeter_of(int x, int y, int life, int maxlife)
 {
-    for (int i = 0; i < G.maxlife; i += HP_PER_HEART) {
+    for (int i = 0; i < maxlife; i += HP_PER_HEART) {
         int tile = 0;
-        if (i + HP_PER_HEART / 2 >= G.life)
+        if (i + HP_PER_HEART / 2 >= life)
             tile = 1;
-        if (i >= G.life)
+        if (i >= life)
             tile = 4;
         sb_overtile8(tile, x, y, 1);
         x += 8;
@@ -378,6 +379,33 @@ static void lifemeter(int x, int y)
             y -= 8;
         }
     }
+}
+
+static void lifemeter(int x, int y)
+{
+    lifemeter_of(x, y, G.life, G.maxlife);
+}
+
+/* (for the select screen) */
+void sb_lifemeter(const ZcBmp *b, int x, int y, int life, int maxlife)
+{
+    sub = b;
+    lifemeter_of(x, y, life, maxlife);
+}
+
+void sb_blueframe(const ZcBmp *b, int x, int y, int xsize, int ysize)
+{
+    sub = b;
+    blueframe(x, y, xsize, ysize);
+}
+
+/* zc_sys.cpp's: frames as h:mm:ss */
+const char *time_str(uint32_t t)
+{
+    static char s[32];
+    snprintf(s, sizeof s, "%u:%02u:%02u", (unsigned)(t / 216000), (unsigned)((t / 3600) % 60),
+             (unsigned)((t / 60) % 60));
+    return s;
 }
 
 static void magicmeter(int x, int y)
@@ -410,18 +438,21 @@ static void putxnum(int x, int y, int num)
     textout(sub, s, x, y, Q->colors.text, -1);
 }
 
-/* A subscreen item: new when it changes, then animating (item, animate) */
-static void update_item(ZcSubItem *it, int id)
+/* A subscreen item: as item's constructor has it */
+static void sitem_init(ZcSubItem *it, int id)
 {
-    if (it->id != id) {
-        memset(it, 0, sizeof *it);
-        if (id > 0 && id < I_MAX) {
-            it->id = id;
-            it->tile = Q->items[id].tile;
-            it->cs = Q->items[id].csets & 15;
-        }
+    memset(it, 0, sizeof *it);
+    if (id > 0 && id < I_MAX) {
+        it->id = id;
+        it->tile = Q->items[id].tile;
+        it->cs = Q->items[id].csets & 15;
     }
-    if (!it->id)
+}
+
+/* ... and a frame of its animation (item::animate; id < 0: a fixed picture) */
+static void sitem_animate(ZcSubItem *it)
+{
+    if (it->id <= 0)
         return;
     const ZcItemData *d = &Q->items[it->id];
     if (++it->clk >= 0x8000)
@@ -439,6 +470,14 @@ static void update_item(ZcSubItem *it, int id)
         }
         it->tile = d->tile + it->aframe;
     }
+}
+
+/* A subscreen item: new when it changes, then animating */
+static void update_item(ZcSubItem *it, int id)
+{
+    if (it->id != id)
+        sitem_init(it, id);
+    sitem_animate(it);
 }
 
 /* The first ten characters of the title or the rest, without the spaces
@@ -467,10 +506,17 @@ static void centre(const char *s, int x, int y, int fg, int bg)
     textout(sub, s, x - text_length(s) / 2, y, fg, bg);
 }
 
+static void putsubscr_to(const ZcBmp *b);
+
 void putsubscr(void)
 {
     static const ZcBmp b = { framebuf, ZC210_W, 0, 0, ZC210_W, ZC210_PLAYFIELD_Y };
-    sub = &b;
+    putsubscr_to(&b);
+}
+
+static void putsubscr_to(const ZcBmp *b)
+{
+    sub = b;
     const ZcColors *col = &Q->colors;
     const ZcDMap *d = &Q->dmaps[G.dmap];
     int type = d->type & 127;
@@ -525,6 +571,11 @@ void putsubscr(void)
         putxnum(96, 40, current_item(IT_SBOMB));
     }
 
+    if (G.timevalid && !G.cheat && zc_rule(Q, qr_TIME)) {
+        const char *ts = time_str(G.time);
+        textout(sub, ts, 240 - ((int)strlen(ts) << 3), 0, col->text, -1);
+    }
+
     bool magic = zc_rule(Q, ZC_QR_ENABLEMAGIC);
     textout(sub, "-LIFE-", 184, magic ? 12 : 16, col->caption, -1);
     lifemeter(176, magic ? 36 : 40);
@@ -541,4 +592,352 @@ void putsubscr(void)
 
     textout(sub, "B", 128, 16, col->text, col->subscr_bg);
     textout(sub, "A", 152, 16, col->text, col->subscr_bg);
+}
+
+/* ── The active subscreen (subscr.cpp) ───────────────────────────────────── */
+
+/* Where the triforce's pieces go: x, y, flip */
+static const uint8_t tripiece[8 * 3] = {
+    112, 112, 0, 128, 112, 1, 96, 128, 0, 144, 128, 1,
+    112, 128, 2, 112, 128, 1, 128, 128, 3, 128, 128, 0
+};
+/* The plain level map's frame: its fringe, top and bottom */
+static const uint8_t bmap[16 * 2] = {
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+    0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 3, 0
+};
+static const int fringe[8] = { 6, 2, 4, 7, 6, 8, 7, 5 };
+static const uint8_t bmaptiles[8 * 5] = {
+    0, 1, 2, 3, 2, 3, 3, 4,
+    20, 21, 22, 23, 22, 23, 23, 24,
+    20, 21, 22, 23, 22, 23, 23, 24,
+    20, 21, 22, 23, 22, 23, 23, 24,
+    40, 41, 42, 43, 42, 43, 43, 44
+};
+
+static bool in_level(int type)
+{
+    return type == ZC_DM_DUNGEON || type == ZC_DM_CAVE;
+}
+
+/* The room he's in, on his map of the level (in a dungeon, with its doors) */
+void markBmap(int dir)
+{
+    const ZcDMap *d = &Q->dmaps[G.dmap];
+    int type = d->type & 127;
+    if (type == ZC_DM_OVERWORLD || G.scr >= 128)
+        return;
+    int col = (G.scr & 15) - d->xoff;
+    int di = ((G.dmap - 1) << 6) + ((G.scr >> 4) << 3) + col;
+    if (type == ZC_DM_DUNGEON) {
+        if (col < 0 || col > 7 || !(d->grid[G.scr >> 4] & (1 << (7 - col))))
+            return;
+    }
+    if (di < 0 || di >= (int)sizeof G.bmaps)
+        return;
+    if (type == ZC_DM_DUNGEON) {
+        int code = 0;
+        for (int i = 3; i >= 0; i--)
+            code = (code << 1) + (G.tmpscr0.door[i] & 1);
+        G.bmaps[di] = (uint8_t)(code | 128);
+    } else {
+        G.bmaps[di] |= 128;
+        if (dir >= 0)
+            G.bmaps[di] |= (uint8_t)(1 << dir);
+    }
+}
+
+/* Allegro's line(): both ends */
+static void line(int x0, int y0, int x1, int y1, int c)
+{
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        rectfill(sub, x0, y0, x0, y0, c);
+        if (x0 == x1 && y0 == y1)
+            break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void puttriframe(void)
+{
+    const ZcColors *c = &Q->colors;
+    if (c->triframe_tile) {
+        draw_block(80, 104, c->triframe_tile, c->triframe_cset, 6, 3);
+    } else {
+        int cs = c->triframe_color;
+        line(127, 104, 81, 150, cs);
+        line(128, 104, 174, 150, cs);
+        rectfill(sub, 80, 151, 175, 151, cs);
+        line(127, 111, 95, 143, cs);
+        line(128, 111, 160, 143, cs);
+        rectfill(sub, 95, 144, 160, 144, cs);
+    }
+    for (int i = 0; i < 8; i++) {
+        int lvl = i + 1;
+        if (zc_rule(Q, qr_4TRI) && lvl > 4)
+            lvl -= 4;
+        if (!(G.lvlitems[lvl] & LI_TRIFORCE))
+            continue;
+        int tp = 0;
+        while (tp < 8 && Q->triforce[tp] != i + 1)
+            tp++;
+        if (tp == 8)            /* (ZC reads past the table) */
+            continue;
+        draw_tile16(sub, c->triforce_tile, tripiece[tp * 3], tripiece[tp * 3 + 1],
+                    c->triforce_cset, tripiece[tp * 3 + 2], OVER);
+    }
+}
+
+/* The level's map: its picture, the rooms he's been in, where he is */
+static void putBmap(void)
+{
+    const ZcColors *c = &Q->colors;
+    const ZcDMap *d = &Q->dmaps[G.dmap];
+    bool map = (G.lvlitems[G.level & 255] & LI_MAP) != 0;
+    int maptile = d->largemap_tile[map], mapcset = d->largemap_cset[map];
+    int si = 0;
+    if (maptile) {
+        draw_block(96, 88, maptile, mapcset, 9, 5);
+    } else if (c->dungeon_map_tile) {
+        for (int y = 0; y < 5; y++)
+            for (int x = 0; x < 8; x++, si++)
+                draw_tile16(sub, c->dungeon_map_tile + bmaptiles[si], 96 + (x << 4), 88 + (y << 4),
+                            c->dungeon_map_cset, 0, OVER);
+    } else {
+        rectfill(sub, 96, 88, 223, 167, c->bmap_bg);
+        for (int y = 88; y <= 88 + 72; y += 72)
+            for (int x = 96; x < 96 + 128; x += 8, si++) {
+                if (!bmap[si])
+                    continue;
+                rectfill(sub, x, y, x + 7, y + 7, c->subscr_bg);
+                for (int px = 0; px < 8; px++)
+                    for (int py = 8 - fringe[px]; py < 8; py++) {
+                        int yy = bmap[si] == 3 ? 7 - py : py;   /* (draw_sprite_v_flip) */
+                        rectfill(sub, x + px, y + yy, x + px, y + yy, c->bmap_bg);
+                    }
+            }
+    }
+    int fg = c->bmap_fg, ox = maptile ? 8 : 0;
+    if (G.dmap >= 1) {
+        si = (G.dmap - 1) << 6;
+        for (int y = 96; y < 160; y += 8)
+            for (int x = 128 + ox; x < 192 + ox; x += 8, si++) {
+                uint8_t m = G.bmaps[si];
+                if (!m)
+                    continue;
+                rectfill(sub, x + 1, y + 1, x + 6, y + 6, fg);
+                if (m & 1) rectfill(sub, x + 3, y, x + 4, y, fg);
+                if (m & 2) rectfill(sub, x + 3, y + 7, x + 4, y + 7, fg);
+                if (m & 4) rectfill(sub, x, y + 3, x, y + 4, fg);
+                if (m & 8) rectfill(sub, x + 7, y + 3, x + 7, y + 4, fg);
+            }
+    }
+    if (G.scr < 128)
+        putdot((((G.homescr & 15) - d->xoff) << 3) + 130 + ox, ((G.homescr & 0xF0) >> 1) + 99,
+               c->link_dot);
+}
+
+static void add_sitem(int x, int y, int id)
+{
+    if (G.nsitems >= (int)(sizeof G.sitems / sizeof G.sitems[0]))
+        return;
+    sitem_init(&G.sitems[G.nsitems].it, id);
+    G.sitems[G.nsitems].x = x;
+    G.sitems[G.nsitems].y = y;
+    G.nsitems++;
+}
+
+/* The subscreen's items: what he has, where the subscreen style has them
+ * (load_Sitems) */
+void load_sitems(void)
+{
+    int style = Q->init.subscreen;
+    int ofs = 0, y = 0, x[6] = { 0 }, c;
+    G.nsitems = 0;
+    G.sel.id = 0;
+    switch (style) {
+    case 0:
+        y = 24;
+        x[0] = 128; x[1] = 148; x[2] = 160; x[3] = 176; x[4] = 192; x[5] = 204;
+        if (G.BSZ)
+            x[1] = 146;
+        break;
+    case 1:
+    case 2:
+        ofs = 108;
+        y = 48;
+        for (int i = 0; i < 6; i++)
+            x[i] = (i << 4) + (style == 1 ? 128 : 122);
+        break;
+    }
+    if (current_item(IT_RAFT) >= 1) add_sitem(x[0] - ofs, y, I_RAFT);
+    if (current_item(IT_BOOK) >= 1) add_sitem(x[1] - ofs, y, I_BOOK);
+    if ((c = current_item(IT_RING)))
+        add_sitem(x[2] - ofs, y, c >= 3 ? I_GRING : c - 1 + I_BRING);
+    if (current_item(IT_LADDER) >= 1) add_sitem(x[3] - ofs, y, I_LADDER);
+    if (current_item(IT_MAGICKEY) >= 1) add_sitem(x[4] - ofs, y, I_MKEY);
+    if (current_item(IT_BRACELET) >= 2) add_sitem(x[5] - ofs, y, I_L2BRACELET);
+    else if (current_item(IT_BRACELET) >= 1) add_sitem(x[5] - ofs, y, I_BRACELET);
+
+    if (style > 0) {
+        y = 64;
+        if (current_item(IT_SHIELD) >= 3) add_sitem(x[0] - ofs, y, I_MSHIELD);
+        else if (current_item(IT_SHIELD) >= 2) add_sitem(x[0] - ofs, y, I_SHIELD);
+        if ((c = current_item(IT_WALLET))) add_sitem(x[1] - ofs, y, I_WALLET500 - 1 + c);
+        if (current_item(IT_AMULET) >= 2) add_sitem(x[2] - ofs, y, I_L2AMULET);
+        else if (current_item(IT_AMULET) >= 1) add_sitem(x[2] - ofs, y, I_AMULET);
+        if (current_item(IT_FLIPPERS) >= 1) add_sitem(x[3] - ofs, y, I_FLIPPERS);
+        if (current_item(IT_BOOTS) >= 1) add_sitem(x[4] - ofs, y, I_BOOTS);
+        if (Q->colors.hcpieces_tile && G.nsitems < (int)(sizeof G.sitems / sizeof G.sitems[0])) {
+            ZcSubItem *it = &G.sitems[G.nsitems].it;     /* (an item of no kind: the picture) */
+            memset(it, 0, sizeof *it);
+            it->id = -1;
+            it->tile = Q->colors.hcpieces_tile + (G.hcpieces < 0 ? 0 : G.hcpieces > 3 ? 3 : G.hcpieces);
+            it->cs = Q->colors.hcpieces_cset;
+            G.sitems[G.nsitems].x = x[5] - ofs;
+            G.sitems[G.nsitems].y = y;
+            G.nsitems++;
+        }
+    }
+
+    /* the B items */
+    ofs = style == 0 ? 0 : style == 1 ? 16 : -2;
+    y = style == 0 ? 48 : 32;
+    if ((c = current_item(IT_BRANG)))
+        add_sitem(128 + ofs, y, c < 3 ? c - 1 + I_BRANG : I_FBRANG);
+    if (current_item(IT_BOMB)) add_sitem(152 + ofs, y, I_BOMBS);
+    if ((c = current_item(IT_ARROW)))
+        add_sitem(172 + ofs, y, c < 3 ? c - 1 + I_ARROW : I_GARROW);
+    if ((c = current_item(IT_BOW)))
+        add_sitem(180 + ofs, y, c == 2 ? I_BOW2 : I_BOW);
+    if ((c = current_item(IT_CANDLE)))
+        add_sitem(200 + ofs, y, c - 1 + I_BCANDLE);
+    y = style == 0 ? 64 : 48;
+    if (current_item(IT_WHISTLE)) add_sitem(128 + ofs, y, I_WHISTLE);
+    if (current_item(IT_BAIT)) add_sitem(152 + ofs, y, I_BAIT);
+    if ((c = current_item(IT_POTION))) add_sitem(176 + ofs, y, c - 1 + I_BPOTION);
+    else if (current_item(IT_LETTER)) add_sitem(176 + ofs, y, I_LETTER);
+    if (current_item(IT_WAND)) add_sitem(200 + ofs, y, I_WAND);
+    if (style == 1 || style == 2) {
+        y = 64;
+        if (current_item(IT_HOOKSHOT)) add_sitem(128 + ofs, y, I_HOOKSHOT);
+        if (current_item(IT_SBOMB)) add_sitem(152 + ofs, y, I_SBOMB);
+        if (current_item(IT_LENS)) add_sitem(176 + ofs, y, I_LENS);
+        if (current_item(IT_HAMMER)) add_sitem(200 + ofs, y, I_HAMMER);
+        if (style == 2) {
+            if (current_item(IT_DINSFIRE)) add_sitem(224 + ofs, y - 32, I_DINSFIRE);
+            if (current_item(IT_FARORESWIND)) add_sitem(224 + ofs, y - 16, I_FARORESWIND);
+            if (current_item(IT_NAYRUSLOVE)) add_sitem(224 + ofs, y, I_NAYRUSLOVE);
+        }
+    }
+
+    /* the level's map, compass (and boss key) */
+    if (in_level(Q->dmaps[G.dmap].type & 127)) {
+        uint8_t li = G.lvlitems[G.level & 255];
+        if (style < 2) {
+            if (li & LI_MAP) add_sitem(44, 112, I_MAP);
+            if (li & LI_COMPASS) add_sitem(44, 152, I_COMPASS);
+        } else if (style == 2) {
+            if (li & LI_MAP) add_sitem(24, 112, I_MAP);
+            if (li & LI_COMPASS) add_sitem(44, 112, I_COMPASS);
+            if (li & LI_BOSSKEY) add_sitem(64, 112, I_BOSSKEY);
+        }
+    }
+}
+
+/* The top of it: what doesn't move (put_topsubscr) */
+static void put_topsubscr(const ZcBmp *b)
+{
+    sub = b;
+    const ZcColors *c = &Q->colors;
+    int type = Q->dmaps[G.dmap].type & 127;
+    rectfill(sub, 0, 0, 255, 173, c->subscr_bg);
+    switch (Q->init.subscreen) {
+    case 0:
+        blueframe(56, 40, 4, 4);
+        textout(sub, "INVENTORY", 32, 24, c->caption, -1);
+        textout(sub, "USE B BUTTON", 16, 72, c->text, -1);
+        textout(sub, "FOR THIS", 32, 80, c->text, -1);
+        break;
+    case 1:
+        textout(sub, "INVENTORY", 32, 24, c->caption, -1);
+        blueframe(12, 40, 14, 6);
+        break;
+    case 2:
+        textout(sub, "INVENTORY", 26, 24, c->caption, -1);
+        blueframe(6, 40, 14, 6);
+        break;
+    }
+    if (type == ZC_DM_OVERWORLD || type == ZC_DM_BSOVERWORLD) {
+        textout(sub, "TRIFORCE", 96, 160, c->caption, -1);
+        puttriframe();
+    } else {
+        if (Q->init.subscreen < 2) {
+            textout(sub, "MAP", 40, 96, c->caption, -1);
+            textout(sub, "COMPASS", 24, 136, c->caption, -1);
+        }
+        putBmap();
+    }
+    switch (Q->init.subscreen) {
+    case 0: blueframe(120, 40, 13, 6); break;
+    case 1: blueframe(136, 24, 13, 8); break;
+    case 2:
+        if (in_level(type))
+            blueframe(16, 104, 9, 4);
+        blueframe(118, 24, 16, 8);
+        break;
+    }
+}
+
+/* A frame of dosubscr's: the subscreen y lines into its scroll (174: shut,
+ * 0 - or 6 with COOLSCROLL - open) over the playfield as it was; the
+ * cool scroll slides over it, the other pushes it down.  Its items move
+ * on a frame (update_topsubscr), and the cursor's drawn on the B item. */
+void draw_active_subscr(int y, bool cool, bool cursor)
+{
+    /* the picture: the top (174 lines), the passive subscreen (56), the
+     * playfield (168), as scrollbuf has them */
+    static uint8_t v[ZC210_W * 398];
+    const ZcBmp top = { v, ZC210_W, 0, 0, ZC210_W, 174 };
+    const ZcBmp pas = { v + 174 * ZC210_W, ZC210_W, 0, 0, ZC210_W, 56 };
+    put_topsubscr(&top);
+    putsubscr_to(&pas);
+    memcpy(v + 230 * ZC210_W, G.subpf, sizeof G.subpf);
+    if (y < 0)
+        y = 0;
+    if (y > 174)
+        y = 174;
+    if (!cool) {
+        memcpy(framebuf, v + y * ZC210_W, (size_t)ZC210_W * 224);
+    } else {
+        memcpy(framebuf + 56 * ZC210_W, G.subpf, sizeof G.subpf);
+        int rows = 230 - y < 224 ? 230 - y : 224;
+        memcpy(framebuf, v + y * ZC210_W, (size_t)ZC210_W * (size_t)rows);
+    }
+
+    if (Q->init.subscreen == 0 && G.bitem.id)
+        draw_tile16(&fb_bmp, G.bitem.tile, 64, 48 - y, G.bitem.cs, 0, OVER);
+    for (int i = 0; i < G.nsitems; i++)
+        sitem_animate(&G.sitems[i].it);
+    for (int i = G.nsitems - 1; i >= 0; i--)
+        draw_tile16(&fb_bmp, G.sitems[i].it.tile, G.sitems[i].x, G.sitems[i].y - y,
+                    G.sitems[i].it.cs, 0, OVER);
+    if (!cursor)
+        return;
+    if (G.sel.id != I_SELECT)
+        sitem_init(&G.sel, I_SELECT);
+    sitem_animate(&G.sel);
+    int sx, sy;
+    switch (Q->init.subscreen) {
+    case 0: sx = (G.bpos % 4) * 24 + 128; sy = (G.bpos / 4) * 16 + 48 - y; break;
+    case 1: sx = (G.bpos % 4) * 24 + 144; sy = (G.bpos / 4) * 16 + 32 - y; break;
+    case 2: sx = (G.bpos % 5) * 24 + 126; sy = (G.bpos / 5) * 16 + 32 - y; break;
+    default: return;
+    }
+    draw_tile16(&fb_bmp, G.sel.tile, sx, sy, G.sel.cs, 0, OVER);
 }

@@ -1,14 +1,12 @@
 #pragma once
 /*
  * Zelda Classic 2.10 as a GEMU engine: the quest reader (zc210_qst.c), the
- * screens and the game's frames (zc210.c), Link (zc210_link.c), the
- * passive subscreen (zc210_subscr.c) and ZC's own data files
- * (zc210_dat.c); hardware/machine/engine/machine_zc210.c is the machine.
- * Written from ZC 2.10's source (reference/zc210-libretro).
- *
- * So far: Link walks the quest's screens, scrolling from one to the next,
- * under the subscreen with his life, counters and items.  Nothing to fight
- * or pick up yet; no warps, caves or messages.
+ * screens (zc210.c), the game's frames (zc210_game.c), Link
+ * (zc210_link2.c), enemies, weapons and items, the subscreens
+ * (zc210_subscr.c), the select screen and the save files (zc210_title.c),
+ * the sound (zc210_sound.c) and ZC's own data files (zc210_dat.c);
+ * hardware/machine/engine/machine_zc210.c is the machine.  Written from ZC
+ * 2.10's source (reference/zc210-libretro, reference/ZQuestClassic).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,9 +55,17 @@ const char *zc210_warning(void);
 void zc210_unload(void);
 void zc210_quest(Zc210Quest *q);
 
-/* The game: from the start, and a frame of it with these buttons held. */
+/* The game: a new one at once (no save file), or the select screen (the
+ * save files: register, copy, delete, play); a frame of it with these
+ * buttons held, and what's been typed for it (the name being registered:
+ * characters, '\b' Backspace, 0x7F Delete, 0x1B Escape). */
 void zc210_new_game(void);
+void zc210_title(void);
+void zc210_typed(uint32_t ch);
 void zc210_frame(uint32_t buttons);
+/* The quest's save files: this file (before zc210_load; NULL or "": none
+ * kept) */
+void zc210_set_save_path(const char *path);
 void zc210_info(Zc210View *v);
 /* Link to a DMap's screen (screen < 0: where the DMap starts you). */
 void zc210_warp(int dmap, int screen);

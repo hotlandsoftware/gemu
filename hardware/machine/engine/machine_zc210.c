@@ -12,8 +12,9 @@
  * The core machine: the engine is a device ("engine", type zc210) whose
  * state is the game's, all of it; a 60 Hz timer runs its frames; the
  * board's screen is the picture, and a 48 kHz stereo stream the sound
- * (the engine's sfx voices and MIDI synth).  Page Up/Down and Home (and the monitor's
- * warp) jump about the quest, for trying things.
+ * (the engine's sfx voices and MIDI synth).  Page Up/Down (and the monitor's
+ * warp) jump about the quest, for trying things; Home goes back to the
+ * select screen.  Typed keys go to the engine for name entry.
  */
 #include "engine.h"
 #include "zc210.h"
@@ -70,6 +71,8 @@ static const GemuActionDef zc210_actions[] = {
 typedef struct {
     uint32_t actions, prev_actions;
     GemuStream *sound;
+    uint32_t keys[16];          /* typed since the last frame (a name being registered) */
+    int      nkeys;
 } Zc210Engine;
 
 struct Zc210State {
@@ -110,7 +113,10 @@ static void engine_frame(Zc210Engine *e)
         zc210_warp(d, -1);                /* the DMap's own starting screen */
     }
     if (pressed & ACT_RESTART)
-        zc210_new_game();
+        zc210_title();
+    for (int i = 0; i < e->nkeys; i++)
+        zc210_typed(e->keys[i]);
+    e->nkeys = 0;
     zc210_frame(e->actions & ACT_GAME);
 }
 
@@ -128,7 +134,7 @@ static void engine_reset(GemuDevice *d, GemuResetKind kind)
     Zc210Engine *e = d->priv;
     (void)kind;
     e->actions = e->prev_actions = 0;
-    zc210_new_game();
+    zc210_title();
 }
 
 static void engine_post_load(GemuDevice *d)
@@ -310,6 +316,25 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
     }
     char err[1024];
     zc210_set_soundfont(cfg->soundfont);
+    /* the quest's save files: zclassic-2.10/QUEST.sav in GEMU's directory */
+    {
+        char path[1024], base[256];
+        const char *b = strrchr(cfg->rom, '/');
+#ifdef _WIN32
+        const char *b2 = strrchr(cfg->rom, '\\');
+        if (b2 > b) b = b2;
+#endif
+        snprintf(base, sizeof base, "%s", b ? b + 1 : cfg->rom);
+        char *dot = strrchr(base, '.');
+        if (dot && dot != base) *dot = 0;
+        gemu_config_path(path, sizeof path, "x");
+        gemu_ensure_parent_dir(path);      /* (GEMU's own directory first) */
+        char sav[300];
+        snprintf(sav, sizeof sav, "zclassic-2.10/%s.sav", base);
+        gemu_config_path(path, sizeof path, sav);
+        gemu_ensure_parent_dir(path);
+        zc210_set_save_path(path);
+    }
     if (!zc210_load(cfg->rom, cfg->sysdir, err, sizeof err)) {
         fprintf(stderr, "gemu: %s\n", err);
         return NULL;
@@ -330,7 +355,7 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
         free(s);
         return NULL;
     }
-    zc210_new_game();
+    zc210_title();
     Zc210Quest q;
     zc210_quest(&q);
     char title[80];
@@ -382,6 +407,10 @@ void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
         uint32_t actions = 0;
         if (s->display) {
             actions = gemu_display_poll(s->display);
+            uint32_t c;
+            while ((c = gemu_display_pop_raw_key(s->display)) != 0)
+                if (s->e->nkeys < (int)(sizeof s->e->keys / sizeof s->e->keys[0]))
+                    s->e->keys[s->e->nkeys++] = c;
             if (gemu_display_should_quit(s->display)) {
                 if (cfg->no_shutdown)
                     actions = 0;
