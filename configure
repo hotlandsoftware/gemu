@@ -243,6 +243,8 @@ FAMILY_SRC = {
         'hardware/device/controller/adc0809_dev.c', 'hardware/device/controller/ppi8255_dev.c',
         'hardware/machine/z80/machine_z80.c',
         'hardware/machine/z80/machine_lagonda.c',
+        'hardware/machine/z80/machine_pacman.c',
+        'audio/namco_wsg.c', 'audio/namco_wsg_dev.c',
         'vga/multi/tms9918.c', 'audio/msm5205.c',
         'hardware/device/timer/mm58167.c', 'hardware/device/controller/adc0809.c', 'hardware/device/controller/ppi8255.c',
         'hardware/romdb.c',
@@ -437,6 +439,10 @@ TESTS = [
          replaces=['hardware/machine/z80/machine_z80.c']),
     dict(name='lagonda_core', family='z80', kind='program', src='tests/lagonda_core.c',
          replaces=['hardware/machine/z80/machine_lagonda.c']),
+    dict(name='pacman_core', family='z80', kind='program', src='tests/pacman_core.c',
+         replaces=['hardware/machine/z80/machine_pacman.c']),
+    dict(name='namco_wsg', family='z80', kind='device', src='tests/namco_wsg.c',
+         links=['audio/namco_wsg.c'], cflags='-Werror'),
     dict(name='chip8_core', family='chip8', kind='program', src='tests/chip8_core.c',
          replaces=['hardware/machine/chip8/machine_chip8.c']),
     dict(name='baby_core', family='other', kind='program', src='tests/baby_core.c',
@@ -611,7 +617,9 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             die(f"{path}: invalid menu '{menu}' (expected 'disabled')")
         roms   = [{'name': r.get('name'), 'region': r.get('region', ''),
                    'addr': int(r.get('addr', '0'), 16),
-                   'sha256': r.get('sha256', '')}
+                   'sha256': r.get('sha256', ''),
+                   'crc32': int(r.get('crc32', '0'), 16),
+                   'size': int(r.get('size', '0'), 0)}
                   for r in root.findall('rom')]
         devices = [d.get('name') for d in root.findall('device') if d.get('name')]
         status = _status(path, root)
@@ -741,11 +749,12 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
     romdb_lines = ['// Auto-generated from data/machine/*.xml - do not edit\n']
     for m in machines:
         for r in m['roms']:
-            if not r['sha256']:
+            if not r['sha256'] and not (r['crc32'] and r['size']):
                 continue
             romdb_lines.append(
                 f'    {{ "{r["sha256"]}", 0x{r["addr"]:04X}u, '
-                f'{cstr(r["region"])}, "{m["name"]}", "{r["name"]}" }},\n'
+                f'{cstr(r["region"])}, "{m["name"]}", "{r["name"]}", '
+                f'0x{r["crc32"]:08X}u, {r["size"]}u }},\n'
             )
     with open(os.path.join(gen_dir, 'romdb.inc'), 'w', encoding='utf-8') as f:
         f.writelines(romdb_lines)

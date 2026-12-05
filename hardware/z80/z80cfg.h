@@ -5,10 +5,11 @@
 
 typedef enum {
     Z80_MACHINE_GENERIC,
-    Z80_MACHINE_LAGONDA,   /* data/machine/z80/lagonda.xml - not emulated yet */
+    Z80_MACHINE_LAGONDA,   /* data/machine/z80/lagonda.xml */
+    Z80_MACHINE_PACMAN,    /* data/machine/z80/pacman.xml */
 } Z80MachineType;
 
-#define Z80_MAX_ROM_LOADS 8
+#define Z80_MAX_ROM_LOADS 16
 
 typedef struct {
     uint32_t    addr;

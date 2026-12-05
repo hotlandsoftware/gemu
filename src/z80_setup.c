@@ -1,5 +1,6 @@
 #include "machine_z80.h"
 #include "lagonda.h"
+#include "pacman.h"
 #include "romdb.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"
@@ -50,13 +51,16 @@ static const GemuArgsDef def = {
         "  -cpm FILE          Run a CP/M .COM program (console BDOS calls;\n"
         "                     a warm boot ends the run), e.g. zexdoc.com\n"
         "  -start ADDR        Start execution at ADDR instead of 0000h\n"
-        "  -clock HZ          CPU clock (default 4000000, a Z80A)\n"
+        "  -clock HZ          CPU clock (default 4000000, a Z80A; pacman 3072000)\n"
         "\nThe generic machine (-M z80) has 64 KB of RAM, a timer at ports\n"
         "00h-02h and a serial console (stdin/stdout) at ports 10h-12h; see\n"
         "hardware/machine/z80/machine_z80.h.  Monitor: 'disas [addr] [n]'.\n"
         "\nLagonda (-M lagonda -rom roms/lagonda): the car's sensors and switches\n"
         "are keys (arrows: speed/rpm, [ ]: gear, F1-F9: warnings ...) and the\n"
         "monitor's 'sensor' command; see MACHINES_Z80.md.\n"
+        "\nPac-Man (-M pacman -rom roms/pacman.zip): 5 coin, 1/2 start, arrows\n"
+        "move, F2 the service-mode switch, F1 (held) rack test; the monitor's\n"
+        "'dip' command sets the DIP switches (lives, bonus, coinage ...).\n"
         "\nExamples:\n"
         "  ./bin/gemu -M z80 -rom 0:prog.bin -display none\n"
         "  ./bin/gemu -M z80 -cpm zexdoc.com -display none\n",
@@ -128,6 +132,10 @@ int z80_setup(int argc, char *argv[]) {
         alias = md->canonical;
     }
     if (strcmp(alias, "lagonda") == 0) cfg.machine = Z80_MACHINE_LAGONDA;
+    if (strcmp(alias, "pacman") == 0) {
+        cfg.machine = Z80_MACHINE_PACMAN;
+        cfg.clock_hz = PAC_CLOCK_HZ;   /* -clock below still overrides */
+    }
 
     if (args.cpu && strcmp(args.cpu, "z80") != 0) {
         fprintf(stderr, "gemu: unknown z80 CPU '%s' (use -cpu ? to list)\n", args.cpu);
@@ -162,13 +170,18 @@ int z80_setup(int argc, char *argv[]) {
         }
     }
 
-    if (cfg.machine == Z80_MACHINE_LAGONDA && (cfg.cpm_path || cfg.has_start_addr)) {
+    if (cfg.machine != Z80_MACHINE_GENERIC && (cfg.cpm_path || cfg.has_start_addr)) {
         fprintf(stderr, "gemu: -cpm and -start are for the generic z80 machine\n");
         return 1;
     }
     if (cfg.machine == Z80_MACHINE_LAGONDA && cfg.n_roms == 0) {
         fprintf(stderr, "gemu: lagonda needs its EPROMs: -rom DIR (or a .zip)\n");
         romdb_print_needed("lagonda");
+        return 1;
+    }
+    if (cfg.machine == Z80_MACHINE_PACMAN && cfg.n_roms == 0) {
+        fprintf(stderr, "gemu: pacman needs its ROMs: -rom DIR (or a .zip)\n");
+        romdb_print_needed("pacman");
         return 1;
     }
     if (cfg.machine == Z80_MACHINE_GENERIC && cfg.n_roms == 0 && !cfg.cpm_path) {
@@ -185,7 +198,14 @@ int z80_setup(int argc, char *argv[]) {
         return 1;
     }
     int rc = 1;
-    if (cfg.machine == Z80_MACHINE_LAGONDA) {
+    if (cfg.machine == Z80_MACHINE_PACMAN) {
+        PacmanState *s = pacman_create(&cfg);
+        if (s) {
+            pacman_run(s, &cfg);
+            pacman_destroy(s);
+            rc = 0;
+        }
+    } else if (cfg.machine == Z80_MACHINE_LAGONDA) {
         LagondaState *s = lagonda_create(&cfg);
         if (s) {
             lagonda_run(s, &cfg);

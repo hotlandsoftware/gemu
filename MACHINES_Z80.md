@@ -20,6 +20,7 @@ ninja z80-sst && ./bin/z80-sst roms/tests/z80          # the suite's v1/*.json, 
 |------|-----------|--------|-------|
 | `z80` | Generic Z80 machine | preliminary | 64 KB RAM, `-rom ADDR:FILE`, timer and serial console in I/O space, `-cpm FILE` for CP/M test programs |
 | `lagonda` | Javelina AUDIT, Aston Martin Lagonda (1985) | imperfect | the whole instrument computer: three VDP screens, speech, clock, A/D, switches; the CPU clock and some board wiring are inferred (below) |
+| `pacman` | Pac-Man (Namco / Midway, 1980) | imperfect | the whole board: tiles, sprites, colour PROMs, the WSG sound, DIP switches, watchdog; flip screen is approximate, and without the four PROMs the picture is grey and the waveforms are stand-ins (below) |
 
 ## Generic machine
 
@@ -123,3 +124,43 @@ available to confirm them:
 - **Lamp names:** the lamp-input names follow the symbols the firmware draws.
 - **Clock buttons:** they increment the RTC's BCD registers with a plain
   `INC`, so 09 becomes 0Ah, as on the car.
+
+## Pac-Man
+
+```
+./bin/gemu -M pacman -rom roms/pacman.zip -scale 3
+```
+
+The Midway set's program (`pacman.6e` `6f` `6h` `6j`) and graphics (`pacman.5e`
+`5f`) ROMs are identified by SHA-256; its four bipolar PROMs by their published
+CRC-32s, since their dumps are often missing from a set: `82s123.7f` (the 16
+colours), `82s126.4a` (the 64 palettes), `82s126.1m` (the sound's waveforms) and
+`82s126.3m` (the sound's sequencer, modelled rather than read).  Without 7F/4A
+the picture is drawn in four greys; without 1M the sound plays eight waveforms
+of GEMU's own at the game's pitches.
+
+| Part | Emulation |
+|------|-----------|
+| Z80A at 3.072 MHz, IM 2 | the vector is whatever the program last wrote to any port; VBLANK (line 224 of 264, 192 T-states a line) sets the interrupt flip-flop while latch bit 0 is set; writing 0 to it clears it |
+| 16 KB ROM, 1 KB video, 1 KB colour, 1 KB work RAM | A15 not decoded: 8000h-FFFFh mirrors; 6000h-7FFFh mirrors 4000h-5FFFh |
+| Video | 36 x 28 tiles and 8 sprites (16 x 16) from 5E/5F, drawn at VBLANK; colours through 4A and 7F's resistor DACs; the monitor is on its side, so the window is 224 x 288 |
+| Sound | `audio/namco_wsg.c`: 3 voices, 20-bit accumulators, 32-sample 4-bit waveforms, at 96 kHz |
+| 74LS259 latch | interrupt enable, sound enable, flip screen (the whole picture turned round), lamps, coin lockout, coin counter |
+| Watchdog | 16 VBLANKs without a write to 50C0h reset the CPU and the latch |
+
+| Keys | Input |
+|------|-------|
+| 5 / 6 | coin 1 / coin 2 |
+| 1 / 2 | 1- / 2-player start |
+| arrows | joystick (4-way: the direction pressed last wins, as the restrictor plate allows) |
+| R D F G | player 2's joystick (cocktail table) |
+| 9 | service credit |
+| F1 (held) | rack test: skip levels |
+| F2 | the test switch: service mode on the next reset (a RAM/ROM test, then the settings and a grid) |
+
+The monitor's `dipswitch` (`dip`) lists and sets DSW1: `dip lives 5`,
+`dip bonus 20000`, `dip coinage free`, `dip difficulty hard`,
+`dip ghostnames alternate`, and `dip cocktail on`, `dip test on`.  The game reads
+them at reset (`system_reset`).  `frame [n]` runs n frames and pauses; `info board`
+and `info wsg` show the latch, the timing and the three voices.
+

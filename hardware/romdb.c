@@ -14,8 +14,23 @@
 
 static const RomDbEntry rom_db[] = {
 #include "generated/romdb.inc"
-    { NULL, 0, NULL, NULL, NULL }
+    { NULL, 0, NULL, NULL, NULL, 0, 0 }
 };
+
+/* CRC-32 (IEEE 802.3, the zip one) of a small file. */
+static bool file_crc32(const char *path, uint32_t *crc_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t crc = 0xFFFFFFFFu;
+    int c;
+    while ((c = fgetc(f)) != EOF) {
+        crc ^= (uint8_t)c;
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    fclose(f);
+    *crc_out = ~crc;
+    return true;
+}
 
 const RomDbEntry *romdb_lookup(const char *sha256_hex) {
     for (int i = 0; rom_db[i].sha256; i++)
@@ -26,13 +41,19 @@ const RomDbEntry *romdb_lookup(const char *sha256_hex) {
 
 void romdb_print_needed(const char *machine_alias) {
     fprintf(stderr, "gemu: no ROMs provided for '%s'\n", machine_alias);
-    fprintf(stderr, "  Known ROMs (identified by SHA256, order doesn't matter):\n");
+    fprintf(stderr, "  Known ROMs (identified by SHA-256, or CRC-32 and size; order doesn't matter):\n");
     bool found = false;
     for (int i = 0; rom_db[i].sha256; i++) {
         if (strcmp(rom_db[i].machine, machine_alias) != 0) continue;
-        fprintf(stderr, "    %-32s  %-8s  0x%04X  sha256=%s\n",
-                rom_db[i].label, rom_db[i].region ? rom_db[i].region : "",
-                (unsigned)rom_db[i].addr, rom_db[i].sha256);
+        if (rom_db[i].sha256[0])
+            fprintf(stderr, "    %-32s  %-8s  0x%04X  sha256=%s\n",
+                    rom_db[i].label, rom_db[i].region ? rom_db[i].region : "",
+                    (unsigned)rom_db[i].addr, rom_db[i].sha256);
+        else
+            fprintf(stderr, "    %-32s  %-8s  0x%04X  crc32=%08x, %u bytes\n",
+                    rom_db[i].label, rom_db[i].region ? rom_db[i].region : "",
+                    (unsigned)rom_db[i].addr, (unsigned)rom_db[i].crc32,
+                    (unsigned)rom_db[i].size);
         found = true;
     }
     if (!found)
@@ -182,6 +203,13 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
                 e = &rom_db[j];
                 break;
             }
+        }
+        uint32_t crc;
+        for (int j = 0; !e && rom_db[j].sha256; j++) {
+            if (!rom_db[j].sha256[0] && rom_db[j].size == (uint64_t)st.st_size &&
+                strcmp(rom_db[j].machine, machine) == 0 && file_crc32(path, &crc) &&
+                crc == rom_db[j].crc32)
+                e = &rom_db[j];
         }
         if (!e) {
             if (!romdb_lookup(hex))

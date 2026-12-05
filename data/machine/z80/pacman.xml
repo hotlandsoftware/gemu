@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<machine name="pacman" family="z80" description="Pac-Man (Namco / Midway, 1980)"
+        cpu="z80" status="imperfect">
+    <!-- Program: four 2532 EPROMs at 6E 6F 6H 6J, 0000h-3FFFh -->
+    <rom name="pacman.6e" region="program" addr="0x0000"
+         sha256="fe1c3234df345855d30728637f361f79472cabfe2a892a7567c63eaf31a4217b"/>
+    <rom name="pacman.6f" region="program" addr="0x1000"
+         sha256="09a723c9f84790e9019633e37761cfa4e9d7ab6db14f6fdb12738f51fec11065"/>
+    <rom name="pacman.6h" region="program" addr="0x2000"
+         sha256="69347409739b64ed9d9b19713de0bc66627bd137687de649796b9d2ef88ed8e6"/>
+    <rom name="pacman.6j" region="program" addr="0x3000"
+         sha256="03ee523c210e87fb8dd1d925b092ad269fdd753b5b7a20b3757b0ceee5f18679"/>
+    <!-- Graphics: 5E the 256 tiles, 5F the 64 sprites -->
+    <rom name="pacman.5e" region="tiles" addr="0x0000"
+         sha256="8d9a86c97fe94b1fd010b139672c330e3b257ba59b0d8df7a821592e30a77b4b"/>
+    <rom name="pacman.5f" region="sprites" addr="0x0000"
+         sha256="49c8f656cb8ea1ae02fb64a2c09df98e7f06a034b43c6c8240032df417c6d36f"/>
+    <!-- The bipolar PROMs, known by their published CRC-32s: 7F the 16
+         colours, 4A the 64 four-colour palettes, 1M the WSG's waveforms,
+         3M the WSG's sequencer. Optional: without them the picture is grey
+         and the sound uses stand-in waveforms. -->
+    <rom name="82s123.7f" region="palette" crc32="2fc650bd" size="32"/>
+    <rom name="82s126.4a" region="lookup"  crc32="3eb3a8e4" size="256"/>
+    <rom name="82s126.1m" region="wave"    crc32="a9cc86bf" size="256"/>
+    <rom name="82s126.3m" region="timing"  crc32="77245b66" size="256"/>
+    <!-- The parts the machine builds -->
+    <part name="board" type="pacman-board"/>
+    <part name="cpu" type="z80"/>
+    <part name="wsg" type="namco-wsg"/>
+</machine>

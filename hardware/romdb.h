@@ -3,11 +3,16 @@
 #include <stdbool.h>
 
 typedef struct {
-    const char *sha256;   /* 64-char lowercase hex digest */
+    const char *sha256;   /* 64-char lowercase hex digest; "" if only the CRC is known */
     uint32_t    addr;     /* load address or region-relative offset */
     const char *region;   /* optional ROM region, e.g. "prg", "gfx1" */
     const char *machine;  /* machine alias, e.g. "nes", "studio2" */
     const char *label;    /* canonical filename, e.g. "disksys.rom" */
+    /* A ROM known only by its CRC-32 and size, as the arcade ROM lists
+     * publish them (crc32="..." size="..." in the XML, no sha256): such a
+     * file is matched by those two. 0 = not given. */
+    uint32_t    crc32;
+    uint32_t    size;
 } RomDbEntry;
 
 /* Returns the first entry matching sha256_hex, or NULL if unknown. */
