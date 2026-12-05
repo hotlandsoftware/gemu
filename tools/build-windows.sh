@@ -57,7 +57,8 @@ build() {
 
     # the DLLs gemu.exe imports that aren't part of Windows, beside it
     copy_dlls bin-win/gemu.exe
-    echo "built bin-win/gemu.exe"
+    copy_dlls bin-win/gemu-img.exe
+    echo "built bin-win/gemu.exe and bin-win/gemu-img.exe"
 }
 
 copy_dlls() {   # follow import tables through the SDL sysroot and MinGW runtime

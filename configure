@@ -441,6 +441,8 @@ TESTS = [
          replaces=['hardware/machine/z80/machine_lagonda.c']),
     dict(name='pacman_core', family='z80', kind='program', src='tests/pacman_core.c',
          replaces=['hardware/machine/z80/machine_pacman.c']),
+    dict(name='gemu_img', family=None, kind='device', src='tests/gemu_img.c', links=[],
+         cflags='-Werror'),
     dict(name='namco_wsg', family='z80', kind='device', src='tests/namco_wsg.c',
          links=['audio/namco_wsg.c'], cflags='-Werror'),
     dict(name='chip8_core', family='chip8', kind='program', src='tests/chip8_core.c',
@@ -1284,6 +1286,17 @@ def main():
     lines.append(f'build gemu: phony {binary}')
     for tname in targets:
         lines.append(f'build gemu-{tname}: phony {binary}')
+    # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL;
+    # -Umain undoes the Windows builds' -Dmain=SDL_main
+    # (named .exe on any Windows build: the linker writes that whatever it's
+    # told, and the old name would make ninja relink it every time)
+    img_binary = f'{bin_dir}/gemu-img.exe' if cross_windows or on_windows else f'{bin_dir}/gemu-img'
+    img_obj = f'{build_dir}/src/gemu_img.o'
+    lines.append(f'build {img_obj}: cc src/gemu_img.c')
+    lines.append(f'  CFLAGS = {unified_cflags} -Umain')
+    lines.append(f'build {img_binary}: link {img_obj}')
+    lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""}'.rstrip())
+    lines.append(f'build gemu-img: phony {img_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:
         sst_obj = f'{build_dir}/tests/x86_sst.o'
@@ -1363,7 +1376,7 @@ def main():
     lines.append(f'build tests: phony {" ".join(test_exes)}')
     lines.append(f'build check: run_tests {" ".join(test_exes)}')
     lines.append('')
-    lines.append(f'default {binary}')
+    lines.append(f'default {binary} {img_binary}')
     lines.append('')
 
     os.makedirs(bin_dir, exist_ok=True)
@@ -1385,7 +1398,7 @@ def main():
     # ── Summary ───────────────────────────────────────────────────────────────
 
     print('Configuration:')
-    print(f'  binary    : {binary}')
+    print(f'  binary    : {binary}, {img_binary}')
     print(f'  families  : {", ".join(targets)}')
     print(f'  SDL2      : {"yes" if args.sdl else "no"}')
     print(f'  Window icon: {"yes (SDL2_image)" if have_sdl_image else "no"}')
