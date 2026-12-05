@@ -84,6 +84,12 @@ static const GemuArgsDef def = {
         "                  (default: i2000-<firmware hash>.nvram in the config dir),\n"
         "                  generic's EFI variables (default: generic-ia64.nvram;\n"
         "                  'none' keeps them in memory only)\n"
+        "  -rtc base=utc|localtime|DATE\n"
+        "                  i2000 only: where the clock starts at power-on: the\n"
+        "                  host's local time (default, as Windows expects), UTC,\n"
+        "                  or a date such as 2006-06-17T16:01:21 or 2006-06-17;\n"
+        "                  it runs on from there. A time set in the guest lasts\n"
+        "                  until it powers off, as with QEMU\n"
         "  -microprogram F Run an architectural microprogram on a bare core\n"
         "                  and print the resulting state (conformance testing;\n"
         "                  see tools/ia64_conformance.py)\n"
@@ -104,6 +110,61 @@ static const GemuArgsDef def = {
 
 /* QEMU semantics: a plain number is MiB; K/M/G/T suffixes (optionally
  * followed by "B" or "iB", any case) scale it, and "B" alone means bytes. */
+/* QEMU's -rtc: "base=utc|localtime|DATE", DATE as 2006-06-17T16:01:21 or
+ * 2006-06-17 (midnight). clock= and driftfix= are accepted with QEMU's
+ * values and change nothing here: the clock always runs on guest time. */
+static bool parse_rtc(const char *spec, Ia64RtcBase *base, int64_t *seconds) {
+    char buf[128];
+    if (strlen(spec) >= sizeof buf) {
+        fprintf(stderr, "gemu: -rtc: option too long\n");
+        return false;
+    }
+    strcpy(buf, spec);
+    for (char *save = NULL, *opt = strtok_r(buf, ",", &save); opt;
+         opt = strtok_r(NULL, ",", &save)) {
+        if (strncmp(opt, "base=", 5) == 0) {
+            const char *v = opt + 5;
+            int y, mo, d, h = 0, mi = 0, sec = 0, n = 0;
+            if (strcmp(v, "localtime") == 0) {
+                *base = IA64_RTC_LOCALTIME;
+            } else if (strcmp(v, "utc") == 0) {
+                *base = IA64_RTC_UTC;
+            } else if ((sscanf(v, "%4d-%2d-%2dT%2d:%2d:%2d%n", &y, &mo, &d, &h, &mi, &sec, &n) == 6 ||
+                        (h = mi = sec = 0, sscanf(v, "%4d-%2d-%2d%n", &y, &mo, &d, &n) == 3)) &&
+                       v[n] == '\0') {
+                static const unsigned char mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+                bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+                if (y < 1900 || y > 2099 || mo < 1 || mo > 12 || d < 1 ||
+                    d > mdays[mo - 1] - (mo == 2 && !leap) || h > 23 || mi > 59 || sec > 59) {
+                    fprintf(stderr, "gemu: -rtc: '%s' is not a date from 1900 to 2099\n", v);
+                    return false;
+                }
+                /* Days since 1970-01-01 (Howard Hinnant's days_from_civil). */
+                int64_t yy = y - (mo <= 2);
+                int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+                int64_t yoe = yy - era * 400;
+                int64_t doy = (153 * (mo > 2 ? mo - 3 : mo + 9) + 2) / 5 + d - 1;
+                int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                int64_t days = era * 146097 + doe - 719468;
+                *base = IA64_RTC_DATE;
+                *seconds = days * 86400 + h * 3600 + mi * 60 + sec;
+            } else {
+                fprintf(stderr, "gemu: -rtc: base= takes utc, localtime or a date "
+                        "(2006-06-17T16:01:21 or 2006-06-17), not '%s'\n", v);
+                return false;
+            }
+        } else if (strcmp(opt, "clock=host") == 0 || strcmp(opt, "clock=rt") == 0 ||
+                   strcmp(opt, "clock=vm") == 0 || strcmp(opt, "driftfix=none") == 0 ||
+                   strcmp(opt, "driftfix=slew") == 0) {
+            /* QEMU's; the clock here always follows the guest. */
+        } else {
+            fprintf(stderr, "gemu: -rtc: unknown option '%s' (use base=utc|localtime|DATE)\n", opt);
+            return false;
+        }
+    }
+    return true;
+}
+
 static uint64_t parse_size(const char *s) {
     char *end;
     errno = 0;
@@ -194,6 +255,7 @@ int ia64_setup(int argc, char *argv[]) {
 
     char *rem[32];
     int nrem = 0;
+    bool rtc_given = false;
     if (!gemu_args_parse(argc, argv, &def, &args, &nrem, rem))
         return 1;
     gemu_monitor_set_default(args.monitor_spec);
@@ -278,6 +340,11 @@ int ia64_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-nvram") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -nvram requires an argument\n"); return 1; }
             cfg.nvram = rem[++i];
+        } else if (strcmp(rem[i], "-rtc") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rtc requires an argument\n"); return 1; }
+            if (!parse_rtc(rem[++i], &cfg.rtc_base, &cfg.rtc_base_seconds))
+                return 1;
+            rtc_given = true;
         } else if (strcmp(rem[i], "-soundhw") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundhw requires an argument\n"); return 1; }
             const char *hw = rem[++i];
@@ -421,6 +488,10 @@ int ia64_setup(int argc, char *argv[]) {
     }
 
     if (strcmp(alias, "generic-ia64") == 0) {
+        if (rtc_given) {
+            fprintf(stderr, "gemu: -rtc is for the i2000; generic-ia64's clock is the host's UTC\n");
+            return 1;
+        }
         GenericConfig gcfg = {
             .ram_size = cfg.ram_size,
             .display_type = cfg.display_type,

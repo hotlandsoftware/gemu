@@ -41,6 +41,8 @@
 #define I2000_RAM_MAX      0x80000000ull                          /* 2 GiB */
 #define IA64_RESET_VECTOR  0xFFFFFFB0ull
 
+typedef enum { IA64_RTC_LOCALTIME, IA64_RTC_UTC, IA64_RTC_DATE } Ia64RtcBase;
+
 typedef struct {
     uint64_t        ram_size;
     /* Disks come from the shared drive table (gemu/drive.h): ide0-hd0
@@ -61,6 +63,12 @@ typedef struct {
      * and saved there instead of the per-firmware default in the config
      * directory.  NULL = the default. */
     const char     *nvram;
+    /* -rtc base=: where the battery clock starts at every power-on. The RTC
+     * keeps calendar time with no zone, as a PC's does: localtime (default,
+     * what Windows expects), utc, or a fixed date, rtc_base_seconds - a
+     * count from 1970-01-01T00:00:00 in the clock's own terms. */
+    Ia64RtcBase     rtc_base;
+    int64_t         rtc_base_seconds;
 } Ia64Config;
 
 typedef struct Ia64I2000State Ia64I2000State;

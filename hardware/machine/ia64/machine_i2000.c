@@ -259,6 +259,8 @@ struct Ia64I2000State {
      * devices below. rtc_irq is IRQ8's level, presented to the CPU through the
      * I/O SAPIC until the guest reads register C. */
     Mc146818  rtc;
+    Ia64RtcBase rtc_base;     /* -rtc base= */
+    int64_t   rtc_base_seconds;
     bool      rtc_irq;
     uint8_t  *flash;
     char      flash_file[512];
@@ -925,6 +927,23 @@ static int64_t host_naive_seconds(void) {
     return local ? tm_to_seconds(local) : (int64_t)now;
 }
 
+/* What the clock reads at power-on, as QEMU's -rtc base= has it: the host's
+ * time now, local or UTC, or a fixed date. Every start, whatever the clock
+ * read when the machine last stopped. */
+static int64_t rtc_start_seconds(const Ia64I2000State *s) {
+    switch (s->rtc_base) {
+    case IA64_RTC_DATE:
+        return s->rtc_base_seconds;
+    case IA64_RTC_UTC:
+        if (!getenv("GEMU_FIXED_TIME"))
+            return (int64_t)time(NULL);
+        /* fall through */
+    case IA64_RTC_LOCALTIME:
+    default:
+        return host_naive_seconds();
+    }
+}
+
 static void rtc_set_naive_seconds(Ia64I2000State *s, int64_t seconds) {
     struct tm tm;
     seconds_to_tm(seconds, &tm);
@@ -955,7 +974,7 @@ static int64_t rtc_naive_seconds(Ia64I2000State *s) {
  * set. */
 static void i2000_rtc_initialise(Ia64I2000State *s) {
     mc146818_set_defaults(&s->rtc);
-    rtc_set_naive_seconds(s, host_naive_seconds());
+    rtc_set_naive_seconds(s, rtc_start_seconds(s));
     s->rtc.nv[128 + 3] = 0x08;
     s->rtc.nv[I2000_CMOS_CPU_RATIO] = I2000_CMOS_CPU_RATIO_DEF;
 }
@@ -2343,10 +2362,11 @@ static void i2000_nvram_load(Ia64I2000State *s) {
     memcpy(s->flash, image, I2000_FLASH_SIZE);
     free(image);
     if (has_rtc) {
-        /* The clock kept its offset from the host while the machine was off. */
-        int64_t offset = 0;
-        for (unsigned i = 0; i < 8; i++)
-            offset |= (int64_t)rtc_offset[i] << (8 * i);
+        /* The trailer is the clock's offset from the host when it was saved.
+         * GEMU used to carry it over, so a time set in the guest stayed set;
+         * but a clock any guest (or a bad offset) has moved stays wrong for
+         * good that way. The clock now starts from -rtc base= every time, as
+         * QEMU's does, and the offset is only written for older builds. */
         memcpy(s->rtc.nv, rtc_ram, sizeof(rtc_ram));
         /* GEMU's CMOS used to start zeroed, and the firmware takes the 0
          * as ratio code 0 (see I2000_CMOS_CPU_RATIO); it never stores 0
@@ -2355,7 +2375,7 @@ static void i2000_nvram_load(Ia64I2000State *s) {
             s->rtc.nv[I2000_CMOS_CPU_RATIO] = I2000_CMOS_CPU_RATIO_DEF;
         s->rtc.battery = true;
         mc146818_power_up(&s->rtc);
-        rtc_set_naive_seconds(s, host_naive_seconds() + offset);
+        rtc_set_naive_seconds(s, rtc_start_seconds(s));
         s->rtc.dirty = false;
     }
     printf("i2000: loaded NVRAM '%s'\n", s->nvram_path);
@@ -3944,6 +3964,8 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
 
     i2000_pic_reset(s);
     s->mouse_enabled = cfg->mouse_enabled;
+    s->rtc_base = cfg->rtc_base;
+    s->rtc_base_seconds = cfg->rtc_base_seconds;
     if (cfg->nvram) {
         if (strlen(cfg->nvram) >= sizeof(s->nvram_path)) {
             fprintf(stderr, "gemu: -nvram path is too long\n");
