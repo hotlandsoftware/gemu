@@ -1,2 +1,3 @@
 <?xml version="1.0"?>
-<vga name="none" description="No video output" status="working"/>
+<vga name="none" description="No video output"
+    requires="ia64" status="working"/>

@@ -3999,17 +3999,28 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
                                     .opaque = s };
             stdvga_init(&s->stdvga, &s->vga, &wiring);
             /* SeaVGABIOS (vgabios-stdvga.bin): -rom DIR's scan, else QEMU's. */
-            if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom))
-                fprintf(stderr, "gemu: no standard VGA BIOS (vgabios-stdvga.bin, from "
-                        "QEMU or SeaBIOS) - put it in the -rom folder\n");
         } else {
             vga_init(&s->vga, s->vram, RAGE128_VRAM_SIZE);
             Rage128Wiring wiring = i2000_rage_wiring(s);
             rage128_init(&s->rage128, &s->vga, &wiring);
             /* The card's own BIOS, found by -rom DIR's SHA-256 scan. */
-            if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom))
-                fprintf(stderr, "Rage 128 video BIOS not found - point -rom at"
-                        "folder holding it\n");
+        }
+        /* Without its video BIOS the card never leaves its power-on state:
+         * no mode, no font, no INT 10h for the firmware - a black screen
+         * for the whole run.  Not a machine worth starting. */
+        if (!cfg->video_rom || !ia64_i2000_load_video_rom(s, cfg->video_rom)) {
+            if (cfg->video_rom)
+                fprintf(stderr, "gemu: cannot use '%s' as the video BIOS\n", cfg->video_rom);
+            else if (s->video_std)
+                fprintf(stderr, "gemu: -vga std needs its video BIOS, SeaVGABIOS "
+                        "(vgabios-stdvga.bin, from QEMU or SeaBIOS): put it in the "
+                        "-rom folder, or use -vga none for no display\n");
+            else
+                fprintf(stderr, "gemu: -vga rage128 needs the Rage 128's video BIOS "
+                        "(rage128gl_pci_113-53008-100.rom): put it in the -rom folder, "
+                        "or use -vga std or -vga none\n");
+            ia64_i2000_destroy(s);
+            return NULL;
         }
     }
     if (cfg->nic) {

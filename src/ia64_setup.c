@@ -336,6 +336,10 @@ int ia64_setup(int argc, char *argv[]) {
                 "VGA (-vga std) or none (-vga none)\n", alias);
         return 1;
     }
+    if (!is_i2000 && strcmp(cfg.vga, "std") != 0) {
+        fprintf(stderr, "gemu: %s has the standard VGA only (-vga std)\n", alias);
+        return 1;
+    }
     cfg.no_shutdown = args.no_shutdown;
     cfg.jit = !args.accel || strcmp(args.accel, "jit") == 0;
 
