@@ -118,7 +118,8 @@ static inline void exec_insn(Chip8State *s, const Chip8Insn *ins) {  /* used by 
         s->PC = ins->nnn;
         break;
     case C8_JP_V0_NNN:
-        s->PC = ins->nnn + V[0];
+        /* SCHIP reads BNNN as BXNN: XNN + VX */
+        s->PC = (uint16_t)((ins->nnn + V[s->quirk_jump ? (ins->nnn >> 8) & 0xF : 0]) & 0xFFF);
         break;
 
     /* ── Conditional skip ─────────────────────────────────────────────── */
@@ -189,15 +190,18 @@ static inline void exec_insn(Chip8State *s, const Chip8Insn *ins) {  /* used by 
         break;
     }
     case C8_SHR_VX: {
-        uint8_t lsb = V[ins->x] & 0x1;
-        V[ins->x] >>= 1;
+        /* the VIP shifts VY into VX; SCHIP shifts VX in place */
+        uint8_t src = s->quirk_shift ? V[ins->x] : V[ins->y];
+        uint8_t lsb = src & 0x1;
+        V[ins->x] = (uint8_t)(src >> 1);
         V[0xF]     = lsb;
         s->PC += 2;
         break;
     }
     case C8_SHL_VX: {
-        uint8_t msb = (V[ins->x] >> 7) & 0x1;
-        V[ins->x] <<= 1;
+        uint8_t src = s->quirk_shift ? V[ins->x] : V[ins->y];
+        uint8_t msb = (src >> 7) & 0x1;
+        V[ins->x] = (uint8_t)(src << 1);
         V[0xF]     = msb;
         s->PC += 2;
         break;

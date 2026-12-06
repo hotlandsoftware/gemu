@@ -101,7 +101,6 @@ int main(int argc, char **argv) {
     Chip8Config c;
     memset(&c, 0, sizeof c);
     c.rom_path = "chip8.ch8";
-    c.mem_size = CHIP8_MEM_SIZE;
     c.cpu_hz = CHIP8_DEFAULT_CPF;
     c.display_type = GEMU_DISPLAY_NONE;
     c.fg_argb = 0xFFFFFFFFu;
@@ -129,6 +128,39 @@ int main(int argc, char **argv) {
 }
 
 #ifndef K_HEAD
+/* One instruction at 200h on a bare CPU. */
+static Chip8State *one(Chip8State *q, uint16_t op, bool shift, bool jump) {
+    memset(q, 0, sizeof *q);
+    q->quirk_shift = shift;
+    q->quirk_jump = jump;
+    q->PC = 0x200;
+    q->mem[0x200] = (uint8_t)(op >> 8);
+    q->mem[0x201] = (uint8_t)op;
+    q->V[1] = 0x81; q->V[2] = 0x43; q->V[0] = 0x10; q->V[3] = 0x05;
+    return q;
+}
+
+/* -quirk-shift and -quirk-jump: the VIP's behaviour, then SCHIP's */
+static void quirk_checks(void) {
+    static Chip8State q;
+    chip8_exec_one(one(&q, 0x8126, false, false));      /* V1 = V2 >> 1, VF = V2 bit 0 */
+    CHECK(q.V[1] == 0x21 && q.V[0xF] == 1 && q.V[2] == 0x43 && q.PC == 0x202);
+    chip8_exec_one(one(&q, 0x8126, true, false));       /* V1 >>= 1 */
+    CHECK(q.V[1] == 0x40 && q.V[0xF] == 1);
+    chip8_exec_one(one(&q, 0x812E, false, false));      /* V1 = V2 << 1, VF = V2 bit 7 */
+    CHECK(q.V[1] == 0x86 && q.V[0xF] == 0);
+    chip8_exec_one(one(&q, 0x812E, true, false));       /* V1 <<= 1 */
+    CHECK(q.V[1] == 0x02 && q.V[0xF] == 1);
+    chip8_exec_one(one(&q, 0x8F16, false, false));      /* VF is the flag, written last */
+    CHECK(q.V[0xF] == 1);
+    chip8_exec_one(one(&q, 0xB300, false, false));      /* NNN + V0 */
+    CHECK(q.PC == 0x310);
+    chip8_exec_one(one(&q, 0xB300, false, true));       /* XNN + VX: 300h + V3 */
+    CHECK(q.PC == 0x305);
+    chip8_exec_one(one(&q, 0xBFFF, false, false));      /* 12-bit wrap */
+    CHECK(q.PC == 0x00F);
+}
+
 /* The core machine's own checks (stage K1). */
 void chip8_core_checks(Chip8Config *c) {
     Chip8Machine *s = chip8_machine_create(c), *t = chip8_machine_create(c);
@@ -174,5 +206,6 @@ void chip8_core_checks(Chip8Config *c) {
     free(a);
     chip8_machine_destroy(t);
     chip8_machine_destroy(s);
+    quirk_checks();
 }
 #endif

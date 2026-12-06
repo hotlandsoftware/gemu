@@ -106,8 +106,7 @@ static bool path_ends_8o(const char *p)
 }
 
 /* Returns bytes loaded, or 0 on error (fills errbuf). */
-static size_t chip8_load_rom(uint8_t *mem, uint32_t mem_size,
-                              const char *path, char *errbuf, size_t ebsz)
+static size_t chip8_load_rom(uint8_t *mem, const char *path, char *errbuf, size_t ebsz)
 {
     if (path_ends_8o(path)) {
         /* Read source text */
@@ -121,13 +120,13 @@ static size_t chip8_load_rom(uint8_t *mem, uint32_t mem_size,
             { free(src); fclose(fp); snprintf(errbuf, ebsz, "read error"); return 0; }
         src[fsz] = '\0'; fclose(fp);
 
-        int max = (int)(mem_size - CHIP8_ROM_BASE);
+        int max = CHIP8_MEM_SIZE - CHIP8_ROM_BASE;
         int n = octo_compile(src, mem + CHIP8_ROM_BASE, max, errbuf, (int)ebsz);
         free(src);
         return (n >= 0) ? (size_t)n : 0;
     }
 
-    GemuMemory tmp = {.data = mem, .size = mem_size};
+    GemuMemory tmp = {.data = mem, .size = CHIP8_MEM_SIZE};
     size_t rom_len = 0;
     if (!gemu_mem_load_file(&tmp, CHIP8_ROM_BASE, path, &rom_len))
         { snprintf(errbuf, ebsz, "failed to load '%s'", path); return 0; }
@@ -204,9 +203,11 @@ Chip8Machine *chip8_machine_create(const Chip8Config *cfg) {
     }
 
     memcpy(s->cpu->mem + CHIP8_FONT_BASE, chip8_font, CHIP8_FONT_BYTES);
+    s->cpu->quirk_shift = cfg->quirk_shift;
+    s->cpu->quirk_jump  = cfg->quirk_jump;
 
     char errbuf[256] = {0};
-    size_t rom_len = chip8_load_rom(s->cpu->mem, cfg->mem_size, cfg->rom_path, errbuf, sizeof(errbuf));
+    size_t rom_len = chip8_load_rom(s->cpu->mem, cfg->rom_path, errbuf, sizeof(errbuf));
     if (!rom_len) {
         fprintf(stderr, "gemu-chip8: %s\n", errbuf);
         chip8_machine_destroy(s);
@@ -232,7 +233,7 @@ static void chip8_machine_reset(Chip8Machine *m, const Chip8Config *cfg) {
     gemu_tb_cache_flush(&s->tb_cache);
 
     memset(s->mem + CHIP8_ROM_BASE, 0, CHIP8_MEM_SIZE - CHIP8_ROM_BASE);
-    char errbuf[256]; chip8_load_rom(s->mem, cfg->mem_size, cfg->rom_path, errbuf, sizeof(errbuf));
+    char errbuf[256]; chip8_load_rom(s->mem, cfg->rom_path, errbuf, sizeof(errbuf));
 
     printf("gemu-chip8: reset\n");
 }

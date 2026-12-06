@@ -35,19 +35,16 @@ static const GemuArgsDef def = {
         "                    works too\n"
         "  -hz N, -speed N   Instructions per frame (default 10; 30 for .8o)\n"
         "  -fg RRGGBB, -bg RRGGBB  Pixel colours\n"
+        "  -quirk-shift      8XY6/8XYE shift VX in place, as on SCHIP (default:\n"
+        "                    VX = VY shifted, as on the COSMAC VIP)\n"
+        "  -quirk-jump       BXNN jumps to XNN + VX, as on SCHIP (default: BNNN\n"
+        "                    jumps to NNN + V0)\n"
+        "Memory is the VIP's 4 KB; programs load at 200h.\n"
         "\nExample:\n"
         "  ./bin/gemu -M chip8 -rom pong.ch8\n",
 };
 
 /* ── Chip8-specific extra flags ──────────────────────────────────────────── */
-
-static uint32_t parse_size(const char *s) {
-    char *end;
-    uint32_t v = (uint32_t)strtoul(s, &end, 0);
-    if      (*end == 'K' || *end == 'k') v *= 1024;
-    else if (*end == 'M' || *end == 'm') v *= 1024 * 1024;
-    return v ? v : CHIP8_MEM_SIZE;
-}
 
 int chip8_setup(int argc, char *argv[]) {
     if (argc < 2) {
@@ -58,7 +55,6 @@ int chip8_setup(int argc, char *argv[]) {
     }
 
     Chip8Config cfg = {
-        .mem_size      = CHIP8_MEM_SIZE,
         .cpu_hz        = 0,
         .display_type  = GEMU_DISPLAY_SDL,
         .display_scale = 0,          /* 0 = 1x unless -scale */
@@ -99,8 +95,9 @@ int chip8_setup(int argc, char *argv[]) {
         } else if ((strcmp(rem[i], "-hz") == 0 || strcmp(rem[i], "-speed") == 0) && i + 1 < nrem) {
             int cpf = atoi(rem[++i]);
             cfg.cpu_hz = (cpf > 0) ? cpf : -1;
-        } else if (strcmp(rem[i], "-m") == 0 && i + 1 < nrem) {
-            cfg.mem_size = parse_size(rem[++i]);
+        } else if (strcmp(rem[i], "-m") == 0) {
+            fprintf(stderr, "gemu: -m: CHIP-8 memory is fixed at 4 KB (12-bit addresses)\n");
+            return 1;
         } else if (strcmp(rem[i], "-quirk-shift") == 0) {
             cfg.quirk_shift = true;
         } else if (strcmp(rem[i], "-quirk-jump") == 0) {

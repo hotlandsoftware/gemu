@@ -93,11 +93,15 @@ typedef struct Chip8State {
     uint64_t     tb_hits;
     uint64_t     tb_misses;
     uint32_t     rng;          /* RND's xorshift32 */
+    /* SCHIP behaviours (off: the COSMAC VIP's, as Octo defaults):
+     * quirk_shift: 8XY6/8XYE shift VX in place (off: VX = VY >> 1 / VY << 1);
+     * quirk_jump:  BXNN jumps to XNN + VX (off: BNNN jumps to NNN + V0). */
+    bool         quirk_shift;
+    bool         quirk_jump;
 } Chip8State;
 
 typedef struct Chip8Config {
     const char      *rom_path;
-    uint32_t         mem_size;
     int              cpu_hz;       /* cycles per frame (not Hz) */
     GemuDisplayType  display_type;
     int              display_scale;
