@@ -91,7 +91,7 @@ typedef struct {
     uint64_t     frame;         /* frames played */
 } NetplayInfo;
 
-/* emulator: the name every player's emulator must match ("GEMU 0.0.1 RC1").
+/* emulator: the name every player's emulator must match ("GEMU 0.0.1 RC2").
  * game: what Create Game offers, normally the loaded ROM. */
 Netplay *netplay_create(const char *emulator, const char *game);
 void     netplay_destroy(Netplay *np);

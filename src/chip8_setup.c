@@ -29,6 +29,14 @@ static const GemuArgsDef def = {
                   | GEMU_DISP_F(GEMU_DISPLAY_GTK)
 #endif
     ,
+    .extra_help =
+        "\nCHIP-8 options:\n"
+        "  -rom FILE         The program (.ch8, or Octo source .8o); a bare FILE\n"
+        "                    works too\n"
+        "  -hz N, -speed N   Instructions per frame (default 10; 30 for .8o)\n"
+        "  -fg RRGGBB, -bg RRGGBB  Pixel colours\n"
+        "\nExample:\n"
+        "  ./bin/gemu -M chip8 -rom pong.ch8\n",
 };
 
 /* ── Chip8-specific extra flags ──────────────────────────────────────────── */
@@ -80,7 +88,15 @@ int chip8_setup(int argc, char *argv[]) {
     cfg.no_shutdown  = args.no_shutdown;
 
     for (int i = 0; i < nrem; i++) {
-        if ((strcmp(rem[i], "-hz") == 0 || strcmp(rem[i], "-speed") == 0) && i + 1 < nrem) {
+        if (strcmp(rem[i], "-rom") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
+            if (cfg.rom_path && strcmp(cfg.rom_path, rem[i + 1]) != 0) {
+                fprintf(stderr, "gemu: two programs given ('%s' and -rom '%s'); give one\n",
+                        cfg.rom_path, rem[i + 1]);
+                return 1;
+            }
+            cfg.rom_path = rem[++i];
+        } else if ((strcmp(rem[i], "-hz") == 0 || strcmp(rem[i], "-speed") == 0) && i + 1 < nrem) {
             int cpf = atoi(rem[++i]);
             cfg.cpu_hz = (cpf > 0) ? cpf : -1;
         } else if (strcmp(rem[i], "-m") == 0 && i + 1 < nrem) {
@@ -109,7 +125,7 @@ int chip8_setup(int argc, char *argv[]) {
     }
 
     if (!cfg.rom_path) {
-        fprintf(stderr, "gemu: no ROM specified\n");
+        fprintf(stderr, "gemu: no ROM specified (-rom FILE)\n");
         return 1;
     }
 
