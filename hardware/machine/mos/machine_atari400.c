@@ -279,6 +279,7 @@ static void a400_reset(Atari400State *s) {
 
 static bool a400_screendump(void *ud, const char *path) {
     Atari400State *s = ud;
+    if (s->antic.no_argb) antic_refresh_argb(&s->antic);
     return gemu_screendump_argb(path, s->antic.pixels_argb,
                                 ANTIC_FB_W, ANTIC_FB_H);
 }
@@ -716,6 +717,8 @@ typedef struct A400Core {
     uint32_t     cart_hi;
     A400Slot     slot[2][256];         /* reads, writes: per 256-byte page */
     uint64_t     slot_gen;
+    const uint8_t *fast_rd[256];       /* plain-memory pages for reads without a call */
+    uint8_t      fast_bus;             /* where the CPU's fast reads leave their byte */
     GemuLine    *nmi, *irq;            /* ANTIC's VBI, POKEY's /IRQ */
     GemuLineIn  *cpu_nmi, *cpu_irq;
     /* T3: the 6502 runs the machine (a400_exec_run()) */
@@ -756,6 +759,29 @@ static inline A400Slot *a400_slot(Atari400State *s, uint16_t addr, bool write) {
     if (__builtin_expect(!sl->kind || c->slot_gen != gemu_space_generation(c->bus), 0))
         sl = a400_slot_fill(c, addr, write);
     return sl;
+}
+
+/* The CPU's and ANTIC's reads without a call (Mos6502.fast_rd,
+ * Antic.fast_rd): the pages a400_read() serves from plain memory (RAM, the
+ * OS ROM, the cartridge, Axlon's window), which a read does nothing else
+ * to.  None while watchpoints are set or mem_read isn't a400_read().
+ * Worked out again whenever the windows move (a400_maps_sync()) and at the
+ * start of a run (a400_exec_run()) and of the monitor's steps. */
+static void a400_fast_refresh(Atari400State *s) {
+    A400Core *c = s->core;
+    s->cpu.fast_until = 0;
+    s->antic.fast_rd = NULL;
+    if (!c || !c->bus || s->cpu.mem_read != a400_read ||
+        gemu_monitor_has_mem_breakpoints(s->monitor))
+        return;
+    for (unsigned p = 0; p < 256; p++) {
+        A400Slot *sl = a400_slot(s, (uint16_t)(p << 8), false);
+        c->fast_rd[p] = sl->kind == 1 ? sl->ram : NULL;
+    }
+    s->cpu.fast_rd = c->fast_rd;
+    s->cpu.fast_bus = &c->fast_bus;
+    s->cpu.fast_until = UINT64_MAX;
+    s->antic.fast_rd = c->fast_rd;
 }
 
 static bool a400_bus_build(Atari400State *s) {
@@ -822,6 +848,7 @@ static void a400_maps_sync(Atari400State *s) {
         if (c->axlon_win->enabled != (s->axlon_bank != 0))
             gemu_mapping_enable(c->axlon_win, s->axlon_bank != 0);
     }
+    a400_fast_refresh(s);
 }
 
 /* The 6502's /NMI (an edge: ANTIC's VBI) and /IRQ (level: POKEY). */
@@ -1016,9 +1043,15 @@ static uint64_t a400_cpu_hz(const Atari400State *s);
  * shown, the region's lines. */
 static void a400_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     const Atari400State *s = ud;
-    for (int y = clip->y0; y < clip->y1; y++)
-        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride, s->antic.pixels_argb + (size_t)y * ANTIC_FB_W,
-               ANTIC_FB_W * sizeof(uint32_t));
+    for (int y = clip->y0; y < clip->y1; y++) {
+        uint32_t *out = bmp->pix + (size_t)y * (size_t)bmp->stride;
+        if (s->antic.no_argb) {   /* only the colour codes are kept */
+            const uint8_t *in = s->antic.pixels + (size_t)y * ANTIC_FB_W;
+            for (int x = 0; x < ANTIC_FB_W; x++) out[x] = antic_palette_rgb[in[x]];
+        } else {
+            memcpy(out, s->antic.pixels_argb + (size_t)y * ANTIC_FB_W, ANTIC_FB_W * sizeof(uint32_t));
+        }
+    }
 }
 
 static bool a400_screen_build(Atari400State *s) {
@@ -1135,9 +1168,12 @@ static uint64_t a400_exec_run(void *ud, uint64_t budget) {
     A400Core *c = s->core;
     (void)budget;
     uint64_t start = c->run_start = s->cpu.cycle_count;
+    a400_fast_refresh(s);   /* watchpoints set meanwhile count from here */
+    /* asked once a run: the monitor's commands come between runs */
+    const bool exec_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
     while (s->cpu.cycle_count - start < gemu_executor_budget(c->exec)) {
         a400_line_begin(s);
-        if (gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
+        if (exec_bp && gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
         bool done = a400_insn(s);
         if (gemu_monitor_is_paused(s->monitor)) { c->stopped = true; break; }
         if (done) { c->frame_done = true; break; }
@@ -1280,6 +1316,17 @@ void atari400_destroy(Atari400State *s) {
 
 /* ── Run loop ───────────────────────────────────────────────────────────── */
 
+/* ANTIC keeps only its colour codes (antic.no_argb) while the window draws
+ * from them (8-bit frames); chosen between frames.  Going back to ARGB, it
+ * is made from the last frame. */
+static void a400_pick_frame_kind(Atari400State *s, const MosConfig *cfg) {
+    bool indexed = s->display && cfg->display_type != GEMU_DISPLAY_CURSES &&
+                   gemu_display_can_render_indexed(s->display);
+    if (indexed == s->antic.no_argb) return;
+    if (!indexed) antic_refresh_argb(&s->antic);
+    s->antic.no_argb = indexed;
+}
+
 void atari400_run(Atari400State *s, const MosConfig *cfg) {
     gemu_monitor_start(s->monitor);
 
@@ -1312,6 +1359,7 @@ void atari400_run(Atari400State *s, const MosConfig *cfg) {
             } else if (cmd == GEMU_MON_RESET) {
                 a400_reset(s);
             } else if (cmd == GEMU_MON_STEP) {
+                a400_fast_refresh(s);
                 for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
                     a400_insn(s);
                 antic_render_frame(&s->antic);   /* the window follows stepping */
@@ -1324,6 +1372,7 @@ void atari400_run(Atari400State *s, const MosConfig *cfg) {
         a400_key_pump(s);
 
         bool paused = gemu_monitor_is_paused(s->monitor);
+        a400_pick_frame_kind(s, cfg);
         if (!paused) {
             a400_run_frame(s);
             if (s->core->stopped)
@@ -1333,6 +1382,9 @@ void atari400_run(Atari400State *s, const MosConfig *cfg) {
         if (s->display) {
             if (cfg->display_type == GEMU_DISPLAY_CURSES)
                 a400_render_curses_text(s);
+            else if (s->antic.no_argb)
+                gemu_display_render_indexed(s->display, s->antic.pixels, antic_palette_rgb, 0xFFu,
+                                            ANTIC_FB_W, ANTIC_FB_H);
             else {
                 const GemuBitmap *b = gemu_screen_render(a400_screen(s));
                 gemu_display_render(s->display, b->pix, b->width, b->height);

@@ -58,8 +58,11 @@ void antic_init(Antic *a, AnticMemRead mem, void *mem_ud, bool pal) {
 void antic_reset(Antic *a) {
     AnticMemRead mem = a->mem;
     void *ud = a->mem_ud;
-    bool pal = a->pal;
+    bool pal = a->pal, no_argb = a->no_argb;
+    const uint8_t *const *fast_rd = a->fast_rd;
     antic_init(a, mem, ud, pal);
+    a->no_argb = no_argb;
+    a->fast_rd = fast_rd;
 }
 
 uint8_t antic_reg_read(Antic *a, uint8_t reg) {
@@ -143,15 +146,53 @@ typedef struct {
     uint16_t msc;       /* memory scan counter */
 } Render;
 
+/* A read of ANTIC's: the host byte for a page in fast_rd, else mem. */
+static inline uint8_t rd(const Antic *a, uint16_t addr) {
+    const uint8_t *p;
+    if (a->fast_rd && (p = a->fast_rd[addr >> 8]) != NULL) return p[addr & 0xFFu];
+    return a->mem(addr, a->mem_ud);
+}
+
+/* w pixels of color from x on row y + line, clipped to the framebuffer. */
 static inline void put_run(Render *r, int x, int w, int line, uint8_t color) {
     if (r->y + line < 0 || r->y + line >= ANTIC_FB_H) return;
     int base = (r->y + line) * ANTIC_FB_W;
     if (x < 0) { w += x; x = 0; }
     if (x + w > ANTIC_FB_W) w = ANTIC_FB_W - x;
-    for (int i = 0; i < w; i++) {
-        r->a->pixels[base + x + i]      = color;
-        r->a->pixels_argb[base + x + i] = antic_palette_rgb[color];
+    if (w <= 0) return;
+    memset(r->a->pixels + base + x, color, (size_t)w);
+    if (!r->a->no_argb) {
+        uint32_t c = antic_palette_rgb[color], *o = r->a->pixels_argb + base + x;
+        for (int i = 0; i < w; i++) o[i] = c;
     }
+}
+
+/* count cells of cw pixels from x on row y + line, cell i in cols[i]: as
+ * put_run() for each, in one go when they all fit. */
+static inline void put_cells(Render *r, int x, int cw, int count, int line, const uint8_t *cols) {
+    int row = r->y + line;
+    if (row < 0 || row >= ANTIC_FB_H) return;
+    if (x < 0 || x + count * cw > ANTIC_FB_W) {
+        for (int i = 0; i < count; i++) put_run(r, x + i * cw, cw, line, cols[i]);
+        return;
+    }
+    uint8_t *o = r->a->pixels + row * ANTIC_FB_W + x;
+    for (int i = 0; i < count; i++)
+        for (int k = 0; k < cw; k++) *o++ = cols[i];
+    if (!r->a->no_argb) {
+        uint32_t *q = r->a->pixels_argb + row * ANTIC_FB_W + x;
+        for (int i = 0; i < count; i++) {
+            uint32_t c = antic_palette_rgb[cols[i]];
+            for (int k = 0; k < cw; k++) *q++ = c;
+        }
+    }
+}
+
+/* 8 one-bit pixels (bit 7 first), each n wide: fg for a 1, bg for a 0. */
+static inline void put_bits(Render *r, int x, int n, int line, uint8_t bits, uint8_t fg, uint8_t bg) {
+    uint8_t cols[8];
+    for (int b = 0; b < 8; b++) cols[b] = (bits & (0x80u >> b)) ? fg : bg;
+    put_cells(r, x, n, 8, line, cols);
 }
 
 /* Playfield width from DMACTL bits 0-1 → bytes for a 40-byte-standard mode,
@@ -185,7 +226,7 @@ static void render_text_row(Render *r, int mode, int bytes, int x0, int n_lines)
     uint8_t hires_fg = (uint8_t)((a->colpf[2] & 0xF0u) | (a->colpf[1] & 0x0Fu));
 
     for (int col = 0; col < bytes; col++) {
-        uint8_t ch = a->mem(r->msc, a->mem_ud);
+        uint8_t ch = rd(a, r->msc);
         r->msc = msc_next(r->msc);
 
         for (int line = 0; line < n_lines; line++) {
@@ -199,9 +240,9 @@ static void render_text_row(Render *r, int mode, int bytes, int x0, int n_lines)
                 gaddr = (uint16_t)(chbase + (ch & 0x7Fu) * 8u + (glyph_line & 7));
             /* Mode 3 shows descenders on lines 8-9 for the last quarter of
              * the charset; approximate with blank lines there. */
-            bits = (glyph_line < 8) ? a->mem(gaddr, a->mem_ud) : 0;
+            bits = (glyph_line < 8) ? rd(a, gaddr) : 0;
             if (a->chactl & 0x04)                 /* vertical reflect */
-                bits = a->mem((uint16_t)(gaddr - (glyph_line & 7) + (7 - (glyph_line & 7))), a->mem_ud);
+                bits = rd(a, (uint16_t)(gaddr - (glyph_line & 7) + (7 - (glyph_line & 7))));
 
             int x = x0 + col * char_px;
             switch (mode) {
@@ -210,27 +251,25 @@ static void render_text_row(Render *r, int mode, int bytes, int x0, int n_lines)
                 bool blank = (ch & 0x80u) && (a->chactl & 0x01);
                 if (blank) bits = 0;
                 if (inv)   bits = (uint8_t)~bits;
-                for (int b = 0; b < 8; b++)
-                    put_run(r, x + b, 1, line,
-                            (bits & (0x80u >> b)) ? hires_fg : hires_bg);
+                put_bits(r, x, 1, line, bits, hires_fg, hires_bg);
                 break;
             }
             case 4: case 5: {
+                uint8_t cols[4];
                 for (int p = 0; p < 4; p++) {
                     unsigned pair = (bits >> (6 - p * 2)) & 3u;
                     uint8_t c;
                     if      (pair == 0) c = a->colbk;
                     else if (pair == 3) c = (ch & 0x80u) ? a->colpf[3] : a->colpf[2];
                     else                c = a->colpf[pair - 1];
-                    put_run(r, x + p * 2, 2, line, c);
+                    cols[p] = c;
                 }
+                put_cells(r, x, 2, 4, line, cols);
                 break;
             }
             case 6: case 7: {
                 uint8_t fg = a->colpf[ch >> 6];
-                for (int b = 0; b < 8; b++)
-                    put_run(r, x + b * 2, 2, line,
-                            (bits & (0x80u >> b)) ? fg : a->colbk);
+                put_bits(r, x, 2, line, bits, fg, a->colbk);
                 break;
             }
             }
@@ -249,10 +288,11 @@ static void render_map_row(Render *r, int mode, int bytes, int x0, int n_lines) 
     uint8_t hires_fg = (uint8_t)((a->colpf[2] & 0xF0u) | (a->colpf[1] & 0x0Fu));
 
     for (int col = 0; col < bytes; col++) {
-        uint8_t bits = a->mem(r->msc, a->mem_ud);
+        uint8_t bits = rd(a, r->msc);
         r->msc = msc_next(r->msc);
         int x = x0 + col * units_per_byte * unit_px;
 
+        uint8_t cols[8];
         for (int u = 0; u < units_per_byte; u++) {
             uint8_t c;
             if (mode == 0xF) {
@@ -263,9 +303,10 @@ static void render_map_row(Render *r, int mode, int bytes, int x0, int n_lines) 
                 unsigned pair = (bits >> (6 - u * 2)) & 3u;
                 c = pair ? a->colpf[pair - 1] : a->colbk;
             }
-            for (int line = 0; line < n_lines; line++)
-                put_run(r, x + u * unit_px, unit_px, line, c);
+            cols[u] = c;
         }
+        for (int line = 0; line < n_lines; line++)   /* each pixel set once: the order is free */
+            put_cells(r, x, unit_px, units_per_byte, line, cols);
     }
 }
 
@@ -277,9 +318,10 @@ void antic_refresh_argb(Antic *a) {
 void antic_render_frame(Antic *a) {
     /* Background fill (border + blank lines + DMA-off). */
     uint8_t bg = a->colbk;
-    for (int i = 0; i < ANTIC_FB_W * ANTIC_FB_H; i++) {
-        a->pixels[i]      = bg;
-        a->pixels_argb[i] = antic_palette_rgb[bg];
+    memset(a->pixels, bg, sizeof a->pixels);
+    if (!a->no_argb) {
+        uint32_t c = antic_palette_rgb[bg];
+        for (int i = 0; i < ANTIC_FB_W * ANTIC_FB_H; i++) a->pixels_argb[i] = c;
     }
     if (!(a->dmactl & 0x20) || (a->dmactl & 3) == 0)
         return;                                   /* display-list DMA off */
@@ -296,7 +338,7 @@ void antic_render_frame(Antic *a) {
     uint16_t dl = a->dlist;
 
     for (int safety = 0; safety < 1024 && r.y < ANTIC_FB_H; safety++) {
-        uint8_t op = a->mem(dl, a->mem_ud);
+        uint8_t op = rd(a, dl);
         dl = dl_next(dl);
         int mode = op & 0x0F;
 
@@ -305,16 +347,16 @@ void antic_render_frame(Antic *a) {
             continue;
         }
         if (mode == 1) {
-            uint8_t lo = a->mem(dl, a->mem_ud); dl = dl_next(dl);
-            uint8_t hi = a->mem(dl, a->mem_ud);
+            uint8_t lo = rd(a, dl); dl = dl_next(dl);
+            uint8_t hi = rd(a, dl);
             if (op & 0x40) break;                 /* JVB - frame done */
             dl = (uint16_t)(lo | ((uint16_t)hi << 8));
             continue;
         }
 
         if (op & 0x40) {                          /* LMS */
-            uint8_t lo = a->mem(dl, a->mem_ud); dl = dl_next(dl);
-            uint8_t hi = a->mem(dl, a->mem_ud); dl = dl_next(dl);
+            uint8_t lo = rd(a, dl); dl = dl_next(dl);
+            uint8_t hi = rd(a, dl); dl = dl_next(dl);
             r.msc = (uint16_t)(lo | ((uint16_t)hi << 8));
         }
 

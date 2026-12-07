@@ -56,6 +56,14 @@ typedef struct Antic {
 
     uint8_t  pixels[ANTIC_FB_W * ANTIC_FB_H];       /* GTIA color codes */
     uint32_t pixels_argb[ANTIC_FB_W * ANTIC_FB_H];
+    /* pixels only: pixels_argb isn't written (it is antic_palette_rgb[pixel]
+     * wherever it's wanted).  Set by a front end that draws from pixels;
+     * antic_refresh_argb() makes pixels_argb whole again. */
+    bool     no_argb;
+    /* Optional reads without a call: a page whose entry is set is the host
+     * memory there, and mem isn't called for it.  The machine keeps it
+     * true to what mem would give, for pages whose reads do nothing else. */
+    const uint8_t *const *fast_rd;
 
     uint16_t warned_modes;  /* bitmask of modes already warned about */
 } Antic;
