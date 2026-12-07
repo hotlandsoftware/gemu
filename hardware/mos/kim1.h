@@ -122,6 +122,14 @@ typedef struct Kim1State {
     uint8_t          seg_cache[KIM1_NUM_DIGITS]; /* segment patterns cached from Port A/B writes */
     bool             display_dirty;
     uint32_t         fb[KIM1_FB_WIDTH * KIM1_FB_HEIGHT];
+    /* The panel as colour indices (kim1_pal[]); fb is made from it when
+     * asked (fb_stale).  px shows px_segs and px_keys (px_valid; the
+     * keypad if px_keypad); the window was last given shown_segs and
+     * shown_keys (shown_valid). */
+    uint8_t          px[KIM1_FB_WIDTH * KIM1_FB_HEIGHT];
+    bool             px_valid, px_keypad, fb_stale, shown_valid;
+    uint8_t          px_segs[KIM1_NUM_DIGITS], shown_segs[KIM1_NUM_DIGITS];
+    uint32_t         px_keys, shown_keys;
     uint32_t         keypad_held;
     uint32_t         keypad_prev;
     bool             kim_key_pending;

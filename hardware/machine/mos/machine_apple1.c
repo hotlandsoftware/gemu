@@ -4,7 +4,6 @@
 #include "gemu/memory.h"
 #include "gemu/screendump.h"
 #include "gemu/sha256.h"
-#include "gemu/vnc.h"
 #include "romdb.h"
 #include "gemu/dev/space_cache.h"
 #include "mos6502_dev.h"
@@ -16,7 +15,6 @@
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
 #include "gemu/util.h"
-#include <SDL2/SDL.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -44,24 +42,23 @@
 #define A1_ROWS        24
 #define A1_CELL_W      7
 #define A1_CELL_H      8
-#define A1_SCALE       3
-#define A1_BORDER      14
-#define A1_WIN_W       (A1_COLS * A1_CELL_W * A1_SCALE + A1_BORDER * 2)
-#define A1_WIN_H       (A1_ROWS * A1_CELL_H * A1_SCALE + A1_BORDER * 2)
+#define A1_SCALE       3     /* the window's size unless -scale is given */
 #define A1_FB_W        (A1_COLS * A1_CELL_W)
 #define A1_FB_H        (A1_ROWS * A1_CELL_H)
 #define A1_CHARGEN_SIZE 512u
 
+/* The terminal (the Apple I's video section): 24 rows of 40 characters,
+ * the cursor, the keys typed and the character ROM; shown in the GEMU
+ * window (gd: NULL for curses, which prints, or no display at all). */
 struct Apple1Display {
-    SDL_Window   *window;
-    SDL_Renderer *renderer;
-    uint32_t      window_id;
+    GemuDisplay  *gd;
+    uint8_t       px[A1_FB_W * A1_FB_H];  /* the last picture: 0 black, 1 white */
+    bool          shown;                  /* gd has been given px */
     uint8_t       screen[A1_ROWS][A1_COLS];
     int           row;
     int           col;
     bool          dirty;
     bool          cursor_phase;
-    bool          title_paused;
     bool          quit;
     uint8_t       kbuf[64];
     int           khead;
@@ -136,15 +133,6 @@ static const uint8_t cm2140_fallback[A1_CHARGEN_SIZE] = {
     0x00,0x08,0x04,0x02,0x01,0x02,0x04,0x08, 0x00,0x0E,0x11,0x01,0x02,0x04,0x00,0x04,
 };
 
-static uint32_t apple1_renderer_flags(GemuRendererType renderer) {
-    switch (renderer) {
-    case GEMU_RENDERER_SOFTWARE: return SDL_RENDERER_SOFTWARE;
-    case GEMU_RENDERER_ACCELERATED: return SDL_RENDERER_ACCELERATED;
-    case GEMU_RENDERER_AUTO:
-    default: return SDL_RENDERER_ACCELERATED;
-    }
-}
-
 static const uint8_t *apple1_display_font(const Apple1Display *d) {
     return (d && d->cg == MOS_CG_CM2140 && d->have_chargen)
          ? d->chargen : cm2140_fallback;
@@ -157,25 +145,14 @@ static int apple1_glyph_index(uint8_t ch) {
     return -1;
 }
 
-static void apple1_display_set_paused(Apple1Display *d, bool paused) {
-    if (!d || !d->window || d->title_paused == paused) return;
-    char title[200];
-    gemu_window_title(title, sizeof(title), NULL, paused);
-    SDL_SetWindowTitle(d->window, title);
-    d->title_paused = paused;
-}
+static const uint32_t apple1_pal[2] = { 0xFF000000u, 0xFFFFFFFFu };
 
-static void apple1_display_render(Apple1Display *d, bool paused) {
-    if (!d || !d->renderer) return;
-    bool cursor_phase = paused ? d->cursor_phase
-                               : ((SDL_GetTicks() / 500u) & 1u) != 0;
-    if (!d->dirty && d->cursor_phase == cursor_phase) return;
-    d->cursor_phase = cursor_phase;
-
-    SDL_SetRenderDrawColor(d->renderer, 0, 0, 0, 255);
-    SDL_RenderClear(d->renderer);
-    SDL_SetRenderDrawColor(d->renderer, 255, 255, 255, 255);
-
+/* The terminal as 280x192 colour indices (40x24 cells of 7x8; the glyph's
+ * 5x8 at the cell's left), white (1) on black (0), the cursor an '@' when
+ * cursor_phase. */
+static void apple1_render_px(const Apple1Display *d, uint8_t *px, bool cursor_phase) {
+    memset(px, 0, (size_t)A1_FB_W * A1_FB_H);
+    if (!d) return;
     const uint8_t *font = apple1_display_font(d);
     for (int row = 0; row < A1_ROWS; row++) {
         for (int col = 0; col < A1_COLS; col++) {
@@ -185,28 +162,42 @@ static void apple1_display_render(Apple1Display *d, bool paused) {
             int idx = apple1_glyph_index(ch);
             if (idx < 0) continue;
             const uint8_t *glyph = &font[idx * 8];
-            int x0 = A1_BORDER + col * A1_CELL_W * A1_SCALE;
-            int y0 = A1_BORDER + row * A1_CELL_H * A1_SCALE;
-            for (int gy = 0; gy < 8; gy++) {
+            uint8_t *cell = px + (size_t)row * A1_CELL_H * A1_FB_W + (size_t)col * A1_CELL_W;
+            for (int gy = 0; gy < A1_CELL_H; gy++) {
                 uint8_t bits = glyph[gy];
-                for (int gx = 0; gx < 5; gx++) {
-                    if (!(bits & (uint8_t)(0x10u >> gx))) continue;
-                    SDL_Rect r = {
-                        x0 + gx * A1_SCALE,
-                        y0 + gy * A1_SCALE,
-                        A1_SCALE,
-                        A1_SCALE
-                    };
-                    SDL_RenderFillRect(d->renderer, &r);
-                }
+                for (int gx = 0; gx < 5; gx++)
+                    if (bits & (uint8_t)(0x10u >> gx))
+                        cell[gy * A1_FB_W + gx] = 1;
             }
         }
     }
-    SDL_RenderPresent(d->renderer);
+}
+
+static void apple1_display_set_paused(Apple1Display *d, bool paused) {
+    if (d && d->gd) gemu_display_set_paused(d->gd, paused);
+}
+
+/* To the window when the text or the cursor's blink (every half second
+ * of host time; held while paused) changed. */
+static void apple1_display_render(Apple1Display *d, bool paused) {
+    if (!d || !d->gd) return;
+    bool cursor_phase = paused ? d->cursor_phase
+                               : ((gemu_host_ns() / 500000000u) & 1u) != 0;
+    if (d->shown && !d->dirty && d->cursor_phase == cursor_phase) return;
+    d->cursor_phase = cursor_phase;
+    apple1_render_px(d, d->px, cursor_phase);
+    if (gemu_display_can_render_indexed(d->gd)) {
+        gemu_display_render_indexed(d->gd, d->px, apple1_pal, 1u, A1_FB_W, A1_FB_H);
+    } else {
+        static uint32_t argb[A1_FB_W * A1_FB_H];
+        for (int i = 0; i < A1_FB_W * A1_FB_H; i++) argb[i] = apple1_pal[d->px[i]];
+        gemu_display_render(d->gd, argb, A1_FB_W, A1_FB_H);
+    }
+    d->shown = true;
     d->dirty = false;
 }
 
-static Apple1Display *apple1_display_create(const MosConfig *cfg) {
+static Apple1Display *apple1_display_create(const MosConfig *cfg, GemuMonitor *monitor) {
     Apple1Display *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->cg = cfg->char_gen;
@@ -215,39 +206,23 @@ static Apple1Display *apple1_display_create(const MosConfig *cfg) {
     memset(d->screen, ' ', sizeof(d->screen));
     d->dirty = true;
 
-    if (cfg->display_type == GEMU_DISPLAY_NONE ||
-        cfg->display_type == GEMU_DISPLAY_CURSES)
+    /* curses: the terminal prints (apple1_write_display()) */
+    if (cfg->display_type == GEMU_DISPLAY_CURSES || !gemu_display_wanted(cfg->display_type))
         return d;
 
-    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) &&
-        SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
-        fprintf(stderr, "apple1: SDL video init failed: %s\n", SDL_GetError());
-        return d;
-    }
-
-    char title[200];
-    gemu_window_title(title, sizeof(title), NULL, false);
-    d->window = SDL_CreateWindow(title,
-        SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        A1_WIN_W, A1_WIN_H, SDL_WINDOW_SHOWN);
-    if (!d->window) {
-        fprintf(stderr, "apple1: SDL_CreateWindow failed: %s\n", SDL_GetError());
-        return d;
-    }
-    d->window_id = SDL_GetWindowID(d->window);
-    d->renderer = SDL_CreateRenderer(d->window, -1,
-                                     apple1_renderer_flags(cfg->display_renderer));
-    if (!d->renderer)
-        d->renderer = SDL_CreateRenderer(d->window, -1, SDL_RENDERER_SOFTWARE);
-    if (!d->renderer) {
-        fprintf(stderr, "apple1: SDL_CreateRenderer failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(d->window);
-        d->window = NULL;
-        d->window_id = 0;
-        return d;
-    }
-    SDL_StartTextInput();
-    apple1_display_render(d, false);
+    d->gd = gemu_display_create(cfg->display_type, &(GemuDisplayConfig){
+        .fb_width      = A1_FB_W,
+        .fb_height     = A1_FB_H,
+        .scale         = cfg->display_scale,
+        .window_width  = cfg->display_scale ? 0 : A1_FB_W * A1_SCALE,
+        .window_height = cfg->display_scale ? 0 : A1_FB_H * A1_SCALE,
+        .renderer      = cfg->display_renderer,
+        .ini_section   = "apple1",
+        .no_rebind     = true,      /* no actions: the keyboard types */
+        .monitor       = monitor,
+    });
+    if (!d->gd)
+        fprintf(stderr, "apple1: display unavailable\n");
     return d;
 }
 
@@ -274,9 +249,7 @@ static void apple1_reset_machine(Apple1State *s) {
 
 static void apple1_display_destroy(Apple1Display *d) {
     if (!d) return;
-    if (d->window) SDL_StopTextInput();
-    if (d->renderer) SDL_DestroyRenderer(d->renderer);
-    if (d->window) SDL_DestroyWindow(d->window);
+    gemu_display_destroy(d->gd);
     free(d);
 }
 
@@ -310,26 +283,26 @@ static void apple1_display_putc(Apple1Display *d, uint8_t ch) {
     }
 }
 
-static void apple1_display_poll(Apple1Display *d) {
-    if (!d || !d->renderer) return;
-    SDL_Event ev;
-    while (SDL_PollEvent(&ev)) {
-        if (ev.type == SDL_QUIT) {
-            d->quit = true;
-        } else if (ev.type == SDL_WINDOWEVENT &&
-                   ev.window.windowID == d->window_id &&
-                   ev.window.event == SDL_WINDOWEVENT_CLOSE) {
-            d->quit = true;
-        } else if (ev.type == SDL_TEXTINPUT) {
-            for (int i = 0; ev.text.text[i]; i++)
-                apple1_display_kpush(d, (uint8_t)ev.text.text[i]);
-        } else if (ev.type == SDL_KEYDOWN) {
-            if (ev.key.keysym.sym == SDLK_RETURN)
-                apple1_display_kpush(d, '\r');
-            else if (ev.key.keysym.sym == SDLK_BACKSPACE ||
-                     ev.key.keysym.sym == SDLK_DELETE)
-                apple1_display_kpush(d, 0x7F);
-        }
+/* The window's events: typed characters (Return, Backspace and Delete as
+ * the Apple I's CR and rubout), close and the menu's Reset. */
+static void apple1_display_poll(Apple1State *s) {
+    Apple1Display *d = s->display;
+    if (!d || !d->gd) return;
+    gemu_display_poll(d->gd);
+    if (gemu_display_should_quit(d->gd))
+        d->quit = true;
+    if (gemu_display_reset_requested(d->gd)) {
+        gemu_display_clear_flags(d->gd);
+        apple1_reset_machine(s);
+    }
+    uint32_t cp;
+    while ((cp = gemu_display_pop_raw_key(d->gd)) != 0) {
+        if (cp == '\r')
+            apple1_display_kpush(d, '\r');
+        else if (cp == '\b' || cp == 0x7F)
+            apple1_display_kpush(d, 0x7F);
+        else if (cp >= ' ' && cp < 0x7F)
+            apple1_display_kpush(d, (uint8_t)cp);
     }
     apple1_display_render(d, false);
 }
@@ -360,73 +333,23 @@ static void apple1_poll_curses_keyboard(Apple1State *s) {
 #endif
 }
 
-static void apple1_poll_vnc_keyboard(Apple1State *s) {
-    GemuVncServer *vnc = gemu_vnc_get();
-    if (!vnc) return;
-    GemuVncKeyEvent ev;
-    while (gemu_vnc_pop_key_event(vnc, &ev)) {
-        if (!ev.down || !s->display)
-            continue;
-        uint32_t sym = ev.keysym;
-        if (sym == '\n' || sym == '\r' || sym == 0xFF0D || sym == 0xFF8D)
-            apple1_display_kpush(s->display, '\r');
-        else if (sym == 0xFF08 || sym == 0xFFFF)
-            apple1_display_kpush(s->display, 0x7F);
-        else if (sym >= ' ' && sym <= 0x7F)
-            apple1_display_kpush(s->display, (uint8_t)sym);
-    }
-}
-
 static void apple1_poll_input_devices(Apple1State *s) {
     if (s->display) {
-        apple1_display_poll(s->display);
+        apple1_display_poll(s);
         apple1_poll_curses_keyboard(s);
-        apple1_poll_vnc_keyboard(s);
     }
 
     GemuSerial *ser = s->cfg->serial;
     if (ser) ser->poll(ser->ud);
 }
 
-/* Mirror the custom SDL window to VNC (no-op without -vnc). */
-/* The terminal as ARGB, 280x192 (40x24 cells of 7x8; the glyph's 5x8 at
- * the cell's left), white on black, the cursor an '@' when cursor_phase. */
+/* The terminal as ARGB, 280x192 (apple1_render_px()). */
 static void apple1_render_argb(const Apple1State *s, uint32_t *argb, int stride, bool cursor_phase) {
+    static uint8_t px[A1_FB_W * A1_FB_H];
+    apple1_render_px(s->display, px, cursor_phase);
     for (int y = 0; y < A1_FB_H; y++)
         for (int x = 0; x < A1_FB_W; x++)
-            argb[(size_t)y * (size_t)stride + (size_t)x] = 0xFF000000u;
-    if (!s->display) return;
-    const uint8_t *font = apple1_display_font(s->display);
-    for (int row = 0; row < A1_ROWS; row++) {
-        for (int col = 0; col < A1_COLS; col++) {
-            uint8_t ch = s->display->screen[row][col];
-            if (cursor_phase && row == s->display->row && col == s->display->col)
-                ch = '@';
-            int idx = apple1_glyph_index(ch);
-            if (idx < 0) continue;
-            const uint8_t *glyph = &font[idx * 8];
-            int x0 = col * A1_CELL_W;
-            int y0 = row * A1_CELL_H;
-            for (int gy = 0; gy < A1_CELL_H; gy++) {
-                uint8_t bits = glyph[gy];
-                for (int gx = 0; gx < 5; gx++) {
-                    if (bits & (uint8_t)(0x10u >> gx))
-                        argb[(size_t)(y0 + gy) * (size_t)stride + (size_t)(x0 + gx)] = 0xFFFFFFFFu;
-                }
-            }
-        }
-    }
-}
-
-static void apple1_update_vnc(Apple1State *s, bool paused) {
-    static uint32_t argb[A1_FB_W * A1_FB_H];
-    GemuVncServer *vnc = gemu_vnc_get();
-    if (!vnc || !s || !s->display)
-        return;
-    bool cursor_phase = paused ? s->display->cursor_phase
-                               : ((SDL_GetTicks() / 500u) & 1u) != 0;
-    apple1_render_argb(s, argb, A1_FB_W, cursor_phase);
-    gemu_vnc_update_argb(vnc, argb, A1_FB_W, A1_FB_H);
+            argb[(size_t)y * (size_t)stride + (size_t)x] = apple1_pal[px[y * A1_FB_W + x]];
 }
 
 /* The core screen's picture (stage M3): the terminal, its cursor as the
@@ -1203,7 +1126,7 @@ Apple1State *apple1_create(const MosConfig *cfg) {
         .addr_bits = 16, .big_endian = false });
     gemu_monitor_set_cpu_state_cb(s->monitor, apple1_mon_cpu_state, s);
 
-    s->display = apple1_display_create(cfg);
+    s->display = apple1_display_create(cfg, s->monitor);
     if (cfg->display_type != GEMU_DISPLAY_NONE && !s->display)
         fprintf(stderr, "apple1: display unavailable, falling back to stdio\n");
 
@@ -1259,7 +1182,6 @@ Apple1State *apple1_create(const MosConfig *cfg) {
     apple1_display_clear(s->display);
     if (s->native_monitor)
         apple1_monitor_prompt(s);
-    apple1_update_vnc(s, false);
 
     return s;
 }
@@ -1312,7 +1234,6 @@ void apple1_run(Apple1State *s, const MosConfig *cfg) {
             gemu_screen_frame_begin(s->core->screen);
         }
         apple1_display_render(s->display, paused);
-        apple1_update_vnc(s, paused);
 
         /* Pace to the machine's time; with the CPU idle (paused, or the
          * built-in monitor in charge), a frame's delay. */

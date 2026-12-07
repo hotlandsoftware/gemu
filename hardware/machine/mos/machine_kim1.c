@@ -160,30 +160,42 @@ static const struct { int x, y, w, h; } seg_rects[8] = {
 
 /* ── Colours (0xAARRGGBB) ───────────────────────────────────────────────── */
 
-#define COLOUR_LIT        0xFFFF2020u  /* bright red LED on      */
-#define COLOUR_OFF        0xFF301010u  /* dim red LED off (visible) */
-#define COLOUR_BG         0xFF000000u  /* black front panel       */
-#define COLOUR_KEY_BG     0xFF6A6A68u  /* key background          */
-#define COLOUR_KEY_BD     0xFF3F3F3Fu  /* key border              */
-#define COLOUR_KEY_LIT    0xFF8A7A50u  /* key pressed highlight   */
-#define COLOUR_KEY_TEXT   0xFFFFFFFFu  /* key label text          */
+/* The panel is drawn in colour indices (Kim1State.px); kim1_pal[] gives
+ * their colours. */
+enum {
+    COLOUR_BG,          /* black front panel         */
+    COLOUR_LIT,         /* bright red LED on         */
+    COLOUR_OFF,         /* dim red LED off (visible) */
+    COLOUR_KEY_BG,      /* key background            */
+    COLOUR_KEY_BD,      /* key border                */
+    COLOUR_KEY_LIT,     /* key pressed highlight     */
+    COLOUR_KEY_TEXT,    /* key label text            */
+};
+static const uint32_t kim1_pal[256] = {
+    [COLOUR_BG]       = 0xFF000000u,
+    [COLOUR_LIT]      = 0xFFFF2020u,
+    [COLOUR_OFF]      = 0xFF301010u,
+    [COLOUR_KEY_BG]   = 0xFF6A6A68u,
+    [COLOUR_KEY_BD]   = 0xFF3F3F3Fu,
+    [COLOUR_KEY_LIT]  = 0xFF8A7A50u,
+    [COLOUR_KEY_TEXT] = 0xFFFFFFFFu,
+};
 
 /* ── Framebuffer helpers ────────────────────────────────────────────────── */
 
-static void fill_rect(uint32_t *fb, int fb_w, int x, int y,
-                      int w, int h, uint32_t colour) {
+static void fill_rect(uint8_t *fb, int fb_w, int x, int y,
+                      int w, int h, uint8_t colour) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > fb_w) w = fb_w - x;
     if (y + h > KIM1_FB_HEIGHT) h = KIM1_FB_HEIGHT - y;
     if (w <= 0 || h <= 0) return;
     for (int row = 0; row < h; row++)
-        for (int col = 0; col < w; col++)
-            fb[(y + row) * fb_w + (x + col)] = colour;
+        memset(fb + (y + row) * fb_w + x, colour, (size_t)w);
 }
 
-static void draw_rect_border(uint32_t *fb, int fb_w, int x, int y,
-                             int w, int h, int t, uint32_t c) {
+static void draw_rect_border(uint8_t *fb, int fb_w, int x, int y,
+                             int w, int h, int t, uint8_t c) {
     fill_rect(fb, fb_w, x, y, w, t, c);             /* top    */
     fill_rect(fb, fb_w, x, y + h - t, w, t, c);     /* bottom */
     fill_rect(fb, fb_w, x, y + t, t, h - 2 * t, c); /* left   */
@@ -192,8 +204,8 @@ static void draw_rect_border(uint32_t *fb, int fb_w, int x, int y,
 
 /* ── Font rendering ─────────────────────────────────────────────────────── */
 
-static void draw_char_scaled(uint32_t *fb, int fb_w, int x, int y,
-                             char ch, int scale, uint32_t colour) {
+static void draw_char_scaled(uint8_t *fb, int fb_w, int x, int y,
+                             char ch, int scale, uint8_t colour) {
     int c = (int)(unsigned char)ch;
     if (c < 0 || c > 127 || scale <= 0) return;
     const uint8_t *bits = font_data[c];
@@ -210,8 +222,8 @@ static void draw_char_scaled(uint32_t *fb, int fb_w, int x, int y,
     }
 }
 
-static void draw_text_scaled(uint32_t *fb, int fb_w, int x, int y,
-                             const char *s, int scale, uint32_t colour) {
+static void draw_text_scaled(uint8_t *fb, int fb_w, int x, int y,
+                             const char *s, int scale, uint8_t colour) {
     while (*s) {
         draw_char_scaled(fb, fb_w, x, y, *s, scale, colour);
         x += (FONT_W + 1) * scale;
@@ -221,8 +233,10 @@ static void draw_text_scaled(uint32_t *fb, int fb_w, int x, int y,
 
 /* ── Keypad rendering ───────────────────────────────────────────────────── */
 
-static void draw_keypad(Kim1State *s) {
-    uint32_t *fb = s->fb;
+/* The keys (all, or those pressed or released since px_keys): each key's
+ * pixels are its own, so one drawn again is as the whole panel drawn. */
+static void draw_keypad(Kim1State *s, bool all) {
+    uint8_t *fb = s->px;
     int fw = KIM1_FB_WIDTH;
 
     int kw = KIM1_KEY_W, kh = KIM1_KEY_H, kg = KIM1_KEY_GAP;
@@ -240,9 +254,10 @@ static void draw_keypad(Kim1State *s) {
 
             uint32_t bit = keypad_matrix[row][col];
             bool pressed = bit && (s->keypad_held & bit);
+            if (!all && pressed == (bit && (s->px_keys & bit))) continue;
 
             bool inactive = strcmp(label, "SST") == 0;
-            uint32_t key_bg = inactive ? COLOUR_BG :
+            uint8_t key_bg = inactive ? COLOUR_BG :
                               (pressed ? COLOUR_KEY_LIT : COLOUR_KEY_BG);
 
             fill_rect(fb, fw, kx + 5, ky + 5, kw - 10, kh - 10, key_bg);
@@ -858,13 +873,16 @@ static void kim1_panel_command(Kim1State *s, uint8_t key) {
 
 /* ── Framebuffer rendering ──────────────────────────────────────────────── */
 
+/* px made to show seg_cache and keypad_held: the whole panel the first
+ * time, then the digits and keys that changed (each digit's segments
+ * cover the same pixels lit or not, and no two digits share any). */
 static void kim1_render_fb(Kim1State *s) {
-    uint32_t *fb = s->fb;
+    uint8_t *fb = s->px;
     int fw = KIM1_FB_WIDTH;
+    bool all = !s->px_valid || s->px_keypad != s->has_keypad;
 
-    /* Clear background */
-    for (int i = 0; i < KIM1_FB_WIDTH * KIM1_FB_HEIGHT; i++)
-        fb[i] = COLOUR_BG;
+    if (all)   /* Clear background */
+        memset(fb, COLOUR_BG, sizeof s->px);
 
     /* Segment patterns are cached from Port A/Port B writes in kim1_mem_write. */
     uint8_t segs[KIM1_NUM_DIGITS];
@@ -881,6 +899,7 @@ static void kim1_render_fb(Kim1State *s) {
 
     for (int d = 0; d < KIM1_NUM_DIGITS; d++) {
         uint8_t pat = segs[d];
+        if (!all && pat == s->px_segs[d]) continue;
         int dx = dox + d * (KIM1_DIGIT_W + KIM1_DIGIT_GAP);
         if (d >= 4)
             dx += display_middle_gap;
@@ -895,9 +914,30 @@ static void kim1_render_fb(Kim1State *s) {
 
     /* ── Visual keypad ──────────────────────────────────────────────── */
 
-    if (s->has_keypad)
-        draw_keypad(s);
+    if (s->has_keypad && (all || s->keypad_held != s->px_keys))
+        draw_keypad(s, all);
+
+    if (all || s->keypad_held != s->px_keys ||
+        memcmp(segs, s->px_segs, sizeof segs) != 0)
+        s->fb_stale = true;
+    memcpy(s->px_segs, segs, sizeof segs);
+    s->px_keys = s->keypad_held;
+    s->px_keypad = s->has_keypad;
+    s->px_valid = true;
 }
+
+/* The panel in ARGB (fb), made from px when that changed. */
+static const uint32_t *kim1_fb(Kim1State *s) {
+    kim1_render_fb(s);
+    if (s->fb_stale) {
+        for (int i = 0; i < KIM1_FB_WIDTH * KIM1_FB_HEIGHT; i++)
+            s->fb[i] = kim1_pal[s->px[i]];
+        s->fb_stale = false;
+    }
+    return s->fb;
+}
+
+static void kim1_present(Kim1State *s);   /* below: it renders the core screen */
 
 /* ── 6530 timer helpers ─────────────────────────────────────────────────── */
 
@@ -1048,6 +1088,25 @@ typedef struct Kim1Core {
     GemuScreen  *screen;
 } Kim1Core;
 
+/* To the window, unless it shows this already: colour indices where it
+ * takes them, ARGB (the core screen) otherwise. */
+static void kim1_present(Kim1State *s) {
+    if (s->shown_valid && s->shown_keys == s->keypad_held &&
+        !memcmp(s->shown_segs, s->seg_cache, sizeof s->shown_segs))
+        return;
+    if (gemu_display_can_render_indexed(s->display)) {
+        kim1_render_fb(s);
+        gemu_display_render_indexed(s->display, s->px, kim1_pal, 0xFFu,
+                                    KIM1_FB_WIDTH, KIM1_FB_HEIGHT);
+    } else {
+        const GemuBitmap *b = gemu_screen_render(s->core->screen);
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+    memcpy(s->shown_segs, s->seg_cache, sizeof s->shown_segs);
+    s->shown_keys = s->keypad_held;
+    s->shown_valid = true;
+}
+
 static uint8_t kim1_mem_read(uint16_t addr, void *ud) {
     Kim1State *s = ud;
     gemu_monitor_check_read(s->monitor, addr);
@@ -1102,9 +1161,7 @@ static uint8_t kim1_rom_r8(void *ud, uint64_t off) {
             if (s->display) {
                 gemu_display_poll(s->display);
                 if (gemu_display_should_quit(s->display)) break;
-                kim1_render_fb(s);
-                gemu_display_render(s->display, s->fb,
-                                    KIM1_FB_WIDTH, KIM1_FB_HEIGHT);
+                kim1_present(s);
             }
             gemu_sleep_ms(1);
         }
@@ -1315,9 +1372,9 @@ static uint64_t kim1_cycles(void *ud) { return ((Kim1State *)ud)->cpu->cycle_cou
  * and the keypad, drawn when the screen is rendered. */
 static void kim1_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     Kim1State *s = ud;
-    kim1_render_fb(s);
+    const uint32_t *fb = kim1_fb(s);
     for (int y = clip->y0; y < clip->y1; y++)
-        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride, s->fb + (size_t)y * KIM1_FB_WIDTH,
+        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride, fb + (size_t)y * KIM1_FB_WIDTH,
                KIM1_FB_WIDTH * sizeof(uint32_t));
 }
 
@@ -1325,7 +1382,7 @@ static bool kim1_screendump(void *ud, const char *path) {
     Kim1State *s = ud;
     const GemuBitmap *b = gemu_screen_render(s->core->screen);
     (void)b;   /* the update drew s->fb, the same pixels */
-    return gemu_screendump_argb(path, s->fb, KIM1_FB_WIDTH, KIM1_FB_HEIGHT);
+    return gemu_screendump_argb(path, kim1_fb(s), KIM1_FB_WIDTH, KIM1_FB_HEIGHT);
 }
 
 static bool kim1_core_build(Kim1State *s) {
@@ -1584,8 +1641,7 @@ void kim1_run(Kim1State *s, const MosConfig *cfg) {
 
         if (s->display && s->display_dirty) {
             s->display_dirty = false;
-            const GemuBitmap *b = gemu_screen_render(s->core->screen);
-            gemu_display_render(s->display, b->pix, b->width, b->height);
+            kim1_present(s);
         }
 
         hex_editor_refresh(s->hex_editor);
