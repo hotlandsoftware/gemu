@@ -89,3 +89,6 @@ void    ibm_hdc_reset(IbmHdc *h);
 uint8_t ibm_hdc_read(IbmHdc *h, unsigned reg);           /* reg = port - 320h, 0-3 */
 void    ibm_hdc_write(IbmHdc *h, unsigned reg, uint8_t val);
 void    ibm_hdc_tick(IbmHdc *h, uint32_t clocks);
+/* CPU clocks ibm_hdc_tick() can be left without doing anything but keep
+ * time (UINT32_MAX: as long as you like; 0: it works every tick). */
+uint32_t ibm_hdc_quiet(const IbmHdc *h);

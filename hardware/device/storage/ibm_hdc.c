@@ -395,6 +395,11 @@ void ibm_hdc_write(IbmHdc *h, unsigned reg, uint8_t val) {
     }
 }
 
+uint32_t ibm_hdc_quiet(const IbmHdc *h) {
+    if (h->phase == PH_DMA) return 0;
+    return h->wait ? h->wait : UINT32_MAX;
+}
+
 void ibm_hdc_tick(IbmHdc *h, uint32_t clocks) {
     h->now += clocks;
     if (h->phase == PH_DMA) dma_run(h);

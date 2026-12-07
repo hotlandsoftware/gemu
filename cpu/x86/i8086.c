@@ -44,10 +44,15 @@ static bool parity8(uint8_t v) {
 /* ── Bus access ──────────────────────────────────────────────────────────── */
 
 static uint8_t mrd8(X86Cpu *c, uint16_t seg, uint16_t off) {
-    return c->mem_read8(x86_linear(seg, off), c->bus_ud);
+    uint32_t a = x86_linear(seg, off);
+    const uint8_t *p = c->read_page[a >> 12];
+    return p ? p[a & 0xFFFu] : c->mem_read8(a, c->bus_ud);
 }
 static void mwr8(X86Cpu *c, uint16_t seg, uint16_t off, uint8_t v) {
-    c->mem_write8(x86_linear(seg, off), v, c->bus_ud);
+    uint32_t a = x86_linear(seg, off);
+    uint8_t *p = c->write_page[a >> 12];
+    if (p) p[a & 0xFFFu] = v;
+    else c->mem_write8(a, v, c->bus_ud);
 }
 static uint16_t mrd16(X86Cpu *c, uint16_t seg, uint16_t off) {
     if (g_bus8) g_cyc += 4;

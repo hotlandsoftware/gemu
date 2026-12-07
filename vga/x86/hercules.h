@@ -58,6 +58,9 @@ void    hercules_mem_write(HerculesDevice *h, uint32_t addr, uint8_t val);
 
 /* Advance by `clocks` CPU clocks of a cpu_hz CPU; true when a frame started. */
 bool     hercules_tick(HerculesDevice *h, uint32_t clocks, uint32_t cpu_hz);
+/* The clocks hercules_tick() needs to start the next frame (0: the next
+ * tick does). */
+uint32_t hercules_clocks_to_frame(const HerculesDevice *h, uint32_t cpu_hz);
 /* CPU clocks per frame in the current mode, for pacing. */
 uint32_t hercules_clocks_per_frame(const HerculesDevice *h, uint32_t cpu_hz);
 

@@ -11,9 +11,11 @@ static void set_out(I8253 *p, unsigned idx, bool level) {
 void i8253_reset(I8253 *p) {
     void (*cb)(void *, unsigned, bool) = p->out_changed;
     void *ud = p->ud;
+    uint8_t independent = p->independent;
     memset(p, 0, sizeof *p);
     p->out_changed = cb;
     p->ud = ud;
+    p->independent = independent;
     for (int i = 0; i < 3; i++) {
         p->ch[i].rw_mode = 3;
         p->ch[i].gate = true;
@@ -205,10 +207,70 @@ static inline __attribute__((always_inline)) void clock_channel(I8253 *p, unsign
     }
 }
 
+/* PIT clocks from now that would only count channel idx down (or leave it
+ * alone altogether: UINT32_MAX) - none of them changes its output, loads a
+ * count or clears a flag.  The clock after them does something. */
+static uint32_t quiet(const I8253Channel *c) {
+    if (c->trigger || c->strobe) return 0;
+    switch (c->mode) {
+    case 0: case 4:
+        if (c->load_pending) return 0;
+        if (!c->counting || !c->gate) return UINT32_MAX;
+        return c->count ? c->count - 1u : 0xFFFFu;          /* to 0 */
+    case 1: case 5:
+        if (!c->counting) return UINT32_MAX;
+        return c->count ? c->count - 1u : 0xFFFFu;          /* to 0 */
+    case 2:
+        if (c->load_pending) return 0;
+        if (!c->counting || !c->gate) return UINT32_MAX;
+        return c->count >= 2 ? c->count - 2u : c->count ? 0u : 0xFFFEu;   /* to 1 */
+    case 3:
+        if (c->load_pending) return 0;
+        if (!c->counting || !c->gate) return UINT32_MAX;
+        if (c->count & 1) return 0;                        /* (load() keeps it even) */
+        return c->count ? c->count / 2u - 1u : 0x7FFFu;     /* to 0, by twos */
+    }
+    return 0;
+}
+
+uint32_t i8253_quiet(const I8253 *p, unsigned mask) {
+    uint32_t q = UINT32_MAX;
+    for (unsigned i = 0; i < 3; i++)
+        if (mask & (1u << i)) {
+            uint32_t qi = quiet(&p->ch[i]);
+            if (qi < q) q = qi;
+        }
+    return q;
+}
+
+/* n of those clocks at once, for the channels in mask: the counting is all
+ * they'd do. */
+static void skip(I8253 *p, unsigned mask, uint32_t n) {
+    for (unsigned i = 0; i < 3; i++) {
+        I8253Channel *c = &p->ch[i];
+        if (!(mask & (1u << i)) || quiet(c) == UINT32_MAX) continue;
+        c->count = (uint16_t)(c->count - (c->mode == 3 ? 2u * n : n));
+    }
+}
+
 void i8253_tick(I8253 *p, uint32_t ticks) {
-    while (ticks--) {
-        clock_channel(p, 0);
-        clock_channel(p, 1);
-        clock_channel(p, 2);
+    unsigned rest = 7u & ~(unsigned)p->independent;
+    for (unsigned i = 0; i < 3; i++) {
+        if (rest & (1u << i)) continue;
+        for (uint32_t n = ticks; n;) {   /* channel i on its own */
+            uint32_t q = quiet(&p->ch[i]);
+            if (q >= n) { skip(p, 1u << i, n); break; }
+            if (q) { skip(p, 1u << i, q); n -= q; }
+            clock_channel(p, i);
+            n--;
+        }
+    }
+    while (ticks) {   /* the rest a clock at a time, where any does more than count */
+        uint32_t q = i8253_quiet(p, rest);
+        if (q >= ticks) { skip(p, rest, ticks); return; }
+        if (q) { skip(p, rest, q); ticks -= q; }
+        for (unsigned i = 0; i < 3; i++)
+            if (rest & (1u << i)) clock_channel(p, i);
+        ticks--;
     }
 }

@@ -94,11 +94,35 @@ static GemuScreen *shown_screen(const Ibm5150State *s) {
     return s->head_screen[head < s->n_heads ? head : 0];
 }
 
+/* The CGA in the main window, as colour numbers: only when what it's drawn
+ * from changed (text blinks every 8 frames). */
+static void cga_present_indexed(Ibm5150State *s) {
+    const CgaDevice *c = s->cga;
+    uint8_t regs[sizeof s->cga_shown_regs] = { c->mode_ctrl, c->color_select };
+    memcpy(regs + 2, c->crtc, sizeof c->crtc);
+    regs[20] = (c->mode_ctrl & 0x02) ? 0 : (uint8_t)(c->frame & 24);
+    if (s->cga_shown && !memcmp(regs, s->cga_shown_regs, sizeof regs) &&
+        !memcmp(c->vram, s->cga_shown_vram, sizeof c->vram))
+        return;
+    memcpy(s->cga_shown_regs, regs, sizeof regs);
+    memcpy(s->cga_shown_vram, c->vram, sizeof c->vram);
+    s->cga_shown = true;
+    cga_render_px(c, s->cga_px, IBM5150_CGA_FB_W, IBM5150_CGA_FB_H, cgafont8x8);
+    gemu_display_render_indexed(s->display, s->cga_px, cga_palette, 0x0F,
+                                IBM5150_CGA_FB_W, IBM5150_CGA_FB_H);
+}
+
 /* Every monitor that's on screen: the main window's, and any detached into
  * a window of its own (View menu). */
 static void video_present(Ibm5150State *s) {
+    int main_head = gemu_display_head(s->display);
+    bool indexed = s->cga_px && gemu_display_can_render_indexed(s->display);
     for (int i = 0; i < s->n_heads; i++) {
         if (!gemu_display_head_shown(s->display, i)) continue;
+        if (i == main_head) {
+            if (indexed && s->head_card[i] == X86_VGA_CGA) { cga_present_indexed(s); continue; }
+            s->cga_shown = false;   /* the window shows something else */
+        }
         const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
         gemu_display_render_head(s->display, i, b->pix, b->width, b->height);
     }
@@ -114,6 +138,8 @@ static void video_present(Ibm5150State *s) {
 
 /* ── CPU <-> memory/IO bus ───────────────────────────────────────────────── */
 
+static bool catch_up(Ibm5150State *s);   /* the chips, up to this instruction */
+
 static uint8_t bus_read8(uint32_t addr, void *ud) {
     Ibm5150State *s = ud;
     if (addr < s->ram_size) return s->ram[addr];
@@ -126,15 +152,44 @@ static uint8_t bus_read8(uint32_t addr, void *ud) {
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped)
         return s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
     /* a card's memory, or open bus (FFh) - the space only when a card
-     * has mapped some (the boot reads unclaimed memory often) */
-    return gemu_space_mappings(s->isa_mem) ? gemu_space_read8(s->isa_mem, addr) : 0xFF;
+     * has mapped some (the boot reads unclaimed memory often); a card is
+     * caught up first, as for a port */
+    if (!gemu_space_mappings(s->isa_mem)) return 0xFF;
+    if (s->behind) catch_up(s);
+    s->quiet = 0;
+    return gemu_space_read8(s->isa_mem, addr);
 }
 static void bus_write8(uint32_t addr, uint8_t val, void *ud) {
     Ibm5150State *s = ud;
     if (addr < s->ram_size) { s->ram[addr] = val; return; }
     if (video_mem_write(s, addr, val)) return;
     /* the board's ROMs ignore writes, matching real hardware; a card may not */
-    if (gemu_space_mappings(s->isa_mem)) gemu_space_write8(s->isa_mem, addr, val);
+    if (gemu_space_mappings(s->isa_mem)) {
+        if (s->behind) catch_up(s);
+        gemu_space_write8(s->isa_mem, addr, val);
+        s->quiet = 0;
+    }
+}
+
+/* The CPU's straight pages: the 4K pages where bus_read8() (and
+ * bus_write8()) are plain arrays - RAM, the CGA's memory when no Hercules
+ * card decodes there too, and the ROMs for reading. */
+static void map_plain_memory(Ibm5150State *s) {
+    for (uint32_t p = 0; p < 256; p++) {
+        uint32_t a = p << 12, end = a + 0x1000u;
+        const uint8_t *r = NULL;
+        uint8_t *w = NULL;
+        if (end <= s->ram_size)
+            r = w = s->ram + a;
+        else if (s->has_cga && !s->has_herc && a >= IBM5150_CGA_BASE && end <= IBM5150_CGA_END)
+            r = w = s->cga->vram + (a - IBM5150_CGA_BASE);
+        else if (s->has_basic && a >= IBM5150_BASIC_BASE && end <= IBM5150_BASIC_BASE + IBM5150_BASIC_SIZE)
+            r = s->basic + (a - IBM5150_BASIC_BASE);
+        else if (a >= IBM5150_BIOS_BASE && end <= IBM5150_BIOS_BASE + IBM5150_BIOS_SIZE)
+            r = s->bios + (a - IBM5150_BIOS_BASE);
+        s->cpu.read_page[p] = r;
+        s->cpu.write_page[p] = w;
+    }
 }
 
 /* Monitor memory view (20-bit physical): RAM, video RAM and the ROMs are
@@ -355,12 +410,21 @@ static bool io_build(Ibm5150State *s) {
     return gemu_space_mirror(s->io, 0, 0x10000, 0x3FF);
 }
 
+/* A port access sees the chips as they are after the instructions before
+ * this one, and may change what they'll do next (catch_up()). */
 static uint8_t io_read8(uint16_t port, void *ud) {
-    return gemu_space_read8(((Ibm5150State *)ud)->io, port);
+    Ibm5150State *s = ud;
+    if (s->behind) catch_up(s);
+    uint8_t v = gemu_space_read8(s->io, port);
+    s->quiet = 0;
+    return v;
 }
 
 static void io_write8(uint16_t port, uint8_t val, void *ud) {
-    gemu_space_write8(((Ibm5150State *)ud)->io, port, val);
+    Ibm5150State *s = ud;
+    if (s->behind) catch_up(s);
+    gemu_space_write8(s->io, port, val);
+    s->quiet = 0;
 }
 
 /* The range that gets port p's reads (or writes): the first that has it. */
@@ -493,11 +557,57 @@ static bool advance(Ibm5150State *s, unsigned clocks) {
     return video_tick(s, clocks);
 }
 
+/* ── Catching the chips up ─────────────────────────────────────────────────── *
+ *
+ * advance() after every instruction costs more than most instructions.  But
+ * what the chips do between the CPU's port accesses only shows when one
+ * changes an output - an IRQ, the speaker, a keyboard byte, a frame - so the
+ * CPU runs on ahead, counting the clocks the chips are behind, until the
+ * first instruction after which one of them might act (quiet_clocks()), and
+ * they're given them all at once.  A port access catches them up first, and
+ * has them looked at again after its instruction (it may have changed what
+ * they'll do).  Each chip comes out exactly where advance() after every
+ * instruction leaves it, at the same instruction.
+ *
+ * The PIT's channel 1 isn't waited for: it only asks DMA channel 0 for DRAM
+ * refresh cycles, whose counters nothing sees but a port read. */
+
+/* The CPU clocks after which a chip might do something (0: at once). */
+static uint32_t quiet_clocks(Ibm5150State *s) {
+    uint64_t q = UINT32_MAX;
+#define AT_MOST(v) do { uint64_t v_ = (v); if (v_ < q) q = v_; } while (0)
+    uint32_t pit = i8253_quiet(s->pit, 0x5);   /* channels 0 and 2 */
+    if (pit != UINT32_MAX) AT_MOST(4ull * (pit + 1) - s->pit_phase);
+    if (!s->kb_full && kb_enabled(s) && (s->kb_reset_at || s->kbq_len > 0)) {   /* kb_service() */
+        uint64_t at = s->kb_reset_at > s->kb_next_at ? s->kb_reset_at : s->kb_next_at;
+        AT_MOST(at > s->cycles ? at - s->cycles : 0);
+    }
+    if (s->has_fdc && s->fdc->busy) AT_MOST(s->fdc->busy);
+    if (s->has_hdc) AT_MOST(ibm_hdc_quiet(s->hdc));
+    if (s->has_mouse && s->mouse.start_wait) AT_MOST(s->mouse.start_wait);
+    for (int i = 0; i < 2; i++)
+        if (s->has_com[i]) AT_MOST(ins8250_quiet(s->com[i]));
+    if (s->has_cga) AT_MOST(cga_clocks_to_frame(s->cga));
+    if (s->has_mda) AT_MOST(mda_clocks_to_frame(s->mda));
+    if (s->has_herc) AT_MOST(hercules_clocks_to_frame(s->herc, IBM5150_CPU_HZ));
+#undef AT_MOST
+    return (uint32_t)q;
+}
+
+/* Give the chips the clocks they're behind; true when a frame began. */
+static bool catch_up(Ibm5150State *s) {
+    uint32_t c = s->behind;
+    s->behind = 0;
+    bool frame = c && advance(s, c);
+    s->quiet = quiet_clocks(s);
+    return frame;
+}
+
 /* ── The 8088 on the scheduler ────────────────────────────────────────────── *
  *
  * The CPU is the machine's executor: the scheduler gives it a budget of
- * CPU clocks, it runs instructions and clocks the board's chips after each
- * one (advance()), as the machine always has.  A run also ends at the
+ * CPU clocks, it runs instructions and clocks the board's chips as they
+ * would be after each one (catch_up()), as the machine always has.  A run also ends at the
  * instruction where the display adapter starts a frame (the front end then
  * shows it), at an exec breakpoint, or when a monitor "step N" has run its
  * N instructions - each by stopping the machine, which leaves its time
@@ -507,6 +617,7 @@ static uint64_t cpu_run(void *ud, uint64_t budget) {
     Ibm5150State *s = ud;
     (void)budget;                      /* gemu_executor_budget() can shrink mid-run */
     s->run_done = 0;
+    s->quiet = quiet_clocks(s);   /* (behind is 0 between runs) */
     while (s->run_done < gemu_executor_budget(s->cpu_exec)) {
         if (s->steps_left) {           /* stepping: no breakpoints, frames don't stop it */
             unsigned c = x86_step(&s->cpu);
@@ -522,8 +633,10 @@ static uint64_t cpu_run(void *ud, uint64_t budget) {
         }
         unsigned c = x86_step(&s->cpu);
         s->run_done += c;
-        if (advance(s, c)) gemu_machine_stop(s->machine);   /* a new frame */
+        s->behind += c;
+        if (s->behind >= s->quiet && catch_up(s)) gemu_machine_stop(s->machine);   /* a new frame */
     }
+    if (s->behind) catch_up(s);   /* (nothing falls due: quiet wasn't reached) */
     return s->run_done;
 }
 
@@ -1161,6 +1274,7 @@ static bool build_board(Ibm5150State *s) {
     s->dma = gemu_i8237(s->dev_dma);
     s->pic = gemu_i8259(s->dev_pic);
     s->pit = gemu_i8253(s->dev_pit);
+    s->pit->independent = 0x2;   /* channel 1: DRAM refresh requests only (see catch_up()) */
     s->ppi = gemu_i8255(s->dev_ppi);
     if (s->has_fdc) {
         s->fdc = gemu_upd765(s->dev_fdc);
@@ -1346,6 +1460,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         ibm5150_destroy(s);
         return NULL;
     }
+    map_plain_memory(s);
     for (int u = 0; u < 2; u++)
         if (s->hdc && s->hdc->drive[u]) gemu_drive_attach_monitor(s->hdc->drive[u], s->monitor);
     gemu_monitor_bind(s->monitor, "ioports", ibm5150_cmd_ioports, s);
@@ -1367,6 +1482,8 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
             .capture_pointer = s->has_mouse,
         };
         s->display = gemu_display_create(cfg->display_type, &dc);
+        if (s->display && s->has_cga && gemu_display_can_render_indexed(s->display))
+            s->cga_px = malloc((size_t)IBM5150_CGA_FB_W * IBM5150_CGA_FB_H);   /* NULL: as ARGB */
         if (s->n_heads > 1) {
             GemuDisplayHead heads[2];
             for (int i = 0; i < 2; i++) {
@@ -1399,6 +1516,7 @@ void ibm5150_destroy(Ibm5150State *s) {
     if (s->display) gemu_display_destroy(s->display);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
+    free(s->cga_px);
     free(s->ram);
     free(s);
 }

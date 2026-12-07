@@ -54,6 +54,8 @@ void    mda_mem_write(MdaDevice *m, uint32_t addr, uint8_t val);
 /* Advance the beam by `clocks` CPU clocks (4.77 MHz); returns true when a
  * new frame started. */
 bool    mda_tick(MdaDevice *m, uint32_t clocks);
+/* The clocks mda_tick() needs to start the next frame (0: the next tick does). */
+uint32_t mda_clocks_to_frame(const MdaDevice *m);
 
 /* Render the screen into a 720x350 ARGB framebuffer (font: 256 glyphs x 14
  * bytes, MSB = leftmost pixel). */

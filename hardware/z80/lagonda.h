@@ -111,7 +111,8 @@ typedef struct LagondaState {
     GemuAudioOut *audio_dev;
     double       lp1, lp2, dc_x, dc_y;
 
-    uint32_t    *panel_fb;   /* head 0: the three screens side by side */
+    uint32_t    *panel_fb;   /* head 0: the three screens side by side (ARGB, made when wanted) */
+    uint8_t     *panel_px;   /* ... as colour numbers in lagonda_pal (the VDPs' own pictures) */
     GemuDisplay *display;
     GemuMonitor *monitor;
 } LagondaState;

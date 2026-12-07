@@ -80,10 +80,6 @@ void tms9918_write(Tms9918 *v, int mode, uint8_t val) {
 
 /* ── Rendering ───────────────────────────────────────────────────────────── */
 
-static inline uint32_t color(const Tms9918 *v, unsigned c) {
-    return tms9918_palette[c ? c : (v->reg[7] & 0x0Fu)];
-}
-
 /* Graphics II table addresses: R3/R4's low bits mask the character number. */
 static inline uint16_t g2_pattern(const Tms9918 *v, unsigned chr, unsigned row) {
     unsigned off = (chr * 8u + row) & ((((unsigned)v->reg[4] & 3u) << 11) | 0x7FFu);
@@ -186,18 +182,25 @@ static void draw_sprites(Tms9918 *v, int y, uint8_t *pix) {
         v->status = (uint8_t)((v->status & 0xE0u) | (s > 31 ? 31 : s));
 }
 
-static void fill_row(Tms9918 *v, int fy, uint32_t c) {
-    uint32_t *o = v->fb + fy * TMS9918_FB_W;
+/* A row of the picture all one colour (number n, the backdrop's). */
+static void fill_row(Tms9918 *v, int fy, unsigned n) {
+    memset(v->px + fy * TMS9918_FB_W, (int)n, TMS9918_FB_W);
+    if (v->no_argb) return;
+    uint32_t c = tms9918_palette[n], *o = v->fb + fy * TMS9918_FB_W;
     for (int x = 0; x < TMS9918_FB_W; x++) o[x] = c;
+}
+
+void tms9918_refresh_argb(Tms9918 *v) {
+    for (int i = 0; i < TMS9918_FB_W * TMS9918_FB_H; i++) v->fb[i] = tms9918_palette[v->px[i]];
 }
 
 bool tms9918_scanline(Tms9918 *v) {
     int y = v->line;
     if (y < TMS9918_ACTIVE_H) {
-        uint32_t *o = v->fb + (y + TMS9918_BORDER_Y) * TMS9918_FB_W;
-        uint32_t back = color(v, 0);
-        for (int x = 0; x < TMS9918_BORDER_X; x++)
-            o[x] = o[TMS9918_BORDER_X + TMS9918_ACTIVE_W + x] = back;
+        uint8_t *n = v->px + (y + TMS9918_BORDER_Y) * TMS9918_FB_W;
+        unsigned back = v->reg[7] & 0x0Fu;   /* the backdrop's colour number */
+        memset(n, (int)back, TMS9918_BORDER_X);
+        memset(n + TMS9918_BORDER_X + TMS9918_ACTIVE_W, (int)back, TMS9918_BORDER_X);
         uint8_t pix[256];
         if (!(v->reg[1] & 0x40u)) {   /* blanked: backdrop only */
             memset(pix, 0, sizeof(pix));
@@ -205,11 +208,15 @@ bool tms9918_scanline(Tms9918 *v) {
             draw_background(v, y, pix);
             if (!(v->reg[1] & 0x10u)) draw_sprites(v, y, pix);
         }
-        for (int x = 0; x < 256; x++) o[TMS9918_BORDER_X + x] = color(v, pix[x]);
+        for (int x = 0; x < 256; x++) n[TMS9918_BORDER_X + x] = (uint8_t)(pix[x] ? pix[x] : back);
+        if (!v->no_argb) {
+            uint32_t *o = v->fb + (y + TMS9918_BORDER_Y) * TMS9918_FB_W;
+            for (int x = 0; x < TMS9918_FB_W; x++) o[x] = tms9918_palette[n[x]];
+        }
     }
     bool frame_done = false;
     if (y == TMS9918_ACTIVE_H - 1) {   /* the bottom border starts: vertical blank */
-        uint32_t back = color(v, 0);
+        unsigned back = v->reg[7] & 0x0Fu;
         for (int fy = 0; fy < TMS9918_BORDER_Y; fy++) {
             fill_row(v, fy, back);
             fill_row(v, TMS9918_BORDER_Y + TMS9918_ACTIVE_H + fy, back);

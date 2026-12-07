@@ -53,6 +53,12 @@ typedef struct Tms9918 {
     bool     int_out;       /* /INT asserted */
 
     uint32_t fb[TMS9918_FB_W * TMS9918_FB_H];   /* ARGB */
+    /* The picture as colour numbers (tms9918_palette[]), always drawn.  With
+     * no_argb, fb isn't: tms9918_palette[px] wherever it's wanted, and
+     * tms9918_refresh_argb() makes fb whole again.  Set by a front end that
+     * draws from px. */
+    uint8_t  px[TMS9918_FB_W * TMS9918_FB_H];
+    bool     no_argb;
 } Tms9918;
 
 void    tms9918_reset(Tms9918 *v);   /* power-on: registers and status cleared */
@@ -65,6 +71,9 @@ uint8_t tms9918_peek_status(const Tms9918 *v);
 bool    tms9918_scanline(Tms9918 *v);
 
 extern const uint32_t tms9918_palette[16];
+
+/* fb from px (after no_argb is cleared). */
+void    tms9918_refresh_argb(Tms9918 *v);
 
 /* "info vdp" text */
 void    tms9918_describe(const Tms9918 *v, char *buf, size_t len);

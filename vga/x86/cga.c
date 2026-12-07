@@ -58,14 +58,47 @@ bool cga_tick(CgaDevice *c, uint32_t clocks) {
     return vsync;
 }
 
-static const uint32_t CGA_PALETTE[16] = {
+uint32_t cga_clocks_to_frame(const CgaDevice *c) {
+    const uint32_t vsync = CGA_VSYNC_START * CGA_CLOCKS_PER_LINE;
+    return c->beam < vsync ? vsync - c->beam : CGA_CLOCKS_PER_FRAME - c->beam + vsync;
+}
+
+const uint32_t cga_palette[16] = {
     0xFF000000, 0xFF0000AA, 0xFF00AA00, 0xFF00AAAA,
     0xFFAA0000, 0xFFAA00AA, 0xFFAA5500, 0xFFAAAAAA,
     0xFF555555, 0xFF5555FF, 0xFF55FF55, 0xFF55FFFF,
     0xFFFF5555, 0xFFFF55FF, 0xFFFFFF55, 0xFFFFFFFF,
 };
 
-static void render_text(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h,
+/* Eight pixels at once: byte i of expand8[bits] is FFh where bit 7-i is set
+ * (the leftmost pixel first, in memory order); expand16[nibble] the same
+ * for four bits each two pixels wide. */
+static uint64_t expand8[256], expand16[16];
+static void make_tables(void) {
+    if (expand8[1]) return;
+    for (unsigned b = 0; b < 256; b++)
+        for (unsigned i = 0; i < 8; i++)
+            if (b & (0x80u >> i)) expand8[b] |= (uint64_t)0xFF << (8 * i);
+    for (unsigned n = 0; n < 16; n++)
+        for (unsigned i = 0; i < 4; i++)
+            if (n & (0x8u >> i)) expand16[n] |= (uint64_t)0xFFFF << (16 * i);
+}
+static inline void put8(uint8_t *o, uint64_t mask, uint64_t fg, uint64_t bg) {
+    uint64_t v = (mask & fg) | (~mask & bg);
+    memcpy(o, &v, 8);
+}
+#define ALL8(n) ((uint64_t)(n) * 0x0101010101010101ull)
+
+/* Scan line y of the picture (doubled: lines 2y and 2y+1, filled in by
+ * end_line once y is drawn). */
+static inline uint8_t *line_at(uint8_t *px, int fb_w, int y, bool doubled) {
+    return px + (size_t)(doubled ? 2 * y : y) * (size_t)fb_w;
+}
+static inline void end_line(uint8_t *px, int fb_w, int y, bool doubled) {
+    if (doubled) memcpy(px + (size_t)(2 * y + 1) * fb_w, px + (size_t)(2 * y) * fb_w, (size_t)fb_w);
+}
+
+static void render_text(const CgaDevice *c, uint8_t *px, int fb_w, int lines, bool doubled,
                         const uint8_t *font8x8) {
     bool wide80 = (c->mode_ctrl & 0x01) != 0;
     int cols = wide80 ? 80 : 40;
@@ -85,34 +118,34 @@ static void render_text(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h,
             uint32_t cell = (uint32_t)pos * 2u;
             uint8_t ch   = c->vram[cell & (CGA_VRAM_SIZE - 1)];
             uint8_t attr = c->vram[(cell + 1) & (CGA_VRAM_SIZE - 1)];
-            uint32_t fg = CGA_PALETTE[attr & 0x0F];
-            uint32_t bg;
+            uint64_t fg = ALL8(attr & 0x0F), bg;
             bool show_fg = true;
             if (blink_enable) {
-                bg = CGA_PALETTE[(attr >> 4) & 0x07];
+                bg = ALL8((attr >> 4) & 0x07);
                 if ((attr & 0x80) && !char_blink_on) show_fg = false;
             } else {
-                bg = CGA_PALETTE[(attr >> 4) & 0x0F];
+                bg = ALL8((attr >> 4) & 0x0F);
             }
             bool is_cursor = !cursor_off && cursor_blink_on && pos == cursor;
 
             const uint8_t *glyph = font8x8 + (unsigned)ch * 8;
             for (int y = 0; y < 8; y++) {
-                uint8_t bits = glyph[y];
-                bool cursor_row = is_cursor &&
-                    (cur_start <= cur_end ? (y >= (int)cur_start && y <= (int)cur_end)
-                                          : (y >= (int)cur_start || y <= (int)cur_end));
                 int oy = row * 8 + y;
-                if (oy >= fb_h) break;
-                uint32_t *line = argb + oy * fb_w + col * cell_w;
-                for (int x = 0; x < 8; x++) {
-                    bool on = (bits & (0x80 >> x)) != 0;
-                    uint32_t px = (cursor_row || (on && show_fg)) ? fg : bg;
-                    if (cell_w == 16) { line[x * 2] = px; line[x * 2 + 1] = px; }
-                    else line[x] = px;
+                if (oy >= lines) break;
+                uint8_t bits = show_fg ? glyph[y] : 0;
+                if (is_cursor && (cur_start <= cur_end ? (y >= (int)cur_start && y <= (int)cur_end)
+                                                       : (y >= (int)cur_start || y <= (int)cur_end)))
+                    bits = 0xFF;                 /* a cursor row: all foreground */
+                uint8_t *o = line_at(px, fb_w, oy, doubled) + col * cell_w;
+                if (cell_w == 16) {
+                    put8(o, expand16[bits >> 4], fg, bg);
+                    put8(o + 8, expand16[bits & 15], fg, bg);
+                } else {
+                    put8(o, expand8[bits], fg, bg);
                 }
             }
         }
+        for (int y = row * 8; y < row * 8 + 8 && y < lines; y++) end_line(px, fb_w, y, doubled);
     }
 }
 
@@ -122,14 +155,14 @@ static const uint8_t *gfx_line(const CgaDevice *c, int y) {
     return c->vram + ((y & 1) ? 0x2000 : 0) + (y >> 1) * 80;
 }
 
-static void render_graphics(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h) {
+static void render_graphics(const CgaDevice *c, uint8_t *px, int fb_w, int lines, bool doubled) {
     if (c->mode_ctrl & 0x10) {                   /* 640x200, 2 colors */
-        uint32_t fg = CGA_PALETTE[c->color_select & 0x0F];
-        for (int y = 0; y < 200 && y < fb_h; y++) {
+        uint64_t fg = ALL8(c->color_select & 0x0F);
+        for (int y = 0; y < 200 && y < lines; y++) {
             const uint8_t *src = gfx_line(c, y);
-            uint32_t *line = argb + y * fb_w;
-            for (int x = 0; x < 640 && x < fb_w; x++)
-                line[x] = (src[x >> 3] & (0x80 >> (x & 7))) ? fg : 0xFF000000;
+            uint8_t *o = line_at(px, fb_w, y, doubled);
+            for (int x = 0; x < 80; x++) put8(o + 8 * x, expand8[src[x]], fg, 0);
+            end_line(px, fb_w, y, doubled);
         }
         return;
     }
@@ -138,39 +171,52 @@ static void render_graphics(const CgaDevice *c, uint32_t *argb, int fb_w, int fb
      * register; 1-3 come from palette 0 (green/red/brown), palette 1
      * (cyan/magenta/white), or the B/W-mode palette (cyan/red/white). */
     unsigned bright = (c->color_select & 0x10) ? 8 : 0;
-    uint32_t pal[4];
-    pal[0] = CGA_PALETTE[c->color_select & 0x0F];
+    uint8_t pal[4];
+    pal[0] = c->color_select & 0x0F;
     if (c->mode_ctrl & 0x04) {
-        pal[1] = CGA_PALETTE[3 + bright]; pal[2] = CGA_PALETTE[4 + bright]; pal[3] = CGA_PALETTE[7 + bright];
+        pal[1] = (uint8_t)(3 + bright); pal[2] = (uint8_t)(4 + bright); pal[3] = (uint8_t)(7 + bright);
     } else if (c->color_select & 0x20) {
-        pal[1] = CGA_PALETTE[3 + bright]; pal[2] = CGA_PALETTE[5 + bright]; pal[3] = CGA_PALETTE[7 + bright];
+        pal[1] = (uint8_t)(3 + bright); pal[2] = (uint8_t)(5 + bright); pal[3] = (uint8_t)(7 + bright);
     } else {
-        pal[1] = CGA_PALETTE[2 + bright]; pal[2] = CGA_PALETTE[4 + bright]; pal[3] = CGA_PALETTE[6 + bright];
+        pal[1] = (uint8_t)(2 + bright); pal[2] = (uint8_t)(4 + bright); pal[3] = (uint8_t)(6 + bright);
     }
-    for (int y = 0; y < 200 && y < fb_h; y++) {
+    uint64_t four[256];                          /* a byte's four pixels, each doubled */
+    for (unsigned b = 0; b < 256; b++) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < 4; i++)
+            v |= (uint64_t)(pal[(b >> (6 - 2 * i)) & 3] * 0x0101u) << (16 * i);
+        four[b] = v;
+    }
+    for (int y = 0; y < 200 && y < lines; y++) {
         const uint8_t *src = gfx_line(c, y);
-        uint32_t *line = argb + y * fb_w;
-        for (int x = 0; x < 320 && x * 2 + 1 < fb_w; x++) {
-            unsigned px = (src[x >> 2] >> (6 - (x & 3) * 2)) & 3;
-            line[x * 2] = line[x * 2 + 1] = pal[px];
-        }
+        uint8_t *o = line_at(px, fb_w, y, doubled);
+        for (int x = 0; x < 80; x++) memcpy(o + 8 * x, &four[src[x]], 8);
+        end_line(px, fb_w, y, doubled);
     }
 }
 
-void cga_render(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h, const uint8_t *font8x8) {
-    /* Render the 200 CGA scanlines, then double them if there's room: a
-     * real CGA monitor's scanlines are about 2.4x as tall as its pixels
-     * are wide, and 640x400 keeps that shape at integer scale. */
+void cga_render_px(const CgaDevice *c, uint8_t *px, int fb_w, int fb_h, const uint8_t *font8x8) {
+    /* Render the 200 CGA scanlines, each doubled if there's room: a real
+     * CGA monitor's scanlines are about 2.4x as tall as its pixels are
+     * wide, and 640x400 keeps that shape at integer scale.  Every mode
+     * fills all of a 640-wide picture. */
+    make_tables();
     bool doubled = fb_h >= 400;
     int lines = doubled ? 200 : fb_h;
-    for (int i = 0; i < fb_w * fb_h; i++) argb[i] = 0xFF000000;
-    if (!(c->mode_ctrl & 0x08)) return;          /* video disabled */
-    if (c->mode_ctrl & 0x02) render_graphics(c, argb, fb_w, lines);
-    else                     render_text(c, argb, fb_w, lines, font8x8);
-    if (doubled) {
-        for (int y = 199; y >= 0; y--) {         /* bottom-up: in place */
-            memcpy(argb + (2 * y + 1) * fb_w, argb + y * fb_w, (size_t)fb_w * sizeof(*argb));
-            if (y) memcpy(argb + 2 * y * fb_w, argb + y * fb_w, (size_t)fb_w * sizeof(*argb));
-        }
+    if (fb_w != 640 || !(c->mode_ctrl & 0x08)) {  /* video disabled (or no 640-wide picture) */
+        memset(px, 0, (size_t)fb_w * (size_t)fb_h);
+        return;
     }
+    if (c->mode_ctrl & 0x02) render_graphics(c, px, fb_w, lines, doubled);
+    else                     render_text(c, px, fb_w, lines, doubled, font8x8);
+}
+
+void cga_render(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h, const uint8_t *font8x8) {
+    /* The colour numbers first, in the frame's last quarter, then each made
+     * a colour from the front: pixel i's colour covers bytes 4i to 4i+3,
+     * short of colour number i+1 at 3*fb_w*fb_h + i+1. */
+    size_t n = (size_t)fb_w * (size_t)fb_h;
+    uint8_t *px = (uint8_t *)argb + 3 * n;
+    cga_render_px(c, px, fb_w, fb_h, font8x8);
+    for (size_t i = 0; i < n; i++) argb[i] = cga_palette[px[i]];
 }

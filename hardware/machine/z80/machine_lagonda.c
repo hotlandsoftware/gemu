@@ -596,8 +596,10 @@ static GemuMonCmd cmd_sendkey(GemuMonitor *mon, const char *args, void *ud) {
     return GEMU_MON_NONE;
 }
 
+static void build_panel(LagondaState *s);
 static bool lag_screendump(void *ud, const char *path) {
     LagondaState *s = ud;
+    build_panel(s);
     return gemu_screendump_argb(path, s->panel_fb, PANEL_W, PANEL_H);
 }
 
@@ -656,25 +658,45 @@ static void handle_input(LagondaState *s, double dt) {
 
 /* ── Display ─────────────────────────────────────────────────────────────── */
 
-static void build_panel(LagondaState *s) {
+/* The panel as colour numbers: the VDPs' 16 and the gap between them. The
+ * VDPs draw only colour numbers (no_argb); ARGB is made from them when a
+ * screendump, the core screen or a window that can't take numbers wants it. */
+#define PANEL_GAP_COLOR 16
+static uint32_t lagonda_pal[256];   /* tms9918_palette, then the gap */
+
+static void build_panel_px(LagondaState *s) {
     for (int y = 0; y < PANEL_H; y++) {
-        uint32_t *o = s->panel_fb + y * PANEL_W;
-        for (int x = 0; x < PANEL_W; x++) o[x] = 0xFF202020;
-        for (int i = 0; i < LAG_VDP_N; i++)
-            memcpy(o + i * (TMS9918_FB_W + PANEL_GAP),
-                   s->vdp[panel_order[i]]->fb + y * TMS9918_FB_W, TMS9918_FB_W * sizeof(uint32_t));
+        uint8_t *o = s->panel_px + y * PANEL_W;
+        for (int i = 0; i < LAG_VDP_N; i++)   /* the gaps were filled at create */
+            memcpy(o + i * (TMS9918_FB_W + PANEL_GAP), s->vdp[panel_order[i]]->px + y * TMS9918_FB_W,
+                   TMS9918_FB_W);
     }
+}
+
+static void build_panel(LagondaState *s) {
+    build_panel_px(s);
+    for (int i = 0; i < PANEL_W * PANEL_H; i++) s->panel_fb[i] = lagonda_pal[s->panel_px[i]];
 }
 
 static void present(LagondaState *s) {
     if (!s->display) return;
-    build_panel(s);
-    if (gemu_display_head_shown(s->display, 0))
-        gemu_display_render_head(s->display, 0, s->panel_fb, PANEL_W, PANEL_H);
-    for (int i = 0; i < LAG_VDP_N; i++)
-        if (gemu_display_head_shown(s->display, 1 + i))
-            gemu_display_render_head(s->display, 1 + i, s->vdp[panel_order[i]]->fb,
-                                     TMS9918_FB_W, TMS9918_FB_H);
+    GemuDisplay *d = s->display;
+    int main_head = gemu_display_head(d);
+    bool indexed = gemu_display_can_render_indexed(d);
+    for (int h = 0; h <= LAG_VDP_N; h++) {
+        if (!gemu_display_head_shown(d, h)) continue;
+        Tms9918 *v = h ? s->vdp[panel_order[h - 1]] : NULL;
+        if (!v && h == main_head && indexed) {   /* panel_px stays put until the next present */
+            build_panel_px(s);
+            gemu_display_render_indexed(d, s->panel_px, lagonda_pal, 0xFF, PANEL_W, PANEL_H);
+        } else if (v) {   /* (not v->px itself: the VDP draws on into it) */
+            tms9918_refresh_argb(v);
+            gemu_display_render_head(d, h, v->fb, TMS9918_FB_W, TMS9918_FB_H);
+        } else {
+            build_panel(s);
+            gemu_display_render_head(d, 0, s->panel_fb, PANEL_W, PANEL_H);
+        }
+    }
 }
 
 /* ── Setup ───────────────────────────────────────────────────────────────── */
@@ -829,7 +851,6 @@ static void lag_set_hooks(LagondaState *s) {
     gemu_z80_set_hooks(s->core->cpu, &h);
 }
 
-static void build_panel(LagondaState *s);
 static void lag_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     LagondaState *s = ud;
     build_panel(s);
@@ -862,7 +883,7 @@ static bool lag_core_build(LagondaState *s) {
     }
     if (ok) {
         s->cpu = gemu_z80(c->cpu);
-        for (int i = 0; i < LAG_VDP_N; i++) s->vdp[i] = gemu_tms9918(c->vdp[i]);
+        for (int i = 0; i < LAG_VDP_N; i++) { s->vdp[i] = gemu_tms9918(c->vdp[i]); s->vdp[i]->no_argb = true; }
         s->ppi = gemu_ppi8255(c->ppi);
         s->adc = gemu_adc0809(c->adc);
         s->rtc = gemu_mm58167(c->rtc);
@@ -895,8 +916,12 @@ LagondaState *lagonda_create(const Z80Config *cfg) {
     s->cfg = cfg;
     s->clock_hz = cfg->clock_hz;
     s->panel_fb = calloc((size_t)PANEL_W * PANEL_H, sizeof(uint32_t));
+    s->panel_px = malloc((size_t)PANEL_W * PANEL_H);
+    if (s->panel_px) memset(s->panel_px, PANEL_GAP_COLOR, (size_t)PANEL_W * PANEL_H);
+    memcpy(lagonda_pal, tms9918_palette, sizeof tms9918_palette);
+    lagonda_pal[PANEL_GAP_COLOR] = 0xFF202020;
     s->monitor = gemu_monitor_create();
-    if (!s->panel_fb || !load_roms(s, cfg) || !lag_core_build(s)) { lagonda_destroy(s); return NULL; }
+    if (!s->panel_fb || !s->panel_px || !load_roms(s, cfg) || !lag_core_build(s)) { lagonda_destroy(s); return NULL; }
 
     s->line_cycles = s->clock_hz * TMS9918_CLOCKS_LINE / VDP_HZ;
     s->vck_cycles  = s->clock_hz / VCK_HZ;
@@ -972,6 +997,7 @@ void lagonda_destroy(LagondaState *s) {
     gemu_display_destroy(s->display);
     gemu_monitor_destroy(s->monitor);
     free(s->panel_fb);
+    free(s->panel_px);
     free(s);
 }
 

@@ -40,9 +40,14 @@ void    cga_mem_write(CgaDevice *c, uint32_t addr, uint8_t val);
 /* Advance the beam by `clocks` CPU clocks; returns true when a frame
  * (vertical retrace) started during the advance. */
 bool    cga_tick(CgaDevice *c, uint32_t clocks);
+/* The clocks cga_tick() needs to start the next frame (at least 1). */
+uint32_t cga_clocks_to_frame(const CgaDevice *c);
 
 /* Render the current screen into a 640-wide ARGB framebuffer: 640x400
  * doubles every scanline (the CGA's on-screen proportions), 640x200 is the
  * raw resolution.  40-column text and 320-wide graphics are doubled
  * horizontally.  font8x8 is 256 glyphs x 8 bytes, MSB = leftmost pixel. */
 void    cga_render(const CgaDevice *c, uint32_t *argb, int fb_w, int fb_h, const uint8_t *font8x8);
+/* The same as colour numbers in cga_palette (the 16 RGBI colours). */
+void    cga_render_px(const CgaDevice *c, uint8_t *px, int fb_w, int fb_h, const uint8_t *font8x8);
+extern const uint32_t cga_palette[16];

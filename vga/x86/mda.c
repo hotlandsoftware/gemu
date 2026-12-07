@@ -108,6 +108,10 @@ bool mda_tick(MdaDevice *m, uint32_t clocks) {
     return true;
 }
 
+uint32_t mda_clocks_to_frame(const MdaDevice *m) {
+    return m->beam >= BEAM_PER_FRAME ? 0 : (BEAM_PER_FRAME - m->beam + BEAM_PER_CLOCK - 1) / BEAM_PER_CLOCK;
+}
+
 void mda_render(const MdaDevice *m, uint32_t *argb, const uint8_t *font8x14) {
     for (int i = 0; i < MDA_WIDTH * MDA_HEIGHT; i++) argb[i] = MDA_BLACK;
     if (!(m->mode_ctrl & 0x08)) return;                 /* video disabled */

@@ -166,6 +166,15 @@ void ins8250_write(Ins8250 *u, unsigned reg, uint8_t val) {
     update_irq(u);
 }
 
+uint32_t ins8250_quiet(const Ins8250 *u) {
+    if (u->loop_pending) return 0;
+    if (!u->rx_busy && !(u->mcr & MCR_LOOP) && u->dev_rx) return 0;   /* asks the device every tick */
+    uint32_t q = UINT32_MAX;
+    if (u->tx_busy && u->tx_wait < q) q = u->tx_wait;
+    if (u->rx_busy && u->rx_wait < q) q = u->rx_wait;
+    return q;
+}
+
 void ins8250_tick(Ins8250 *u, uint32_t clocks) {
     bool changed = false;
     if (u->tx_busy) {

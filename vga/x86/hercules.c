@@ -109,6 +109,15 @@ bool hercules_tick(HerculesDevice *h, uint32_t clocks, uint32_t cpu_hz) {
     return true;
 }
 
+uint32_t hercules_clocks_to_frame(const HerculesDevice *h, uint32_t cpu_hz) {
+    Timing t = timing(h);
+    uint64_t frame_dots = (uint64_t)t.line_dots * t.lines;
+    if (h->dots >= frame_dots) return 0;
+    uint64_t need = (frame_dots - h->dots) * cpu_hz - h->dot_frac;   /* x DOT_HZ */
+    uint64_t c = (need + DOT_HZ - 1) / DOT_HZ;
+    return c > UINT32_MAX ? UINT32_MAX : (uint32_t)c;
+}
+
 uint32_t hercules_clocks_per_frame(const HerculesDevice *h, uint32_t cpu_hz) {
     Timing t = timing(h);
     return (uint32_t)((uint64_t)t.line_dots * t.lines * cpu_hz / DOT_HZ);

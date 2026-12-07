@@ -85,6 +85,12 @@ typedef struct X86Cpu {
      * machine_i2000.c's mmio_log() first-seen pattern) and decide whether
      * to treat it as fatal - this function does not itself halt the CPU. */
     void (*on_unknown_opcode)(struct X86Cpu *cpu, uint8_t opcode, void *ud);
+
+    /* Optional, set by the machine: the 4K pages of the bus that are plain
+     * memory, read (and written) here straight instead of through
+     * mem_read8/mem_write8.  NULL: through them. */
+    const uint8_t *read_page[256];
+    uint8_t       *write_page[256];
 } X86Cpu;
 
 void x86_reset(X86Cpu *cpu);
