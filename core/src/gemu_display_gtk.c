@@ -232,6 +232,12 @@ static void gtk_do_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
     gemu_video_gtk_present_argb(b->video, argb, w, h);
 }
 
+static void gtk_do_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
+                                  unsigned mask, int w, int h) {
+    GtkBackend *b = d->backend;
+    gemu_video_gtk_present_indexed(b->video, px, pal, mask, w, h);
+}
+
 static uint32_t gtk_do_poll(GemuDisplay *d) {
     GtkBackend *b = d->backend;
     gemu_video_gtk_poll();
@@ -441,6 +447,8 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     if (!d) { gtk_do_destroy(&(GemuDisplay){ .backend = b }); return NULL; }
     d->backend   = b;
     d->do_render = gtk_do_render;
+    d->do_render_indexed = gtk_do_render_indexed;
+    d->shared_frames = true;
     d->do_poll   = gtk_do_poll;
     d->do_set_title = gtk_do_set_title;
     d->do_destroy = gtk_do_destroy;

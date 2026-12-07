@@ -398,6 +398,19 @@ void gemu_video_gtk_present_argb(GemuVideoGtk *v, const uint32_t *pixels,
     gtk_gl_area_queue_render(GTK_GL_AREA(v->gl_area));
 }
 
+/* Palette indices (pixel i is pal[px[i] & mask]), converted straight into
+ * the staging buffer. */
+void gemu_video_gtk_present_indexed(GemuVideoGtk *v, const uint8_t *px, const uint32_t *pal,
+                                    unsigned mask, int w, int h) {
+    if (!v || !px || !pal || w != v->width || h != v->height || !v->gl_ready)
+        return;
+    uint8_t m = (uint8_t)mask;
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) v->frame_argb[i] = pal[px[i] & m];
+    v->frame_dirty = true;
+    v->active = true;
+    gtk_gl_area_queue_render(GTK_GL_AREA(v->gl_area));
+}
 
 void gemu_video_gtk_poll(void) {
     while (gtk_events_pending())

@@ -582,7 +582,13 @@ uint64_t gemu_host_ns(void) {
 #endif
 }
 
-static void host_sleep_ns(uint64_t ns) {
+
+static _Thread_local unsigned host_sleeps;
+
+unsigned gemu_sleeps(void) { return host_sleeps; }
+
+void gemu_sleep_ns(uint64_t ns) {
+    host_sleeps++;
 #ifdef _WIN32
     Sleep((DWORD)(ns / 1000000u));
 #else
@@ -606,7 +612,7 @@ GemuTime gemu_machine_pace(GemuMachine *m, GemuTime slack) {
     }
     uint64_t due = s->pace_host_ns + (s->now - s->pace_machine) / 1000u;   /* ps -> ns */
     if (due > now) {
-        host_sleep_ns(due - now);
+        gemu_sleep_ns(due - now);
         return (due - now) * 1000u;
     }
     if ((now - due) * 1000u > slack) {               /* far behind: start over from here */

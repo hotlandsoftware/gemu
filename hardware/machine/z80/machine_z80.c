@@ -5,6 +5,7 @@
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
 #include "gemu/memory.h"
+#include "gemu/util.h"
 #include <SDL2/SDL.h>
 #ifndef _WIN32
 #  include <sys/select.h>
@@ -491,7 +492,7 @@ void z80_generic_run(Z80GenericState *s, const Z80Config *cfg) {
          * paused, a frame's delay. */
         if (paused) {
             gemu_machine_pace_reset(m);
-            SDL_Delay(1000u / GENERIC_FRAME_HZ);
+            gemu_sleep_ms(1000u / GENERIC_FRAME_HZ);
         } else if (throttle) {
             gemu_machine_pace(m, 0);
         }

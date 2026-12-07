@@ -45,6 +45,8 @@ static void print_usage(const GemuArgsDef *def) {
     printf("  %-14s Display backend   (use -display ? to list)\n", "-display TYPE");
     printf("  %-14s   sdl and gtk: show-menubar=on|off (default on)\n", "  [,OPTION...]");
     printf("  %-14s Window scale factor\n", "-scale N");
+    printf("  %-14s Draw every frame, even when running behind (sdl and gtk\n"
+           "  %-15s skip drawing one now and then on a slow host)\n", "--no-frame-skips", "");
     printf("  %-14s VNC server, QEMU syntax (use -vnc ? for details)\n", "-vnc ADDR");
     if (def->block_devices) {
         printf("  %-14s Block device, QEMU syntax (file=,if=,bus=,unit=,index=,\n"
@@ -380,6 +382,10 @@ bool gemu_args_parse(int argc, char **argv,
         }
         if (strcmp(a, "-S") == 0) {
             gemu_monitor_set_start_paused(true);
+            continue;
+        }
+        if (strcmp(a, "--no-frame-skips") == 0 || strcmp(a, "-no-frame-skips") == 0) {
+            gemu_display_set_frame_skip(false);
             continue;
         }
 

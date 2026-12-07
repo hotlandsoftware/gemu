@@ -65,6 +65,12 @@ GemuTime gemu_machine_next_deadline(GemuMachine *m);
 GemuTime gemu_machine_pace(GemuMachine *m, GemuTime slack);
 /* The host's monotonic clock, in nanoseconds. */
 uint64_t gemu_host_ns(void);
+/* Sleep on the host (gemu_sleep_ms() in gemu/util.h is the same).  A run
+ * loop pacing itself waits with these, or gemu_machine_pace(): the window
+ * skips drawing a late frame only if the thread hasn't waited since the
+ * last one (gemu_sleeps(), how many times this thread has slept). */
+void     gemu_sleep_ns(uint64_t ns);
+unsigned gemu_sleeps(void);
 /* Forget the pacing anchor (after a pause, say): the next pace starts over. */
 void     gemu_machine_pace_reset(GemuMachine *m);
 

@@ -15,17 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-static inline void chip8_sleep_frame(void) { Sleep(1000 / CHIP8_TIMER_HZ); }
-#else
-#  include <time.h>
-static inline void chip8_sleep_frame(void) {
-    struct timespec ts = {0, 1000000000L / CHIP8_TIMER_HZ};
-    nanosleep(&ts, NULL);
-}
-#endif
+static inline void chip8_sleep_frame(void) { gemu_sleep_ns(1000000000u / CHIP8_TIMER_HZ); }
 
 static const uint8_t chip8_font[CHIP8_FONT_BYTES] = {
     0xF0, 0x90, 0x90, 0x90, 0xF0, /* 0 */

@@ -402,6 +402,13 @@ static void sdl_do_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
     b->last_frame = SDL_GetTicks();
 }
 
+static void sdl_do_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
+                                  unsigned mask, int w, int h) {
+    SdlBackend *b = d->backend;
+    gemu_video_sdl_present_indexed(b->video, px, pal, mask, w, h);
+    b->last_frame = SDL_GetTicks();
+}
+
 /* No frame from the machine for a while (it's paused or halted, and most
  * machines skip drawing then): redraw the last one ~30 times a second, so
  * the menu bar, its dialogs and window resizes still show. */
@@ -923,6 +930,8 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
     if (!d) { sdl_do_destroy(&(GemuDisplay){ .backend = b }); return NULL; }
     d->backend        = b;
     d->do_render      = sdl_do_render;
+    d->do_render_indexed = sdl_do_render_indexed;
+    d->shared_frames  = true;
     d->do_poll        = sdl_do_poll;
     d->do_is_key_held = sdl_do_is_key_held;
     d->do_reset_input_bindings = sdl_do_reset_input_bindings;

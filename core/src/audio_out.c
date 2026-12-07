@@ -26,6 +26,8 @@ struct GemuAudioOut {
     bool              starved;
 };
 
+static atomic_uint all_underruns;     /* every device's, for GEMU_STATS */
+
 static void callback(void *ud, Uint8 *stream, int len) {
     GemuAudioOut *a = ud;
     float *out = (float *)stream;
@@ -44,6 +46,7 @@ static void callback(void *ud, Uint8 *stream, int len) {
             if (!a->starved) {
                 a->starved = true;
                 atomic_fetch_add_explicit(&a->underruns, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&all_underruns, 1, memory_order_relaxed);
             }
             a->gain = 0.0f;
         }
@@ -132,4 +135,8 @@ uint32_t gemu_audio_queued(const GemuAudioOut *a) {
 
 uint32_t gemu_audio_underruns(const GemuAudioOut *a) {
     return a ? atomic_load_explicit(&((GemuAudioOut *)a)->underruns, memory_order_relaxed) : 0;
+}
+
+uint32_t gemu_audio_underruns_all(void) {
+    return atomic_load_explicit(&all_underruns, memory_order_relaxed);
 }

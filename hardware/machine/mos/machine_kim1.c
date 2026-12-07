@@ -1106,7 +1106,7 @@ static uint8_t kim1_rom_r8(void *ud, uint64_t off) {
                 gemu_display_render(s->display, s->fb,
                                     KIM1_FB_WIDTH, KIM1_FB_HEIGHT);
             }
-            SDL_Delay(1);
+            gemu_sleep_ms(1);
         }
         kim1_set_a_nz(s, s->serial->read_byte(s->serial->ud));
         s->cpu->PC = 0x1E88u;   /* skip to GETCH's RTS */

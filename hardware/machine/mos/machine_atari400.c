@@ -15,6 +15,7 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/screen.h"
 #include "gemu/dev/space.h"
+#include "gemu/util.h"
 #include <inttypes.h>
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -1342,7 +1343,7 @@ void atari400_run(Atari400State *s, const MosConfig *cfg) {
          * after a pause, start over. */
         if (paused) {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(16);
+            gemu_sleep_ms(16);
         } else {
             gemu_machine_pace(s->core->machine, 0);
         }

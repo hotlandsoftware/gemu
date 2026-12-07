@@ -15,6 +15,7 @@
 #include "gemu/dev/state.h"
 #include "gemu/dev/stream.h"
 #include "gemu/screendump.h"
+#include "gemu/util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1288,7 +1289,7 @@ void um6578_run(Um6578State *s, const MosConfig *cfg) {
             gemu_machine_pace(s->core->machine, 0);
         } else {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(1000u / 60u);
+            gemu_sleep_ms(1000u / 60u);
         }
     }
 

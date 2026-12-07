@@ -306,6 +306,24 @@ void gemu_video_sdl_present_argb(GemuVideoSdl *v, const uint32_t *pixels,
     gemu_video_sdl_redraw(v);
 }
 
+/* A frame of palette indices (pixel i is pal[px[i] & mask]), converted
+ * straight into the texture. */
+void gemu_video_sdl_present_indexed(GemuVideoSdl *v, const uint8_t *px, const uint32_t *pal,
+                                    unsigned mask, int w, int h) {
+    if (!v || !px || !pal || w != v->width || h != v->height) return;
+    void *tex;
+    int pitch;
+    if (SDL_LockTexture(v->texture, NULL, &tex, &pitch) != 0) return;
+    uint8_t m = (uint8_t)mask;
+    for (int y = 0; y < h; y++) {
+        uint32_t *o = (uint32_t *)((uint8_t *)tex + (size_t)y * (size_t)pitch);
+        const uint8_t *in = px + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) o[x] = pal[in[x] & m];
+    }
+    SDL_UnlockTexture(v->texture);
+    gemu_video_sdl_redraw(v);
+}
+
 /* Draw the last frame again (window resized, menus changed, VM paused). */
 void gemu_video_sdl_redraw(GemuVideoSdl *v) {
     if (!v) return;

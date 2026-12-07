@@ -834,7 +834,7 @@ void fiveclown_run(FiveClownState *s, const MosConfig *cfg) {
             gemu_machine_pace(s->core->machine, 0);
         } else {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(20);
+            gemu_sleep_ms(20);
         }
     }
 

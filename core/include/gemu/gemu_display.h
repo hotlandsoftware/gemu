@@ -212,6 +212,18 @@ const char *gemu_vm_name(void);   /* NULL when -name wasn't given */
  * keyboard shortcuts. */
 void gemu_display_set_show_menubar(bool show);
 bool gemu_display_show_menubar(void);
+
+/* Frame skip, on unless --no-frame-skips: when the machine is running
+ * behind - the last frame took longer than 18 ms and it hasn't waited
+ * (gemu_sleeps()) since - the window doesn't draw the next frame; never two
+ * in a row, and one not drawn is drawn after 40 ms if no other comes.  On
+ * a fast host it never happens; on a slow one drawing a big window can
+ * cost as much as emulating a frame.
+ *
+ * GEMU_STATS=1 prints the speed every two seconds: frames a second, how
+ * many were drawn, the time drawing took and how often the sound ran dry. */
+void gemu_display_set_frame_skip(bool on);
+bool gemu_display_frame_skip(void);
 void gemu_window_title(char *buf, size_t len, const char *role, bool paused);
 
 /*

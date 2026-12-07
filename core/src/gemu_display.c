@@ -2,6 +2,8 @@
 #include "gemu_display_priv.h"
 #include "gemu/util.h"
 #include "gemu/vnc.h"
+#include "gemu/audio_out.h"
+#include "gemu/dev/scheduler.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +63,11 @@ static bool show_menubar = true;
 void gemu_display_set_show_menubar(bool show) { show_menubar = show; }
 bool gemu_display_show_menubar(void) { return show_menubar; }
 
+static bool frame_skip = true;
+
+void gemu_display_set_frame_skip(bool on) { frame_skip = on; }
+bool gemu_display_frame_skip(void) { return frame_skip; }
+
 static char vm_name[128];
 
 void gemu_set_vm_name(const char *name) {
@@ -79,6 +86,8 @@ void gemu_window_title(char *buf, size_t len, const char *role, bool paused) {
 }
 
 /* ── Public API ──────────────────────────────────────────────────────────── */
+
+static void stats_init(GemuDisplay *d);
 
 static GemuDisplay *create_backend(GemuDisplayType type,
                                    const GemuDisplayConfig *cfg) {
@@ -117,6 +126,7 @@ GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg) {
     GemuDisplay *d = type == GEMU_DISPLAY_NONE ? NULL : create_backend(type, cfg);
     if (d) {
+        stats_init(d);
         /* What the window menus act on (gemu_display_menu.c). */
         d->monitor = cfg->monitor ? cfg->monitor : cfg->gtk ? cfg->gtk->monitor : NULL;
         if (cfg->gtk) {
@@ -131,6 +141,11 @@ GemuDisplay *gemu_display_create(GemuDisplayType type,
     return d;
 }
 
+static void stats_init(GemuDisplay *d) {
+    const char *e = getenv("GEMU_STATS");
+    d->stats = d->shared_frames && e && atoi(e) > 0;
+}
+
 bool gemu_display_wanted(GemuDisplayType type) {
     return type != GEMU_DISPLAY_NONE || gemu_vnc_configured();
 }
@@ -139,12 +154,95 @@ void gemu_display_destroy(GemuDisplay *d) {
     if (!d) return;
     gemu_display_vnc_detach(d);
     d->do_destroy(d);
+    free(d->skip_argb);
     free(d);
+}
+
+/* ── Frame skip and speed readout (gemu_display_set_frame_skip) ──────────── */
+
+#define SKIP_LATE_NS     18000000u     /* a frame later than this: skip drawing the next */
+#define SKIP_FLUSH_NS    40000000u     /* one not drawn is drawn by then anyway */
+#define STATS_PERIOD_NS  2000000000u
+
+/* Draw this frame?  Not when the last one came late and the machine
+ * hasn't waited since (it's behind), unless the last wasn't drawn either. */
+static bool draw_this_frame(GemuDisplay *d, uint64_t now) {
+    uint64_t since = d->last_frame_ns ? now - d->last_frame_ns : 0;
+    d->last_frame_ns = now;
+    unsigned sleeps = gemu_sleeps();
+    bool waited = sleeps != d->sleeps_seen;
+    d->sleeps_seen = sleeps;
+    d->skip_px = NULL;
+    d->skip_w = 0;
+    if (!frame_skip || d->skipped || waited || since < SKIP_LATE_NS || since > SKIP_FLUSH_NS) {
+        d->skipped = false;
+        return true;
+    }
+    d->skipped = true;
+    return false;
+}
+
+static void stats_frame(GemuDisplay *d, uint64_t t0, uint64_t t1, bool drawn) {
+    if (!d->stats_start_ns) {
+        d->stats_start_ns = t0;
+        d->stats_underruns = gemu_audio_underruns_all();
+    }
+    d->stats_frames++;
+    d->stats_drawn += drawn;
+    d->stats_draw_ns += t1 - t0;
+    uint64_t wall = t1 - d->stats_start_ns;
+    if (wall < STATS_PERIOD_NS) return;
+    uint32_t dry = gemu_audio_underruns_all();
+    double secs = (double)wall / 1e9;
+    fprintf(stderr, "gemu: %.1f fps (%.1f drawn), %.1f ms/frame, drawing %.2f ms a drawn frame, "
+                    "sound ran dry %u times\n",
+            d->stats_frames / secs, d->stats_drawn / secs, secs * 1000.0 / d->stats_frames,
+            d->stats_drawn ? (double)d->stats_draw_ns / 1e6 / d->stats_drawn : 0.0,
+            (unsigned)(dry - d->stats_underruns));
+    d->stats_start_ns = t1;
+    d->stats_frames = d->stats_drawn = 0;
+    d->stats_draw_ns = 0;
+    d->stats_underruns = dry;
+}
+
+/* A frame not drawn, and none since: draw it now (from gemu_display_poll). */
+static void draw_skipped(GemuDisplay *d) {
+    if (!d->skipped || gemu_host_ns() - d->last_frame_ns <= SKIP_FLUSH_NS) return;
+    d->skipped = false;
+    uint64_t t0 = d->stats ? gemu_host_ns() : 0;
+    if (d->skip_px)
+        d->do_render_indexed(d, d->skip_px, d->skip_pal, d->skip_mask, d->skip_w, d->skip_h);
+    else if (d->skip_w)
+        d->do_render(d, d->skip_argb, d->skip_w, d->skip_h);
+    if (d->stats) d->stats_draw_ns += gemu_host_ns() - t0;
+    d->skip_px = NULL;
+    d->skip_w = 0;
 }
 
 void gemu_display_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
     if (!d || !argb) return;
-    d->do_render(d, argb, w, h);
+    if (!d->shared_frames) {
+        d->do_render(d, argb, w, h);
+    } else {
+        uint64_t t0 = gemu_host_ns();
+        bool draw = draw_this_frame(d, t0);
+        if (draw) {
+            d->do_render(d, argb, w, h);
+        } else if (w > 0 && h > 0) {
+            /* the machine may change its frame before the poll that draws it */
+            size_t n = (size_t)w * (size_t)h;
+            if (n > d->skip_argb_cap) {
+                uint32_t *p = realloc(d->skip_argb, n * sizeof(*p));
+                if (p) { d->skip_argb = p; d->skip_argb_cap = n; }
+            }
+            if (n <= d->skip_argb_cap) {
+                memcpy(d->skip_argb, argb, n * sizeof(*argb));
+                d->skip_w = w;
+                d->skip_h = h;
+            }
+        }
+        if (d->stats) stats_frame(d, t0, gemu_host_ns(), draw);
+    }
     gemu_display_vnc_frame(d, argb, w, h);
 }
 
@@ -155,7 +253,23 @@ bool gemu_display_can_render_indexed(const GemuDisplay *d) {
 
 void gemu_display_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
                                  unsigned mask, int w, int h) {
-    if (gemu_display_can_render_indexed(d) && px && pal) d->do_render_indexed(d, px, pal, mask, w, h);
+    if (!gemu_display_can_render_indexed(d) || !px || !pal) return;
+    if (!d->shared_frames) {
+        d->do_render_indexed(d, px, pal, mask, w, h);
+        return;
+    }
+    uint64_t t0 = gemu_host_ns();
+    bool draw = draw_this_frame(d, t0);
+    if (draw) {
+        d->do_render_indexed(d, px, pal, mask, w, h);
+    } else {
+        d->skip_px = px;            /* they stay as they are until the next frame */
+        d->skip_pal = pal;
+        d->skip_mask = mask;
+        d->skip_w = w;
+        d->skip_h = h;
+    }
+    if (d->stats) stats_frame(d, t0, gemu_host_ns(), draw);
 }
 
 void gemu_display_set_size(GemuDisplay *d, int w, int h, int aspect_w, int aspect_h) {
@@ -289,6 +403,7 @@ uint32_t gemu_display_poll(GemuDisplay *d) {
     d->pointer.rel_y = 0;
     d->pointer.pressed = false;
     d->pointer.right_pressed = false;
+    if (d->skipped) draw_skipped(d);
     d->held        = d->do_poll(d) | gemu_display_vnc_poll(d);
     d->last_pressed = d->held & ~d->held_prev;
     return d->held;

@@ -14,6 +14,7 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/state.h"
 #include "gemu/dev/stream.h"
+#include "gemu/util.h"
 #include <SDL2/SDL.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -991,10 +992,10 @@ void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
         /* Pace to the audio clock, or to the machine's time (the CPU's
          * cycles at the colour clock); after a pause, start over. */
         if (s->tia.sound.dev && !paused) {
-            while (tia_sound_queued(&s->tia.sound) > A26_AUDIO_QUEUE_MAX) SDL_Delay(1);
+            while (tia_sound_queued(&s->tia.sound) > A26_AUDIO_QUEUE_MAX) gemu_sleep_ms(1);
         } else if (paused) {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(16);
+            gemu_sleep_ms(16);
         } else {
             gemu_machine_pace(s->core->machine, 0);
         }

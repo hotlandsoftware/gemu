@@ -1,7 +1,8 @@
 #pragma once
 #include <stddef.h>
 
-/* Portable millisecond sleep (no SDL dependency). */
+/* Portable millisecond sleep (no SDL dependency): gemu_sleep_ns() in
+ * gemu/dev/scheduler.h, counted the same way. */
 void gemu_sleep_ms(unsigned ms);
 
 /*

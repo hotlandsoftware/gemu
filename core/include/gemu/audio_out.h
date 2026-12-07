@@ -26,3 +26,4 @@ void          gemu_audio_flush(GemuAudioOut *a);
 void     gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n);
 uint32_t gemu_audio_queued(const GemuAudioOut *a);     /* bytes of float samples waiting */
 uint32_t gemu_audio_underruns(const GemuAudioOut *a);  /* times the ring ran dry while playing */
+uint32_t gemu_audio_underruns_all(void);               /* ...every device's, opened or since closed */

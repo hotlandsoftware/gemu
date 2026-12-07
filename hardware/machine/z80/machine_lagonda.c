@@ -32,6 +32,7 @@
 #include "gemu/dev/state.h"
 #include "gemu/dev/stream.h"
 #include "gemu/screendump.h"
+#include "gemu/util.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1042,7 +1043,7 @@ void lagonda_run(LagondaState *s, const Z80Config *cfg) {
             gemu_machine_pace(m, 0);
         } else {
             gemu_machine_pace_reset(m);
-            SDL_Delay(17);
+            gemu_sleep_ms(17);
         }
     }
     gemu_monitor_stop(s->monitor);

@@ -8,6 +8,7 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
+#include "gemu/util.h"
 #include <inttypes.h>
 #include <SDL2/SDL.h>
 #ifndef _WIN32
@@ -466,7 +467,7 @@ void mos_generic_run(MosGenericState *s, const MosConfig *cfg) {
             gemu_machine_pace(m, 0);
         } else {
             gemu_machine_pace_reset(m);
-            SDL_Delay(1000u / GENERIC_FRAME_HZ);
+            gemu_sleep_ms(1000u / GENERIC_FRAME_HZ);
         }
     }
 

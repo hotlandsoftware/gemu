@@ -746,7 +746,7 @@ void magicfly_run(MagicflyState *s, const MosConfig *cfg) {
             gemu_machine_pace(s->core->machine, 0);
         } else {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(1000u / 60u);
+            gemu_sleep_ms(1000u / 60u);
         }
     }
 

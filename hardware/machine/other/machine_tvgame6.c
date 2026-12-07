@@ -16,17 +16,7 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-static void tvgame6_sleep_frame(void) { Sleep(1000 / 60); }
-#else
-#  include <time.h>
-static void tvgame6_sleep_frame(void) {
-    struct timespec ts = {0, 1000000000L / 60};
-    nanosleep(&ts, NULL);
-}
-#endif
+static void tvgame6_sleep_frame(void) { gemu_sleep_ns(1000000000u / 60); }
 
 /*
  * No M58815P datasheet or die-shot is publicly known to exist, so this is

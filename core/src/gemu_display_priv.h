@@ -57,6 +57,23 @@ struct GemuDisplay {
     struct GemuDisplayVnc *vnc;
     bool headless;          /* no local output: -display none with -vnc */
 
+    /* Frame skip and GEMU_STATS (gemu_display.c), for a backend whose
+     * create sets shared_frames: its drawing can hold the machine back. */
+    bool            shared_frames;
+    bool            skipped;            /* the last frame wasn't drawn */
+    uint64_t        last_frame_ns;
+    unsigned        sleeps_seen;        /* gemu_sleeps() then */
+    const uint8_t  *skip_px;            /* that frame: palette indices... */
+    const uint32_t *skip_pal;
+    unsigned        skip_mask;
+    uint32_t       *skip_argb;          /* ...or a copy of it in ARGB */
+    size_t          skip_argb_cap;
+    int             skip_w, skip_h;     /* 0: nothing kept */
+    bool            stats;              /* GEMU_STATS=1 */
+    uint64_t        stats_start_ns, stats_draw_ns;
+    int             stats_frames, stats_drawn;
+    uint32_t        stats_underruns;
+
     /* Backend vtable */
     void     (*do_render)     (struct GemuDisplay *, const uint32_t *, int, int);
     /* palette-index frames (gemu_display_render_indexed); NULL = ARGB only */

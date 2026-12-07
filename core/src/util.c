@@ -1,4 +1,5 @@
 #include "gemu/util.h"
+#include "gemu/dev/scheduler.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,12 +16,7 @@
 #endif
 
 void gemu_sleep_ms(unsigned ms) {
-#ifdef _WIN32
-    Sleep(ms);
-#else
-    struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
-    nanosleep(&ts, NULL);
-#endif
+    gemu_sleep_ns((uint64_t)ms * 1000000u);
 }
 
 void gemu_config_path(char *out, size_t len, const char *file) {

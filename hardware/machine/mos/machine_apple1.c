@@ -15,6 +15,7 @@
 #include "gemu/dev/screen.h"
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
+#include "gemu/util.h"
 #include <SDL2/SDL.h>
 #include <ctype.h>
 #include <errno.h>
@@ -1319,7 +1320,7 @@ void apple1_run(Apple1State *s, const MosConfig *cfg) {
             gemu_machine_pace(s->core->machine, 0);
         } else {
             gemu_machine_pace_reset(s->core->machine);
-            SDL_Delay(1000u / APPLE1_FPS);
+            gemu_sleep_ms(1000u / APPLE1_FPS);
         }
     }
 

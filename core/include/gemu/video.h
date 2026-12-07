@@ -23,6 +23,9 @@ void          gemu_video_sdl_destroy(GemuVideoSdl *v);
 
 void gemu_video_sdl_present_argb(GemuVideoSdl *v, const uint32_t *pixels,
                                  int w, int h);
+/* Or palette indices: pixel i is pal[px[i] & mask]. */
+void gemu_video_sdl_present_indexed(GemuVideoSdl *v, const uint8_t *px, const uint32_t *pal,
+                                    unsigned mask, int w, int h);
 void gemu_video_sdl_mouse_logical(GemuVideoSdl *v, int *x, int *y);
 /* Reserve fn(output height) pixels above the picture (the menu bar). */
 void gemu_video_sdl_set_top_margin(GemuVideoSdl *v, int (*fn)(int out_h));
@@ -66,6 +69,8 @@ void          gemu_video_gtk_destroy(GemuVideoGtk *v);
 
 void gemu_video_gtk_present_argb(GemuVideoGtk *v, const uint32_t *pixels,
                                  int w, int h);
+void gemu_video_gtk_present_indexed(GemuVideoGtk *v, const uint8_t *px, const uint32_t *pal,
+                                    unsigned mask, int w, int h);
 void gemu_video_gtk_poll(void);
 
 GtkWidget *gemu_video_gtk_window(GemuVideoGtk *v);

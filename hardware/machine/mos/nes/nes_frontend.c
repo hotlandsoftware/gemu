@@ -1189,13 +1189,13 @@ void nes_run(NesState *s, const MosConfig *cfg) {
          *   (exactly 60.099 fps) and eliminates drift entirely.
          * - Audio off / headless: fall back to a software timer. */
         if (np_waiting) {
-            SDL_Delay(1);       /* the network, not the audio, sets the pace */
+            gemu_sleep_ms(1);       /* the network, not the audio, sets the pace */
             nes_pace(s, true);
         } else if (s->apu.audio_dev) {
             while (gemu_audio_queued(s->apu.audio_dev) > AUDIO_QUEUE_MAX)
-                SDL_Delay(1);
+                gemu_sleep_ms(1);
         } else if (gemu_monitor_is_paused(s->monitor)) {
-            SDL_Delay(10);
+            gemu_sleep_ms(10);
             nes_pace(s, true);
         } else {
             /* the machine's time, at the CPU's clock (a changed M2 in

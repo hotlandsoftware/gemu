@@ -51,17 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-static void baby_sleep_frame(void) { Sleep(1000 / 60); }
-#else
-#  include <time.h>
-static void baby_sleep_frame(void) {
-    struct timespec ts = {0, 1000000000L / 60};
-    nanosleep(&ts, NULL);
-}
-#endif
+static void baby_sleep_frame(void) { gemu_sleep_ns(1000000000u / 60); }
 
 #define FB_W 800
 #define FB_H 500
