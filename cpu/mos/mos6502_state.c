@@ -7,6 +7,8 @@
 /* Mos6502, in order.  Excluded:
  *   mem_read, mem_write, mem_ud   the bus callbacks and their context
  *                                 (the machine's wiring)
+ *   fast_rd, fast_bus, fast_until the machine's reads without a call (worked
+ *                                 out again by it before they're used)
  * Everything else is registered, including the variant settings
  * decimal_disable, addr_mask, no_int_pins, dummy_cycles and cycle_polling
  * (set by the machine at init: the same values on the same machine) and the

@@ -59,6 +59,9 @@ struct GemuDisplay {
 
     /* Backend vtable */
     void     (*do_render)     (struct GemuDisplay *, const uint32_t *, int, int);
+    /* palette-index frames (gemu_display_render_indexed); NULL = ARGB only */
+    void     (*do_render_indexed)(struct GemuDisplay *, const uint8_t *px, const uint32_t *pal,
+                                  unsigned mask, int w, int h);
     void     (*do_render_text)(struct GemuDisplay *, const char *, int, int);
     uint32_t (*do_poll)       (struct GemuDisplay *);  /* returns new held mask */
     bool     (*do_is_key_held)(struct GemuDisplay *, const char *);

@@ -69,10 +69,22 @@ static void palette_wr(Rp2c02 *ppu, uint8_t addr, uint8_t val) {
 static uint8_t cart_bus_rd(Rp2c02 *ppu, uint16_t addr);
 static void    cart_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val);
 
+/* Where a read of addr ($0000-$3EFF) can be taken from directly (see
+ * rd_page in rp2c02.h), or NULL: ask the callbacks. */
+static inline const uint8_t *direct_rd(const Rp2c02 *ppu, uint16_t addr) {
+    if (!ppu->rd_gen || *ppu->rd_gen != ppu->rd_gen_ok) return NULL;
+    const uint8_t *p = ppu->rd_page[addr >> 8];
+    return p ? p + (addr & 0xFFu) : NULL;
+}
+
 static uint8_t ppu_bus_rd(Rp2c02 *ppu, uint16_t addr) {
     addr &= 0x3FFFu;
     if (ppu->cart_open && addr < 0x3F00u)
         return cart_bus_rd(ppu, addr);
+    if (addr < 0x3F00u) {
+        const uint8_t *p = direct_rd(ppu, addr);
+        if (p) return *p;
+    }
     if (addr < 0x2000u)
         return ppu->chr_read ? ppu->chr_read(addr, ppu->chr_ud) : 0;
     if (addr < 0x3F00u) {
@@ -498,6 +510,86 @@ static void sprite_eval_dot(Rp2c02 *ppu, int dot) {
     ppu->oamaddr = (uint8_t)next;
 }
 
+/* sprite_eval_dot() over dots [dot, end), all 65-255, with its state in
+ * locals; stops early, returning the dot, once every entry has been seen
+ * (the idle part is the caller's). */
+static int sprite_eval_span(Rp2c02 *ppu, int dot, int end) {
+    const unsigned d0 = (unsigned)ppu->scanline;
+    const unsigned h = (ppu->ppuctrl & PPUCTRL_SPR_8x16) ? 16u : 8u;
+#define IN_RANGE(v) ((unsigned)(d0 - (v)) < h)     /* spr_in_range(): 0 <= line - y < h */
+    const uint8_t *oam = ppu->oam;
+    uint8_t *oam2 = ppu->oam2;
+    unsigned a = ppu->oamaddr;
+    uint8_t es = ppu->eval_s;
+    unsigned slot = ppu->eval_slot, byte = ppu->eval_byte, ovf = ppu->eval_ovf_copy;
+    bool done = ppu->eval_done, spr0 = ppu->spr0_next;
+    uint8_t stat = 0;
+    for (; dot < end; dot++) {
+        /* the usual case, two dots an entry: looking for sprites on this
+         * line (a free slot, none being copied) and this one isn't */
+        if ((dot & 1) && dot != 65 && !done && slot < 8 && byte == 0) {
+            while (dot + 1 < end) {
+                const uint8_t v = oam[a];
+                if (IN_RANGE(v)) break;
+                es = v;                              /* the odd dot's read */
+                oam2[slot * 4] = v;                  /* the even dot's copy */
+                const unsigned next = (a + 4) & 0x1FCu;
+                dot += 2;
+                a = next & 0xFFu;
+                if (next > 0xFFu) { done = true; break; }
+            }
+            if (dot >= end) break;
+        }
+        if (dot == 65) { slot = byte = ovf = 0; done = spr0 = false; }
+        else if (done) break;
+        if (dot & 1) { es = oam[a]; continue; }
+        unsigned next;
+        const uint8_t v = es;
+        if (slot < 8) {
+            uint8_t *sl = &oam2[slot * 4];
+            if (byte == 0) {
+                sl[0] = v;
+                if (IN_RANGE(v)) {
+                    if (dot == 66) spr0 = true;
+                    byte = 1;
+                    next = a + 1;
+                } else {
+                    next = (a + 4) & 0x1FCu;
+                }
+            } else {
+                sl[byte] = v;
+                next = a + 1;
+                if (byte == 3) {
+                    if (!IN_RANGE(v)) next &= 0x1FCu;
+                    byte = 0;
+                    slot++;
+                } else {
+                    byte++;
+                }
+            }
+        } else if (ovf) {
+            next = a + 1;
+            if (--ovf == 0) done = true;
+        } else if (IN_RANGE(v)) {
+            stat |= PPUSTAT_SPR_OVF;
+            ovf = 3;
+            next = a + 1;
+        } else {
+            next = a + 5;
+        }
+        if (next > 0xFFu) done = true;
+        a = next & 0xFFu;
+    }
+#undef IN_RANGE
+    ppu->oamaddr = (uint8_t)a;
+    ppu->eval_s = es;
+    ppu->eval_slot = (uint8_t)slot; ppu->eval_byte = (uint8_t)byte;
+    ppu->eval_ovf_copy = (uint8_t)ovf;
+    ppu->eval_done = done; ppu->spr0_next = spr0;
+    ppu->ppustatus |= stat;
+    return dot;
+}
+
 static void load_sprite_shifters(Rp2c02 *ppu) {
     int target = ppu->scanline + 1;
     if (target >= ppu->lines_total) target = 0;
@@ -675,8 +767,7 @@ void rp2c02_tick(Rp2c02 *ppu) {
         size_t idx = (size_t)sl * RP2C02_WIDTH + (size_t)(dot - 1);
         uint8_t color = output_pixel(ppu, dot - 1);
         ppu->pixels[idx] = color;
-        const uint32_t *pal = ppu->alt_palette_rgb ? ppu->alt_palette_rgb : rp2c02_palette_rgb;
-        ppu->pixels_argb[idx] = pal[color & 0x3Fu];
+        if (!ppu->no_argb) ppu->pixels_argb[idx] = rp2c02_rgb(ppu)[color & 0x3Fu];
     }
 
     if (rendering && visible && dot >= 1 && dot <= 256) {
@@ -706,6 +797,379 @@ void rp2c02_tick(Rp2c02 *ppu) {
             ppu->frame++;
             ppu->dirty = true;
         }
+    }
+}
+
+/* ── Batched ticks ───────────────────────────────────────────────────────────
+ * rp2c02_run() does what that many rp2c02_tick() calls would, but runs the
+ * common stretches of a line in loops specialized for them: the visible
+ * dots 1-255 (rendering on or off), the sprite-fetch dots 258-320, and
+ * lines and dots where nothing happens.  Everything else, and every access
+ * through a faulty cartridge connector, goes through rp2c02_tick().
+ * Fetches are ppu_bus_rd()'s, taken straight from rd_page where it can. */
+
+uint32_t rp2c02_ticks_to_event(const Rp2c02 *ppu) {
+    const int L = RP2C02_DOTS_PER_LINE;
+    int frame = ppu->lines_total * L, pos = ppu->scanline * L + ppu->dot;
+    /* VBlank, and the end of the frame: dot 340 of the pre-render line, or
+     * 339 when an odd frame skips a dot */
+    int ev[3] = { ppu->vblank_line * L + 1, (ppu->lines_total - 1) * L + 339,
+                  (ppu->lines_total - 1) * L + 340 };
+    int best = frame;
+    for (int i = 0; i < 3; i++) {
+        int d = ev[i] - pos;
+        if (d < 0) d += frame;
+        if (d < best) best = d;
+    }
+    if (ppu->irq_scanline) {          /* dot 260 of any line, to be safe */
+        int d = 260 - ppu->dot;
+        if (d < 0) d += L;
+        if (d < best) best = d;
+    }
+    return (uint32_t)best + 1;
+}
+
+static inline uint8_t span_nt(Rp2c02 *ppu) {
+    return ppu_bus_rd(ppu, (uint16_t)(0x2000u | (ppu->v & 0x0FFFu)));
+}
+
+static inline uint8_t span_attr(Rp2c02 *ppu) { return fetch_attr(ppu); }
+
+static inline uint8_t span_chr(Rp2c02 *ppu, uint16_t addr) { return ppu_bus_rd(ppu, addr); }
+
+/* Rendering on, a visible line's dots 321-336 or the pre-render line's
+ * 2-255: only the background shifters and fetches (bg_shift_tick and
+ * bg_fetch, which these are, with the direct reads above). */
+static void fetch_span(Rp2c02 *ppu, uint32_t m) {
+    const uint16_t pt_base = (ppu->ppuctrl & PPUCTRL_BG_PT) ? 0x1000u : 0x0000u;
+    int dot = ppu->dot;
+    for (int end = dot + (int)m; dot < end; dot++) {
+        ppu->dot = dot;
+        bg_shift_tick(ppu);
+        switch (dot & 7) {
+        case 1:
+            bg_shift_reload(ppu);
+            ppu->nt_latch = span_nt(ppu);
+            break;
+        case 3:
+            ppu->at_latch = span_attr(ppu);
+            ppu->at_latch_lo = ppu->at_latch & 1u;
+            ppu->at_latch_hi = (ppu->at_latch >> 1) & 1u;
+            break;
+        case 5:
+            ppu->pt_lo_latch = span_chr(ppu, (uint16_t)(pt_base + ((uint16_t)ppu->nt_latch << 4) + ((ppu->v >> 12) & 7u)));
+            break;
+        case 7:
+            ppu->pt_hi_latch = span_chr(ppu, (uint16_t)(pt_base + ((uint16_t)ppu->nt_latch << 4) + ((ppu->v >> 12) & 7u) + 8u));
+            incr_coarse_x(ppu);
+            break;
+        default:
+            break;
+        }
+    }
+    ppu->dot = dot;
+}
+
+/* spread[h][b]: bits 7-4 (h = 0) or 3-0 (h = 1) of b, one per byte, most
+ * significant byte first - a tile row's planes to one byte per pixel. */
+static uint32_t spread[2][256];
+
+static void init_spread(void) {
+    if (spread[0][0x80]) return;
+    for (int b = 0; b < 256; b++)
+        for (int j = 0; j < 4; j++) {
+            spread[0][b] |= (uint32_t)((b >> (7 - j)) & 1) << (24 - 8 * j);
+            spread[1][b] |= (uint32_t)((b >> (3 - j)) & 1) << (24 - 8 * j);
+        }
+}
+
+/* Visible line, rendering on: m dots from ppu->dot, all within 1-255.  The
+ * dot-by-dot work of rp2c02_tick() there (background shifters and fetches,
+ * sprite evaluation, the pixel, the sprite shifters), in the same order,
+ * with the background shifters kept in locals: nothing the fetches call
+ * (the CHR and nametable hooks) looks at them. */
+static void visible_span(Rp2c02 *ppu, uint32_t m) {
+    uint8_t pal[32];
+    for (int i = 0; i < 32; i++) pal[i] = palette_rd(ppu, (uint8_t)i);
+    const uint8_t mask = ppu->ppumask;
+    const bool show_bg = mask & PPUMASK_SHOW_BG, bg_left = mask & PPUMASK_BG_LEFT;
+    const bool show_spr = mask & PPUMASK_SHOW_SPR, spr_left = mask & PPUMASK_SPR_LEFT;
+    const unsigned fx = 15u - ppu->x;
+    const uint16_t pt_base = (ppu->ppuctrl & PPUCTRL_BG_PT) ? 0x1000u : 0x0000u;
+    uint8_t *out = ppu->pixels + (size_t)ppu->scanline * RP2C02_WIDTH;
+    uint32_t *argb_out = ppu->pixels_argb + (size_t)ppu->scanline * RP2C02_WIDTH;
+    const uint32_t *argb = ppu->no_argb ? NULL : rp2c02_rgb(ppu);
+    uint16_t lo = ppu->bg_shift_lo, hi = ppu->bg_shift_hi;
+    uint16_t alo = ppu->bg_attr_lo, ahi = ppu->bg_attr_hi;
+    const int n_spr = ppu->n_spr;
+    const int dot0 = ppu->dot;
+
+    /* The sprites' pixels for these dots, worked out in advance: each one's
+     * X counter and shifters run on their own through the line, so dot
+     * dot0 + k shows sprite i's bit k - spr_x[i] (once its counter is
+     * down), and the first opaque sprite in OAM order wins.  sp[k]: colour
+     * index (0 = none), | 0x40 behind the background, | 0x80 sprite zero. */
+    uint8_t sp[256];
+    if (n_spr) {
+        memset(sp, 0, m);
+        for (int i = n_spr - 1; i >= 0; i--) {
+            int start = ppu->spr_x[i];
+            if (start >= (int)m) continue;
+            uint8_t lo_s = ppu->spr_shift_lo[i], hi_s = ppu->spr_shift_hi[i];
+            uint8_t tag = (uint8_t)((((ppu->spr_attr[i] & 3u) + 4u) << 2) |
+                                    ((ppu->spr_attr[i] & 0x20u) ? 0x40u : 0) |
+                                    (ppu->spr_is_zero[i] ? 0x80u : 0));
+            for (int b = 0; b < 8 && start + b < (int)m; b++) {
+                uint8_t px = (uint8_t)(((lo_s >> (7 - b)) & 1u) | (((hi_s >> (7 - b)) & 1u) << 1));
+                if (px) sp[start + b] = (uint8_t)(tag | px);
+            }
+        }
+        /* where the counters and shifters are after the span */
+        for (int i = 0; i < n_spr; i++) {
+            if ((int)m <= ppu->spr_x[i]) { ppu->spr_x[i] = (uint8_t)(ppu->spr_x[i] - m); continue; }
+            int sh = (int)m - ppu->spr_x[i];
+            ppu->spr_x[i] = 0;
+            ppu->spr_shift_lo[i] = sh >= 8 ? 0 : (uint8_t)(ppu->spr_shift_lo[i] << sh);
+            ppu->spr_shift_hi[i] = sh >= 8 ? 0 : (uint8_t)(ppu->spr_shift_hi[i] << sh);
+        }
+    }
+
+    /* sprite_eval_dot() for the span's dots first: it only touches OAM,
+     * secondary OAM, its own state and the overflow flag, which nothing
+     * below reads (the CPU sees them after the span). */
+    const int end = dot0 + (int)m;
+    int dot = dot0;
+    if (dot <= 64) {                                      /* clearing secondary OAM */
+        const int last = end - 1 < 64 ? end - 1 : 64;    /* even dot d clears oam2[d/2 - 1] */
+        const int i0 = (dot + 1) / 2 - 1, i1 = last / 2 - 1;
+        if (i1 >= i0) memset(ppu->oam2 + i0, 0xFF, (size_t)(i1 - i0 + 1));
+        dot = last + 1;
+    }
+    if (dot < end) dot = sprite_eval_span(ppu, dot, end);
+    if (dot < end) {                                      /* every entry seen: idling */
+        /* odd dots read OAM at oamaddr, even dots step it by 4: the last
+         * odd dot's read, and the steps of the even dots */
+        const int last_odd = (end - 1) & 1 ? end - 1 : end - 2;
+        if (last_odd >= dot) {
+            const int evens_before = last_odd / 2 - (dot - 1) / 2;   /* even dots in [dot, last_odd) */
+            ppu->eval_s = ppu->oam[(uint8_t)(ppu->oamaddr + 4u * (unsigned)evens_before)];
+        }
+        const int evens = (end - 1) / 2 - (dot - 1) / 2;              /* even dots in [dot, end) */
+        ppu->oamaddr = (uint8_t)(ppu->oamaddr + 4u * (unsigned)evens);
+        dot = end;
+    }
+
+    /* Whole tiles (dots 8k+1 .. 8k+8) when the four fetches come straight
+     * from memory (nothing can watch them) and no clipping applies: the
+     * fetches, then the eight pixels from an 8-bit window of the shifters. */
+    const bool tiles = show_bg && !ppu->cart_open;
+    const bool left_ok = bg_left && (spr_left || !show_spr);   /* tile 0: no clipping */
+    uint8_t pal16[16];
+    for (int i = 0; i < 16; i++) pal16[i] = pal[(i & 3) ? i : 0];
+    const unsigned wsh = fx - 7u;                         /* window: bits fx .. fx-7 */
+    init_spread();
+
+    dot = dot0;
+    while (dot < end) {
+        if (tiles && (dot & 7) == 1 && dot + 8 <= end && (dot > 8 || left_ok) &&
+            ppu->rd_gen && *ppu->rd_gen == ppu->rd_gen_ok) {
+            /* A run of whole tiles.  v and the latches are kept in locals
+             * meanwhile: nothing here calls out (direct reads only), and
+             * otherwise every byte stored - a latch, a pixel - would have
+             * them all read from ppu again.  The map can't change during
+             * the run either, so direct_rd()'s check is made once. */
+            const uint8_t *const *pg = ppu->rd_page;
+            uint16_t v = ppu->v;
+            uint8_t nt = ppu->nt_latch, at = ppu->at_latch;
+            uint8_t at_lo = ppu->at_latch_lo, at_hi = ppu->at_latch_hi;
+            uint8_t pt_lo = ppu->pt_lo_latch, pt_hi = ppu->pt_hi_latch;
+            do {
+                const uint16_t a_nt = (uint16_t)(0x2000u | (v & 0x0FFFu));
+                const uint16_t a_at = (uint16_t)(0x23C0u | (v & 0x0C00u) | ((v >> 4) & 0x38u) |
+                                                 ((v >> 2) & 0x07u));
+                const uint8_t *p_nt = pg[a_nt >> 8], *p_at = pg[a_at >> 8];
+                if (!p_nt || !p_at) break;
+                const uint8_t n = p_nt[a_nt & 0xFFu];
+                const uint16_t a_lo = (uint16_t)(pt_base + ((uint16_t)n << 4) + ((v >> 12) & 7u));
+                const uint16_t a_hi = (uint16_t)(a_lo + 8u);
+                const uint8_t *p_lo = pg[a_lo >> 8], *p_hi = pg[a_hi >> 8];
+                if (!p_lo || !p_hi) break;
+                lo  = (uint16_t)(((lo  << 1) & 0xFF00u) | pt_lo);
+                hi  = (uint16_t)(((hi  << 1) & 0xFF00u) | pt_hi);
+                alo = (uint16_t)(((alo << 1) & 0xFF00u) | (at_lo ? 0x00FFu : 0));
+                ahi = (uint16_t)(((ahi << 1) & 0xFF00u) | (at_hi ? 0x00FFu : 0));
+                nt = n;
+                at = (uint8_t)((p_at[a_at & 0xFFu] >> (((v >> 4) & 4u) | (v & 2u))) & 3u);
+                at_lo = at & 1u;
+                at_hi = (at >> 1) & 1u;
+                pt_lo = p_lo[a_lo & 0xFFu];
+                pt_hi = p_hi[a_hi & 0xFFu];
+                if ((v & 0x001Fu) == 31) v = (uint16_t)((v & ~0x001Fu) ^ 0x0400u);   /* incr_coarse_x() */
+                else v++;
+
+                /* bits 0-1 the pixel, 2-3 its palette; one byte per dot */
+                const unsigned wl = (lo >> wsh) & 0xFFu, wh = (hi >> wsh) & 0xFFu;
+                const unsigned wal = (alo >> wsh) & 0xFFu, wah = (ahi >> wsh) & 0xFFu;
+                uint32_t ia = spread[0][wl] | spread[0][wh] << 1 | spread[0][wal] << 2 | spread[0][wah] << 3;
+                uint32_t ib = spread[1][wl] | spread[1][wh] << 1 | spread[1][wal] << 2 | spread[1][wah] << 3;
+                const int x = dot - 1;
+                uint8_t *o = out + x;
+                const uint8_t *spk = sp + (dot - dot0);
+                uint32_t any = 0;
+                if (n_spr && show_spr) {
+                    uint32_t s0, s1;
+                    memcpy(&s0, spk, 4); memcpy(&s1, spk + 4, 4);
+                    any = s0 | s1;
+                }
+                for (int j = 0; j < 8; j++) {
+                    const unsigned idx = (j < 4 ? ia >> (24 - 8 * j) : ib >> (56 - 8 * j)) & 0x0Fu;
+                    uint8_t color = pal16[idx];
+                    uint8_t spx;
+                    if (any && (spx = spk[j]) != 0) {
+                        const unsigned bg_px = idx & 3u;
+                        if ((spx & 0x80u) && bg_px && x + j < 255) {
+                            if (!(ppu->ppustatus & PPUSTAT_SPR0_HIT))
+                                PPU_LOG("SPR0 HIT at x=%d\n", x + j);
+                            ppu->ppustatus |= PPUSTAT_SPR0_HIT;
+                        }
+                        if (!bg_px || !(spx & 0x40u)) color = pal[spx & 0x1Fu];
+                    }
+                    o[j] = color;
+                    if (argb) argb_out[x + j] = argb[color & 0x3Fu];
+                }
+                lo <<= 7; hi <<= 7; alo <<= 7; ahi <<= 7;
+                dot += 8;
+            } while (dot + 8 <= end);
+            ppu->v = v;
+            ppu->nt_latch = nt; ppu->at_latch = at;
+            ppu->at_latch_lo = at_lo; ppu->at_latch_hi = at_hi;
+            ppu->pt_lo_latch = pt_lo; ppu->pt_hi_latch = pt_hi;
+            if (dot >= end) break;
+            /* fewer than 8 dots left, or a fetch the callbacks must make:
+             * on dot by dot, below (as when the run couldn't start) */
+        }
+
+        lo <<= 1; hi <<= 1; alo <<= 1; ahi <<= 1;
+        switch (dot & 7) {           /* bg_fetch() */
+        case 1:
+            lo  = (uint16_t)((lo  & 0xFF00u) | ppu->pt_lo_latch);
+            hi  = (uint16_t)((hi  & 0xFF00u) | ppu->pt_hi_latch);
+            alo = (uint16_t)((alo & 0xFF00u) | (ppu->at_latch_lo ? 0x00FFu : 0));
+            ahi = (uint16_t)((ahi & 0xFF00u) | (ppu->at_latch_hi ? 0x00FFu : 0));
+            ppu->dot = dot;          /* the CHR / nametable hooks may look */
+            ppu->nt_latch = span_nt(ppu);
+            break;
+        case 3:
+            ppu->dot = dot;
+            ppu->at_latch = span_attr(ppu);
+            ppu->at_latch_lo = ppu->at_latch & 1u;
+            ppu->at_latch_hi = (ppu->at_latch >> 1) & 1u;
+            break;
+        case 5:
+            ppu->dot = dot;
+            ppu->pt_lo_latch = span_chr(ppu, (uint16_t)(pt_base + ((uint16_t)ppu->nt_latch << 4) +
+                                                        ((ppu->v >> 12) & 7u)));
+            break;
+        case 7:
+            ppu->dot = dot;
+            ppu->pt_hi_latch = span_chr(ppu, (uint16_t)(pt_base + ((uint16_t)ppu->nt_latch << 4) +
+                                                        ((ppu->v >> 12) & 7u) + 8u));
+            incr_coarse_x(ppu);
+            break;
+        default:
+            break;
+        }
+
+        /* output_pixel() */
+        const int x = dot - 1;
+        uint8_t bg_px = 0, bg_pal = 0;
+        if (show_bg && (x >= 8 || bg_left)) {
+            bg_px  = (uint8_t)(((lo  >> fx) & 1u) | (((hi  >> fx) & 1u) << 1));
+            bg_pal = (uint8_t)(((alo >> fx) & 1u) | (((ahi >> fx) & 1u) << 1));
+        }
+        uint8_t color = bg_px ? pal[(bg_pal << 2) | bg_px] : pal[0];
+        uint8_t spx;
+        if (n_spr && (spx = sp[dot - dot0]) != 0 && show_spr && (x >= 8 || spr_left)) {
+            if ((spx & 0x80u) && bg_px && x < 255) {
+                if (!(ppu->ppustatus & PPUSTAT_SPR0_HIT))
+                    PPU_LOG("SPR0 HIT at x=%d\n", x);
+                ppu->ppustatus |= PPUSTAT_SPR0_HIT;
+            }
+            if (!bg_px || !(spx & 0x40u)) color = pal[spx & 0x1Fu];
+        }
+        out[x] = color;
+        if (argb) argb_out[x] = argb[color & 0x3Fu];
+        dot++;
+    }
+    ppu->dot = dot;
+    ppu->bg_shift_lo = lo; ppu->bg_shift_hi = hi;
+    ppu->bg_attr_lo = alo; ppu->bg_attr_hi = ahi;
+}
+
+/* Visible line, rendering off: the backdrop colour. */
+static void blank_span(Rp2c02 *ppu, uint32_t m) {
+    uint8_t color = palette_rd(ppu, 0);
+    size_t at = (size_t)ppu->scanline * RP2C02_WIDTH + (size_t)(ppu->dot - 1);
+    memset(ppu->pixels + at, color, m);
+    if (!ppu->no_argb) {
+        const uint32_t c = rp2c02_rgb(ppu)[color & 0x3Fu];
+        for (uint32_t i = 0; i < m; i++) ppu->pixels_argb[at + i] = c;
+    }
+    ppu->dot += (int)m;
+}
+
+void rp2c02_run(Rp2c02 *ppu, uint32_t n) {
+    while (n) {
+        int sl = ppu->scanline, dot = ppu->dot;
+        uint32_t m = 0;
+        if (ppu->cart_open) {
+            /* connector faults: the plain path */
+        } else if (sl < 240) {
+            bool rendering = rendering_enabled(ppu);
+            if (dot >= 1 && dot <= 255) {
+                m = (uint32_t)(256 - dot);
+                if (m > n) m = n;
+                if (rendering) visible_span(ppu, m);
+                else           blank_span(ppu, m);
+                n -= m;
+                continue;
+            }
+            if (rendering && dot >= 258 && dot <= 320) {
+                /* sprite fetches (done at 257): only OAMADDR held at 0 */
+                int end = ppu->irq_scanline && dot <= 260 ? 260 : 321;
+                m = (uint32_t)(end - dot);
+                if (m) ppu->oamaddr = 0;
+            } else if (rendering && dot >= 321 && dot <= 336) {
+                m = (uint32_t)(337 - dot);     /* next line's first two tiles */
+                if (m > n) m = n;
+                fetch_span(ppu, m);
+                n -= m;
+                continue;
+            } else if (dot >= 337 || (!rendering && dot >= 257)) {
+                m = (uint32_t)(340 - dot);     /* nothing until the line ends */
+            }
+        } else if (sl == ppu->lines_total - 1) {
+            /* pre-render line: dots 2-255 and 321-336 only fetch */
+            if (rendering_enabled(ppu) && ((dot >= 2 && dot <= 255) || (dot >= 321 && dot <= 336))) {
+                m = (uint32_t)((dot <= 255 ? 256 : 337) - dot);
+                if (m > n) m = n;
+                fetch_span(ppu, m);
+                n -= m;
+                continue;
+            }
+        } else {
+            /* post-render and VBlank lines: only VBlank starting, at dot 1 */
+            if (sl == ppu->vblank_line && dot <= 1) m = (uint32_t)(1 - dot);
+            else                                    m = (uint32_t)(340 - dot);
+        }
+        if (m) {
+            if (m > n) m = n;
+            ppu->dot += (int)m;
+            n -= m;
+            continue;
+        }
+        rp2c02_tick(ppu);
+        n--;
     }
 }
 

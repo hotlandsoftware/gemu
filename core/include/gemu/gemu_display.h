@@ -136,6 +136,16 @@ void         gemu_display_destroy(GemuDisplay *d);
  */
 void gemu_display_render(GemuDisplay *d, const uint32_t *argb, int w, int h);
 /*
+ * A frame of palette indices instead: pixel i is pal[px[i] & mask].  For a
+ * machine that keeps its frame that way, on a backend that draws it so
+ * (gemu_display_can_render_indexed(); otherwise convert and call
+ * gemu_display_render()) - a slow machine is spared making an ARGB frame
+ * it may not even draw.  px and pal stay as they are until the next frame.
+ */
+bool gemu_display_can_render_indexed(const GemuDisplay *d);
+void gemu_display_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
+                                 unsigned mask, int w, int h);
+/*
  * The picture changed size (a new video mode): frames from now on are w x h,
  * shown at aspect_w:aspect_h (0, 0 = square pixels).  The window keeps its
  * whole-number scale, so it grows or shrinks to fit the new picture.  No-op

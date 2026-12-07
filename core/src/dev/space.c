@@ -464,6 +464,7 @@ unsigned gemu_space_addr_bits(const GemuSpace *s) { return s->addr_bits; }
 unsigned gemu_space_data_bits(const GemuSpace *s) { return s->data_bits; }
 GemuEndian gemu_space_endian(const GemuSpace *s) { return s->endian; }
 uint64_t gemu_space_generation(const GemuSpace *s) { return s->generation; }
+const uint64_t *gemu_space_generation_ptr(const GemuSpace *s) { return &s->generation; }
 GemuMapping *gemu_space_mappings(GemuSpace *s) { return s->maps; }
 
 void gemu_space_set_unmapped(GemuSpace *s, uint64_t value,

@@ -230,12 +230,14 @@ static void nes_pins_apply(NesState *s) {
     NesPins *p = &s->pins;
     if (s->pins_seen != p->version) {
         s->pins_seen = p->version;
-        bool any = nes_pins_any(p) && !s->cfg->is_arcade;
+        s->pins_bad = nes_pins_any(p);
+        bool any = s->pins_bad && !s->cfg->is_arcade;
         s->ppu.cart_open = any ? nes_ppu_cart_open : NULL;
         s->ppu.cart_open_ud = s;
         uint64_t open = nes_pins_open_mask(p);
         s->apu.no_sound_in  = any && (open & NES_PIN_BIT(NP_SOUND_IN)) != 0;
         s->apu.no_sound_out = any && ((open & NES_PIN_BIT(NP_SOUND_OUT)) || nes_pins_dead(open));
+        s->apu_deadline = s->ppu_deadline = 0;   /* eager or not may have changed */
         nes_update_irq(s);
     }
     if (s->clock_seen != p->clock_hz) {
@@ -298,7 +300,7 @@ static void nes_dmc_dma_check(NesState *s) {
 /* Whether the cartridge side must tick with every CPU cycle: chips that
  * count M2 (VRC IRQs and audio, FME-7 and friends, the FDS), or connector
  * faults that can stop M2.  Otherwise the APU alone runs in batches. */
-static bool nes_apu_eager(const NesState *s) {
+static inline bool nes_apu_eager(const NesState *s) {
     return nes_cart_ticks(&s->cart) || s->fds_enabled ||
            (nes_pins_any(&s->pins) && !s->cfg->is_arcade);
 }
@@ -341,16 +343,46 @@ static void nes_sync_apu_to_cpu(NesState *s, uint64_t cpu_cycle) {
         nes_dmc_dma_check(s);
     }
     if (s->apu.frame_n > 900) nes_sound_drain(s);
+    s->apu_deadline = 0;   /* every cycle, from here on */
     s->apu_syncing = false;
     nes_update_irq(s);
 }
 
+/* Whether the PPU must catch up at every bus access: when its fetches can
+ * do what the CPU sees at once (a board that watches them - MMC2's latches,
+ * MMC5's scanline detection - or maps the nametables itself), the Disk
+ * System's timer runs with it, or the connector is faulty. */
+static inline bool nes_ppu_eager(const NesState *s) {
+    const NesMapper *m = s->cart.ops;
+    return s->fds_enabled || s->ppu.cart_open || !s->core ||
+           (m && (m->chr_read || m->nt_read));
+}
+
 /* Before each bus access the rest of the console catches up with the CPU,
- * so registers, IRQ and NMI are exact to the cycle: the PPU through this
- * cycle (as before), the APU side up to its start. */
+ * so registers, IRQ and NMI are exact to the cycle: the APU side up to its
+ * start, the PPU through this cycle.  Each only as far as it must: the APU
+ * from its next event (apu_deadline), the PPU from the next thing it can
+ * do on its own that the CPU would see (ppu_deadline: VBlank and NMI, the
+ * frame's end, the board's scanline clock) - before that, only an access
+ * that reaches it (nes_sync_ppu_for()) brings it up.  Between those the
+ * results are the same, cycle for cycle. */
 static void nes_sync_all(NesState *s) {
     uint64_t c = s->cpu.cycle_count - 1;
     if (c >= s->apu_deadline || nes_apu_eager(s)) nes_sync_apu_to_cpu(s, c);
+    if (s->cpu.cycle_count >= s->ppu_deadline || nes_ppu_eager(s))
+        nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
+}
+
+static inline uint8_t *nes_page(NesState *s, uint16_t addr, bool write);
+
+/* Before an access the PPU may see or be changed by: everything but work
+ * RAM and plain memory (a board's PRG windows) - PPU registers, the 2A03's
+ * own (the Zapper looks at the picture), board registers (banking and
+ * mirroring the PPU reads through, counters that look at it). */
+static inline void nes_sync_ppu_for(NesState *s, uint16_t addr, bool write) {
+    if (s->ppu_synced_cpu_cycle >= s->cpu.cycle_count || addr < 0x2000u ||
+        nes_page(s, addr, write))
+        return;
     nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
 }
 
@@ -367,6 +399,7 @@ static void nes_sync_all(NesState *s) {
  * registers too, whatever the DMA's own address (bus conflicts). */
 
 static uint8_t dma_bus_read(NesState *s, uint16_t a) {
+    nes_sync_ppu_for(s, a, false);
     uint8_t v = nes_cart_faulty(s, a) ? nes_cart_read_faulty(s, a) : nes_cpu_read_bus(a, s);
     if (a != 0x4015) s->cpu_bus = v;
     return v;
@@ -402,7 +435,11 @@ static void dma_cycle(NesState *s) {
     nes_sync_all(s);
 }
 
+/* An access an idle loop doesn't make (nes_idle_skip()) */
+static inline void nes_loop_touch(NesState *s);
+
 static void nes_run_dma(NesState *s, uint16_t cpu_addr) {
+    nes_loop_touch(s);             /* cycles stolen: not an idle pass */
     s->in_dma = true;
     s->cpu.cycle_count--;          /* the DMA's cycles come before this read */
     bool regs = (cpu_addr & 0xFFE0u) == 0x4000u;
@@ -445,29 +482,97 @@ static void nes_run_dma(NesState *s, uint16_t cpu_addr) {
     s->in_dma = false;
 }
 
+/* The common access, in line: nothing to catch up (every deadline ahead:
+ * while the APU or PPU is eager its deadline stays 0), no DMA, a clean
+ * connector, and plain memory already in nes_page()'s cache.  NULL = take
+ * the full path. */
+static inline uint8_t *nes_fast_page(NesState *s, uint16_t addr, bool write);
+static void nes_fast_refresh(NesState *s);
+
 uint8_t nes_cpu_read(uint16_t addr, void *ud) {
     NesState *s = ud;
+    uint8_t *p = nes_fast_page(s, addr, false);
+    if (p) {
+        if (s->mon_watch) gemu_monitor_check_read(s->monitor, addr);
+        return s->cpu_bus = p[addr & 0xFFu];
+    }
+    nes_loop_touch(s);
     nes_sync_all(s);
     if (s->dma_halt && !s->in_dma) {
         nes_run_dma(s, addr);
         nes_sync_all(s);
     }
+    nes_sync_ppu_for(s, addr, false);
     uint8_t v = nes_cart_faulty(s, addr) ? nes_cart_read_faulty(s, addr) : nes_cpu_read_bus(addr, ud);
     if (addr != 0x4015) s->cpu_bus = v;   /* $4015 is read over the internal bus only */
+    nes_fast_refresh(s);
     return v;
 }
 
 void nes_cpu_write(uint16_t addr, uint8_t val, void *ud) {
     NesState *s = ud;
+    nes_loop_touch(s);
+    uint8_t *p = nes_fast_page(s, addr, true);
+    if (p) {
+        s->cpu_bus = val;
+        if (s->mon_watch) gemu_monitor_check_write(s->monitor, addr);
+        p[addr & 0xFFu] = val;
+        return;
+    }
     nes_sync_all(s);
+    nes_sync_ppu_for(s, addr, true);
     s->cpu_bus = val;
     if (nes_cart_faulty(s, addr)) nes_cart_write_faulty(s, addr, val);
     else nes_cpu_write_bus(addr, val, ud);
+    nes_fast_refresh(s);
 }
 
 static void nes_screen_frame(NesState *s);
+static void nes_ppu_pages(NesState *s);
+
+/* NMI from the PPU: onto the CPU's line. */
+static void nes_ppu_take_nmi(NesState *s) {
+    nes_lines_nmi(s);
+    s->pins.tp_nmi = true;
+    s->ppu.nmi_pending = false;
+}
+
+/* When the PPU must next catch up by itself (nes_sync_all()): the CPU cycle
+ * of its next event; the next cycle if a register access left NMI pending
+ * (as the tick-by-tick catch-up takes it after one tick). */
+static void nes_ppu_deadline_update(NesState *s) {
+    if (nes_ppu_eager(s))
+        s->ppu_deadline = 0;   /* every access catches it up */
+    else if (s->ppu.nmi_pending)
+        s->ppu_deadline = s->ppu_synced_cpu_cycle + 1;
+    else
+        s->ppu_deadline = s->ppu_synced_cpu_cycle + (rp2c02_ticks_to_event(&s->ppu) + 2u) / 3u;
+}
+
 static void nes_sync_ppu_to_cpu(NesState *s, uint64_t cpu_cycle) {
     uint64_t frame = s->ppu.frame;
+    if (!nes_ppu_eager(s)) {
+        /* in one run: nothing in it can be seen before its end (the
+         * deadline keeps that within the cycle of the event) */
+        if (s->ppu_synced_cpu_cycle < cpu_cycle) {
+            uint32_t n = (uint32_t)(cpu_cycle - s->ppu_synced_cpu_cycle) * 3u;
+            s->ppu_synced_cpu_cycle = cpu_cycle;
+            nes_ppu_pages(s);
+            if (s->ppu.nmi_pending) {
+                /* raised by a register access: taken after the next tick,
+                 * which may also clear it (pre-render dot 1) */
+                rp2c02_tick(&s->ppu);
+                n--;
+                if (s->ppu.nmi_pending) nes_ppu_take_nmi(s);
+            }
+            rp2c02_run(&s->ppu, n);
+            if (s->ppu.nmi_pending) nes_ppu_take_nmi(s);
+        }
+        nes_ppu_deadline_update(s);
+        if (s->ppu.frame != frame) nes_screen_frame(s);
+        return;
+    }
+    s->ppu_deadline = 0;
     while (s->ppu_synced_cpu_cycle < cpu_cycle) {
         s->ppu_synced_cpu_cycle++;
         if (s->fds_enabled)
@@ -521,7 +626,9 @@ static void nes_cpu_write_bus(uint16_t addr, uint8_t val, void *ud) {
 static uint8_t bus_ppu_r(void *ud, uint64_t off) {
     NesState *s = ud;
     nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
-    return rp2c02_read(&s->ppu, (uint8_t)(off & 7));
+    uint8_t v = rp2c02_read(&s->ppu, (uint8_t)(off & 7));
+    nes_ppu_deadline_update(s);
+    return v;
 }
 
 static void bus_ppu_w(void *ud, uint64_t off, uint8_t val) {
@@ -536,6 +643,7 @@ static void bus_ppu_w(void *ud, uint64_t off, uint8_t val) {
     }
     nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
     rp2c02_write(&s->ppu, (uint8_t)(off & 7), val);
+    nes_ppu_deadline_update(s);
 }
 
 /* $4000-$401F */
@@ -615,7 +723,9 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
                 s->zapper_x >= 0 && s->zapper_x < 256 &&
                 s->zapper_y >= 0 && s->zapper_y < 240 &&
                 abs(sl - s->zapper_y) <= 8) {
-                uint32_t argb = s->ppu.pixels_argb[s->zapper_y * RP2C02_WIDTH + s->zapper_x];
+                size_t at = (size_t)s->zapper_y * RP2C02_WIDTH + (size_t)s->zapper_x;
+                uint32_t argb = s->ppu.no_argb ? rp2c02_rgb(&s->ppu)[s->ppu.pixels[at] & 0x3Fu]
+                                               : s->ppu.pixels_argb[at];
                 uint8_t r = (uint8_t)(argb >> 16);
                 uint8_t g = (uint8_t)(argb >>  8);
                 uint8_t b = (uint8_t)(argb);
@@ -854,6 +964,9 @@ static void nes_ppu_space_w(uint16_t addr, uint8_t val, void *ud) {
  * nametable mapping.  Called again when the cartridge changes. */
 static void nes_install_mapper_hooks(NesState *s) {
     NesCart *c = &s->cart;
+    /* the scanline clock may have come or gone, and with the board the
+     * need to catch up at every access (nes_fast_page()) */
+    s->apu_deadline = s->ppu_deadline = 0;
     s->ppu.irq_scanline = nes_cart_wants_scanline(c) ? nes_cart_scanline : NULL;
     s->ppu.irq_ud = c;
     if (s->core) {
@@ -879,7 +992,7 @@ void nes_reset(NesState *s) {
         /* FDS: horizontal mirroring until $4025 says otherwise */
         s->ppu.mirror = RP2C02_MIRROR_HORIZONTAL;
         s->ppu_synced_cpu_cycle = s->apu_synced_cpu_cycle = s->cpu.cycle_count;
-        s->apu_deadline = 0;
+        s->apu_deadline = s->ppu_deadline = 0;
         mos6502_reset(&s->cpu);
         apu2a03_reset(&s->apu);
         nes_maps_sync(s);
@@ -887,7 +1000,7 @@ void nes_reset(NesState *s) {
     }
     s->ppu.mirror = s->cart.info.mirror;
     s->ppu_synced_cpu_cycle = s->apu_synced_cpu_cycle = s->cpu.cycle_count;
-    s->apu_deadline = 0;
+    s->apu_deadline = s->ppu_deadline = 0;
 
     /* The board's banks before mos6502_reset reads the reset vector */
     nes_cart_reset(&s->cart);
@@ -1304,9 +1417,12 @@ static GemuMonCmd nes_cmd_cartpin(GemuMonitor *mon, const char *args, void *ud) 
 /* Execute one CPU instruction and bring the APU, expansion audio and PPU up
  * to the same cycle. */
 void nes_step_insn(NesState *s) {
+    s->mon_watch = gemu_monitor_has_mem_breakpoints(s->monitor);
+    nes_fast_refresh(s);
     if (s->exec_hook) s->exec_hook(s->exec_hook_ud, s->cpu.PC);
     mos6502_step(&s->cpu);
     nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
+    nes_fast_refresh(s);
 }
 
 
@@ -1373,6 +1489,15 @@ typedef struct NesCore {
      * is page_gen. */
     uint8_t     *page[2][256];
     uint64_t     page_gen;
+    const uint8_t *fast_rd[256];         /* page[0] for the CPU's own reads: NULL = slow */
+    /* nes_idle_skip(): the last short loop's head and the CPU there */
+    struct {
+        uint16_t pc;                     /* 0: none */
+        uint8_t  a, x, y, sp, p;
+        bool     irq, poll[4];
+        uint64_t cycle, insn;
+    } loop;
+    bool         loop_touched;           /* since then: an access a pass can't repeat */
     GemuLine    *nmi, *apu_irq, *cart_irq;
     GemuLineIn  *cpu_nmi, *cpu_irq;
 } NesCore;
@@ -1388,6 +1513,7 @@ static inline uint8_t *nes_page(NesState *s, uint16_t addr, bool write) {
     uint64_t gen = gemu_space_generation(c->bus);
     if (c->page_gen != gen) {
         memset(c->page, 0, sizeof c->page);
+        memset(c->fast_rd, 0, sizeof c->fast_rd);
         c->page_gen = gen;
     }
     uint8_t **slot = &c->page[write][addr >> 8];
@@ -1395,8 +1521,47 @@ static inline uint8_t *nes_page(NesState *s, uint16_t addr, bool write) {
         uint64_t avail;
         uint8_t *p = gemu_space_ptr(c->bus, addr & 0xFF00u, write, &avail);
         *slot = p && avail >= 256 ? p : NES_PAGE_SLOW;
+        if (!write && *slot != NES_PAGE_SLOW) c->fast_rd[addr >> 8] = p;
     }
     return *slot == NES_PAGE_SLOW ? NULL : *slot;
+}
+
+static inline void nes_loop_touch(NesState *s) {
+    if (s->core) s->core->loop_touched = true;
+}
+
+/* The CPU's own reads without a call (Mos6502.fast_rd) for as long as
+ * nes_fast_page() would give them - until the APU or PPU must catch up -
+ * when nothing else is in the way.  Worked out again after whatever can
+ * change that: a slow access (catching up, DMA, a mapper write), the PPU
+ * caught up between instructions, and the start of a run. */
+static void nes_fast_refresh(NesState *s) {
+    NesCore *c = s->core;
+    uint64_t until = 0;
+    if (c && s->cpu.mem_read == nes_cpu_read && !s->dma_halt && !s->mon_watch &&
+        !s->pins_bad && s->pins.version == s->pins_seen &&
+        c->page_gen == gemu_space_generation(c->bus)) {
+        /* nes_fast_page(): cycle <= apu_deadline, cycle < ppu_deadline */
+        until = s->apu_deadline == UINT64_MAX ? UINT64_MAX : s->apu_deadline + 1;
+        if (s->ppu_deadline < until) until = s->ppu_deadline;
+    }
+    s->cpu.fast_rd = c ? c->fast_rd : NULL;
+    s->cpu.fast_bus = &s->cpu_bus;
+    s->cpu.fast_until = c ? until : 0;
+}
+
+static inline uint8_t *nes_fast_page(NesState *s, uint16_t addr, bool write) {
+    NesCore *c = s->core;
+    uint64_t cc = s->cpu.cycle_count;
+    if (!c || cc > s->apu_deadline || cc >= s->ppu_deadline || s->dma_halt ||
+        c->page_gen != gemu_space_generation(c->bus))
+        return NULL;
+    uint8_t *p = c->page[write][addr >> 8];
+    /* nes_pins_any(), without its four masks: every change bumps the
+     * version, and pins_bad is what it was when last applied */
+    if (!p || p == NES_PAGE_SLOW || s->pins_bad || s->pins.version != s->pins_seen)
+        return NULL;
+    return p;
 }
 
 static inline uint8_t *nes_ppu_page(NesState *s, uint16_t addr, bool write) {
@@ -1470,6 +1635,24 @@ static void nes_maps_sync(NesState *s) {
 }
 static GemuSpace *nes_space_ppu(const NesState *s) { return s->core->ppu_bus; }
 
+/* The PPU's direct reads (rp2c02.h): its bus's plain-memory pages, as
+ * nes_ppu_space_r() reads them ($3000-$3EFF are $2000-$2EFF), refilled
+ * when its map has changed since. */
+static void nes_ppu_pages(NesState *s) {
+    NesCore *c = s->core;
+    if (!c || !c->ppu_bus) return;
+    const uint64_t *gen = gemu_space_generation_ptr(c->ppu_bus);
+    if (s->ppu.rd_gen == gen && s->ppu.rd_gen_ok == *gen) return;
+    for (unsigned i = 0; i < 63; i++) {
+        uint16_t a = (uint16_t)(i << 8);
+        if (a >= 0x2000u) a &= 0x2FFFu;
+        s->ppu.rd_page[i] = nes_ppu_page(s, a, false);
+    }
+    s->ppu.rd_page[63] = NULL;      /* the palette: the PPU's own */
+    s->ppu.rd_gen_ok = *gen;
+    s->ppu.rd_gen = gen;
+}
+
 /* The 2A03's /NMI (an edge: the PPU's vblank) and /IRQ (level, wired-OR). */
 static void cpu_nmi_in(void *ud, int idx, bool level) {
     (void)idx;
@@ -1540,17 +1723,87 @@ static bool nes_lines_build(NesState *s) {
  * the PPU finishes a frame, or the monitor stops it; the PPU and APU still
  * catch up to the CPU's cycle - the executor's time - at a register access,
  * a DMA or the end of the frame. */
+/* Idle loops.  Games wait for the NMI in a loop like "jmp *" or "lda flag /
+ * beq": when a pass of a short backward loop starts where the last one did,
+ * with the same registers and interrupt lines, having written nothing,
+ * read only memory (nes_fast_page()) and had no DMA, every further pass is
+ * the same until something outside the CPU changes - and that happens no
+ * sooner than the PPU's or the APU's next event (their deadlines).  So the
+ * passes up to just before then, and before the run's end, are skipped:
+ * their cycles and instructions are counted, and the PPU and APU catch up
+ * as they would have.  (GEMU for Wii's skip_idle_loop.) */
+static void nes_loop_mark(NesState *s, uint16_t pc) {
+    NesCore *c = s->core;
+    const Mos6502 *u = &s->cpu;
+    c->loop.pc = pc;
+    c->loop.a = u->A; c->loop.x = u->X; c->loop.y = u->Y; c->loop.sp = u->SP; c->loop.p = u->P;
+    c->loop.irq = u->irq;
+    c->loop.poll[0] = u->poll_nmi[0]; c->loop.poll[1] = u->poll_nmi[1];
+    c->loop.poll[2] = u->poll_irq[0]; c->loop.poll[3] = u->poll_irq[1];
+    c->loop.cycle = u->cycle_count;
+    c->loop.insn = u->insn_count;
+    c->loop_touched = false;
+}
+
+static void nes_idle_skip(NesState *s, uint64_t end) {
+    NesCore *c = s->core;
+    Mos6502 *u = &s->cpu;
+    uint64_t len = u->cycle_count - c->loop.cycle;
+    if (!c->loop_touched && !u->nmi && !s->dma_halt && len && len <= 32 &&
+        u->A == c->loop.a && u->X == c->loop.x && u->Y == c->loop.y && u->SP == c->loop.sp &&
+        u->P == c->loop.p && u->irq == c->loop.irq &&
+        u->poll_nmi[0] == c->loop.poll[0] && u->poll_nmi[1] == c->loop.poll[1] &&
+        u->poll_irq[0] == c->loop.poll[2] && u->poll_irq[1] == c->loop.poll[3] &&
+        !nes_apu_eager(s) && !nes_ppu_eager(s)) {
+        uint64_t limit = s->apu_deadline + 1u;
+        if (s->ppu_deadline < limit) limit = s->ppu_deadline;
+        if (end < limit) limit = end;
+        uint64_t now = u->cycle_count;
+        if (limit > now + 2u * len) {
+            uint64_t passes = (limit - now - 2u * len) / len;
+            u->insn_count  += passes * (u->insn_count - c->loop.insn);
+            u->cycle_count += passes * len;
+        }
+    }
+    nes_loop_mark(s, u->PC);
+}
+
 static uint64_t nes_exec_run(void *ud, uint64_t budget) {
     NesState *s = ud;
     NesCore *c = s->core;
     uint64_t start = c->run_start = s->cpu.cycle_count;
     (void)budget;
-    while (s->cpu.cycle_count - start < gemu_executor_budget(c->exec)) {
-        if (gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
-        nes_step_insn(s);
+    /* asked once a run (not a call per instruction and access): breakpoints
+     * set meanwhile count from the next run */
+    const bool exec_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
+    s->mon_watch = gemu_monitor_has_mem_breakpoints(s->monitor);
+    /* idle loops skipped unless something watches each instruction or access */
+    const bool idle = !exec_bp && !s->mon_watch && !s->exec_hook;
+    c->loop.pc = 0;
+    nes_fast_refresh(s);
+    uint64_t budget_now;
+    while (s->cpu.cycle_count - start < (budget_now = gemu_executor_budget(c->exec))) {
+        if (exec_bp && gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
+        /* nes_step_insn(), the PPU as far as it must be (nes_sync_all()) */
+        if (s->exec_hook) s->exec_hook(s->exec_hook_ud, s->cpu.PC);
+        uint16_t pc0 = s->cpu.PC;
+        mos6502_step(&s->cpu);
+        /* (an eager PPU's deadline is 0: nes_ppu_deadline_update(), and
+         * whatever makes it eager zeroes the deadline) */
+        if (s->cpu.cycle_count >= s->ppu_deadline) {
+            nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
+            nes_fast_refresh(s);
+        }
         if (gemu_monitor_is_paused(s->monitor)) { c->stopped = true; break; }
         if (s->ppu.dirty) break;
+        if (idle) {
+            uint16_t pc = s->cpu.PC;
+            if (pc == c->loop.pc)                  nes_idle_skip(s, start + budget_now);
+            else if (pc <= pc0 && pc0 - pc <= 16)  nes_loop_mark(s, pc);   /* a short loop's head */
+        }
     }
+    nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);   /* all caught up between runs */
+    s->cpu.fast_until = 0;                         /* until the next run looks again */
     if (c->stopped || s->ppu.dirty)
         gemu_machine_stop(c->machine);
     return s->cpu.cycle_count - start;
@@ -1568,14 +1821,22 @@ static void nes_exec_clock(NesState *s, uint32_t hz) {
  * Device-timed: a frame begins when the PPU starts line 0 (ppu.frame moves,
  * nes_sync_ppu_to_cpu()); the raw timing describes its beam (341 dots a
  * line, the region's lines, three dots per CPU cycle) for vpos/hpos.  The
- * bitmap is the PPU's ARGB frame, copied when the front end renders it.
- * The CRT filters read the PPU's palette-index frame, not this: they encode
- * a composite signal from the indices. */
+ * bitmap is the PPU's ARGB frame, copied when the front end renders it
+ * (or, while the PPU keeps only its palette-index frame - ppu.no_argb -
+ * made from that).  The CRT filters read the palette-index frame, not
+ * this: they encode a composite signal from the indices. */
 static void nes_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     const NesState *s = ud;
-    for (int y = clip->y0; y < clip->y1; y++)
-        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride,
-               s->ppu.pixels_argb + (size_t)y * RP2C02_WIDTH, RP2C02_WIDTH * sizeof(uint32_t));
+    const uint32_t *pal = rp2c02_rgb(&s->ppu);
+    for (int y = clip->y0; y < clip->y1; y++) {
+        uint32_t *out = bmp->pix + (size_t)y * (size_t)bmp->stride;
+        if (s->ppu.no_argb) {
+            const uint8_t *in = s->ppu.pixels + (size_t)y * RP2C02_WIDTH;
+            for (int x = 0; x < RP2C02_WIDTH; x++) out[x] = pal[in[x] & 0x3Fu];
+        } else {
+            memcpy(out, s->ppu.pixels_argb + (size_t)y * RP2C02_WIDTH, RP2C02_WIDTH * sizeof(uint32_t));
+        }
+    }
 }
 
 static void nes_screen_timing(NesState *s, uint32_t hz) {
@@ -1731,7 +1992,7 @@ static void nes_board_post_load(GemuDevice *d) {
     NesState *s = nes_of(d);
     nes_maps_sync(s);
     nes_gg_changed(s);
-    s->apu_deadline = 0;
+    s->apu_deadline = s->ppu_deadline = 0;
 }
 /* The machine's settings (stage N7): -M nes,-frame_irq and the like go to
  * whichever of these devices has the option (gemu_opts_route()). */
@@ -1772,8 +2033,8 @@ NES_TYPE(nes_fds_type, "fds-adapter", "Famicom Disk System RAM adapter", nes_fds
  * ctrl_inject_*, port2_controller is netplay's), the Game Genie codes (the
  * front end applies its own after a load), the pin window's settings and
  * what follows from them (pins, pins_seen, clock_seen), the VS. palette
- * (from the ROM set), the monitor and hooks, and apu_deadline (a cache,
- * cleared by a load). */
+ * (from the ROM set), the monitor and hooks, and apu_deadline and
+ * ppu_deadline (caches, cleared by a load). */
 static bool nes_board_state(NesState *s, GemuDevice *d) {
     bool ok = true;
     BOARD(ram);
@@ -1949,9 +2210,12 @@ NesState *nes_core_create(const MosConfig *cfg) {
     s->apu.dmc_enabled = true;
     s->apu.frame_irq_enabled = true;
 
-    /* APU - only initialise when sound is enabled */
+    /* APU - only initialise when sound is enabled.  It runs either way
+     * (its registers and IRQ), at its output rate either way: without one
+     * it would make a sample every cycle (and tick by tick). */
+    uint32_t apu_clock = cfg->cpu == MOS_CPU_2A07 ? 1662607u : 1789773u;
+    s->apu.clock_pps = (double)apu_clock / (double)APU2A03_SAMPLE_RATE;
     if (cfg->sound == MOS_SOUND_2A03) {
-        uint32_t apu_clock = cfg->cpu == MOS_CPU_2A07 ? 1662607u : 1789773u;
         if (!apu2a03_init(&s->apu, apu_clock))
             fprintf(stderr, "nes: APU audio init failed (continuing silently)\n");
         s->apu.mem_read = nes_cpu_read;

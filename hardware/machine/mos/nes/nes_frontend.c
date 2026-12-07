@@ -1037,6 +1037,25 @@ static void nes_monitor_setup(NesState *s) {
  * so, since it was never part of the real signal.  end_of_frame advances
  * the subcarrier phase (dot crawl); a redraw after a step must not, or
  * stepping would change every later frame. */
+/* The PPU keeps only its palette-index frame (ppu.no_argb) while the
+ * window draws from that and nothing here wants the ARGB one: Lua's gui.*
+ * draws into it, R.O.B. looks at it, and the CRT filters and VNC have their
+ * own ways.  Chosen between frames; going back to ARGB, it is made from the
+ * last frame. */
+static void nes_pick_frame_kind(NesState *s, const MosConfig *cfg) {
+    bool indexed = g_display && gemu_display_can_render_indexed(g_display) &&
+                   cfg->crt_type == MOS_CRT_NONE;
+#ifdef HAVE_LUA
+    if (g_lua) indexed = false;
+#endif
+#ifdef HAVE_ROB
+    if (s->cfg->n_ports > 1 && nes_device_is_rob(s->cfg->ports[1])) indexed = false;
+#endif
+    if (indexed == s->ppu.no_argb) return;
+    if (!indexed) rp2c02_refresh_argb(&s->ppu);
+    s->ppu.no_argb = indexed;
+}
+
 static void nes_present_frame(NesState *s, const MosConfig *cfg, bool end_of_frame) {
     if (cfg->crt_type != MOS_CRT_NONE && g_crt_argb && g_crt_decoded_argb) {
         NesNtscEncodeSpec enc_spec = {
@@ -1064,6 +1083,10 @@ static void nes_present_frame(NesState *s, const MosConfig *cfg, bool end_of_fra
     if (g_display && cfg->crt_type != MOS_CRT_NONE && g_crt_argb) {
         gemu_display_render(g_display, g_crt_argb,
                             NES_CRT_WIDTH, NES_CRT_HEIGHT);
+    } else if (g_display && s->ppu.no_argb) {
+        /* the PPU's palette-index frame (nes_pick_frame_kind) */
+        gemu_display_render_indexed(g_display, s->ppu.pixels, rp2c02_rgb(&s->ppu), 0x3Fu,
+                                    RP2C02_WIDTH, RP2C02_HEIGHT);
     } else if (g_display) {
         /* the PPU's screen (Lua's gui.* overlay included: it draws into the
          * frame the screen is rendered from) */
@@ -1131,6 +1154,7 @@ void nes_run(NesState *s, const MosConfig *cfg) {
         bool np_waiting = !nes_np_frame(s);
 
         if (!gemu_monitor_is_paused(s->monitor) && !np_waiting) {
+            nes_pick_frame_kind(s, cfg);
             nes_run_frame(s);
             nes_np_after_frame(s);
 

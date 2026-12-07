@@ -148,6 +148,16 @@ void gemu_display_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
     gemu_display_vnc_frame(d, argb, w, h);
 }
 
+/* Not with VNC: it takes ARGB frames. */
+bool gemu_display_can_render_indexed(const GemuDisplay *d) {
+    return d && d->do_render_indexed && !d->vnc;
+}
+
+void gemu_display_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
+                                 unsigned mask, int w, int h) {
+    if (gemu_display_can_render_indexed(d) && px && pal) d->do_render_indexed(d, px, pal, mask, w, h);
+}
+
 void gemu_display_set_size(GemuDisplay *d, int w, int h, int aspect_w, int aspect_h) {
     if (!d || w <= 0 || h <= 0) return;
     if (w == d->size_w && h == d->size_h &&

@@ -64,6 +64,10 @@ static inline bool gemu_u128_lt(GemuU128 x, GemuU128 y) {
     return x.hi < y.hi || (x.hi == y.hi && x.lo < y.lo);
 }
 static inline uint64_t gemu_u128_div64(GemuU128 x, uint64_t d, uint64_t *rem) {
+    if (!x.hi) {                           /* 64-bit: one plain division */
+        if (rem) *rem = x.lo % d;
+        return x.lo / d;
+    }
     uint64_t q = 0, r = x.hi % d;          /* the quotient fits: x.hi / d is 0 */
     for (int i = 63; i >= 0; i--) {        /* restoring division, a bit at a time */
         bool carry = r >> 63;

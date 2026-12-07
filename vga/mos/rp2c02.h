@@ -96,6 +96,10 @@ typedef struct Rp2c02 {
     /* Optional alternate palette (e.g. 2C04-0004 for VS. System).
      * If non-NULL, points to 64 ARGB values used instead of rp2c02_palette_rgb. */
     const uint32_t *alt_palette_rgb;
+    /* pixels only: pixels_argb isn't written (it is rp2c02_rgb(ppu)[pixel &
+     * 0x3F] wherever it's wanted).  Set by a front end that draws from
+     * pixels; rp2c02_refresh_argb() makes pixels_argb whole again. */
+    bool     no_argb;
     bool     dirty;
 
     uint8_t  mirror;
@@ -117,10 +121,24 @@ typedef struct Rp2c02 {
     uint64_t (*cart_open)(void *ud);
     void     *cart_open_ud;
 
+    /* Direct reads (optional): rd_page[i] (i < 63) is host memory holding
+     * the bytes chr_read / nt_read return for PPU addresses i*256 to
+     * i*256+255, or NULL where they must be called.  Used only while
+     * *rd_gen == rd_gen_ok - while the map the machine filled them from is
+     * unchanged; otherwise the callbacks again.  rd_gen NULL: never. */
+    const uint8_t  *rd_page[64];
+    const uint64_t *rd_gen;
+    uint64_t        rd_gen_ok;
+
     bool debug;
 } Rp2c02;
 
 extern const uint32_t rp2c02_palette_rgb[64];
+
+/* The 64 ARGB colours pixels' values index (pixel & 0x3F). */
+static inline const uint32_t *rp2c02_rgb(const Rp2c02 *ppu) {
+    return ppu->alt_palette_rgb ? ppu->alt_palette_rgb : rp2c02_palette_rgb;
+}
 
 void    rp2c02_init(Rp2c02 *ppu, bool is_pal);
 /* Where a nametable address ($2000-$2FFF) lands in CIRAM (vram), with the
@@ -134,4 +152,13 @@ uint8_t rp2c02_read(Rp2c02 *ppu, uint8_t reg);
 void    rp2c02_write(Rp2c02 *ppu, uint8_t reg, uint8_t val);
 
 void    rp2c02_tick(Rp2c02 *ppu);
+/* n ticks: the same as n rp2c02_tick() calls, faster - the common
+ * stretches of a line run in loops of their own.  The caller takes
+ * nmi_pending afterwards, so a run should end within a CPU cycle of the
+ * tick rp2c02_ticks_to_event() named. */
+void    rp2c02_run(Rp2c02 *ppu, uint32_t n);
+/* Ticks, counting the one that does it, until the PPU could next change
+ * something outside it without a register access - setting VBlank (and
+ * NMI), ending the frame, or calling irq_scanline - or fewer. */
+uint32_t rp2c02_ticks_to_event(const Rp2c02 *ppu);
 void    rp2c02_oam_dma(Rp2c02 *ppu, const uint8_t *page);

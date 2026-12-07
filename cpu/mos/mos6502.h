@@ -27,6 +27,15 @@ typedef struct Mos6502 {
     uint8_t (*mem_read) (uint16_t addr, void *ud);
     void    (*mem_write)(uint16_t addr, uint8_t val, void *ud);
     void    *mem_ud;
+    /* Optional reads without a call (fast_until 0: none).  While
+     * cycle_count, counted for the read, is below fast_until, a read of a
+     * page whose fast_rd entry is set is the host byte there, also stored
+     * in *fast_bus, and mem_read isn't called.  The machine keeps them true
+     * to what mem_read would do; fast_rd and fast_bus are set while
+     * fast_until isn't 0. */
+    const uint8_t *const *fast_rd;
+    uint8_t  *fast_bus;
+    uint64_t  fast_until;
 
     bool irq;             /* level-sensitive: true = IRQ line asserted */
     bool nmi;             /* edge-triggered: set to true to request NMI */

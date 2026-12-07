@@ -187,10 +187,19 @@ void gemu_mixer_run(GemuMachine *m) {
     }
     memset(x->mix, 0, need * sizeof(float));
     for (GemuStream *s = m->streams; s; s = s->next) {
+        /* Output sample K covers input samples [K * in / out, (K + 1) * in / out):
+         * the first bound worked out once, then each next one stepped on
+         * by in / out with its remainder (no division per sample - one is
+         * a library call on 32-bit hosts). */
+        uint64_t rem, lo = gemu_u128_div64(gemu_u128_mul64(x->out_pos, s->rate), x->rate, &rem);
+        const uint64_t step = s->rate / x->rate, step_rem = s->rate % x->rate;
         for (size_t k = 0; k < n; k++) {
-            uint64_t K = x->out_pos + k;
-            uint64_t lo = gemu_muldiv(K, s->rate, x->rate);
-            uint64_t hi = gemu_muldiv(K + 1, s->rate, x->rate);
+            uint64_t hi = lo + step;
+            rem += step_rem;
+            if (rem >= x->rate) {
+                rem -= x->rate;
+                hi++;
+            }
             float v[2];
             for (unsigned c = 0; c < s->outputs; c++) {
                 if (hi > lo) {                    /* the input samples in this output sample */
@@ -209,6 +218,7 @@ void gemu_mixer_run(GemuMachine *m) {
                 o[0] += s->gain * v[0];
                 o[1] += s->gain * (s->outputs == 2 ? v[1] : v[0]);
             }
+            lo = hi;
         }
         /* what this mix used is done with */
         uint64_t used = gemu_muldiv(target, s->rate, x->rate);

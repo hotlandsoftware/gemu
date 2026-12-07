@@ -101,6 +101,9 @@ GemuEndian  gemu_space_endian(const GemuSpace *s);
 /* Bumped by every change to the map (including gemu_mapping_set_ptr):
  * pointers from gemu_space_ptr() are good while it stays the same. */
 uint64_t    gemu_space_generation(const GemuSpace *s);
+/* Where the space keeps it, for a device to check on its own (the NES's
+ * PPU, against the pages it reads directly). */
+const uint64_t *gemu_space_generation_ptr(const GemuSpace *s);
 
 /* What unmapped reads return (truncated to the access width), and hooks
  * called on unmapped accesses (NULL for none). */

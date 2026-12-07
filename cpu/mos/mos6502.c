@@ -14,8 +14,14 @@ static inline void poll(Mos6502 *c) {
 }
 
 static inline uint8_t rd(Mos6502 *c, uint16_t a) {
-    c->cycle_count++;
-    uint8_t v = c->mem_read(a & c->addr_mask, c->mem_ud);
+    uint64_t cc = ++c->cycle_count;
+    a &= c->addr_mask;
+    const uint8_t *p;
+    uint8_t v;
+    if (cc < c->fast_until && (p = c->fast_rd[a >> 8]) != NULL)
+        *c->fast_bus = v = p[a & 0xFFu];
+    else
+        v = c->mem_read(a, c->mem_ud);
     poll(c);
     return v;
 }

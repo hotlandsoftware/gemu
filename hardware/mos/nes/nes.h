@@ -75,6 +75,8 @@ typedef struct NesState {
     uint64_t       apu_synced_cpu_cycle;   /* the APU, expansion audio and mapper counters */
     bool           apu_syncing;
     uint64_t       apu_deadline;           /* the APU may lag until this cycle (apu2a03_until_event) */
+    uint64_t       ppu_deadline;           /* the PPU may lag until this cycle (rp2c02_ticks_to_event) */
+    bool           mon_watch;              /* the monitor had watchpoints when this run or step began */
 
     /* The 2A03's DMA unit: OAM and DMC DMA halt the CPU on its next read */
     bool           dma_halt;               /* a DMA is waiting for a read cycle */
@@ -115,6 +117,7 @@ typedef struct NesState {
     /* Debug > Cartridge Pins (nes_pins.h) */
     NesPins  pins;
     unsigned pins_seen;      /* pins.version last applied to the PPU and APU */
+    bool     pins_bad;       /* nes_pins_any() then */
     uint32_t clock_seen;     /* pins.clock_hz last applied */
     bool     cart_irq;       /* the cartridge (mapper, FDS) pulling /IRQ low */
     uint8_t  cpu_bus;        /* last value on the CPU data bus */
