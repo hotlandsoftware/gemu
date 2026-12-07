@@ -25,6 +25,8 @@ typedef struct A26Core {
         uint8_t      kind;     /* 0 = not looked up, 1 = ram, 2 = map, 3 = the space */
     } slot[2][128];
     uint64_t     slot_gen;
+    /* the CPU's reads without a call, page by page (a26_fast_refresh()) */
+    const uint8_t *fast_rd[256];
     /* T3: the 6507 runs the machine, in colour clocks (a26_exec_run()) */
     GemuExecutor *exec;
     uint64_t     run_start;    /* cpu.cycle_count when this run began */

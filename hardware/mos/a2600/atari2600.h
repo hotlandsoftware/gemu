@@ -104,6 +104,13 @@ typedef struct Atari2600State {
     char      cart_path[512];
     uint32_t  fb[A2600_FB_W * A2600_FB_H];
     uint32_t  lut[128];      /* palette in use, ARGB */
+    /* For a window that takes palette indices (no_argb): the picture as the
+     * TIA's colour bytes, each doubled like fb's pixels, shown through ipal
+     * (lut for every byte); fb is then made from them only when asked
+     * (a26_fb()), as fb_stale says. */
+    bool      no_argb, fb_stale;
+    uint8_t   px[A2600_FB_W * A2600_FB_H];
+    uint32_t  ipal[256];
 
     A26Debug     dbg;
 

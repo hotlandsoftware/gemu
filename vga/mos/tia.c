@@ -646,58 +646,152 @@ static uint32_t idle_span(const Tia *t, uint64_t target) {
         if (t->dq[i].when <= t->clock) return 0;
         if (t->dq[i].when - t->clock < n) n = (uint32_t)(t->dq[i].when - t->clock);
     }
+    /* to the next start of a drawing that would show something (one that
+     * shows nothing is run through: run_idle()) */
     for (int i = 0; i < 2; i++) {
-        uint32_t d = decode_dist[t->p[i].decode][t->p[i].counter];
-        if (d < n) n = d;
-        if (!t->resmp[i]) {
+        uint32_t d;
+        if (player_pattern(t, i) || t->p[i].divider_change >= 0 || t->resmp[i]) {
+            d = decode_dist[t->p[i].decode][t->p[i].counter];
+            if (d < n) n = d;
+        }
+        if (t->enam[i] && !t->resmp[i]) {
             d = decode_dist[t->m[i].decode][t->m[i].counter];
             if (d < n) n = d;
         }
     }
-    uint32_t d = (uint32_t)((156 + TIA_WIDTH - t->bl.counter) % TIA_WIDTH);
-    if (d < n) n = d;
+    if (t->vdelbl ? t->enabl_old : t->enabl_new) {
+        uint32_t d = (uint32_t)((156 + TIA_WIDTH - t->bl.counter) % TIA_WIDTH);
+        if (d < n) n = d;
+    }
     return n;
 }
 
 /* n clocks of a drawing that shows nothing, as player_tick / missile_tick /
- * ball_tick advance it (no start decode, no HMOVE in the span). */
+ * ball_tick advance it (no start decode, no HMOVE in the span), worked out
+ * in one go: the clock the drawing ends on, if it ends within n, and the
+ * counters then.  (tests/tia_spans.c checks the spans against a clock at a time.) */
+
+/* Players: each clock the render counter steps; the graphics bit steps on
+ * every render value r > 0 (width 1), or every r > 1 with r - 1 a multiple
+ * of the width; the drawing ends on the clock the bit passes 7.
+ * steps_to(r) = the bit's steps on the render values 1..r. */
+static int player_steps_to(int r, int w) {
+    if (r <= 0) return 0;
+    return w == 1 ? r : (r - 1) / w;
+}
+
 static void player_skip(TiaObject *p, uint32_t n) {
-    for (; n && p->rendering; n--) {
-        p->render++;
-        if (p->width == 1) {
-            if (p->render > 0) p->sample++;
-        } else if (p->render > 1 && ((p->render - 1) & (p->width - 1)) == 0) {
-            p->sample++;
-        }
-        if (p->sample > 7) p->rendering = false;
+    if (!p->rendering || !n) return;
+    const int w = p->width, r0 = p->render;
+    const int done = player_steps_to(r0, w);
+    /* the render value at which the bit reaches 8 (at least one clock on) */
+    int need = 8 - p->sample;
+    int r_end;
+    if (need <= 0) {
+        r_end = r0 + 1;
+    } else {
+        /* the need-th step after r0: render value (done + need) for width
+         * 1, the (done + need)-th multiple of w plus one otherwise */
+        r_end = w == 1 ? done + need : (done + need) * w + 1;
+        if (r_end <= r0) r_end = r0 + 1;
+    }
+    int k = r_end - r0;
+    if ((uint32_t)k <= n) {
+        p->sample = (uint8_t)(p->sample + player_steps_to(r_end, w) - done);
+        p->render = (int8_t)r_end;
+        p->rendering = false;
+    } else {
+        int r = r0 + (int)n;
+        p->sample = (uint8_t)(p->sample + player_steps_to(r, w) - done);
+        p->render = (int8_t)r;
     }
 }
 
+/* Missiles and the ball: the render counter steps until it reaches the
+ * width (at least one clock); a missile takes its width as the effective
+ * one as it leaves -1. */
 static void missile_skip(TiaObject *m, uint32_t n) {
-    for (; n && m->rendering; n--) {
-        if (m->render == -1) m->eff_width = m->width;
-        if (++m->render >= m->width) m->rendering = false;
-    }
+    if (!m->rendering || !n) return;
+    int r0 = m->render, k = m->width - r0;
+    if (k < 1) k = 1;
+    if (r0 <= -1 && (uint32_t)(-1 - r0) < n) m->eff_width = m->width;
+    if ((uint32_t)k <= n) { m->render = (int8_t)(r0 + k); m->rendering = false; }
+    else m->render = (int8_t)(r0 + (int)n);
 }
 
 static void ball_skip(TiaObject *b, uint32_t n) {
-    for (; n && b->rendering; n--)
-        if (++b->render >= b->width) b->rendering = false;
+    if (!b->rendering || !n) return;
+    int r0 = b->render, k = b->width - r0;
+    if (k < 1) k = 1;
+    if ((uint32_t)k <= n) { b->render = (int8_t)(r0 + k); b->rendering = false; }
+    else b->render = (int8_t)(r0 + (int)n);
+}
+
+static inline void counter_add(TiaObject *o, uint32_t n) {
+    unsigned c = o->counter + n;   /* n <= TIA_WIDTH: a span is in the visible part */
+    o->counter = (uint8_t)(c >= TIA_WIDTH ? c - TIA_WIDTH : c);
+}
+
+/* n clocks of an object that shows nothing, its drawings' starts included
+ * (idle_span() lets a span run through only those that will show nothing):
+ * at a start the tick begins a drawing instead of advancing one. */
+static void player_run(TiaObject *p, uint32_t n) {
+    for (;;) {
+        uint32_t d = decode_dist[p->decode][p->counter];
+        if (d >= n) { player_skip(p, n); counter_add(p, n); return; }
+        player_skip(p, d);
+        counter_add(p, d);
+        p->rendering = true;               /* player_tick()'s start */
+        p->sample = 0;
+        p->render = PLAYER_OFFSET;
+        p->copy = decodes[p->decode][p->counter];
+        counter_add(p, 1);
+        n -= d + 1;
+    }
+}
+
+static void missile_run(TiaObject *m, bool resmp, uint32_t n) {
+    for (;;) {
+        uint32_t d = resmp ? n : decode_dist[m->decode][m->counter];
+        if (d >= n) { missile_skip(m, n); counter_add(m, n); return; }
+        missile_skip(m, d);
+        counter_add(m, d);
+        m->rendering = true;               /* missile_tick()'s start */
+        m->render = MISSILE_OFFSET;
+        m->copy = decodes[m->decode][m->counter];
+        counter_add(m, 1);
+        n -= d + 1;
+    }
+}
+
+static void ball_run(TiaObject *b, uint32_t n) {
+    for (;;) {
+        uint32_t d = (uint32_t)((156 + TIA_WIDTH - b->counter) % TIA_WIDTH);
+        if (d >= n) { ball_skip(b, n); counter_add(b, n); return; }
+        ball_skip(b, d);
+        counter_add(b, d);
+        /* ball_tick()'s start, no HMOVE running */
+        b->rendering = true;
+        b->render = MISSILE_OFFSET;
+        uint8_t delta = (uint8_t)((b->counter + TIA_WIDTH - b->last_move) % 4);
+        b->eff_width = delta == 3 ? (b->width == 1 ? 2 : b->width) : delta == 2 ? 0 : b->width;
+        counter_add(b, 1);
+        n -= d + 1;
+    }
 }
 
 static void run_idle(Tia *t, uint32_t n) {
-    player_skip(&t->p[0], n); player_skip(&t->p[1], n);
-    missile_skip(&t->m[0], n); missile_skip(&t->m[1], n);
-    ball_skip(&t->bl, n);
-    TiaObject *objs[5] = { &t->p[0], &t->p[1], &t->m[0], &t->m[1], &t->bl };
-    for (int i = 0; i < 5; i++) {
-        objs[i]->on = false;
-        objs[i]->counter = (uint8_t)((objs[i]->counter + n) % TIA_WIDTH);
-    }
+    player_run(&t->p[0], n); player_run(&t->p[1], n);
+    missile_run(&t->m[0], t->resmp[0], n); missile_run(&t->m[1], t->resmp[1], n);
+    ball_run(&t->bl, n);
+    t->p[0].on = t->p[1].on = t->m[0].on = t->m[1].on = t->bl.on = false;
     bool blank = t->vblank & 0x02u;
     uint8_t *row = t->scanline < TIA_MAX_LINES ? t->fb[t->draw][t->scanline] : NULL;
     int x = t->hctr - TIA_HBLANK, end = x + (int)n;
     if (!blank) t->line_lit = true;
+    /* playfield colour left and right of the middle (score mode) */
+    const bool score = !(t->ctrlpf & 0x04u) && (t->ctrlpf & 0x02u);
+    const uint8_t cpf[2] = { score ? t->colup[0] : t->colupf, score ? t->colup[1] : t->colupf };
     while (x < end) {
         if (x == 0 || x == 79) t->pf_reflect = t->ctrlpf & 0x01u;
         if ((x & 3) == 0) t->pf_bit = pf_bit_at(t, x);
@@ -705,13 +799,8 @@ static void run_idle(Tia *t, uint32_t n) {
         if (x < 79 && stop > 79) stop = 79;
         if (stop > end) stop = end;
         if (row) {
-            uint8_t c = 0;
-            if (!blank) {
-                uint8_t cpf = (!(t->ctrlpf & 0x04u) && (t->ctrlpf & 0x02u))
-                            ? t->colup[x >= 80] : t->colupf;   /* score mode */
-                c = t->pf_bit ? cpf : t->colubk;
-            }
-            memset(row + x, c, (size_t)(stop - x));
+            uint8_t c = blank ? 0 : t->pf_bit ? cpf[x >= 80] : t->colubk;
+            for (int i = x; i < stop; i++) row[i] = c;
         }
         x = stop;
     }

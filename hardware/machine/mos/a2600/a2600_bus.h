@@ -21,3 +21,7 @@ void a26_bus_attach(Atari2600State *s);   /* CPU read/write callbacks, RAM acces
 void a26_bus_step(Atari2600State *s);     /* one instruction + WSYNC hold */
 void a26_bus_power_on(Atari2600State *s); /* power cycle; picks the cartridge fast path */
 void a26_bus_sync(Atari2600State *s);     /* run the TIA up to the CPU */
+/* The CPU's ROM reads without a call (Mos6502.fast_rd) when nothing is in
+ * the way; asked again at the start of every run and after a bank switch,
+ * a power-on or a load. */
+void a26_fast_refresh(Atari2600State *s);

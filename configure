@@ -445,6 +445,8 @@ TESTS = [
          cflags='-Werror'),
     dict(name='namco_wsg', family='z80', kind='device', src='tests/namco_wsg.c',
          links=['audio/namco_wsg.c'], cflags='-Werror'),
+    dict(name='tia_spans', family='mos', kind='device', src='tests/tia_spans.c',
+         links=['vga/mos/tia.c', 'audio/tia_sound.c'], cflags='-Werror', needs=['sdl']),
     dict(name='chip8_core', family='chip8', kind='program', src='tests/chip8_core.c',
          replaces=['hardware/machine/chip8/machine_chip8.c']),
     dict(name='baby_core', family='other', kind='program', src='tests/baby_core.c',

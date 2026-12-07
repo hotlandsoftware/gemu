@@ -207,12 +207,43 @@ static void update_window(Atari2600State *s) {
 static void build_frame(Atari2600State *s) {
     const uint8_t (*frame)[TIA_WIDTH] = tia_frame(&s->tia);
     for (int i = 0; i < 128; i++) s->lut[i] = palette_color(s, (uint8_t)(i << 1));
+    if (s->no_argb) {   /* the colour bytes; fb when asked (a26_fb()) */
+        for (int i = 0; i < 256; i++) s->ipal[i] = s->lut[i >> 1];
+        for (int y = 0; y < A2600_FB_H; y++) {
+            const uint8_t *src = frame[s->window_start + y];
+            uint8_t *dst = s->px + y * A2600_FB_W;
+            for (int x = 0; x < TIA_WIDTH; x++)
+                dst[2 * x] = dst[2 * x + 1] = src[x];
+        }
+        s->fb_stale = true;
+        return;
+    }
     for (int y = 0; y < A2600_FB_H; y++) {
         const uint8_t *src = frame[s->window_start + y];
         uint32_t *dst = s->fb + y * A2600_FB_W;
         for (int x = 0; x < TIA_WIDTH; x++)
             dst[2 * x] = dst[2 * x + 1] = s->lut[src[x] >> 1];
     }
+}
+
+/* The picture in ARGB, made from px if the window took that instead. */
+static const uint32_t *a26_fb(Atari2600State *s) {
+    if (s->fb_stale) {
+        for (size_t i = 0; i < A2600_FB_W * A2600_FB_H; i++) s->fb[i] = s->ipal[s->px[i]];
+        s->fb_stale = false;
+    }
+    return s->fb;
+}
+
+/* Palette indices for the window when it takes them (and shows the main
+ * picture, head 0), ARGB otherwise; the picture made again either way. */
+static void a26_pick_frame_kind(Atari2600State *s) {
+    bool indexed = s->display && gemu_display_can_render_indexed(s->display) &&
+                   gemu_display_head(s->display) == 0;
+    if (indexed == s->no_argb) return;
+    s->no_argb = indexed;
+    s->fb_stale = false;
+    build_frame(s);
 }
 
 const uint32_t *a26_palette(const Atari2600State *s) {
@@ -224,7 +255,7 @@ static bool a26_screendump(void *ud, const char *path) {
     Atari2600State *s = ud;
     if (s->display && gemu_display_head(s->display) == 1 && s->dbg.full_fb)
         return gemu_screendump_argb(path, s->dbg.full_fb, A26_FULL_W, A26_FULL_H);
-    return gemu_screendump_argb(path, s->fb, A2600_FB_W, A2600_FB_H);
+    return gemu_screendump_argb(path, a26_fb(s), A2600_FB_W, A2600_FB_H);
 }
 
 /* ── Monitor ─────────────────────────────────────────────────────────────── */
@@ -594,11 +625,16 @@ static uint64_t a26_exec_run(void *ud, uint64_t budget) {
     A26Core *c = s->core;
     (void)budget;
     uint64_t start = c->run_start = s->cpu.cycle_count;
+    a26_fast_refresh(s);   /* watchpoints set meanwhile count from here */
+    /* asked once a run, as the monitor's and debugger's commands come
+     * between runs: breakpoints, the trace, the line stops */
+    const bool exec_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
+    const bool dbg = s->dbg.trace || s->dbg.stop_lines || s->dbg.break_line >= 0;
     while ((s->cpu.cycle_count - start) * 3u < gemu_executor_budget(c->exec)) {
-        if (gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
-        if (a26_debug_before_step(s)) { c->stopped = true; break; }
+        if (exec_bp && gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
+        if (dbg && a26_debug_before_step(s)) { c->stopped = true; break; }
         a26_bus_step(s);
-        if (a26_debug_after_step(s)) { c->stopped = true; break; }
+        if (dbg && a26_debug_after_step(s)) { c->stopped = true; break; }
         if (gemu_monitor_is_paused(s->monitor)) { c->stopped = true; break; }
         if (s->tia.frame_ready) break;
     }
@@ -631,9 +667,9 @@ static void a26_run_frame(Atari2600State *s) {
  * first line - for vpos/hpos, and follows the program's line count.  The
  * debugger's full-frame view stays the display's second head. */
 static void a26_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
-    const Atari2600State *s = ud;
+    const uint32_t *fb = a26_fb(ud);
     for (int y = clip->y0; y < clip->y1; y++)
-        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride, s->fb + (size_t)y * A2600_FB_W,
+        memcpy(bmp->pix + (size_t)y * (size_t)bmp->stride, fb + (size_t)y * A2600_FB_W,
                A2600_FB_W * sizeof(uint32_t));
 }
 
@@ -959,6 +995,7 @@ void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
             } else if (cmd == GEMU_MON_RESET) {
                 a26_power_on(s);
             } else if (cmd == GEMU_MON_STEP) {
+                a26_fast_refresh(s);
                 for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--) {
                     a26_bus_step(s);
                     if (s->tia.frame_ready) a26_end_frame(s);
@@ -979,10 +1016,14 @@ void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
 
         a26_debug_poll(s);
 
+        if (s->display) a26_pick_frame_kind(s);
         if (!paused) a26_frame(s);
 
         if (s->display) {
-            if (gemu_display_head_shown(s->display, 0)) {
+            if (s->no_argb) {
+                gemu_display_render_indexed(s->display, s->px, s->ipal, 0xFFu,
+                                            A2600_FB_W, A2600_FB_H);
+            } else if (gemu_display_head_shown(s->display, 0)) {
                 const GemuBitmap *b = gemu_screen_render(a26_screen(s));
                 gemu_display_render_head(s->display, 0, b->pix, b->width, b->height);
             }

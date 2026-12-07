@@ -72,12 +72,13 @@ static bool bus_riot_peek(void *ud, uint64_t off, uint8_t *v) {
     return true;
 }
 
-/* An F8/F6/F4 bank switch: the ROM window follows. */
+/* An F8/F6/F4 bank switch: the ROM window follows, and the CPU's own reads. */
 static inline void bank_moved(Atari2600State *s) {
     A26Core *c = s->core;
     if (s->bus_fast == FAST_BANKED && c->rom_map[0] && c->rom_bank != s->cart.bank[0]) {
         c->rom_bank = s->cart.bank[0];
         gemu_mapping_set_ptr(c->rom_map[0], s->cart.rom + (size_t)c->rom_bank * 4096u);
+        a26_fast_refresh(s);
     }
 }
 static uint8_t bus_cart_r(void *ud, uint64_t off) {
@@ -138,6 +139,7 @@ void a26_maps_sync(Atari2600State *s) {
     }
     for (int i = 0; i < 2; i++)
         if (c->rom_map[i]) gemu_mapping_set_name(c->rom_map[i], "cartridge ROM");
+    a26_fast_refresh(s);
 }
 
 /* How the 64 bytes around an address are served - plain memory (the
@@ -199,6 +201,34 @@ static void a26_write(uint16_t addr, uint8_t val, void *ud) {
     if (!s->bus_fast) a26_cart_snoop(&s->cart, addr, val, true);
     s->bus = val;
     gemu_monitor_check_write(s->monitor, addr);
+}
+
+/* The fast schemes' ROM reads as a26_read() does them - the byte, onto the
+ * data bus, no access counted, nothing snooped - straight from the ROM
+ * (pick_fast_path(), a26_maps_sync()): every page with A12 set, the
+ * 6507's mirrors included, but for the banked schemes' last page, which
+ * holds the hotspots.  Not while a watchpoint is set (a26_read() checks
+ * each read) or the CPU's reads go elsewhere. */
+void a26_fast_refresh(Atari2600State *s) {
+    A26Core *c = s->core;
+    const A2600Cart *k = &s->cart;
+    s->cpu.fast_until = 0;
+    if (!c || s->bus_fast == FAST_NONE || !k->rom || s->cpu.mem_read != a26_read ||
+        gemu_monitor_has_mem_breakpoints(s->monitor))
+        return;
+    const uint8_t *bank = k->rom + (s->bus_fast == FAST_BANKED ? (size_t)k->bank[0] * 4096u : 0);
+    for (unsigned p = 0; p < 256; p++) {
+        unsigned off = (p << 8) & 0x0FFFu;
+        const uint8_t *q = NULL;
+        if (p & 0x10u) {
+            if (s->bus_fast == FAST_PLAIN) q = k->rom + (off & s->bus_fast_mask);
+            else if ((p & 0x0Fu) != 0x0Fu) q = bank + off;
+        }
+        c->fast_rd[p] = q;
+    }
+    s->cpu.fast_rd = c->fast_rd;
+    s->cpu.fast_bus = &s->bus;
+    s->cpu.fast_until = UINT64_MAX;
 }
 
 /* Supercharger BIOS hotspot access to the console's RAM. */
