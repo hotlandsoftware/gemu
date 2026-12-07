@@ -2,4 +2,5 @@
 <device name="atari810" description="Atari 810 floppy disk drive" status="working">
     <machine name="atari400"/>
     <machine name="atari400a"/>
+    <machine name="atari800"/>
 </device>

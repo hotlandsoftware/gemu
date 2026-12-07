@@ -2,5 +2,6 @@
 <device name="keyboard" description="Generic QWERTY keyboard" status="working">
     <machine name="atari400"/>
     <machine name="atari400a"/>
+    <machine name="atari800"/>
     <machine name="vip"/>
 </device>
