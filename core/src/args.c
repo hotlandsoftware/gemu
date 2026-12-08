@@ -4,6 +4,7 @@
 #include "gemu/gemu_display.h"
 #include "gemu/vnc.h"
 #include "gemu/drive.h"
+#include "gemu/sdl_dll.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +25,28 @@ static const DispEntry display_table[] = {
     { GEMU_DISPLAY_GTK,    "gtk",    "GTK3 windowed display with menu bar" },
     { GEMU_DISPLAY_CURSES, "curses", "ncurses terminal (half-block Unicode characters)" },
     { GEMU_DISPLAY_NONE,   "none",   "Headless - no display output (pair with -vnc)" },
+#ifdef _WIN32
+    { GEMU_DISPLAY_WIN32,  "win32",  "Native Win32 window with menu bar (the default)" },
+#endif
 };
 #define N_DISPLAYS (int)(sizeof(display_table) / sizeof(display_table[0]))
+
+/* The displays a machine takes: on Windows the native window goes wherever
+ * the SDL one does. */
+static unsigned display_mask(unsigned mask) {
+#ifdef _WIN32
+    if (mask & GEMU_DISP_F(GEMU_DISPLAY_SDL)) mask |= GEMU_DISP_F(GEMU_DISPLAY_WIN32);
+#endif
+    return mask;
+}
+
+GemuDisplayType gemu_display_default_window(void) {
+#if defined(_WIN32) && !defined(GEMU_PIXP)
+    return GEMU_DISPLAY_WIN32;   /* (PiXP has no SDL: its "sdl" is this window) */
+#else
+    return GEMU_DISPLAY_SDL;
+#endif
+}
 
 /* ── Help / listing helpers ──────────────────────────────────────────────── */
 
@@ -584,7 +605,7 @@ bool gemu_args_parse(int argc, char **argv,
             }
             const char *v = argv[++i];
             if (is_help(v)) {
-                list_displays(def->display_mask);
+                list_displays(display_mask(def->display_mask));
                 exit(0);
             }
             /* TYPE[,OPTION...], as QEMU's -display */
@@ -610,7 +631,8 @@ bool gemu_args_parse(int argc, char **argv,
                 opts = strchr(opt, ',');
                 size_t len = opts ? (size_t)(opts - opt) : strlen(opt);
                 bool menubar_display = out->display_type == GEMU_DISPLAY_SDL ||
-                                       out->display_type == GEMU_DISPLAY_GTK;
+                                       out->display_type == GEMU_DISPLAY_GTK ||
+                                       out->display_type == GEMU_DISPLAY_WIN32;
                 if (menubar_display && len == 16 && strncmp(opt, "show-menubar=off", 16) == 0) {
                     gemu_display_set_show_menubar(false);
                 } else if (menubar_display && len == 15 && strncmp(opt, "show-menubar=on", 15) == 0) {
@@ -699,7 +721,7 @@ bool gemu_args_parse(int argc, char **argv,
 
     /* Validate the final display choice against what this binary supports */
     if (out->display_explicit &&
-        !(def->display_mask & GEMU_DISP_F(out->display_type))) {
+        !(display_mask(def->display_mask) & GEMU_DISP_F(out->display_type))) {
         const char *name = "unknown";
         for (int d = 0; d < N_DISPLAYS; d++)
             if (display_table[d].type == out->display_type) { name = display_table[d].name; break; }
@@ -711,6 +733,14 @@ bool gemu_args_parse(int argc, char **argv,
     /* VNC without an explicit -display → headless */
     if (out->vnc_addr && !out->display_explicit)
         out->display_type = GEMU_DISPLAY_NONE;
+
+    if (out->display_type == GEMU_DISPLAY_SDL && !out->display_explicit)
+        out->display_type = gemu_display_default_window();
+
+    /* -display sdl without SDL2.dll: the native window in its place (it
+     * goes wherever SDL's does, display_mask()) */
+    if (out->display_type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
+        out->display_type = GEMU_DISPLAY_WIN32;
 
     return true;
 }

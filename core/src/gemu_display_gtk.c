@@ -8,13 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define GTK_MAX_BINDINGS GEMU_DISPLAY_MAX_ACTIONS
 
-/* SDL key name strings → GDK keyval for names that differ between the two
- * naming conventions.  Everything not in this table is passed to
- * gdk_keyval_from_name() directly (works for single letters, digits,
- * "Return", "Escape", "Tab", "Delete", arrow keys, F-keys, …). */
+/* SDL key name strings ↔ GDK keyvals, for names that differ between the
+ * two (SDL2's names first: gemu_gtk_key_name() gives the first one there
+ * is; the others are older spellings still read).  Single characters
+ * ("Z", ",") go by their character, and everything else - "Return",
+ * "Escape", "Tab", "Delete", arrow keys, F-keys, ... - by
+ * gdk_keyval_from_name() / gdk_keyval_name(). */
 static const struct { const char *sdl; guint gdk; } sdl_gdk_map[] = {
     { "Space",        GDK_KEY_space      },
     { "Left Shift",   GDK_KEY_Shift_L    },
@@ -23,15 +26,17 @@ static const struct { const char *sdl; guint gdk; } sdl_gdk_map[] = {
     { "Right Ctrl",   GDK_KEY_Control_R  },
     { "Left Alt",     GDK_KEY_Alt_L      },
     { "Right Alt",    GDK_KEY_Alt_R      },
+    { "Right Alt",    GDK_KEY_ISO_Level3_Shift },   /* AltGr */
     { "Left GUI",     GDK_KEY_Super_L    },
     { "Right GUI",    GDK_KEY_Super_R    },
-    { "Caps Lock",    GDK_KEY_Caps_Lock  },
+    { "CapsLock",     GDK_KEY_Caps_Lock  },
     { "Backspace",    GDK_KEY_BackSpace  },
-    { "Page Up",      GDK_KEY_Page_Up    },
-    { "Page Down",    GDK_KEY_Page_Down  },
-    { "Num Lock",     GDK_KEY_Num_Lock   },
-    { "Scroll Lock",  GDK_KEY_Scroll_Lock},
-    { "Print Screen", GDK_KEY_Print      },
+    { "PageUp",       GDK_KEY_Page_Up    },
+    { "PageDown",     GDK_KEY_Page_Down  },
+    { "Numlock",      GDK_KEY_Num_Lock   },
+    { "ScrollLock",   GDK_KEY_Scroll_Lock},
+    { "PrintScreen",  GDK_KEY_Print      },
+    { "Application",  GDK_KEY_Menu       },
     { "Keypad 0",     GDK_KEY_KP_0       },
     { "Keypad 1",     GDK_KEY_KP_1       },
     { "Keypad 2",     GDK_KEY_KP_2       },
@@ -42,14 +47,42 @@ static const struct { const char *sdl; guint gdk; } sdl_gdk_map[] = {
     { "Keypad 7",     GDK_KEY_KP_7       },
     { "Keypad 8",     GDK_KEY_KP_8       },
     { "Keypad 9",     GDK_KEY_KP_9       },
+    { "Keypad .",     GDK_KEY_KP_Decimal },
+    { "Keypad /",     GDK_KEY_KP_Divide  },
+    { "Keypad *",     GDK_KEY_KP_Multiply},
+    { "Keypad -",     GDK_KEY_KP_Subtract},
+    { "Keypad +",     GDK_KEY_KP_Add     },
+    { "Keypad Enter", GDK_KEY_KP_Enter   },
+    { "Caps Lock",    GDK_KEY_Caps_Lock  },
+    { "Page Up",      GDK_KEY_Page_Up    },
+    { "Page Down",    GDK_KEY_Page_Down  },
+    { "Num Lock",     GDK_KEY_Num_Lock   },
+    { "Scroll Lock",  GDK_KEY_Scroll_Lock},
+    { "Print Screen", GDK_KEY_Print      },
 };
 
 static guint sdl_name_to_gdk(const char *name) {
+    if (!name || !*name) return GDK_KEY_VoidSymbol;
     for (size_t i = 0; i < sizeof(sdl_gdk_map)/sizeof(sdl_gdk_map[0]); i++)
-        if (strcmp(name, sdl_gdk_map[i].sdl) == 0)
+        if (strcasecmp(name, sdl_gdk_map[i].sdl) == 0)
             return sdl_gdk_map[i].gdk;
-    guint kv = gdk_keyval_from_name(name);
-    return (kv != GDK_KEY_VoidSymbol) ? kv : GDK_KEY_VoidSymbol;
+    if (!name[1] && (unsigned char)name[0] > 0x20 && (unsigned char)name[0] < 0x7f)
+        return gdk_unicode_to_keyval((guint32)g_ascii_tolower(name[0]));
+    return gdk_keyval_from_name(name);
+}
+
+unsigned gemu_gtk_key_from_name(const char *name) { return sdl_name_to_gdk(name); }
+
+void gemu_gtk_key_name(unsigned keyval, char *buf, size_t len) {
+    for (size_t i = 0; i < sizeof(sdl_gdk_map)/sizeof(sdl_gdk_map[0]); i++)
+        if (sdl_gdk_map[i].gdk == keyval) { snprintf(buf, len, "%s", sdl_gdk_map[i].sdl); return; }
+    if (keyval == GDK_KEY_ISO_Left_Tab) keyval = GDK_KEY_Tab;          /* Shift+Tab */
+    if (keyval < GDK_KEY_KP_Space || keyval > GDK_KEY_KP_9) {         /* not the keypad's */
+        guint32 c = gdk_keyval_to_unicode(keyval);
+        if (c > 0x20 && c < 0x7f) { snprintf(buf, len, "%c", g_ascii_toupper((char)c)); return; }
+    }
+    const char *name = gdk_keyval_name(gdk_keyval_to_lower(keyval));
+    snprintf(buf, len, "%s", name ? name : "");
 }
 
 typedef struct GtkBackendS {
@@ -75,6 +108,7 @@ typedef struct GtkBackendS {
     const GemuActionDef *action_defs;
     int                  n_actions;
     const char          *ini_section;
+    GemuInputSet         inputs;     /* the Input menu's pages */
 } GtkBackend;
 
 static void build_bindings(GtkBackend *b) {
@@ -267,6 +301,7 @@ static void gtk_do_destroy(GemuDisplay *d) {
         free(b->heads[i].fb);
     }
     gemu_video_gtk_destroy(b->video);
+    gemu_input_set_free(&b->inputs);
     free(b);
     d->backend = NULL;
 }
@@ -397,6 +432,32 @@ static void gtk_ui_choose_file(GemuDisplay *d, const char *title,
     gtk_widget_destroy(dlg);
 }
 
+/* Input > (device): its keys, in a dialog; the machine waits meanwhile */
+static int gtk_ui_input_pages(GemuDisplay *d) {
+    GtkBackend *b = d->backend;
+    return gemu_input_page_count(&b->inputs);
+}
+
+static void gtk_ui_input_page_label(GemuDisplay *d, int page, char *buf, size_t len) {
+    GtkBackend *b = d->backend;
+    gemu_input_page_label(&b->inputs, page, buf, len);
+}
+
+static void gtk_ui_input_config(GemuDisplay *d, int page) {
+    GtkBackend *b = d->backend;
+    d->held = 0;
+    gemu_input_dialog_gtk(gtk_parent(d), &b->inputs, page);
+    build_bindings(b);
+    d->held = 0;
+}
+
+static void gtk_do_reset_input_bindings(GemuDisplay *d) {
+    GtkBackend *b = d->backend;
+    gemu_input_reset(&b->inputs);
+    build_bindings(b);
+    d->held = 0;
+}
+
 static int gtk_ui_get_scale(GemuDisplay *d) {
     GtkBackend *b = d->backend;
     return gemu_video_gtk_get_scale(b->video);
@@ -442,6 +503,7 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     if (!b->video) { free(b); return NULL; }
 
     build_bindings(b);
+    gemu_input_set_init(&b->inputs, cfg);
 
     GemuDisplay *d = calloc(1, sizeof(*d));
     if (!d) { gtk_do_destroy(&(GemuDisplay){ .backend = b }); return NULL; }
@@ -458,6 +520,12 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_file = gtk_ui_choose_file;
     d->ui_get_scale   = gtk_ui_get_scale;
     d->ui_set_scale   = gtk_ui_set_scale;
+    if (gemu_input_page_count(&b->inputs) > 0) {
+        d->ui_input_pages      = gtk_ui_input_pages;
+        d->ui_input_page_label = gtk_ui_input_page_label;
+        d->ui_input_config     = gtk_ui_input_config;
+        d->do_reset_input_bindings = gtk_do_reset_input_bindings;
+    }
     d->do_set_geometry = gtk_do_set_geometry;
     d->do_detach_head  = gtk_do_detach_head;
     d->do_present_head = gtk_do_present_head;

@@ -50,7 +50,7 @@ HexEditor *hex_editor_create(GemuDisplayType display, const HexRegion *regions, 
         BIND(he, gtk);
     }
 #endif
-    if (display == GEMU_DISPLAY_SDL) {
+    if (display == GEMU_DISPLAY_SDL || display == GEMU_DISPLAY_WIN32) {
 #ifdef _WIN32
         he->impl = hex_editor_win32_create(regions, n_regions);
         BIND(he, win32);

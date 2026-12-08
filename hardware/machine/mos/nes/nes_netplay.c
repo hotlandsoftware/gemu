@@ -194,6 +194,10 @@ void nes_np_setup(NesState *s, GemuDisplay *display) {
 #ifdef GEMU_GTK
     if (s->cfg->display_type == GEMU_DISPLAY_GTK) g_np_dialog = netplay_dialog_gtk_create(g_np);
 #endif
+#ifdef _WIN32
+    if (gemu_display_type(display) == GEMU_DISPLAY_WIN32) g_np_dialog = netplay_dialog_win32_create(g_np);
+    else
+#endif
     if (s->cfg->display_type == GEMU_DISPLAY_SDL) g_np_dialog = netplay_dialog_sdl_create(g_np);
     if (!g_np_dialog) return;
     gemu_display_add_netplay_item(display, "Connect...", nes_np_show, nes_np_offline, s);

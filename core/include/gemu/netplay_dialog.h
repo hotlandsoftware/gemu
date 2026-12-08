@@ -4,9 +4,10 @@
  * type; connected it's the lobby - the server's games and users, Create /
  * Join / Leave / Start, and the chat.
  *
- * Two implementations, like the Game Genie window: netplay_dialog_sdl.c
- * (drawn with SDL; Linux and Windows) and netplay_dialog_gtk.c (GTK builds,
- * used with -display gtk). */
+ * Three implementations, like the Game Genie window: netplay_dialog_sdl.c
+ * (drawn with SDL; Linux and Windows), netplay_dialog_gtk.c (GTK builds,
+ * used with -display gtk) and netplay_dialog_win32.c (Windows, -display
+ * win32). */
 #include "gemu/netplay.h"
 #include <stdbool.h>
 
@@ -21,4 +22,7 @@ typedef struct NetplayDialog {
 NetplayDialog *netplay_dialog_sdl_create(Netplay *np);
 #ifdef GEMU_GTK
 NetplayDialog *netplay_dialog_gtk_create(Netplay *np);
+#endif
+#ifdef _WIN32
+NetplayDialog *netplay_dialog_win32_create(Netplay *np);
 #endif

@@ -18,6 +18,8 @@ struct GemuDisplay {
     /* Pointer (light gun / mouse) */
     GemuPointerState pointer;
 
+    GemuDisplayType type;   /* the backend (gemu_display_type()) */
+
     /* Lifecycle flags */
     bool quit;
     bool reset;
@@ -98,7 +100,12 @@ struct GemuDisplay {
 };
 
 /* ── Backend constructors (implemented in each gemu_display_*.c) ─────────── */
+#ifndef GEMU_NO_SDL
 GemuDisplay *gemu_display_sdl_create (const GemuDisplayConfig *cfg);
+#endif
+#ifdef _WIN32
+GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg);
+#endif
 #ifdef GEMU_GTK
 GemuDisplay *gemu_display_gtk_create (const GemuDisplayConfig *cfg);
 #endif
@@ -134,6 +141,55 @@ const char *gemu_display_about_text(void);
  * Returns true and writes the trimmed value into buf[bufsz] on success. */
 bool gemu_ini_read(const char *section, const char *key,
                    char *buf, int bufsz);
+/* Set one key of a section (added, with the section, if missing); the rest
+ * of the file stays as it is.  False if it can't be written. */
+bool gemu_ini_write(const char *section, const char *key, const char *value);
+
+/* ── Input bindings, for the Input menu of windows without input_menu.c ────
+ * (the native Win32 window and GTK; SDL's is input_menu.c, whose screens
+ * these match): the machine's actions in their pages, each action's key in
+ * gemu.ini's [ini_section] ("A = Z"), as the backends' build_bindings()
+ * read it.  Game controller bindings ("A.controller") are SDL's: kept. */
+typedef struct {
+    const GemuActionDef *actions;
+    int                  n_actions;
+    const char          *ini_section;
+    GemuInputPage       *pages;       /* malloc'd copy; NULL: one page */
+    int                  n_pages;
+} GemuInputSet;
+
+/* From the display config; empty (no pages) when the machine has nothing
+ * to rebind.  gemu_input_set_free() frees the copy. */
+void gemu_input_set_init(GemuInputSet *s, const GemuDisplayConfig *cfg);
+void gemu_input_set_free(GemuInputSet *s);
+int  gemu_input_page_count(const GemuInputSet *s);
+/* "nes-controller", repeated names numbered: "nes-controller (2)" */
+void gemu_input_page_label(const GemuInputSet *s, int page, char *buf, size_t len);
+/* The actions on a page: actions[*first .. *first + *count) */
+void gemu_input_page_range(const GemuInputSet *s, int page, int *first, int *count);
+/* An action's name as shown: "P2 A" is "A" on its own page */
+const char *gemu_input_action_label(const char *name);
+/* Action i's key name: gemu.ini's, else the default; "" for none */
+void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len);
+/* Bind action i to key `name` ("" for none); false if gemu.ini can't be written */
+bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name);
+/* Every action back to its default key and controller binding */
+void gemu_input_reset(const GemuInputSet *s);
+/* The game controller binding an action has by default ("Controller A"), or NULL */
+const char *gemu_input_default_controller(const GemuActionDef *def);
+#ifdef _WIN32
+/* The native window's binding dialog for one page (input_dialog_win32.c):
+ * modal over owner (an HWND), every change written to gemu.ini at once. */
+bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *s, int page);
+#endif
+#ifdef GEMU_GTK
+/* GTK's (input_dialog_gtk.c), modal over parent (a GtkWindow) */
+bool gemu_input_dialog_gtk(void *parent_window, const GemuInputSet *s, int page);
+/* SDL key names <-> GDK keyvals (gemu_display_gtk.c): the names gemu.ini
+ * keeps, "Z", "Return", "Left Shift", "Keypad 4", ... */
+unsigned gemu_gtk_key_from_name(const char *name);
+void     gemu_gtk_key_name(unsigned keyval, char *buf, size_t len);
+#endif
 
 /* ── Raw-key FIFO helpers (inline, used by backends) ─────────────────────── */
 

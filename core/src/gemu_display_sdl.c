@@ -159,16 +159,7 @@ static void build_bindings(SdlBackend *b) {
 }
 
 static const char *default_controller_binding(const GemuActionDef *def) {
-    if (!def || !def->name) return NULL;
-    if (strcasecmp(def->name, "A") == 0)      return "Controller A";
-    if (strcasecmp(def->name, "B") == 0)      return "Controller B";
-    if (strcasecmp(def->name, "Select") == 0) return "Controller Back";
-    if (strcasecmp(def->name, "Start") == 0)  return "Controller Start";
-    if (strcasecmp(def->name, "Up") == 0)     return "Controller dpup";
-    if (strcasecmp(def->name, "Down") == 0)   return "Controller dpdown";
-    if (strcasecmp(def->name, "Left") == 0)   return "Controller dpleft";
-    if (strcasecmp(def->name, "Right") == 0)  return "Controller dpright";
-    return NULL;
+    return gemu_input_default_controller(def);
 }
 
 static uint32_t key_to_bits(const SdlBackend *b, SDL_Keycode kc) {

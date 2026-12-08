@@ -174,7 +174,17 @@ void lagonda_core_checks(Z80Config *c) {
     /* the panel screen: the three CRTs */
     const GemuBitmap *bmp = gemu_screen_render(s->core->screen);
     CHECK(bmp->width == PANEL_W && bmp->height == PANEL_H);
-    CHECK(bmp->pix[10 * bmp->stride + TMS9918_FB_W + PANEL_GAP + 10] == s->vdp[0]->fb[10 * TMS9918_FB_W + 10]);
+    /* the VDPs draw colour numbers only (no_argb): their fb is stale */
+    bool same = true;
+    for (int y = 0; y < PANEL_H; y++)
+        for (int x = 0; x < PANEL_W; x++) {
+            int i = x / (TMS9918_FB_W + PANEL_GAP), vx = x % (TMS9918_FB_W + PANEL_GAP);
+            uint32_t want = vx < TMS9918_FB_W
+                ? tms9918_palette[s->vdp[panel_order[i]]->px[y * TMS9918_FB_W + vx]]
+                : 0xFF202020u;
+            same &= bmp->pix[y * bmp->stride + x] == want;
+        }
+    CHECK(same);
     lagonda_destroy(t);
     lagonda_destroy(s);
 }

@@ -119,6 +119,12 @@ typedef struct {
 GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg);
 
+/* The kind of window d actually is, for picking the matching tool windows
+ * (Game Genie, netplay...): GEMU_DISPLAY_WIN32 where -display sdl was asked
+ * for in a build without SDL (PiXP), GEMU_DISPLAY_NONE for a VNC-only
+ * display or no display. */
+GemuDisplayType gemu_display_type(const GemuDisplay *d);
+
 /* Whether gemu_display_create() will return a display for `type`: true for
  * any real backend, and for -display none when -vnc is serving the screen.
  * Machines that skip display work when headless should test this rather

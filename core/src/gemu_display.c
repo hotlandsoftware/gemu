@@ -2,6 +2,7 @@
 #include "gemu_display_priv.h"
 #include "gemu/util.h"
 #include "gemu/vnc.h"
+#include "gemu/sdl_dll.h"
 #include "gemu/audio_out.h"
 #include "gemu/dev/scheduler.h"
 #include <stdio.h>
@@ -56,6 +57,174 @@ bool gemu_ini_read(const char *section, const char *key,
     return found;
 }
 
+bool gemu_ini_write(const char *section, const char *key, const char *value) {
+    char path[512];
+    gemu_config_path(path, sizeof(path), "gemu.ini");
+    gemu_ensure_parent_dir(path);
+
+    /* the file as lines */
+    char *text = NULL;
+    size_t len = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        rewind(f);
+        text = malloc(n > 0 ? (size_t)n + 1 : 1);
+        if (!text) { fclose(f); return false; }
+        len = n > 0 ? fread(text, 1, (size_t)n, f) : 0;
+        fclose(f);
+    }
+    if (!text && !(text = malloc(1))) return false;
+    text[len] = '\0';
+
+    /* where the key's line is, or where it goes: after the section's last
+     * setting (blank lines and comments after it stay with what follows) */
+    size_t replace_from = 0, replace_to = 0, insert_at = len;
+    bool in_section = false, found_section = false, found_key = false;
+    for (size_t pos = 0; pos < len && !found_key;) {
+        size_t end = pos;
+        while (end < len && text[end] != '\n') end++;
+        size_t next = end < len ? end + 1 : end;
+        char line[512];
+        size_t ll = end - pos < sizeof(line) - 1 ? end - pos : sizeof(line) - 1;
+        memcpy(line, text + pos, ll);
+        line[ll] = '\0';
+        char *s = trim(line);
+        if (*s == '[') {
+            char *e = strchr(s, ']');
+            if (e) {
+                *e = '\0';
+                in_section = strcasecmp(s + 1, section) == 0;
+                if (in_section) { found_section = true; insert_at = next; }
+            }
+        } else if (in_section && *s && *s != '#' && *s != ';') {
+            insert_at = next;
+            char *eq = strchr(s, '=');
+            if (eq) {
+                *eq = '\0';
+                if (strcasecmp(trim(s), key) == 0) {
+                    found_key = true;
+                    replace_from = pos;
+                    replace_to = next;
+                }
+            }
+        }
+        pos = next;
+    }
+
+    f = fopen(path, "wb");
+    if (!f) { free(text); return false; }
+    size_t at = found_key ? replace_from : insert_at;
+    fwrite(text, 1, at, f);
+    if (at > 0 && text[at - 1] != '\n') fputc('\n', f);
+    if (!found_section) fprintf(f, "%s[%s]\n", at > 0 ? "\n" : "", section);
+    fprintf(f, "%s = %s\n", key, value ? value : "");
+    size_t rest = found_key ? replace_to : insert_at;
+    fwrite(text + rest, 1, len - rest, f);
+    bool ok = fclose(f) == 0;
+    free(text);
+    return ok;
+}
+
+/* ── Input bindings (gemu_display_priv.h) ────────────────────────────────── */
+
+void gemu_input_set_init(GemuInputSet *s, const GemuDisplayConfig *cfg) {
+    *s = (GemuInputSet){ 0 };
+    if (!cfg->ini_section || cfg->no_rebind || !cfg->actions || cfg->n_actions <= 0)
+        return;
+    s->actions = cfg->actions;
+    s->n_actions = cfg->n_actions;
+    s->ini_section = cfg->ini_section;
+    if (cfg->n_pages > 0 && cfg->pages) {
+        s->pages = malloc((size_t)cfg->n_pages * sizeof(*s->pages));
+        if (s->pages) {
+            memcpy(s->pages, cfg->pages, (size_t)cfg->n_pages * sizeof(*s->pages));
+            s->n_pages = cfg->n_pages;
+        }
+    }
+}
+
+void gemu_input_set_free(GemuInputSet *s) {
+    free(s->pages);
+    *s = (GemuInputSet){ 0 };
+}
+
+int gemu_input_page_count(const GemuInputSet *s) {
+    if (!s->n_actions) return 0;
+    return s->n_pages > 0 ? s->n_pages : 1;
+}
+
+static const char *input_page_name(const GemuInputSet *s, int page) {
+    return s->n_pages > 0 && page < s->n_pages ? s->pages[page].name : s->ini_section;
+}
+
+void gemu_input_page_label(const GemuInputSet *s, int page, char *buf, size_t len) {
+    const char *name = input_page_name(s, page);
+    int nth = 1;
+    for (int p = 0; p < page; p++)
+        if (strcmp(input_page_name(s, p), name) == 0) nth++;
+    if (nth > 1) snprintf(buf, len, "%s (%d)", name, nth);
+    else         snprintf(buf, len, "%s", name);
+}
+
+/* As input_menu.c: actions past the pages' counts belong to the last page. */
+void gemu_input_page_range(const GemuInputSet *s, int page, int *first, int *count) {
+    if (s->n_pages <= 0) { *first = 0; *count = s->n_actions; return; }
+    int start = 0;
+    for (int p = 0; p < page && p < s->n_pages; p++) start += s->pages[p].n_actions;
+    if (start > s->n_actions) start = s->n_actions;
+    int n = page == s->n_pages - 1 ? s->n_actions - start : s->pages[page].n_actions;
+    if (start + n > s->n_actions) n = s->n_actions - start;
+    *first = start;
+    *count = n > 0 ? n : 0;
+}
+
+const char *gemu_input_action_label(const char *name) {
+    if (!name) return "";
+    if (name[0] == 'P' && name[1] >= '2' && name[1] <= '9' && name[2] == ' ')
+        return name + 3;
+    return name;
+}
+
+void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len) {
+    if (i < 0 || i >= s->n_actions) { snprintf(buf, len, "%s", ""); return; }
+    char val[64];
+    if (gemu_ini_read(s->ini_section, s->actions[i].name, val, sizeof(val)))
+        snprintf(buf, len, "%s", val);
+    else
+        snprintf(buf, len, "%s", s->actions[i].default_key ? s->actions[i].default_key : "");
+}
+
+bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name) {
+    if (i < 0 || i >= s->n_actions) return false;
+    return gemu_ini_write(s->ini_section, s->actions[i].name, name ? name : "");
+}
+
+void gemu_input_reset(const GemuInputSet *s) {
+    for (int i = 0; i < s->n_actions; i++) {
+        const GemuActionDef *def = &s->actions[i];
+        char key[96];
+        snprintf(key, sizeof(key), "%s.controller", def->name);
+        const char *controller = gemu_input_default_controller(def);
+        gemu_ini_write(s->ini_section, def->name, def->default_key ? def->default_key : "");
+        gemu_ini_write(s->ini_section, key, controller ? controller : "");
+    }
+}
+
+const char *gemu_input_default_controller(const GemuActionDef *def) {
+    if (!def || !def->name) return NULL;
+    if (strcasecmp(def->name, "A") == 0)      return "Controller A";
+    if (strcasecmp(def->name, "B") == 0)      return "Controller B";
+    if (strcasecmp(def->name, "Select") == 0) return "Controller Back";
+    if (strcasecmp(def->name, "Start") == 0)  return "Controller Start";
+    if (strcasecmp(def->name, "Up") == 0)     return "Controller dpup";
+    if (strcasecmp(def->name, "Down") == 0)   return "Controller dpdown";
+    if (strcasecmp(def->name, "Left") == 0)   return "Controller dpleft";
+    if (strcasecmp(def->name, "Right") == 0)  return "Controller dpright";
+    return NULL;
+}
+
 /* ── Window titles ───────────────────────────────────────────────────────── */
 
 static bool show_menubar = true;
@@ -92,8 +261,14 @@ static void stats_init(GemuDisplay *d);
 static GemuDisplay *create_backend(GemuDisplayType type,
                                    const GemuDisplayConfig *cfg) {
     switch (type) {
+#ifndef GEMU_NO_SDL
     case GEMU_DISPLAY_SDL:
         return gemu_display_sdl_create(cfg);
+#endif
+#ifdef _WIN32
+    case GEMU_DISPLAY_WIN32:
+        return gemu_display_win32_create(cfg);
+#endif
 #ifdef GEMU_GTK
     case GEMU_DISPLAY_GTK:
         return gemu_display_gtk_create(cfg);
@@ -124,8 +299,14 @@ static GemuDisplay *create_backend(GemuDisplayType type,
  * VNC-only display).  NULL for -display none without VNC. */
 GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg) {
+#if defined(GEMU_NO_SDL) && defined(_WIN32)
+    if (type == GEMU_DISPLAY_SDL) type = GEMU_DISPLAY_WIN32;   /* built without SDL (PiXP) */
+#endif
+    if (type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
+        type = GEMU_DISPLAY_WIN32;                                 /* SDL2.dll is missing */
     GemuDisplay *d = type == GEMU_DISPLAY_NONE ? NULL : create_backend(type, cfg);
     if (d) {
+        d->type = type;
         stats_init(d);
         /* What the window menus act on (gemu_display_menu.c). */
         d->monitor = cfg->monitor ? cfg->monitor : cfg->gtk ? cfg->gtk->monitor : NULL;
@@ -139,6 +320,10 @@ GemuDisplay *gemu_display_create(GemuDisplayType type,
     if (!d) d = gemu_display_headless_create(cfg);
     if (d) gemu_display_vnc_attach(d, vnc, cfg);
     return d;
+}
+
+GemuDisplayType gemu_display_type(const GemuDisplay *d) {
+    return d && !d->headless ? d->type : GEMU_DISPLAY_NONE;
 }
 
 static void stats_init(GemuDisplay *d) {

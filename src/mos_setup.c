@@ -696,9 +696,9 @@ int mos_setup(int argc, char *argv[]) {
         bool um6578_mouse = cfg.machine == MOS_MACHINE_UM6578 &&
                             cfg.n_ports > 0 &&
                             cfg.ports[0] == NES_DEVICE_MOUSE;
-        cfg.display_type = um6578_mouse ? GEMU_DISPLAY_SDL : GEMU_DISPLAY_GTK;
+        cfg.display_type = um6578_mouse ? gemu_display_default_window() : GEMU_DISPLAY_GTK;
 #else
-        cfg.display_type = GEMU_DISPLAY_SDL;
+        cfg.display_type = gemu_display_default_window();
 #endif
     }
 
@@ -724,7 +724,8 @@ int mos_setup(int argc, char *argv[]) {
     if ((cfg.machine == MOS_MACHINE_NES || cfg.machine == MOS_MACHINE_ATARI2600) &&
         !cfg.sound_explicit && cfg.sound != MOS_SOUND_NONE) {
         bool has_output = (cfg.display_type == GEMU_DISPLAY_SDL ||
-                           cfg.display_type == GEMU_DISPLAY_GTK);
+                           cfg.display_type == GEMU_DISPLAY_GTK ||
+                           cfg.display_type == GEMU_DISPLAY_WIN32);
         if (!has_output)
             cfg.sound = MOS_SOUND_NONE;
     }

@@ -5,8 +5,8 @@
  *
  * nes_pin_panel.c draws the window into an ARGB buffer and handles the
  * mouse; the backends only show it: nes_pin_window_sdl.c (SDL builds,
- * Linux and Windows) and nes_pin_window_gtk.c (GTK builds, used with
- * -display gtk). */
+ * Linux and Windows), nes_pin_window_gtk.c (GTK builds, used with
+ * -display gtk) and nes_pin_window_win32.c (Windows, -display win32). */
 #include "nes_pins.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -45,6 +45,9 @@ typedef struct NesPinWindow {
 NesPinWindow *nes_pin_window_sdl_create(NesPins *pins);
 #ifdef GEMU_GTK
 NesPinWindow *nes_pin_window_gtk_create(NesPins *pins);
+#endif
+#ifdef _WIN32
+NesPinWindow *nes_pin_window_win32_create(NesPins *pins);
 #endif
 
 static inline void nes_pin_window_toggle(NesPinWindow *w) {

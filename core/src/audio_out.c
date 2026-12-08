@@ -10,6 +10,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef GEMU_DELAY_SDL
+/* Windows without SDL2.dll: waveOut (audio_out_win32.c) plays instead.
+ * Whether it's there never changes, so every GemuAudioOut of the run is
+ * really a GemuWaveOut then. */
+#include "gemu/audio_out_win32.h"
+#include "gemu/sdl_dll.h"
+#define WAVEOUT() gemu_sdl_dll_missing(false)
+#define WO(a) ((GemuWaveOut *)(a))
+#endif
+
 #define RING (1u << 15)   /* samples: 0.7 s at 44.1 kHz, far above any run loop's queue */
 
 struct GemuAudioOut {
@@ -72,6 +82,9 @@ GemuAudioOut *gemu_audio_open(const char *who, int rate) {
 
 GemuAudioOut *gemu_audio_open_channels(const char *who, int rate, unsigned channels) {
     if (rate <= 0 || (channels != 1 && channels != 2)) return NULL;
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) return (GemuAudioOut *)gemu_waveout_open(who, rate, channels);
+#endif
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         fprintf(stderr, "%s: SDL audio init failed: %s\n", who, SDL_GetError());
         return NULL;
@@ -100,6 +113,9 @@ GemuAudioOut *gemu_audio_open_channels(const char *who, int rate, unsigned chann
 
 void gemu_audio_close(GemuAudioOut *a) {
     if (!a) return;
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) { gemu_waveout_close(WO(a)); return; }
+#endif
     SDL_CloseAudioDevice(a->dev);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     free(a);
@@ -107,6 +123,9 @@ void gemu_audio_close(GemuAudioOut *a) {
 
 void gemu_audio_flush(GemuAudioOut *a) {
     if (!a) return;
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) { gemu_waveout_flush(WO(a)); return; }
+#endif
     SDL_LockAudioDevice(a->dev);
     atomic_store(&a->r, 0);
     atomic_store(&a->w, 0);
@@ -117,6 +136,9 @@ void gemu_audio_flush(GemuAudioOut *a) {
 
 void gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n) {
     if (!a) return;
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) { gemu_waveout_queue(WO(a), samples, n); return; }
+#endif
     unsigned w = atomic_load_explicit(&a->w, memory_order_relaxed);
     unsigned r = atomic_load_explicit(&a->r, memory_order_acquire);
     size_t room = RING - (w - r);
@@ -128,15 +150,24 @@ void gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n) {
 
 uint32_t gemu_audio_queued(const GemuAudioOut *a) {
     if (!a) return 0;
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) return gemu_waveout_queued(WO(a));
+#endif
     unsigned w = atomic_load_explicit(&((GemuAudioOut *)a)->w, memory_order_relaxed);
     unsigned r = atomic_load_explicit(&((GemuAudioOut *)a)->r, memory_order_acquire);
     return (uint32_t)((w - r) * sizeof(float));
 }
 
 uint32_t gemu_audio_underruns(const GemuAudioOut *a) {
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) return gemu_waveout_underruns(WO(a));
+#endif
     return a ? atomic_load_explicit(&((GemuAudioOut *)a)->underruns, memory_order_relaxed) : 0;
 }
 
 uint32_t gemu_audio_underruns_all(void) {
+#ifdef GEMU_DELAY_SDL
+    if (WAVEOUT()) return gemu_waveout_underruns_all();
+#endif
     return atomic_load_explicit(&all_underruns, memory_order_relaxed);
 }

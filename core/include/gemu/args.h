@@ -93,6 +93,11 @@ bool gemu_args_parse(int argc, char **argv,
                      const GemuArgsDef *def, GemuArgs *out,
                      int *rem_argc, char **rem_argv);
 
+/* The window a machine opens when -display doesn't name one: the native
+ * Win32 one on Windows (SDL's only with -display sdl), SDL's elsewhere.
+ * gemu_args_parse() already gives it in place of a default of SDL. */
+GemuDisplayType gemu_display_default_window(void);
+
 /*
  * Parse an "ADDR:FILE" or plain "FILE" argument.
  *

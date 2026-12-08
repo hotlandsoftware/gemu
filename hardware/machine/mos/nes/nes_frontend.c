@@ -810,6 +810,11 @@ NesState *nes_create(const MosConfig *cfg) {
             if (cfg->display_type == GEMU_DISPLAY_GTK)
                 g_cheat_dialog = cheat_dialog_gtk_create(&g_cheats);
 #endif
+#ifdef _WIN32
+            if (gemu_display_type(g_display) == GEMU_DISPLAY_WIN32)
+                g_cheat_dialog = cheat_dialog_win32_create(&g_cheats);
+            else
+#endif
             if (cfg->display_type == GEMU_DISPLAY_SDL)
                 g_cheat_dialog = cheat_dialog_sdl_create(&g_cheats);
             if (g_cheat_dialog)
@@ -818,6 +823,11 @@ NesState *nes_create(const MosConfig *cfg) {
 #ifdef GEMU_GTK
             if (cfg->display_type == GEMU_DISPLAY_GTK)
                 g_pin_window = nes_pin_window_gtk_create(&s->pins);
+#endif
+#ifdef _WIN32
+            if (gemu_display_type(g_display) == GEMU_DISPLAY_WIN32)
+                g_pin_window = nes_pin_window_win32_create(&s->pins);
+            else
 #endif
             if (cfg->display_type == GEMU_DISPLAY_SDL)
                 g_pin_window = nes_pin_window_sdl_create(&s->pins);

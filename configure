@@ -12,6 +12,9 @@ Options:
   --enable-gtk         build GTK3 UI (default: no)
   --disable-sdl        do not link SDL2 (rarely useful)
   --disable-ttf        skip SDL2_ttf
+  --no-delay-load-sdl  Windows: import SDL2.dll and SDL2_ttf.dll as usual, so
+                       gemu.exe won't start without them (default: they're
+                       loaded on first use)
   --disable-crypto     skip OpenSSL
   --cc=CC              C compiler (default: gcc)
   --extra-cflags=F     append extra compiler flags
@@ -47,9 +50,20 @@ CORE_SRC = [
 
 CORE_SRC_CACA = ['core/src/gemu_display_caca.c']
 
+# Windows: -display win32, the native window and menu bar (no SDL calls)
+CORE_SRC_WIN32 = [
+    'core/src/gemu_display_win32.c', 'core/src/video_win32.c',
+    'core/src/gemu_menubar_win32.c', 'core/src/win32_keys.c',
+    'core/src/netplay_dialog_win32.c',
+    'core/src/input_dialog_win32.c',
+    'core/src/win32_delayload.c',   # SDL2.dll loads or not: the fallback, the error
+    'core/src/audio_out_win32.c',   # waveOut audio without SDL2.dll
+]
+
 CORE_SRC_GTK = [
     'core/src/gemu_display_gtk.c',
     'core/src/gtk_menu.c', 'core/src/video_gtk.c', 'core/src/netplay_dialog_gtk.c',
+    'core/src/input_dialog_gtk.c',
     'core/src/machine_manager_gtk.c',
 ]
 
@@ -206,6 +220,8 @@ FAMILY_SRC = {
         'hardware/machine/mos/nes/nes_cheats.c', 'window/cheat_dialog_sdl.c',
         'hardware/machine/mos/nes/nes_pins.c', 'window/nes_pin_panel.c',
         'window/nes_pin_window_sdl.c',
+        # -display win32's Game Genie and pin windows (empty off Windows)
+        'window/cheat_dialog_win32.c', 'window/nes_pin_window_win32.c',
         'src/mos_setup.c',
     ],
     'rca': [
@@ -476,6 +492,53 @@ def check(label, result):
 def die(msg):
     print(f'configure: error: {msg}', file=sys.stderr)
     sys.exit(1)
+
+def delay_load(ld_parts, names, out_dir, cross, cc):
+    """Windows: link the DLLs `names` (SDL2, SDL2_ttf) delay-loaded - each
+    is loaded on its first call, not when gemu.exe starts, so gemu.exe
+    starts without it (-display win32 needs none; core/src/win32_delayload.c
+    says what's missing if a call needs it).  Each -lNAME's functions (from
+    its import library) go into a .def; with GNU ld, dlltool -y makes a
+    delay-import library of it, and lld (llvm-mingw) is given an import
+    library of its own dlltool's (it can't delay the GNU-style one SDL's
+    package has) and --delayload.  Returns the new ld_parts and the names
+    done."""
+    lld = '--delayload' in (run([cc, '-Wl,--help']) or '')
+    nm = f'{cross}-nm' if cross else 'nm'
+    dlltool = f'{cross}-dlltool' if cross else 'dlltool'
+    if not shutil.which(nm) or not shutil.which(dlltool):
+        print(f'  ({nm} or {dlltool} not found - SDL DLLs linked as usual)')
+        return ld_parts, []
+    dirs = [p[2:] for p in ld_parts if p.startswith('-L')]
+    done = []
+    for name in names:
+        if f'-l{name}' not in ld_parts:
+            continue
+        implib = next((os.path.join(d, f'lib{name}.dll.a') for d in dirs
+                       if os.path.isfile(os.path.join(d, f'lib{name}.dll.a'))), None)
+        syms = run([nm, '-g', implib]) if implib else None
+        funcs = sorted({line.split()[-1][len('__imp_'):] for line in (syms or '').splitlines()
+                        if ' I __imp_' in line})
+        if not funcs:
+            print(f'  (lib{name}.dll.a not found - {name}.dll linked as usual)')
+            continue
+        os.makedirs(out_dir, exist_ok=True)
+        deffile = os.path.join(out_dir, f'{name}.def')
+        delaylib = os.path.join(out_dir, f'lib{name}.delay.a')
+        with open(deffile, 'w') as f:
+            f.write(f'LIBRARY {name}.dll\nEXPORTS\n' + ''.join(f'  {s}\n' for s in funcs))
+        try:
+            subprocess.run([dlltool, '-d', deffile, '-D', f'{name}.dll',
+                            '-l' if lld else '-y', delaylib],
+                           check=True, stderr=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            print(f'  ({dlltool} failed - {name}.dll linked as usual)')
+            continue
+        ld_parts = [delaylib if p == f'-l{name}' else p for p in ld_parts]
+        if lld:
+            ld_parts.append(f'-Wl,--delayload={name}.dll')
+        done.append(name)
+    return ld_parts, done
 
 # ── Data-file generation ───────────────────────────────────────────────────────
 
@@ -875,6 +938,7 @@ def main():
     p.add_argument('--disable-sdl',   dest='sdl',  action='store_false')
     p.add_argument('--enable-ttf',    dest='ttf',  action='store_true',  default=True)
     p.add_argument('--disable-ttf',   dest='ttf',  action='store_false')
+    p.add_argument('--no-delay-load-sdl', dest='delay_sdl', action='store_false', default=True)
     p.add_argument('--enable-crypto', dest='crypto', action='store_true',  default=True)
     p.add_argument('--disable-crypto',dest='crypto', action='store_false')
     p.add_argument('--static',        action='store_true', default=False)
@@ -1100,6 +1164,17 @@ def main():
     if args.extra_cflags:
         base_cflags += ' ' + args.extra_cflags
     base_ldflags = '-pthread' + ('' if args.debug else ' -flto')
+    # Windows: the oldest Windows the .exe says it runs on - XP (5.1), or
+    # XP x64 / Server 2003 (5.2) for 64-bit - whatever the linker's default
+    # (lld's is Vista, 6.0, which XP refuses to start)
+    win_version_ldflags = ''
+    if on_windows:
+        machine = run([args.cc, '-dumpmachine']) or ''
+        ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '5.1'
+        major, minor = ver.split('.')
+        win_version_ldflags = (f'-Wl,--major-os-version,{major} -Wl,--minor-os-version,{minor} '
+                               f'-Wl,--major-subsystem-version,{major} '
+                               f'-Wl,--minor-subsystem-version,{minor}')
     if args.extra_ldflags:
         base_ldflags += ' ' + args.extra_ldflags
 
@@ -1150,6 +1225,11 @@ def main():
     if have_slirp:     cflags_parts += slirp_cflags
     if defs:      cflags_parts.append(defs)
     unified_cflags = ' '.join(cflags_parts)
+    if on_windows:
+        # gemu's own main(), not SDL2main's WinMain: that calls SDL before
+        # main(), so gemu.exe couldn't start without SDL2.dll (and its argv
+        # is UTF-8, which the ANSI fopen() everywhere else doesn't take)
+        unified_cflags = unified_cflags.replace('-Dmain=SDL_main', '-DSDL_MAIN_HANDLED')
 
     ld_parts = [base_ldflags] + sdl2_libs + crypto_libs + ['-lm']
     if have_sdl_image: ld_parts += sdl_image_libs
@@ -1170,7 +1250,11 @@ def main():
         if have_lua:
             ld_parts += lua_libs
     if on_windows:
-        ld_parts += ['-lws2_32', '-mconsole']
+        ld_parts += ['-lws2_32', '-mconsole', win_version_ldflags]
+        # -display win32 (gemu_display_win32.c): GDI drawing, the file
+        # dialog, timeBeginPeriod for millisecond Sleep(), and the list
+        # views of its Game Genie and netplay windows
+        ld_parts += ['-lgdi32', '-lcomdlg32', '-lwinmm', '-lcomctl32']
         if have_winmidi:
             ld_parts += ['-lwinmm']
         if 'mos' in targets:
@@ -1179,6 +1263,17 @@ def main():
             # calls need gdi32 - neither is in MinGW's default link set
             # (user32, pulled in by the existing SDL File-menu code, is).
             ld_parts += ['-lcomctl32', '-lgdi32']
+        if args.sdl and not args.static and args.delay_sdl:
+            ld_parts, delayed = delay_load(ld_parts, ['SDL2', 'SDL2_ttf'],
+                                           os.path.join(build_dir, 'delayload'), args.cross,
+                                           args.cc)
+            check(f'delay-loading {" and ".join(n + ".dll" for n in delayed) or "SDL DLLs"}',
+                  bool(delayed))
+            if 'SDL2' in delayed:
+                # without SDL2.dll, gemu says so and opens -display win32
+                # (core/src/win32_delayload.c)
+                unified_cflags += ' -DGEMU_DELAY_SDL'
+        ld_parts = [p for p in ld_parts if p != '-lSDL2main']
     ldflags = ' '.join(ld_parts)
 
     # ── Collect source files ──────────────────────────────────────────────────
@@ -1195,6 +1290,9 @@ def main():
         add(src)
     if have_caca:
         for src in CORE_SRC_CACA:
+            add(src)
+    if on_windows:
+        for src in CORE_SRC_WIN32:
             add(src)
     if want_gtk:
         for src in CORE_SRC_GTK:
@@ -1286,16 +1384,15 @@ def main():
     lines.append(f'build gemu: phony {binary}')
     for tname in targets:
         lines.append(f'build gemu-{tname}: phony {binary}')
-    # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL;
-    # -Umain undoes the Windows builds' -Dmain=SDL_main
+    # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's
     # told, and the old name would make ninja relink it every time)
     img_binary = f'{bin_dir}/gemu-img.exe' if cross_windows or on_windows else f'{bin_dir}/gemu-img'
     img_obj = f'{build_dir}/src/gemu_img.o'
     lines.append(f'build {img_obj}: cc src/gemu_img.c')
-    lines.append(f'  CFLAGS = {unified_cflags} -Umain')
+    lines.append(f'  CFLAGS = {unified_cflags}')
     lines.append(f'build {img_binary}: link {img_obj}')
-    lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""}'.rstrip())
+    lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:
@@ -1323,8 +1420,6 @@ def main():
     main_obj = f'{build_dir}/src/main.o'
     obj_of = {src: f'{build_dir}/{src[:-2]}.o' for src in srcs}
     features = {'sdl': args.sdl}
-    # Windows builds compile with -Dmain=SDL_main; tests keep a plain main().
-    test_cflags = ' -Umain -DSDL_MAIN_HANDLED' if '-Dmain=SDL_main' in unified_cflags else ''
     test_exes = []
     lines.append('')
     lines.append('# Run unit tests (tools/run_tests.py), output straight to the terminal.')
@@ -1352,7 +1447,7 @@ def main():
         test_obj = f'{build_dir}/tests/{name}.o'
         exe = f'{build_dir}/tests/{name}{exe_suffix}'
         lines.append(f'build {test_obj}: cc {t["src"]}')
-        lines.append(f'  CFLAGS = {unified_cflags}{test_cflags} {t.get("cflags", "")}'.rstrip())
+        lines.append(f'  CFLAGS = {unified_cflags} {t.get("cflags", "")}'.rstrip())
         if t['kind'] == 'device':
             objs = [test_obj] + [obj_of[s] for s in t['links']]
             if 'core/src/dev/device.c' in t['links'] and 'core/src/dev/parts.c' not in t['links']:
