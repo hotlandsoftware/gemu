@@ -66,3 +66,5 @@ uint32_t hercules_clocks_per_frame(const HerculesDevice *h, uint32_t cpu_hz);
 
 /* Render into a 720x350 ARGB framebuffer (font: the MDA's 9x14 ROM). */
 void    hercules_render(const HerculesDevice *h, uint32_t *argb, const uint8_t *font8x14);
+/* The same as colour numbers, as mda_render_px()'s (mda_palette()). */
+void    hercules_render_px(const HerculesDevice *h, uint8_t *px, const uint8_t *font8x14);

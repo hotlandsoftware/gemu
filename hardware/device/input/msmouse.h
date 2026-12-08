@@ -37,3 +37,5 @@ void msmouse_input(MsMouse *m, int dx, int dy, bool left, bool right);
 /* For the 8250 (Ins8250's dev_lines / dev_rx, with dev = the MsMouse) */
 void msmouse_lines(void *m, bool dtr, bool rts);
 bool msmouse_rx(void *m, uint8_t *b);
+/* Whether msmouse_rx() has a byte to give (Ins8250's dev_rx_ready). */
+bool msmouse_rx_ready(const void *m);

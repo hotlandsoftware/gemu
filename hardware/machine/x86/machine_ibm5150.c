@@ -94,34 +94,70 @@ static GemuScreen *shown_screen(const Ibm5150State *s) {
     return s->head_screen[head < s->n_heads ? head : 0];
 }
 
-/* The CGA in the main window, as colour numbers: only when what it's drawn
- * from changed (text blinks every 8 frames). */
-static void cga_present_indexed(Ibm5150State *s) {
-    const CgaDevice *c = s->cga;
-    uint8_t regs[sizeof s->cga_shown_regs] = { c->mode_ctrl, c->color_select };
-    memcpy(regs + 2, c->crtc, sizeof c->crtc);
-    regs[20] = (c->mode_ctrl & 0x02) ? 0 : (uint8_t)(c->frame & 24);
-    if (s->cga_shown && !memcmp(regs, s->cga_shown_regs, sizeof regs) &&
-        !memcmp(c->vram, s->cga_shown_vram, sizeof c->vram))
-        return;
-    memcpy(s->cga_shown_regs, regs, sizeof regs);
-    memcpy(s->cga_shown_vram, c->vram, sizeof c->vram);
-    s->cga_shown = true;
-    cga_render_px(c, s->cga_px, IBM5150_CGA_FB_W, IBM5150_CGA_FB_H, cgafont8x8);
-    gemu_display_render_indexed(s->display, s->cga_px, cga_palette, 0x0F,
-                                IBM5150_CGA_FB_W, IBM5150_CGA_FB_H);
+/* The main window's card, as colour numbers: only when what it's drawn
+ * from changed (text blinks every 8 frames).  False: not a card drawn so. */
+static bool present_indexed(Ibm5150State *s, X86VgaType card) {
+    uint8_t regs[sizeof s->shown_regs] = { (uint8_t)card };
+    const uint8_t *vram, *crtc;
+    size_t vram_size;
+    bool text;
+    if (card == X86_VGA_CGA) {
+        const CgaDevice *c = s->cga;
+        regs[1] = c->mode_ctrl, regs[2] = c->color_select;
+        crtc = c->crtc, vram = c->vram, vram_size = sizeof c->vram;
+        text = !(c->mode_ctrl & 0x02);
+        regs[21] = text ? (uint8_t)(c->frame & 24) : 0;
+    } else if (card == X86_VGA_MDA) {
+        const MdaDevice *m = s->mda;
+        regs[1] = m->mode_ctrl, regs[2] = (uint8_t)m->phosphor;
+        crtc = m->crtc, vram = m->vram, vram_size = sizeof m->vram;
+        regs[21] = (uint8_t)(m->frame & 24);
+    } else if (card == X86_VGA_HERCULES) {
+        const HerculesDevice *h = s->herc;
+        uint8_t mode = (h->config & 0x01) ? h->mode_ctrl : (uint8_t)(h->mode_ctrl & ~0x82);
+        regs[1] = mode, regs[2] = (uint8_t)h->phosphor;
+        crtc = h->crtc, vram = h->vram + ((mode & 0x80) ? 0x8000 : 0), vram_size = 0x8000;
+        regs[21] = (mode & 0x02) ? 0 : (uint8_t)(h->frame & 24);
+    } else {
+        return false;
+    }
+    memcpy(regs + 3, crtc, 18);
+    if (s->shown && !memcmp(regs, s->shown_regs, sizeof regs) &&
+        !memcmp(vram, s->shown_vram, vram_size))
+        return true;
+    memcpy(s->shown_regs, regs, sizeof regs);
+    memcpy(s->shown_vram, vram, vram_size);
+    s->shown = true;
+    if (card == X86_VGA_CGA) {
+        cga_render_px(s->cga, s->shown_px, IBM5150_CGA_FB_W, IBM5150_CGA_FB_H, cgafont8x8);
+        gemu_display_render_indexed(s->display, s->shown_px, cga_palette, 0x0F,
+                                    IBM5150_CGA_FB_W, IBM5150_CGA_FB_H);
+        return true;
+    }
+    MdaPhosphor phosphor;
+    if (card == X86_VGA_MDA) {
+        mda_render_px(s->mda, s->shown_px, mdafont8x14);
+        phosphor = s->mda->phosphor;
+    } else {
+        hercules_render_px(s->herc, s->shown_px, mdafont8x14);
+        phosphor = s->herc->phosphor;
+    }
+    mda_palette(phosphor, s->mono_pal);
+    s->mono_pal[3] = s->mono_pal[0];
+    gemu_display_render_indexed(s->display, s->shown_px, s->mono_pal, 0x03, MDA_WIDTH, MDA_HEIGHT);
+    return true;
 }
 
 /* Every monitor that's on screen: the main window's, and any detached into
  * a window of its own (View menu). */
 static void video_present(Ibm5150State *s) {
     int main_head = gemu_display_head(s->display);
-    bool indexed = s->cga_px && gemu_display_can_render_indexed(s->display);
+    bool indexed = s->shown_px && gemu_display_can_render_indexed(s->display);
     for (int i = 0; i < s->n_heads; i++) {
         if (!gemu_display_head_shown(s->display, i)) continue;
         if (i == main_head) {
-            if (indexed && s->head_card[i] == X86_VGA_CGA) { cga_present_indexed(s); continue; }
-            s->cga_shown = false;   /* the window shows something else */
+            if (indexed && present_indexed(s, s->head_card[i])) continue;
+            s->shown = false;   /* the window shows something else */
         }
         const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
         gemu_display_render_head(s->display, i, b->pix, b->width, b->height);
@@ -488,6 +524,7 @@ static void attach_mouse(Ibm5150State *s, int com) {
     u->dev = &s->mouse;
     u->dev_lines = msmouse_lines;
     u->dev_rx = msmouse_rx;
+    u->dev_rx_ready = msmouse_rx_ready;
     s->has_mouse = true;
 }
 
@@ -1482,8 +1519,9 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
             .capture_pointer = s->has_mouse,
         };
         s->display = gemu_display_create(cfg->display_type, &dc);
-        if (s->display && s->has_cga && gemu_display_can_render_indexed(s->display))
-            s->cga_px = malloc((size_t)IBM5150_CGA_FB_W * IBM5150_CGA_FB_H);   /* NULL: as ARGB */
+        if (s->display && gemu_display_can_render_indexed(s->display))   /* NULL: as ARGB */
+            s->shown_px = malloc((size_t)IBM5150_CGA_FB_W * IBM5150_CGA_FB_H > (size_t)MDA_WIDTH * MDA_HEIGHT
+                                 ? (size_t)IBM5150_CGA_FB_W * IBM5150_CGA_FB_H : (size_t)MDA_WIDTH * MDA_HEIGHT);
         if (s->n_heads > 1) {
             GemuDisplayHead heads[2];
             for (int i = 0; i < 2; i++) {
@@ -1516,7 +1554,7 @@ void ibm5150_destroy(Ibm5150State *s) {
     if (s->display) gemu_display_destroy(s->display);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
-    free(s->cga_px);
+    free(s->shown_px);
     free(s->ram);
     free(s);
 }

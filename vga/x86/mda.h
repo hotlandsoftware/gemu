@@ -60,6 +60,10 @@ uint32_t mda_clocks_to_frame(const MdaDevice *m);
 /* Render the screen into a 720x350 ARGB framebuffer (font: 256 glyphs x 14
  * bytes, MSB = leftmost pixel). */
 void    mda_render(const MdaDevice *m, uint32_t *argb, const uint8_t *font8x14);
+/* The same as colour numbers: 0 black, 1 normal, 2 intense (mda_palette()
+ * gives the phosphor's colours for them). */
+void    mda_render_px(const MdaDevice *m, uint8_t *px, const uint8_t *font8x14);
+void    mda_palette(MdaPhosphor p, uint32_t pal[3]);
 
 /* ── Shared with MDA-compatible cards (hercules.c) ───────────────────────── */
 
@@ -68,8 +72,13 @@ bool    mda_parse_options(const char *card, const char *opts, MdaPhosphor *phosp
                           char *err, size_t err_len);
 void    mda_phosphor_colors(MdaPhosphor p, uint32_t *normal, uint32_t *bright);
 /* Draw 80x25 MDA text - attributes, blink, cursor, the 9th column - into a
- * 720x350 framebuffer, from vram (cells at (start + n) * 2, wrapped by
- * vram_mask), the 6845's registers and the 3B8 mode control bits. */
-void    mda_draw_text(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[18],
-                      uint8_t mode_ctrl, uint32_t frame, MdaPhosphor phosphor,
-                      uint32_t *argb, const uint8_t *font8x14);
+ * 720x350 picture of colour numbers (as mda_render_px()), from vram (cells
+ * at (start + n) * 2, wrapped by vram_mask), the 6845's registers and the
+ * 3B8 mode control bits. */
+void    mda_draw_text_px(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[18],
+                         uint8_t mode_ctrl, uint32_t frame, uint8_t *px, const uint8_t *font8x14);
+/* 16 pixels of colour on (or 0) from bits, the leftmost from bit 15. */
+void    mda_put16(uint8_t *o, uint16_t bits, uint8_t on);
+/* A 720x350 ARGB frame whose last quarter holds its colour numbers
+ * (mda_render_px() at argb + 3 * 720 * 350 bytes): the colours, in place. */
+void    mda_px_to_argb(uint32_t *argb, MdaPhosphor phosphor);

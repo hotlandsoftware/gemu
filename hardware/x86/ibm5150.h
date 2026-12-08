@@ -82,13 +82,15 @@ typedef struct Ibm5150State {
     X86VgaType head_card[2]; /* card shown on each monitor, primary first */
     const char *head_opts[2]; /* each card's options (-vga ..., -device ...) */
     GemuScreen *head_screen[2]; /* its screen */
-    /* The CGA's picture as colour numbers, for a window that takes them,
-     * and what it was drawn from: it isn't drawn again while that's all
-     * unchanged (cga_shown_regs: mode, colour, CRTC, blink phase) */
-    uint8_t  *cga_px;
-    bool      cga_shown;
-    uint8_t   cga_shown_regs[21];
-    uint8_t   cga_shown_vram[CGA_VRAM_SIZE];
+    /* The main monitor's picture as colour numbers, for a window that
+     * takes them, and what it was drawn from: it isn't drawn again while
+     * that's all unchanged (shown_regs: card, mode, colour or phosphor,
+     * CRTC, blink phase; shown_vram: the video memory it shows) */
+    uint8_t  *shown_px;
+    bool      shown;
+    uint8_t   shown_regs[22];
+    uint8_t   shown_vram[0x8000];
+    uint32_t  mono_pal[4];  /* MDA and Hercules colours: black, normal, intense */
     Upd765   *fdc;        /* diskette adapter, present when -drive if=floppy is */
     GemuDrive *floppy[4];
     bool      has_fdc;

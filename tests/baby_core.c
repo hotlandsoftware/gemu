@@ -125,7 +125,7 @@ void baby_core_checks(void) {
     CHECK(s->m->steps == n + 1 && s->m->ci == 0);
     /* the screen: the tube and panel as drawn */
     const GemuBitmap *bmp = gemu_screen_render(s->screen);
-    CHECK(bmp->width == FB_W && bmp->height == FB_H && bmp->pix[0] == COL_BG);
+    CHECK(bmp->width == FB_W && bmp->height == FB_H && bmp->pix[0] == baby_pal[COL_BG]);
     other_baby_destroy(t);
     other_baby_destroy(s);
 }

@@ -40,6 +40,7 @@ CORE_SRC = [
     'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c',
     'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
     'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c',
+    'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
 ]
@@ -65,7 +66,6 @@ FAMILY_SRC = {
     'chip8': [
         'cpu/chip8/chip8_cpu.c', 'cpu/chip8/octo.c', 'cpu/chip8/chip8_dev.c',
         'hardware/machine/chip8/machine_chip8.c',
-        'vga/multi/input_menu.c',
         'src/chip8_setup.c',
     ],
     'ia64': [
@@ -127,7 +127,6 @@ FAMILY_SRC = {
         'hardware/device/timer/mc146818.c',
         'hardware/device/timer/mc146818_state.c',
         'hardware/romdb.c',
-        'vga/multi/input_menu.c',
         'vga/multi/rage128.c',
         'vga/multi/rage128_state.c',
         'vga/multi/rage128_gui.c',
@@ -170,7 +169,7 @@ FAMILY_SRC = {
     'mos': [
         'cpu/mos/mos6502.c', 'cpu/mos/mos6502_dis.c', 'cpu/mos/mos6502_state.c',
         'cpu/mos/mos6502_dev.c',
-        'vga/mos/rp2c02.c', 'vga/mos/rp2c02_state.c', 'vga/mos/ppu_sh6578.c', 'vga/mos/ppu_sh6578_state.c', 'vga/multi/input_menu.c',
+        'vga/mos/rp2c02.c', 'vga/mos/rp2c02_state.c', 'vga/mos/ppu_sh6578.c', 'vga/mos/ppu_sh6578_state.c',
         'audio/apu2a03.c', 'audio/apu2a03_state.c', 'audio/okim6295.c', 'audio/okim6295_state.c',
         'hardware/machine/mos/machine_mos.c', 'hardware/machine/mos/machine_apple1.c',
         'hardware/machine/mos/machine_nes.c', 'hardware/machine/mos/nes/nes_frontend.c',
@@ -212,7 +211,7 @@ FAMILY_SRC = {
     'rca': [
         'cpu/rca/cdp1802.c', 'cpu/rca/cdp1802_state.c', 'cpu/rca/cdp1802_dev.c',
         'vga/rca/cdp1861_dev.c', 'vga/rca/cdp1869_dev.c', 'hardware/device/audio/tone.c',
-        'vga/rca/cdp1861.c', 'vga/rca/cdp1869.c', 'vga/multi/input_menu.c',
+        'vga/rca/cdp1861.c', 'vga/rca/cdp1869.c',
         'hardware/machine/rca/machine_vip.c', 'hardware/machine/rca/machine_destroyer.c',
         'hardware/machine/rca/machine_studio2.c', 'hardware/machine/rca/machine_pecom.c',
         'hardware/device/input/rca_keyboard.c', 'hardware/device/storage/tape.c', 'hardware/romdb.c',
@@ -233,7 +232,6 @@ FAMILY_SRC = {
         'hardware/device/serial/ins8250_dev.c',
         'hardware/machine/x86/machine_ibm5150.c', 'audio/pcspk.c',
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
-        'vga/multi/input_menu.c',
         'hardware/romdb.c',
         'src/x86_setup.c',
     ] + COMPAT_86BOX + COMPAT_86BOX_PORTS,

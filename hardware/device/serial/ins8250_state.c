@@ -6,7 +6,7 @@
  * rename or reorder).  Excluded:
  *   model, clock_hz   wiring, set from the device's options before reset
  *   set_irq, ud       the host's interrupt callback and its argument
- *   dev_tx, dev_lines, dev_rx, dev   the attached device's callbacks and
+ *   dev_tx, dev_lines, dev_rx, dev_rx_ready, dev   the attached device's callbacks and
  *                     its argument (host wiring)
  * Everything from modem_in on is registered. */
 bool ins8250_state_add(GemuDevice *d, const char *prefix, Ins8250 *u) {

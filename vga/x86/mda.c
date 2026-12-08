@@ -112,19 +112,54 @@ uint32_t mda_clocks_to_frame(const MdaDevice *m) {
     return m->beam >= BEAM_PER_FRAME ? 0 : (BEAM_PER_FRAME - m->beam + BEAM_PER_CLOCK - 1) / BEAM_PER_CLOCK;
 }
 
-void mda_render(const MdaDevice *m, uint32_t *argb, const uint8_t *font8x14) {
-    for (int i = 0; i < MDA_WIDTH * MDA_HEIGHT; i++) argb[i] = MDA_BLACK;
-    if (!(m->mode_ctrl & 0x08)) return;                 /* video disabled */
-    mda_draw_text(m->vram, MDA_VRAM_SIZE - 1, m->crtc, m->mode_ctrl, m->frame,
-                  m->phosphor, argb, font8x14);
+void mda_palette(MdaPhosphor p, uint32_t pal[3]) {
+    pal[0] = MDA_BLACK;
+    pal[1] = phosphors[p].normal;
+    pal[2] = phosphors[p].bright;
 }
 
-void mda_draw_text(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[18],
-                   uint8_t mode_ctrl, uint32_t frame, MdaPhosphor phosphor,
-                   uint32_t *argb, const uint8_t *font8x14) {
-    const uint32_t normal = phosphors[phosphor].normal;
-    const uint32_t bright = phosphors[phosphor].bright;
+void mda_render_px(const MdaDevice *m, uint8_t *px, const uint8_t *font8x14) {
+    memset(px, 0, (size_t)MDA_WIDTH * MDA_HEIGHT);
+    if (!(m->mode_ctrl & 0x08)) return;                 /* video disabled */
+    mda_draw_text_px(m->vram, MDA_VRAM_SIZE - 1, m->crtc, m->mode_ctrl, m->frame, px, font8x14);
+}
 
+void mda_px_to_argb(uint32_t *argb, MdaPhosphor phosphor) {
+    /* the colour numbers are in the frame's last quarter: pixel i's colour
+     * covers bytes 4i to 4i+3, short of colour number i+1 at 3n + i+1 */
+    const size_t n = (size_t)MDA_WIDTH * MDA_HEIGHT;
+    const uint8_t *px = (const uint8_t *)argb + 3 * n;
+    uint32_t pal[3];
+    mda_palette(phosphor, pal);
+    for (size_t i = 0; i < n; i++) argb[i] = pal[px[i]];
+}
+
+void mda_render(const MdaDevice *m, uint32_t *argb, const uint8_t *font8x14) {
+    mda_render_px(m, (uint8_t *)argb + 3 * (size_t)MDA_WIDTH * MDA_HEIGHT, font8x14);
+    mda_px_to_argb(argb, m->phosphor);
+}
+
+/* Eight pixels at once: byte i of expand8[bits] is FFh where bit 7-i is set
+ * (the leftmost pixel first, in memory order). */
+static uint64_t expand8[256];
+static void make_expand8(void) {
+    if (expand8[1]) return;
+    for (unsigned b = 0; b < 256; b++)
+        for (unsigned i = 0; i < 8; i++)
+            if (b & (0x80u >> i)) expand8[b] |= (uint64_t)0xFF << (8 * i);
+}
+#define ALL8(n) ((uint64_t)(n) * 0x0101010101010101ull)
+
+void mda_put16(uint8_t *o, uint16_t bits, uint8_t on) {
+    make_expand8();
+    uint64_t a = expand8[bits >> 8] & ALL8(on), b = expand8[bits & 0xFF] & ALL8(on);
+    memcpy(o, &a, 8);
+    memcpy(o + 8, &b, 8);
+}
+
+void mda_draw_text_px(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[18],
+                      uint8_t mode_ctrl, uint32_t frame, uint8_t *px, const uint8_t *font8x14) {
+    make_expand8();
     bool blink_enable = (mode_ctrl & 0x20) != 0;
     bool char_blink_on = (frame & 16) != 0;             /* 32-frame cycle */
     bool cursor_blink_on = (frame & 8) != 0;            /* 16-frame cycle */
@@ -140,17 +175,18 @@ void mda_draw_text(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[1
             uint8_t ch   = vram[cell & vram_mask];
             uint8_t attr = vram[(cell + 1) & vram_mask];
 
-            /* Attribute decoding, as the MDA's attribute logic does it. */
-            uint32_t fg, bg = MDA_BLACK;
+            /* Attribute decoding, as the MDA's attribute logic does it
+             * (colours: 0 black, 1 normal, 2 intense). */
+            uint8_t fg, bg = 0;
             bool underline = false;
             bool blink = blink_enable && (attr & 0x80);
             if ((attr & 0x77) == 0x00) {                 /* invisible */
-                fg = MDA_BLACK;
+                fg = 0;
             } else if ((attr & 0x77) == 0x70) {          /* reverse video */
-                fg = MDA_BLACK;
-                bg = (!blink_enable && (attr & 0x80)) ? bright : normal;
+                fg = 0;
+                bg = (!blink_enable && (attr & 0x80)) ? 2 : 1;
             } else {
-                fg = (attr & 0x08) ? bright : normal;
+                fg = (attr & 0x08) ? 2 : 1;
                 underline = (attr & 0x07) == 0x01;
             }
             bool show_fg = !(blink && !char_blink_on);
@@ -159,20 +195,22 @@ void mda_draw_text(const uint8_t *vram, uint32_t vram_mask, const uint8_t crtc[1
 
             /* The cursor is drawn in the text colour (normal green over
              * black-on-green and invisible cells, so it stays visible). */
-            uint32_t cursor_col = fg == MDA_BLACK ? normal : fg;
+            uint8_t cursor_col = fg ? fg : 1;
             const uint8_t *glyph = font8x14 + (unsigned)ch * 14;
             for (int y = 0; y < 14; y++) {
-                uint8_t bits = glyph[y];
-                bool underline_row = underline && y == 12 && show_fg;
-                bool cursor_row = is_cursor && (cur_start <= cur_end
-                                  ? (y >= (int)cur_start && y <= (int)cur_end)
-                                  : (y >= (int)cur_start || y <= (int)cur_end));
-                uint32_t *line = argb + (row * 14 + y) * MDA_WIDTH + col * 9;
-                for (int x = 0; x < 9; x++) {
-                    bool on = x < 8 ? (bits & (0x80 >> x)) != 0 : (ninth && (bits & 1));
-                    uint32_t px = (underline_row || (on && show_fg)) ? fg : bg;
-                    line[x] = cursor_row ? cursor_col : px;
+                uint8_t bits = show_fg ? glyph[y] : 0;
+                bool ninth_on = ninth && (bits & 1);
+                uint8_t f = fg;
+                if (is_cursor && (cur_start <= cur_end ? (y >= (int)cur_start && y <= (int)cur_end)
+                                                       : (y >= (int)cur_start || y <= (int)cur_end))) {
+                    bits = 0xFF; ninth_on = true; f = cursor_col;   /* a cursor row */
+                } else if (underline && y == 12 && show_fg) {
+                    bits = 0xFF; ninth_on = true;                   /* the underline */
                 }
+                uint8_t *line = px + (row * 14 + y) * MDA_WIDTH + col * 9;
+                uint64_t m = expand8[bits], v = (m & ALL8(f)) | (~m & ALL8(bg));
+                memcpy(line, &v, 8);
+                line[8] = ninth_on ? f : bg;
             }
         }
     }

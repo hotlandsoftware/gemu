@@ -39,6 +39,9 @@ typedef struct Ins8250 {
     void (*dev_tx)(void *dev, uint8_t b);       /* a byte the PC sent */
     void (*dev_lines)(void *dev, bool dtr, bool rts);   /* the MCR outputs changed */
     bool (*dev_rx)(void *dev, uint8_t *b);      /* the device's next byte, if it has one */
+    /* Optional: would dev_rx give a byte now?  Without it the port asks
+     * dev_rx on every tick (ins8250_quiet() is 0 while it's idle). */
+    bool (*dev_rx_ready)(const void *dev);
     void *dev;
     uint8_t modem_in;   /* the device's CTS, DSR, RI, DCD: MSR bits 4-7 */
 

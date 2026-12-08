@@ -100,7 +100,12 @@ struct BabyState {
     GemuScreen  *screen;
     GemuDisplay *display;
     GemuMonitor *monitor;
-    uint32_t     fb[FB_W * FB_H];
+    uint8_t      px[FB_W * FB_H];   /* the picture, in colours of baby_pal */
+    uint32_t     fb[FB_W * FB_H];   /* ARGB, from px (baby_render) */
+    /* what the window was last given (baby_present): it isn't sent again
+     * while all that's drawn from is the same */
+    bool         shown_valid;
+    uint32_t     shown[SSEM_LINES + 12];
 
     Ssem        *m;          /* the cpu device's */
     BabyTube     tube;       /* what the monitor shows */
@@ -139,48 +144,64 @@ static const GemuActionDef baby_actions[] = {
 
 /* ── Drawing ───────────────────────────────────────────────────────────── */
 
-#define COL_BG       0xFF34383Eu
-#define COL_BEZEL    0xFF1E1F22u
-#define COL_PHOSPHOR 0xFF030B06u
-#define COL_TRACE    0xFF6BFF94u
-#define COL_GLOW     0xFF1F6A37u
-#define COL_TEXT     0xFFE6E6E0u
-#define COL_DIM      0xFF9AA0A6u
-#define COL_KEY      0xFFE8E0C8u
-#define COL_KEY_DOWN 0xFFB8AE92u
-#define COL_KEY_TEXT 0xFF202020u
-#define COL_SWITCH   0xFF15171Au
-#define COL_LEVER    0xFFC9CDD2u
-#define COL_SEL      0xFF4E8DD8u
+/* The picture is drawn in colour numbers (BabyState.px); baby_pal gives
+ * their colours. */
+enum {
+    COL_BG, COL_BEZEL, COL_PHOSPHOR, COL_TRACE, COL_GLOW, COL_TEXT, COL_DIM,
+    COL_KEY, COL_KEY_DOWN, COL_KEY_TEXT, COL_SWITCH, COL_LEVER, COL_SEL,
+    COL_BLACK, COL_EDGE, COL_WHITE, COL_LAMP_RIM, COL_LAMP_ON, COL_LAMP_OFF,
+};
+static const uint32_t baby_pal[32] = {
+    [COL_BG]       = 0xFF34383Eu,
+    [COL_BEZEL]    = 0xFF1E1F22u,
+    [COL_PHOSPHOR] = 0xFF030B06u,
+    [COL_TRACE]    = 0xFF6BFF94u,
+    [COL_GLOW]     = 0xFF1F6A37u,
+    [COL_TEXT]     = 0xFFE6E6E0u,
+    [COL_DIM]      = 0xFF9AA0A6u,
+    [COL_KEY]      = 0xFFE8E0C8u,
+    [COL_KEY_DOWN] = 0xFFB8AE92u,
+    [COL_KEY_TEXT] = 0xFF202020u,
+    [COL_SWITCH]   = 0xFF15171Au,
+    [COL_LEVER]    = 0xFFC9CDD2u,
+    [COL_SEL]      = 0xFF4E8DD8u,
+    [COL_BLACK]    = 0xFF000000u,
+    [COL_EDGE]     = 0xFF5A5E64u,
+    [COL_WHITE]    = 0xFFFFFFFFu,
+    [COL_LAMP_RIM] = 0xFF101010u,
+    [COL_LAMP_ON]  = 0xFFFF5A3Cu,
+    [COL_LAMP_OFF] = 0xFF4A2A24u,
+};
 
-static void fill(BabyState *s, int x, int y, int w, int h, uint32_t c) {
+static void fill(BabyState *s, int x, int y, int w, int h, uint8_t c) {
+    int x0 = x < 0 ? 0 : x, x1 = x + w < FB_W ? x + w : FB_W;
+    if (x1 <= x0) return;
     for (int yy = y < 0 ? 0 : y; yy < y + h && yy < FB_H; yy++)
-        for (int xx = x < 0 ? 0 : x; xx < x + w && xx < FB_W; xx++)
-            s->fb[yy * FB_W + xx] = c;
+        memset(s->px + yy * FB_W + x0, c, (size_t)(x1 - x0));
 }
 
-static void frame(BabyState *s, int x, int y, int w, int h, uint32_t c) {
+static void frame(BabyState *s, int x, int y, int w, int h, uint8_t c) {
     fill(s, x, y, w, 1, c);
     fill(s, x, y + h - 1, w, 1, c);
     fill(s, x, y, 1, h, c);
     fill(s, x + w - 1, y, 1, h, c);
 }
 
-static void text(BabyState *s, int x, int y, const char *str, uint32_t c) {
+static void text(BabyState *s, int x, int y, const char *str, uint8_t c) {
     for (; *str; str++, x += 8) {
         const uint8_t *g = &vgafont16[(uint8_t)*str * FONT_HEIGHT];
         for (int r = 0; r < FONT_HEIGHT; r++)
             for (int b = 0; b < 8; b++)
                 if (g[r] & (0x80 >> b) && x + b < FB_W && y + r < FB_H && x + b >= 0 && y + r >= 0)
-                    s->fb[(y + r) * FB_W + x + b] = c;
+                    s->px[(y + r) * FB_W + x + b] = c;
     }
 }
 
-static void text_centered(BabyState *s, int x, int w, int y, const char *str, uint32_t c) {
+static void text_centered(BabyState *s, int x, int w, int y, const char *str, uint8_t c) {
     text(s, x + (w - 8 * (int)strlen(str)) / 2, y, str, c);
 }
 
-static void disc(BabyState *s, int cx, int cy, int r, uint32_t c) {
+static void disc(BabyState *s, int cx, int cy, int r, uint8_t c) {
     for (int y = -r; y <= r; y++)
         for (int x = -r; x <= r; x++)
             if (x * x + y * y <= r * r) fill(s, cx + x, cy + y, 1, 1, c);
@@ -254,14 +275,14 @@ static bool ctl_down(const BabyState *s, int i) { return s->held == i; }
 static void draw_key(BabyState *s, int i, const char *label) {
     const Ctl *c = &s->ctls[i];
     fill(s, c->x, c->y, c->w, c->h, ctl_down(s, i) ? COL_KEY_DOWN : COL_KEY);
-    frame(s, c->x, c->y, c->w, c->h, 0xFF000000u);
+    frame(s, c->x, c->y, c->w, c->h, COL_BLACK);
     text_centered(s, c->x, c->w, c->y + (c->h - 16) / 2, label, COL_KEY_TEXT);
 }
 
 /* A toggle: lever up (on) or down. */
 static void draw_toggle(BabyState *s, const Ctl *c, bool up) {
     fill(s, c->x, c->y, c->w, c->h, COL_SWITCH);
-    frame(s, c->x, c->y, c->w, c->h, 0xFF5A5E64u);
+    frame(s, c->x, c->y, c->w, c->h, COL_EDGE);
     int lx = c->x + c->w / 2 - 4, lh = c->h / 2 - 4;
     fill(s, lx, up ? c->y + 4 : c->y + c->h / 2, 8, lh, COL_LEVER);
 }
@@ -313,26 +334,63 @@ static void draw_panel(BabyState *s) {
             static const char *const names[] = { "STORE", "ACCUM", "CONTROL" };
             bool sel = (int)s->tube == c->index;
             fill(s, c->x, c->y, c->w, c->h, sel ? COL_SEL : COL_SWITCH);
-            frame(s, c->x, c->y, c->w, c->h, 0xFF5A5E64u);
-            text_centered(s, c->x, c->w, c->y + 5, names[c->index], sel ? 0xFFFFFFFFu : COL_DIM);
+            frame(s, c->x, c->y, c->w, c->h, COL_EDGE);
+            text_centered(s, c->x, c->w, c->y + 5, names[c->index], sel ? COL_WHITE : COL_DIM);
             break;
         }
         }
     }
 
     /* the stop lamp */
-    disc(s, PANEL_X + 308, 412, 13, 0xFF101010u);
-    disc(s, PANEL_X + 308, 412, 11, s->m->stopped ? 0xFFFF5A3Cu : 0xFF4A2A24u);
+    disc(s, PANEL_X + 308, 412, 13, COL_LAMP_RIM);
+    disc(s, PANEL_X + 308, 412, 11, s->m->stopped ? COL_LAMP_ON : COL_LAMP_OFF);
     text_centered(s, PANEL_X + 264, 88, 428, "STOP", s->m->stopped ? COL_TEXT : COL_DIM);
 
     text(s, PANEL_X, 456, "Space Run/Stop  Enter KC  M Man/Auto", COL_DIM);
     text(s, PANEL_X, 474, "W Wr/Erase  1-3 Display  C A L K Clear", COL_DIM);
 }
 
-static void baby_render(BabyState *s) {
-    for (int i = 0; i < FB_W * FB_H; i++) s->fb[i] = COL_BG;
+/* The picture in colour numbers (px) ... */
+static void baby_render_px(BabyState *s) {
+    memset(s->px, COL_BG, sizeof s->px);
     draw_tube(s);
     draw_panel(s);
+}
+
+/* ... and in ARGB (fb). */
+static void baby_render(BabyState *s) {
+    baby_render_px(s);
+    for (int i = 0; i < FB_W * FB_H; i++) s->fb[i] = baby_pal[s->px[i]];
+}
+
+/* To the window, unless it shows this already: colour numbers where it
+ * takes them, ARGB (the board's screen) otherwise. */
+static void baby_present(BabyState *s) {
+    uint32_t now[sizeof s->shown / sizeof *s->shown], *w = now;
+    memcpy(w, s->m->store, SSEM_LINES * sizeof *w);
+    w += SSEM_LINES;
+    *w++ = s->m->a;
+    *w++ = s->m->ci;
+    *w++ = pi_exists(s) ? s->m->pi : 0;
+    *w++ = pi_exists(s);
+    *w++ = s->m->stopped;
+    *w++ = s->run;
+    *w++ = s->erase;
+    *w++ = s->manual;
+    *w++ = s->lstat;
+    *w++ = s->fstat;
+    *w++ = (uint32_t)s->tube;
+    *w++ = (uint32_t)s->held;
+    if (s->shown_valid && !memcmp(now, s->shown, sizeof now)) return;
+    if (gemu_display_can_render_indexed(s->display)) {
+        baby_render_px(s);
+        gemu_display_render_indexed(s->display, s->px, baby_pal, 0x1Fu, FB_W, FB_H);
+    } else {
+        const GemuBitmap *b = gemu_screen_render(s->screen);
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+    memcpy(s->shown, now, sizeof now);
+    s->shown_valid = true;
 }
 
 /* ── Operating the panel ───────────────────────────────────────────────── */
@@ -450,6 +508,7 @@ static void baby_cpu_state(void *ud, char *buf, size_t buf_len) {
 
 static bool baby_screendump(void *ud, const char *path) {
     BabyState *s = ud;
+    baby_render(s);                 /* (the window may have been given px only) */
     return gemu_screendump_argb(path, s->fb, FB_W, FB_H);
 }
 
@@ -709,8 +768,7 @@ void other_baby_run(BabyState *s, const OtherConfig *cfg) {
         if (!paused) baby_frame(s);
         if (s->display) {
             gemu_display_set_paused(s->display, paused);
-            const GemuBitmap *b = gemu_screen_render(s->screen);
-            gemu_display_render(s->display, b->pix, b->width, b->height);
+            baby_present(s);
         }
         /* Pace to the machine's time; paused, a frame's delay. */
         if (!paused) {

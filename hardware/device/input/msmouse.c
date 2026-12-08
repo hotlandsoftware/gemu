@@ -45,6 +45,12 @@ void msmouse_input(MsMouse *m, int dx, int dy, bool left, bool right) {
 
 static int clamp8(int32_t v) { return v > 127 ? 127 : v < -128 ? -128 : (int)v; }
 
+bool msmouse_rx_ready(const void *p) {
+    const MsMouse *m = p;
+    return m->powered && !m->start_wait &&
+           (m->qpos != m->qn || m->dx || m->dy || m->left != m->sent_left || m->right != m->sent_right);
+}
+
 bool msmouse_rx(void *p, uint8_t *b) {
     MsMouse *m = p;
     if (!m->powered || m->start_wait) return false;
