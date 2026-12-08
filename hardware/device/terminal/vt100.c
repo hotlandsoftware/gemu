@@ -28,6 +28,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "gemu/sdl_dll.h"
+#include "gemu/win32_compat.h"   /* NT 4: fills and the font from memory */
 #endif
 
 typedef struct { uint8_t r, g, b, a; } VtColor;
@@ -881,8 +882,7 @@ static bool sdl_glyph(Vt100State *t, int x, int y, const char *out, VtColor fg, 
 #ifdef VT_GDI
 static void gdi_fill(Vt100State *t, int x, int y, int w, int h, VtColor c) {
     RECT r = { x, y, x + w, y + h };
-    SetDCBrushColor(t->memdc, RGB(c.r, c.g, c.b));
-    FillRect(t->memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    gemu_fill_rect_color(t->memdc, &r, RGB(c.r, c.g, c.b));
 }
 
 static bool gdi_glyph(Vt100State *t, int x, int y, const char *out, VtColor fg, bool bold) {

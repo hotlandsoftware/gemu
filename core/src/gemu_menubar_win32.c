@@ -6,6 +6,7 @@
 #include "gemu/video_win32.h"   /* gemu_win32_utf16 */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #define CMD_FIRST  0x1000          /* menu command ids start here */
@@ -73,8 +74,12 @@ static void populate(GemuMenubarWin32 *mb, HMENU menu, const GemuMenu *m) {
             AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)sub, text);
             continue;
         }
-        MENUITEMINFOW mi = { .cbSize = sizeof(mi) };
-        mi.fMask      = MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_STRING;
+        /* NT 4's MENUITEMINFO (no hbmpItem) and its MIIM_TYPE: every
+         * Windows takes them.  The 2000 flags (MIIM_FTYPE | MIIM_STRING)
+         * are ignored for an .exe that says it's for NT 4 (gemu-nosse.exe),
+         * which left its menus' items with no text. */
+        MENUITEMINFOW mi = { .cbSize = offsetof(MENUITEMINFOW, hbmpItem) };
+        mi.fMask      = MIIM_ID | MIIM_STATE | MIIM_TYPE;
         mi.fType      = MFT_STRING | (it->type == GEMU_MENU_RADIO ? MFT_RADIOCHECK : 0);
         mi.fState     = (gemu_menu_item_enabled(it) ? MFS_ENABLED : MFS_GRAYED) |
                         ((it->type == GEMU_MENU_CHECK || it->type == GEMU_MENU_RADIO) &&

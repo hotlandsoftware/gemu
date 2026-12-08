@@ -92,7 +92,58 @@ jobs:
           path: gemu-windows-x86_64.zip
           retention-days: 7
 
+  # gemu-nosse.exe: the i686 build without SSE (Pentium Pro / II, Athlon,
+  # Windows NT 4).  Cross-compiled with llvm-mingw, as tools/build-windows.sh
+  # does locally - it also builds the mingw-w64 runtime and winpthreads
+  # without SSE, as the toolchain's are SSE2 throughout - with the i686
+  # job's machines; that job puts it in its zip.
+  build-windows-nosse:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make ninja-build python3 pkg-config curl
+
+      - name: Install llvm-mingw (msvcrt)
+        env:
+          LLVM_MINGW: llvm-mingw-20261202-msvcrt-ubuntu-22.04-x86_64
+          LLVM_MINGW_SHA256: f3dc5a5eae99d9f4db82caba3905ff2212e1d04d39f84a0c5ce0447608b20917
+        run: |
+          curl -sSfLO "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$LLVM_MINGW.tar.xz"
+          echo "$LLVM_MINGW_SHA256  $LLVM_MINGW.tar.xz" | sha256sum -c -
+          mkdir -p ~/toolchains
+          tar xJf "$LLVM_MINGW.tar.xz" -C ~/toolchains
+          rm "$LLVM_MINGW.tar.xz"
+
+      # SDL2_ttf: as the i686 job, which has no SDL2_ttf.dll to ship
+      - name: Build
+        env:
+          CONFIGURE_ARGS: --target-list=chip8,mos,rca,x86,mitsu,other,z80 --disable-ttf
+        run: tools/build-windows.sh --32
+
+      - name: No SSE left
+        # only mingw-w64's own probe (__mingw_has_sse: it tries one SSE
+        # instruction under an exception handler) and what it guards
+        run: |
+          objdump=$(ls -d ~/toolchains/llvm-mingw-*/bin)/i686-w64-mingw32-objdump
+          $objdump -d bin-win32/gemu-nosse.exe | awk '
+            /^[0-9a-f]+ <.*>:$/ { fn = $2 }
+            /xmm|mxcsr|%mm[0-7]/ && fn !~ /^<(___mingw_has_sse|___mingw_setfp_sse|_sse_mxcsr_reset)>:$/ { print fn, $0; bad = 1 }
+            END { exit bad }'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemu-windows-nosse
+          path: bin-win32/gemu-nosse.exe
+          retention-days: 7
+
   build-windows-i686:
+    needs: build-windows-nosse
     runs-on: windows-latest
     defaults:
       run:
@@ -127,14 +178,14 @@ jobs:
           rm -rf "$f" SDL2-$SDL2_VERSION
           pkg-config --modversion sdl2
 
-      # NT 5.2 (XP/2003/ReactOS) compatible build: no OpenSSL (it hard-imports
-      # Vista+ SRW locks), Windows headers pinned to 5.2 so Vista-only APIs
-      # fail at compile time, PE subsystem version set to 5.1.
+      # Windows 2000 on (XP's calls go through core/src/win32_compat.c): no
+      # OpenSSL (it hard-imports Vista+ SRW locks), Windows headers pinned to
+      # 5.2 so Vista-only APIs fail at compile time; configure sets the PE
+      # subsystem version (5.0).
       - name: Configure
         run: >-
           python3 configure --target-list="chip8,mos,rca,x86,mitsu,other,z80" --disable-crypto
           --extra-cflags="-D_WIN32_WINNT=0x0502 -DWINVER=0x0502"
-          --extra-ldflags="-Wl,--major-subsystem-version=5 -Wl,--minor-subsystem-version=1"
 
       - name: Build
         run: ninja
@@ -162,6 +213,13 @@ jobs:
           done
           echo "Bundled:"; ls -la bin/
 
+      # gemu-nosse.exe beside gemu.exe: it needs no DLLs but Windows' own
+      # (and SDL2.dll, already here, which it loads on first use)
+      - uses: actions/download-artifact@v4
+        with:
+          name: gemu-windows-nosse
+          path: bin
+
       - name: Package
         shell: pwsh
         run: Compress-Archive -Path bin\* -DestinationPath gemu-windows-i686.zip
@@ -174,7 +232,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [build-linux, build-windows, build-windows-i686]
+    needs: [build-linux, build-windows, build-windows-i686]   # (i686 waits for nosse)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 

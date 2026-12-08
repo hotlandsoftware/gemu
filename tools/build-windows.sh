@@ -11,7 +11,8 @@
 # for "run", Wine.
 #
 # The 32-bit build (i686) is for 32-bit Windows, 2000 on (what first came
-# in XP goes through core/src/win32_compat.c).  It leaves out the
+# in XP goes through core/src/win32_compat.c), and makes gemu-nosse.exe
+# beside gemu.exe: the same without SSE, for older CPUs.  It leaves out the
 # ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
 # everything else is the same.
 #
@@ -28,6 +29,8 @@
 # build-win/ and bin-win/ (build-win32/ and bin-win32/ for --32) and leaves
 # the native build.ninja alone.
 #
+# CONFIGURE_ARGS adds configure options (CI: the i686 job's --target-list).
+#
 # Built like the Windows CI job without GTK or OpenSSL (--disable-crypto:
 # no VNC password authentication).  SDL2.dll and SDL2_ttf.dll are loaded on
 # first use (configure's delay_load()), so gemu.exe also starts without
@@ -39,11 +42,13 @@ cd "$(dirname "$0")/.."
 HOST=x86_64-w64-mingw32
 OUT=build-win
 BIN=bin-win
+EXTRA=
 if [ "$1" = --32 ]; then
     shift
     HOST=i686-w64-mingw32
     OUT=build-win32
     BIN=bin-win32
+    EXTRA=--enable-nosse    # gemu-nosse.exe too: no SSE, for NT 4 / old CPUs
 fi
 LLVM_MINGW=${LLVM_MINGW:-$(ls -d "$HOME"/toolchains/llvm-mingw-*-msvcrt-* 2>/dev/null | head -n 1)}
 if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
@@ -51,6 +56,10 @@ if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
 fi
 SDL_VER=2.30.9
 TTF_VER=2.22.0
+# gemu-nosse.exe's runtime: mingw-w64 at the commit llvm-mingw 20261202 is
+# built from (its build-mingw-w64.sh), so it matches the compiler's headers
+MINGW_W64_COMMIT=${MINGW_W64_COMMIT:-44440eafbd82db5accf0d0adb7ae07caf405a816}
+NOSSE_FLAGS="-O2 -march=pentiumpro -mno-sse -mfpmath=387"
 DEPS=build-win/deps
 SYSROOT=$OUT/deps/$HOST
 # Outside the source tree: a Wine prefix's z: drive links to /, which file
@@ -69,6 +78,38 @@ fetch() {   # fetch NAME URL: unpack a MinGW devel package into the sysroot
     touch "$SYSROOT/.$1"
 }
 
+# gemu-nosse.exe's C runtime and winpthreads, built without SSE: the
+# compiler's are built for its default CPU (llvm-mingw's: the Pentium 4),
+# with SSE2 in printf, pow, sin and the rest.  Once, into $OUT/nosse-rt.
+nosse_runtime() {
+    rt=$(pwd)/$OUT/nosse-rt
+    stamp="$rt/.built-$MINGW_W64_COMMIT"
+    [ -f "$stamp" ] && return
+    src=$(pwd)/$DEPS/mingw-w64-$MINGW_W64_COMMIT
+    if [ ! -d "$src" ]; then
+        echo "fetching mingw-w64 $MINGW_W64_COMMIT"
+        mkdir -p "$DEPS"
+        curl -fsSL "https://github.com/mingw-w64/mingw-w64/archive/$MINGW_W64_COMMIT.tar.gz" |
+            tar -xz -C "$DEPS"
+    fi
+    # the compiler's C runtime, msvcrt.dll or the UCRT, as its headers say
+    crt=msvcrt
+    echo '#include <_mingw.h>' | $HOST-gcc -dM -E - | grep -q '__MSVCRT_VERSION__ 0x[eE]00' && crt=ucrt
+    echo "building the no-SSE runtime ($crt) - once"
+    rm -rf "$rt" "$OUT/nosse-rt-build"
+    mkdir -p "$OUT/nosse-rt-build/crt" "$OUT/nosse-rt-build/winpthreads"
+    (cd "$OUT/nosse-rt-build/crt" &&
+        "$src/mingw-w64-crt/configure" --host=$HOST --prefix="$rt" --enable-lib32 --disable-lib64 \
+            --with-default-msvcrt=$crt --enable-silent-rules \
+            CFLAGS="$NOSSE_FLAGS" CCASFLAGS="$NOSSE_FLAGS" >configure.log &&
+        make -j"$(nproc)" >make.log && make install >install.log)
+    (cd "$OUT/nosse-rt-build/winpthreads" &&
+        "$src/mingw-w64-libraries/winpthreads/configure" --host=$HOST --prefix="$rt" \
+            --disable-shared --enable-static --enable-silent-rules CFLAGS="$NOSSE_FLAGS" >configure.log &&
+        make -j"$(nproc)" >make.log && make install >install.log)
+    touch "$stamp"
+}
+
 build() {
     command -v $HOST-gcc >/dev/null ||
         { echo "build-windows: $HOST-gcc not found - install mingw-w64-gcc" >&2; exit 1; }
@@ -82,10 +123,12 @@ build() {
     sysroot_abs=$(cd "$SYSROOT" && pwd)
     sed -i "s|^prefix=.*|prefix=$sysroot_abs|" "$SYSROOT"/lib/pkgconfig/*.pc
 
+    [ -n "$EXTRA" ] && { nosse_runtime; EXTRA="$EXTRA --nosse-runtime=$OUT/nosse-rt"; }
+
     # configure writes ./build.ninja: keep the native one and park ours
     [ -f build.ninja ] && cp build.ninja $OUT/build.ninja.native
     PKG_CONFIG_LIBDIR="$sysroot_abs/lib/pkgconfig" \
-        python3 configure --cross=$HOST --disable-crypto \
+        python3 configure --cross=$HOST --disable-crypto $EXTRA $CONFIGURE_ARGS \
         --build-dir=$OUT/obj --bindir=$BIN
     mv build.ninja $OUT/build.ninja
     [ -f $OUT/build.ninja.native ] && mv $OUT/build.ninja.native build.ninja
@@ -96,12 +139,13 @@ build() {
     # objdump doesn't list as imports
     copy_dlls $BIN/gemu.exe
     copy_dlls $BIN/gemu-img.exe
+    [ -f $BIN/gemu-nosse.exe ] && copy_dlls $BIN/gemu-nosse.exe
     copy_dll SDL2.dll
     copy_dll SDL2_ttf.dll
     # the R.O.B. window's model (it looks in mdl/rob, then beside gemu.exe)
     mkdir -p $BIN/mdl/rob
     cp mdl/rob/ROB.gltf mdl/rob/ROB.bin $BIN/mdl/rob/
-    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe"
+    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")"
     if $HOST-objdump -p $BIN/gemu.exe $BIN/libwinpthread-1.dll 2>/dev/null |
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \

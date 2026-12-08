@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include "gemu/video_win32.h"
 #include <commctrl.h>
+#include "gemu/win32_compat.h"   /* InitCommonControlsEx on NT 4 too */
 #include <stdlib.h>
 
 /* A child control in the GUI font. */

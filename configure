@@ -16,6 +16,11 @@ Options:
                        gemu.exe won't start without them (default: they're
                        loaded on first use)
   --disable-crypto     skip OpenSSL
+  --enable-nosse       32-bit Windows: also build gemu-nosse.exe, for CPUs
+                       without SSE and Windows NT 4 (x87 floating point)
+  --nosse-runtime=DIR  link gemu-nosse.exe against the mingw-w64 runtime and
+                       winpthreads (static) built without SSE in DIR, not the
+                       compiler's (tools/build-windows.sh --32 makes one)
   --cc=CC              C compiler (default: gcc)
   --extra-cflags=F     append extra compiler flags
   --extra-ldflags=F    append extra linker flags
@@ -951,6 +956,8 @@ def main():
     p.add_argument('--enable-crypto', dest='crypto', action='store_true',  default=True)
     p.add_argument('--disable-crypto',dest='crypto', action='store_false')
     p.add_argument('--static',        action='store_true', default=False)
+    p.add_argument('--enable-nosse',  dest='nosse', action='store_true', default=False)
+    p.add_argument('--nosse-runtime', default='')
     p.add_argument('--debug',         action='store_true', default=False)
     p.add_argument('--cc',            default=os.environ.get('CC', 'gcc'))
     p.add_argument('--extra-cflags',  default=os.environ.get('CFLAGS', ''))
@@ -1196,9 +1203,13 @@ def main():
     # (lld's is Vista, 6.0, which older Windows refuses to start).  What
     # first came in XP goes through core/src/win32_compat.c.
     win_version_ldflags = ''
+    if args.nosse and not on_windows:
+        die('--enable-nosse is for 32-bit Windows builds (--cross=i686-w64-mingw32)')
     if on_windows:
         machine = run([args.cc, '-dumpmachine']) or ''
         ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '5.0'
+        if args.nosse and not re.match(r'i[3-6]86-', machine):
+            die(f'--enable-nosse is for 32-bit x86 Windows builds (the compiler targets {machine})')
         major, minor = ver.split('.')
         win_version_ldflags = (f'-Wl,--major-os-version,{major} -Wl,--minor-os-version,{minor} '
                                f'-Wl,--major-subsystem-version,{major} '
@@ -1412,6 +1423,36 @@ def main():
     lines.append(f'build gemu: phony {binary}')
     for tname in targets:
         lines.append(f'build gemu-{tname}: phony {binary}')
+    # gemu-nosse.exe (--enable-nosse, 32-bit Windows): every object again,
+    # for CPUs without SSE (and Windows that never turns it on: NT 4).  The
+    # flags go to the link too: with -flto, code is generated there.
+    nosse_binary = None
+    if args.nosse:
+        nosse_flags = '-march=pentiumpro -mno-sse -mfpmath=387'
+        nosse_objs = []
+        for obj in all_objs:
+            src = (types_src if obj == f'{build_dir}/generated/device_types.o'
+                   else obj[len(build_dir) + 1:-2] + '.c')
+            nobj = f'{build_dir}/nosse/{obj[len(build_dir) + 1:]}'
+            lines.append(f'build {nobj}: cc {src}')
+            lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE')
+            nosse_objs.append(nobj)
+        # the compiler's own runtime is built for its default CPU (llvm-mingw:
+        # Pentium 4, SSE2 throughout - printf, pow, sin...); without SSE ones
+        # in DIR/lib come first, startup code (-B) and libraries (-L) alike
+        rt = ''
+        if args.nosse_runtime:
+            rt_lib = os.path.abspath(os.path.join(args.nosse_runtime, 'lib'))
+            if not os.path.isfile(os.path.join(rt_lib, 'libmingwex.a')):
+                die(f'--nosse-runtime: no libmingwex.a in {rt_lib}')
+            rt = f'-B{rt_lib}/ -L{rt_lib}'
+        nosse_binary = f'{bin_dir}/gemu-nosse.exe'
+        lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}')
+        # NT 4 starts it: its header says 4.0 (after ldflags' 5.0: the last wins)
+        nt4 = ('-Wl,--major-os-version,4 -Wl,--minor-os-version,0 '
+               '-Wl,--major-subsystem-version,4 -Wl,--minor-subsystem-version,0')
+        lines.append(f'  LDFLAGS = {rt} {ldflags} {nosse_flags} {nt4}')
+        lines.append(f'build gemu-nosse: phony {nosse_binary}')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's
     # told, and the old name would make ninja relink it every time)
@@ -1499,7 +1540,7 @@ def main():
     lines.append(f'build tests: phony {" ".join(test_exes)}')
     lines.append(f'build check: run_tests {" ".join(test_exes)}')
     lines.append('')
-    lines.append(f'default {binary} {img_binary}')
+    lines.append(f'default {binary} {img_binary}' + (f' {nosse_binary}' if nosse_binary else ''))
     lines.append('')
 
     os.makedirs(bin_dir, exist_ok=True)
@@ -1521,7 +1562,7 @@ def main():
     # ── Summary ───────────────────────────────────────────────────────────────
 
     print('Configuration:')
-    print(f'  binary    : {binary}, {img_binary}')
+    print(f'  binary    : {binary}, {img_binary}' + (f', {nosse_binary}' if nosse_binary else ''))
     print(f'  families  : {", ".join(targets)}')
     print(f'  SDL2      : {"yes" if args.sdl else "no"}')
     print(f'  Window icon: {"yes (SDL2_image)" if have_sdl_image else "no"}')

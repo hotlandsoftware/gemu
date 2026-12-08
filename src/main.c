@@ -4,9 +4,14 @@
 #ifdef GEMU_GTK
 #include "gemu/machine_manager.h"
 #endif
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) && defined(GEMU_NOSSE)
+#include <windows.h>
+#include <cpuid.h>
+#endif
 
 #ifdef HAVE_CHIP8
 int chip8_setup(int argc, char *argv[]);
@@ -88,6 +93,7 @@ static void print_usage(const char *prog) {
     OPT("-accel <type>",      "Execution engine: jit (IA-64 default) | interpreter");
     OPT("-vga <type>",        "Video chip, if selectable (use -vga ? to list)");
     OPT("-h, -help",          "Show this help");
+    OPT("--disable-warnings", "Don't show start-up warnings (gemu-nosse.exe's SSE alert)");
     fprintf(f, "\n");
 
     fprintf(f, "Display options:\n");
@@ -134,8 +140,55 @@ static void machine_spec_name(const char *spec, char *out, size_t out_sz) {
 
 /* ── Entry point ─────────────────────────────────────────────────────────── */
 
+#if defined(_WIN32) && defined(GEMU_NOSSE)
+/* gemu-nosse.exe (configure --enable-nosse): built for CPUs - or Windows,
+ * NT 4 and older - without SSE.  On a machine that can run the stock
+ * gemu.exe (SSE2 in the CPU, SSE turned on by Windows), say it's the
+ * slow one; then carry on. */
+static bool stock_build_would_run(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(d & bit_SSE2))
+        return false;
+    /* Windows saves the SSE registers only from 98/2000 on; NT 4 never
+     * does, whatever the CPU.  IsProcessorFeaturePresent says so - and
+     * where it's missing, so is SSE. */
+    typedef BOOL (WINAPI *FeatureFn)(DWORD);
+    FeatureFn present = (FeatureFn)(void (*)(void))
+        GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsProcessorFeaturePresent");
+    return present && present(PF_XMMI_INSTRUCTIONS_AVAILABLE);
+}
+
+static void nosse_alert(void) {
+    if (!stock_build_would_run()) return;
+    static const char msg[] =
+        "Your machine supports SSE instructions.\n"
+        "You should only use this binary on older hardware. It is *highly* recommended "
+        "to use the stock gemu.exe for speed.\n"
+        "Use --disable-warnings to suppress this error";
+    fprintf(stderr, "gemu: %s\n", msg);
+    fflush(stderr);
+    MessageBoxA(NULL, msg, "GEMU", MB_OK | MB_ICONWARNING);
+}
+#endif
+
 int main(int argc, char *argv[]) {
     const char *prog = argv[0];
+
+    /* --disable-warnings: taken out here, so no machine sees it */
+    bool warnings = true;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--disable-warnings") == 0) {
+            warnings = false;
+            memmove(&argv[i], &argv[i + 1], (size_t)(argc - i) * sizeof(*argv));  /* and the NULL */
+            argc--;
+            i--;
+        }
+    }
+#if defined(_WIN32) && defined(GEMU_NOSSE)
+    if (warnings) nosse_alert();
+#else
+    (void)warnings;
+#endif
 
     /* SIGINT/SIGTERM end the emulator cleanly via the monitor, like QEMU.
      * SDL must not install its own handlers: they turn the signal into an

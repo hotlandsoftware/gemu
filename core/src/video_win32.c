@@ -2,6 +2,7 @@
  * video_win32.c - the Win32 video window (gemu/video_win32.h).
  */
 #include "gemu/video_win32.h"
+#include "gemu/win32_compat.h"   /* GetAncestor on NT 4 too */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
