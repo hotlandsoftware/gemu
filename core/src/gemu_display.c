@@ -201,6 +201,65 @@ bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name) {
     return gemu_ini_write(s->ini_section, s->actions[i].name, name ? name : "");
 }
 
+/* An action's controller binding, as SDL's window reads it: gemu.ini's
+ * (even empty: unbound), else the default */
+static void action_controller(const char *ini_section, const GemuActionDef *def,
+                              char *buf, size_t len) {
+    char key[96], val[64];
+    snprintf(key, sizeof(key), "%s.controller", def->name);
+    if (ini_section && gemu_ini_read(ini_section, key, val, sizeof(val))) {
+        snprintf(buf, len, "%s", val);
+        return;
+    }
+    const char *d = gemu_input_default_controller(def);
+    snprintf(buf, len, "%s", d ? d : "");
+}
+
+void gemu_input_controller(const GemuInputSet *s, int i, char *buf, size_t len) {
+    if (i < 0 || i >= s->n_actions) { snprintf(buf, len, "%s", ""); return; }
+    action_controller(s->ini_section, &s->actions[i], buf, len);
+}
+
+bool gemu_input_set_controller(const GemuInputSet *s, int i, const char *name) {
+    if (i < 0 || i >= s->n_actions) return false;
+    char key[96];
+    snprintf(key, sizeof(key), "%s.controller", s->actions[i].name);
+    return gemu_ini_write(s->ini_section, key, name ? name : "");
+}
+
+/* ── Game controller bindings (the native window, GTK) ─────────────────── */
+
+void gemu_pad_bindings_build(GemuPadBindings *pb, const GemuActionDef *actions,
+                             int n_actions, const char *ini_section) {
+    if (!pb->pad) pb->pad = gemu_gamepad_open();
+    pb->n = 0;
+    for (int i = 0; i < n_actions && pb->n < GEMU_PAD_MAX_BINDINGS; i++) {
+        char name[64];
+        action_controller(ini_section, &actions[i], name, sizeof(name));
+        GemuPadInput in;
+        if (gemu_gamepad_parse(name, &in)) {
+            pb->bindings[pb->n].in  = in;
+            pb->bindings[pb->n].bit = actions[i].bit;
+            pb->n++;
+        }
+    }
+}
+
+uint32_t gemu_pad_bindings_poll(GemuPadBindings *pb) {
+    if (!pb->pad || !pb->n) return 0;
+    gemu_gamepad_update(pb->pad);
+    uint32_t bits = 0;
+    for (int i = 0; i < pb->n; i++)
+        if (gemu_gamepad_held(pb->pad, pb->bindings[i].in)) bits |= pb->bindings[i].bit;
+    return bits;
+}
+
+void gemu_pad_bindings_free(GemuPadBindings *pb) {
+    gemu_gamepad_close(pb->pad);
+    pb->pad = NULL;
+    pb->n = 0;
+}
+
 void gemu_input_reset(const GemuInputSet *s) {
     for (int i = 0; i < s->n_actions; i++) {
         const GemuActionDef *def = &s->actions[i];

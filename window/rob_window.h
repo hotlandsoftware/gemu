@@ -1,6 +1,5 @@
 #pragma once
 #include "input/rob.h"
-#include <SDL2/SDL.h>
 #include <stdbool.h>
 
 typedef struct RobWindow RobWindow;

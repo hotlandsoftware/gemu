@@ -1114,25 +1114,27 @@ static uint8_t kim1_mem_read(uint16_t addr, void *ud) {
 }
 
 /* The ROM page ($1800-$1FFF in every 8K block): the 6530s' ROMs, with the
- * monitor's routines trapped as the CPU reads their first bytes. */
+ * monitor's routines trapped as the CPU reads their first bytes.  A trap
+ * hands the CPU a NOP and sets PC: the CPU goes on from there, so it must
+ * be the first byte of an instruction (the routine's RTS, mostly). */
 static uint8_t kim1_rom_r8(void *ud, uint64_t off) {
     Kim1State *s = ud;
     uint16_t a = (uint16_t)(0x1800u + off);
     if (a == 0x1F1Fu) {
         if (!s->kim_running_user)
             kim1_update_monitor_display(s);
-        s->cpu->PC = 0x1F44u;
+        s->cpu->PC = 0x1F45u;   /* SCANDS's JMP AK */
         return 0xEAu;
     }
     if (a == 0x1EFEu) {
         kim1_set_a_nz(s, s->kim_key_pending ? 0xFFu : 0x00u);
-        s->cpu->PC = 0x1F17u;
+        s->cpu->PC = 0x1F18u;   /* AK's RTS */
         return 0xEAu;
     }
     if (a == 0x1F6Au) {
         kim1_set_a_nz(s, s->kim_key_pending ? s->kim_key_number : 0x15u);
         s->kim_key_pending = false;
-        s->cpu->PC = 0x1F8Fu;
+        s->cpu->PC = 0x1F90u;   /* GETKEY's RTS */
         return 0xEAu;
     }
     /* DUMPT: CPU about to execute at $1800 - save memory block to tape */
@@ -1150,7 +1152,7 @@ static uint8_t kim1_rom_r8(void *ud, uint64_t off) {
     /* OUTCH: CPU about to execute at $1EA0 - output char in A to serial terminal */
     if (s->serial && a == 0x1EA0u) {
         s->serial->write_byte(s->serial->ud, s->cpu->A);
-        s->cpu->PC = 0x1ED4u;   /* skip to OUTCH's RTS */
+        s->cpu->PC = 0x1ED3u;   /* skip to OUTCH's RTS */
         return 0xEAu;
     }
     /* GETCH: CPU about to execute at $1E5A - read char from serial terminal (blocking) */
@@ -1166,16 +1168,16 @@ static uint8_t kim1_rom_r8(void *ud, uint64_t off) {
             gemu_sleep_ms(1);
         }
         kim1_set_a_nz(s, s->serial->read_byte(s->serial->ud));
-        s->cpu->PC = 0x1E88u;   /* skip to GETCH's RTS */
+        s->cpu->PC = 0x1E87u;   /* skip to GETCH's RTS */
         return 0xEAu;
     }
-    if (a < 0x1C00u) return s->rom_002[a - 0x1800u];
-    return s->rom_003[a - 0x1C00u];
+    if (a < 0x1C00u) return s->rom_003[a - 0x1800u];
+    return s->rom_002[a - 0x1C00u];
 }
 static void kim1_rom_w8(void *ud, uint64_t off, uint8_t val) { (void)ud; (void)off; (void)val; }
 static bool kim1_rom_peek(void *ud, uint64_t off, uint8_t *v) {
     const Kim1State *s = ud;
-    *v = off < 0x400u ? s->rom_002[off] : s->rom_003[off - 0x400u];
+    *v = off < 0x400u ? s->rom_003[off] : s->rom_002[off - 0x400u];
     return true;
 }
 static const GemuHandlers kim1_rom_handlers = { .r8 = kim1_rom_r8, .w8 = kim1_rom_w8,
@@ -1220,7 +1222,7 @@ static bool kim1_mon_read(void *ud, uint64_t addr, uint8_t *val) {
     if (a >= KIM1_U2_BASE && a < KIM1_U2_BASE + 0x0080u) return false;
     if (a >= 0x1780u && a < 0x1800u) { *val = *kim1_rriot_ram(s, a); return true; }
     if (a >= 0x1800u) {
-        *val = a < 0x1C00u ? s->rom_002[a - 0x1800u] : s->rom_003[a - 0x1C00u];
+        *val = a < 0x1C00u ? s->rom_003[a - 0x1800u] : s->rom_002[a - 0x1C00u];
         return true;
     }
     if (addr < 0x0400u) { *val = s->ram[addr]; return true; }
@@ -1290,7 +1292,7 @@ static bool load_rom_file(const char *path, uint8_t *dest, size_t expected,
 static bool load_roms(Kim1State *s) {
     if (s->cfg->n_roms < 2) {
         fprintf(stderr, "gemu-kim1: need both 6530-002.bin and 6530-003.bin\n"
-                        "  Use: -rom 0x1800:6530-002.bin -rom 0x1C00:6530-003.bin\n"
+                        "  Use: -rom 0x1800:6530-003.bin -rom 0x1C00:6530-002.bin\n"
                         "  Or point at ROM directory: -rom /path/to/kim1/roms/\n");
         return false;
     }
@@ -1300,26 +1302,28 @@ static bool load_roms(Kim1State *s) {
         uint32_t addr = s->cfg->roms[i].addr & 0xFFFFu;
         const char *path = s->cfg->roms[i].path;
 
+        /* the 6530-003 (tape) at $1800, the 6530-002 (the monitor, with
+         * the vectors) at $1C00 */
         if (addr == 0x1800u) {
-            if (!load_rom_file(path, s->rom_002, 1024, "6530-002"))
-                return false;
-            got_002 = true;
-            printf("gemu-kim1: 6530-002 loaded @ $1800 <- %s\n", path);
-            gemu_monitor_register_rom(s->monitor, 0x1800u, 1024, path);
-        } else if (addr == 0x1C00u) {
             if (!load_rom_file(path, s->rom_003, 1024, "6530-003"))
                 return false;
             got_003 = true;
-            printf("gemu-kim1: 6530-003 loaded @ $1C00 <- %s\n", path);
+            printf("gemu-kim1: 6530-003 loaded @ $1800 <- %s\n", path);
+            gemu_monitor_register_rom(s->monitor, 0x1800u, 1024, path);
+        } else if (addr == 0x1C00u) {
+            if (!load_rom_file(path, s->rom_002, 1024, "6530-002"))
+                return false;
+            got_002 = true;
+            printf("gemu-kim1: 6530-002 loaded @ $1C00 <- %s\n", path);
             gemu_monitor_register_rom(s->monitor, 0x1C00u, 1024, path);
         }
     }
 
-    if (!got_002) fprintf(stderr, "gemu-kim1: missing 6530-002.bin at $1800\n");
-    if (!got_003) fprintf(stderr, "gemu-kim1: missing 6530-003.bin at $1C00\n");
+    if (!got_003) fprintf(stderr, "gemu-kim1: missing 6530-003.bin at $1800\n");
+    if (!got_002) fprintf(stderr, "gemu-kim1: missing 6530-002.bin at $1C00\n");
     if (!got_002 || !got_003) return false;
 
-    gemu_monitor_register_rom(s->monitor, 0xFC00u, 1024, "6530-003 (vector mirror)");
+    gemu_monitor_register_rom(s->monitor, 0xFC00u, 1024, "6530-002 (vector mirror)");
     return true;
 }
 
@@ -1470,14 +1474,14 @@ Kim1State *kim1_create(const MosConfig *cfg) {
     }
 
     if (cfg->want_wozmon) {
-        /* Patch EWoz KIM monitor (WozMon) into unused tail of 6530-002 ROM */
+        /* Patch EWoz KIM monitor (WozMon) into unused tail of the 6530-003 ROM ($1800) */
         const uint32_t off = WOZMON_LOAD_ADDR - 0x1800u; /* = 0x2A0 = 672 */
-        if (off + WOZMON_SIZE <= sizeof(s->rom_002)) {
-            memcpy(s->rom_002 + off, wozmon_rom, WOZMON_SIZE);
-            printf("gemu-kim1: wozmon patched into 6530-002 @ $%04X\n",
+        if (off + WOZMON_SIZE <= sizeof(s->rom_003)) {
+            memcpy(s->rom_003 + off, wozmon_rom, WOZMON_SIZE);
+            printf("gemu-kim1: wozmon patched into 6530-003 @ $%04X\n",
                    WOZMON_LOAD_ADDR);
         } else {
-            fprintf(stderr, "gemu-kim1: wozmon does not fit in 6530-002 ROM\n");
+            fprintf(stderr, "gemu-kim1: wozmon does not fit in 6530-003 ROM\n");
         }
     }
 
@@ -1532,8 +1536,8 @@ Kim1State *kim1_create(const MosConfig *cfg) {
             { "RAM ($0000-$03FF)",      s->ram,      sizeof(s->ram),      false, 0x0000u },
             { "6530-003 RAM ($1780)",   s->rriot_003->ram, sizeof(s->rriot_003->ram), false, 0x1780u },
             { "6530-002 RAM ($17C0)",   s->rriot_002->ram, sizeof(s->rriot_002->ram), false, 0x17C0u },
-            { "ROM 6530-002 ($1800)",   s->rom_002,  sizeof(s->rom_002),  true,  0x1800u },
-            { "ROM 6530-003 ($1C00)",   s->rom_003,  sizeof(s->rom_003),  true,  0x1C00u },
+            { "ROM 6530-003 ($1800)",   s->rom_003,  sizeof(s->rom_003),  true,  0x1800u },
+            { "ROM 6530-002 ($1C00)",   s->rom_002,  sizeof(s->rom_002),  true,  0x1C00u },
         };
         int n_regions = 5;
         if (s->ext_ram) {

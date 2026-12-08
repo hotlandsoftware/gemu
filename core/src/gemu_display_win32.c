@@ -89,6 +89,7 @@ typedef struct W32Backend {
     int                  n_actions;
     const char          *ini_section;
     GemuInputSet         inputs;     /* the Input menu's pages */
+    GemuPadBindings      pad;        /* the game controller's bindings */
 
 #ifdef GEMU_PIXP
     /* set GEMU_STATS=1: frames per second and where the time goes, on the
@@ -143,6 +144,7 @@ static void build_bindings(W32Backend *b) {
         b->bindings[b->n_bindings].bit = def->bit;
         b->n_bindings++;
     }
+    gemu_pad_bindings_build(&b->pad, b->action_defs, b->n_actions, b->ini_section);
 }
 
 static uint32_t key_bits(const W32Backend *b, SDL_Keycode key) {
@@ -627,8 +629,8 @@ static uint32_t w32_do_poll(GemuDisplay *d) {
             gemu_video_win32_menu_changed(b->video);
         b->menubar_refreshed = now;
     }
-    /* d->held is updated by the key messages; return current value */
-    return d->held;
+    /* d->held is updated by the key messages; the pad's actions on top */
+    return d->held | gemu_pad_bindings_poll(&b->pad);
 }
 
 static bool w32_do_is_key_held(GemuDisplay *d, const char *name) {
@@ -655,6 +657,7 @@ static void w32_do_destroy(GemuDisplay *d) {
     gemu_menubar_win32_free(b->menubar);
     gemu_video_win32_destroy(b->video);
     gemu_input_set_free(&b->inputs);
+    gemu_pad_bindings_free(&b->pad);
     free(b);
     d->backend = NULL;
     timeEndPeriod(1);

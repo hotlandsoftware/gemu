@@ -1,9 +1,10 @@
 /*
- * Input > (device) for the native Win32 window, -display win32: the keys of
- * one input device's buttons, as input_menu.c's binding screen gives SDL's
- * window - a list of the buttons and their keys; Set key (Enter, or a
- * double-click) and then the key to use, Clear, Default.  Every change goes
- * to gemu.ini at once (gemu_input_set_key()).
+ * Input > (device) for the native Win32 window, -display win32: the keys
+ * and game controller inputs of one input device's buttons, as
+ * input_menu.c's binding screen gives SDL's window - a list of the buttons
+ * with both; Set (Enter, or a double-click) and then the key or controller
+ * button to use, Clear, Default.  Every change goes to gemu.ini at once
+ * (gemu_input_set_key(), gemu_input_set_controller()).
  *
  * Modal, with its own message loop: the machine waits while it's open, and
  * the key being set is taken before the dialog keys (Tab, Enter, Esc, Alt)
@@ -19,7 +20,9 @@
 enum { ID_LIST = 100, ID_CLEAR, ID_DEFAULT, ID_CLOSE, ID_STATUS };   /* Set key is IDOK */
 
 #define CLASS_NAME L"GemuInputWindow"
-#define HINT "Pick a button and press Enter (or double-click it), then the key to use."
+#define HINT "Pick a button and press Enter (or double-click it), then the key or controller button to use."
+#define PAD_TIMER    1
+#define PAD_TIMER_MS 30
 
 typedef struct {
     const GemuInputSet *set;
@@ -27,19 +30,29 @@ typedef struct {
     HWND  hwnd, list, status, b_set, b_clear, b_default, b_close;
     int   capturing;             /* the row whose key comes next, or -1 */
     bool  done;
+    GemuGamepad *pad;            /* read while capturing; NULL: none to read */
 } InputDialog;
 
 static void set_status(InputDialog *d, const char *msg) { gemu_win32_set_text(d->status, msg); }
 
+/* "Controller a" is "a" in the Controller column */
+static const char *pad_label(const char *binding) {
+    if (!binding[0]) return "(none)";
+    return strncmp(binding, "Controller ", 11) == 0 ? binding + 11 : binding;
+}
+
 static void reload(InputDialog *d) {
     for (int r = 0; r < d->count; r++) {
-        char key[64];
+        char key[64], pad[64];
         gemu_input_key(d->set, d->first + r, key, sizeof(key));
+        gemu_input_controller(d->set, d->first + r, pad, sizeof(pad));
         gemu_win32_lv_set(d->list, r, 1, key[0] ? key : "(none)", 0);
+        gemu_win32_lv_set(d->list, r, 2, pad_label(pad), 0);
     }
 }
 
 static void end_capture(InputDialog *d, const char *msg) {
+    if (d->capturing >= 0 && d->pad) KillTimer(d->hwnd, PAD_TIMER);
     d->capturing = -1;
     gemu_win32_set_text(d->b_set, "&Set key...");
     set_status(d, msg);
@@ -51,7 +64,14 @@ static void start_capture(InputDialog *d) {
     d->capturing = row;
     gemu_win32_set_text(d->b_set, "Cancel");
     char msg[160];
-    snprintf(msg, sizeof(msg), "Press the key for %s...",
+    if (d->pad) {
+        char ignored[64];
+        gemu_gamepad_update(d->pad);
+        gemu_gamepad_pressed(d->pad, ignored, sizeof(ignored));   /* what's held now doesn't count */
+        SetTimer(d->hwnd, PAD_TIMER, PAD_TIMER_MS, NULL);
+    }
+    snprintf(msg, sizeof(msg), d->pad ? "Press the key or controller button for %s..."
+                                      : "Press the key for %s...",
              gemu_input_action_label(d->set->actions[d->first + row].name));
     set_status(d, msg);
     SetFocus(d->list);
@@ -69,6 +89,17 @@ static void bind(InputDialog *d, int row, const char *key) {
     end_capture(d, msg);
 }
 
+static void bind_pad(InputDialog *d, int row, const char *name) {
+    const GemuActionDef *def = &d->set->actions[d->first + row];
+    char msg[160];
+    if (gemu_input_set_controller(d->set, d->first + row, name))
+        snprintf(msg, sizeof(msg), "%s: %s", gemu_input_action_label(def->name), name);
+    else
+        snprintf(msg, sizeof(msg), "gemu.ini could not be written.");
+    reload(d);
+    end_capture(d, msg);
+}
+
 static void layout(InputDialog *d) {
     RECT r;
     GetClientRect(d->hwnd, &r);
@@ -80,7 +111,7 @@ static void layout(InputDialog *d) {
     for (int i = 0; i < 3; i++) MoveWindow(left[i], m + i * (bw + 6), y, bw, bh, TRUE);
     MoveWindow(d->b_close, w - m - bw, y, bw, bh, TRUE);
     MoveWindow(d->status, m, y + bh + 6, w - 2 * m, 18, TRUE);
-    SendMessageW(d->list, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE_USEHEADER);
+    SendMessageW(d->list, LVM_SETCOLUMNWIDTH, 2, LVSCW_AUTOSIZE_USEHEADER);
 }
 
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -92,12 +123,19 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mm = (MINMAXINFO *)lp;
-        mm->ptMinTrackSize.x = 380;
+        mm->ptMinTrackSize.x = 420;
         mm->ptMinTrackSize.y = 240;
         return 0;
     }
     case WM_CLOSE:
         d->done = true;
+        return 0;
+    case WM_TIMER:
+        if (wp == PAD_TIMER && d->capturing >= 0 && d->pad) {
+            char name[64];
+            gemu_gamepad_update(d->pad);
+            if (gemu_gamepad_pressed(d->pad, name, sizeof(name))) bind_pad(d, d->capturing, name);
+        }
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp), row = gemu_win32_lv_selected(d->list);
@@ -106,13 +144,18 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (d->capturing >= 0) end_capture(d, HINT);
             else start_capture(d);
             return 0;
-        case ID_CLEAR:
-            if (row >= 0) bind(d, row, "");
+        case ID_CLEAR:                        /* the key and the controller input */
+            if (row >= 0) {
+                gemu_input_set_controller(d->set, d->first + row, "");
+                bind(d, row, "");
+            }
             return 0;
         case ID_DEFAULT:
             if (row >= 0) {
-                const char *def = d->set->actions[d->first + row].default_key;
-                bind(d, row, def ? def : "");
+                const GemuActionDef *def = &d->set->actions[d->first + row];
+                const char *pad = gemu_input_default_controller(def);
+                gemu_input_set_controller(d->set, d->first + row, pad ? pad : "");
+                bind(d, row, def->default_key ? def->default_key : "");
             }
             return 0;
         case ID_CLOSE: case IDCANCEL:         /* Esc */
@@ -156,7 +199,7 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
         if (!registered) return false;
     }
 
-    InputDialog d = { .set = set, .capturing = -1 };
+    InputDialog d = { .set = set, .capturing = -1, .pad = gemu_gamepad_open() };
     gemu_input_page_range(set, page, &d.first, &d.count);
 
     char label[96], title[200];
@@ -167,7 +210,7 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
     wchar_t wt[200];
     gemu_win32_utf16(title, wt, 200);
     DWORD style = WS_OVERLAPPEDWINDOW & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-    RECT r = { 0, 0, 420, 380 };
+    RECT r = { 0, 0, 480, 380 };
     AdjustWindowRect(&r, style, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top, x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     RECT o;
@@ -179,13 +222,14 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
     }
     d.hwnd = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, CLASS_NAME, wt, style,
                              x, y, ww, wh, owner, NULL, inst, NULL);
-    if (!d.hwnd) return false;
+    if (!d.hwnd) { gemu_gamepad_close(d.pad); return false; }
 
     d.list = gemu_win32_control(d.hwnd, WS_EX_CLIENTEDGE, WC_LISTVIEWW, "",
                                 WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, ID_LIST);
     SendMessageW(d.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-    gemu_win32_lv_column(d.list, 0, "Button", 170);
-    gemu_win32_lv_column(d.list, 1, "Key", 200);
+    gemu_win32_lv_column(d.list, 0, "Button", 150);
+    gemu_win32_lv_column(d.list, 1, "Key", 120);
+    gemu_win32_lv_column(d.list, 2, "Controller", 120);
     for (int i = 0; i < d.count; i++)
         gemu_win32_lv_set(d.list, i, 0, gemu_input_action_label(set->actions[d.first + i].name), i);
     d.b_set     = gemu_win32_control(d.hwnd, 0, L"BUTTON", "&Set key...", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
@@ -229,6 +273,8 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
         DispatchMessageW(&msg);
     }
 
+    if (d.capturing >= 0 && d.pad) KillTimer(d.hwnd, PAD_TIMER);
+    gemu_gamepad_close(d.pad);
     if (owner) EnableWindow(owner, TRUE);
     SetWindowLongPtrW(d.hwnd, GWLP_USERDATA, 0);
     DestroyWindow(d.hwnd);

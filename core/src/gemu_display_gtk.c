@@ -109,6 +109,7 @@ typedef struct GtkBackendS {
     int                  n_actions;
     const char          *ini_section;
     GemuInputSet         inputs;     /* the Input menu's pages */
+    GemuPadBindings      pad;        /* the game controller's bindings */
 } GtkBackend;
 
 static void build_bindings(GtkBackend *b) {
@@ -126,6 +127,7 @@ static void build_bindings(GtkBackend *b) {
         b->bindings[b->n_bindings].bit    = def->bit;
         b->n_bindings++;
     }
+    gemu_pad_bindings_build(&b->pad, b->action_defs, b->n_actions, b->ini_section);
 }
 
 static uint32_t keyval_to_bits(const GtkBackend *b, guint kv) {
@@ -289,8 +291,8 @@ static uint32_t gtk_do_poll(GemuDisplay *d) {
         gemu_gtk_menubar_refresh(b->menubar);
         b->menubar_refreshed = now;
     }
-    /* d->held is updated by on_key signal; return current value */
-    return d->held;
+    /* d->held is updated by on_key signal; the pad's actions on top */
+    return d->held | gemu_pad_bindings_poll(&b->pad);
 }
 
 static void gtk_do_destroy(GemuDisplay *d) {
@@ -302,6 +304,7 @@ static void gtk_do_destroy(GemuDisplay *d) {
     }
     gemu_video_gtk_destroy(b->video);
     gemu_input_set_free(&b->inputs);
+    gemu_pad_bindings_free(&b->pad);
     free(b);
     d->backend = NULL;
 }

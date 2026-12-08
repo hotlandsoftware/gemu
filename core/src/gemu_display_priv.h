@@ -1,5 +1,6 @@
 #pragma once
 #include "gemu/gemu_display.h"
+#include "gemu/gamepad.h"
 #include <string.h>
 
 #define GEMU_DISPLAY_MAX_ACTIONS 32
@@ -149,7 +150,8 @@ bool gemu_ini_write(const char *section, const char *key, const char *value);
  * (the native Win32 window and GTK; SDL's is input_menu.c, whose screens
  * these match): the machine's actions in their pages, each action's key in
  * gemu.ini's [ini_section] ("A = Z"), as the backends' build_bindings()
- * read it.  Game controller bindings ("A.controller") are SDL's: kept. */
+ * read it, and its game controller binding ("A.controller = Controller a",
+ * SDL GameController names) as gemu_pad_bindings_build() reads it. */
 typedef struct {
     const GemuActionDef *actions;
     int                  n_actions;
@@ -173,10 +175,32 @@ const char *gemu_input_action_label(const char *name);
 void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len);
 /* Bind action i to key `name` ("" for none); false if gemu.ini can't be written */
 bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name);
+/* Action i's controller binding ("Controller a"): gemu.ini's, else the
+ * default; "" for none */
+void gemu_input_controller(const GemuInputSet *s, int i, char *buf, size_t len);
+/* Bind action i to a controller input ("" for none) */
+bool gemu_input_set_controller(const GemuInputSet *s, int i, const char *name);
 /* Every action back to its default key and controller binding */
 void gemu_input_reset(const GemuInputSet *s);
 /* The game controller binding an action has by default ("Controller A"), or NULL */
 const char *gemu_input_default_controller(const GemuActionDef *def);
+
+/* ── Game controller, for the windows without SDL's events ─────────────────
+ * (the native Win32 window and GTK; gemu/gamepad.h): each action's
+ * controller binding from gemu.ini, and the actions held on the pad. */
+#define GEMU_PAD_MAX_BINDINGS 64
+typedef struct {
+    GemuGamepad *pad;                 /* opened by the first build */
+    struct { GemuPadInput in; uint32_t bit; } bindings[GEMU_PAD_MAX_BINDINGS];
+    int          n;
+} GemuPadBindings;
+
+void     gemu_pad_bindings_build(GemuPadBindings *pb, const GemuActionDef *actions,
+                                 int n_actions, const char *ini_section);
+/* Read the pad: the actions held on it */
+uint32_t gemu_pad_bindings_poll(GemuPadBindings *pb);
+void     gemu_pad_bindings_free(GemuPadBindings *pb);
+
 #ifdef _WIN32
 /* The native window's binding dialog for one page (input_dialog_win32.c):
  * modal over owner (an HWND), every change written to gemu.ini at once. */

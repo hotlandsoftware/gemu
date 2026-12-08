@@ -1,5 +1,6 @@
 /*
- * vt100.c - DEC VT100 terminal emulator (SDL2 window)
+ * vt100.c - DEC VT100 terminal emulator: an SDL2 window, or on Windows a
+ * native one (GDI) - under -display win32, without SDL2.dll, and in PiXP.
  *
  * Translated from uconsole.pas (Hans Otten / Eduardo Casino, MIT).
  *
@@ -15,10 +16,21 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#ifdef HAVE_TTF
+#if defined(HAVE_TTF) || defined(_WIN32)
 #include "terminal/vt100_font.h"
+#ifdef HAVE_TTF
+#define VT_SDL 1
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#endif
+#ifdef _WIN32
+#define VT_GDI 1
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "gemu/sdl_dll.h"
+#endif
+
+typedef struct { uint8_t r, g, b, a; } VtColor;
 
 /* ── Terminal geometry ───────────────────────────────────────────────────── */
 
@@ -56,7 +68,7 @@ typedef enum {
 
 /* ── ANSI colour table ───────────────────────────────────────────────────── */
 
-static const SDL_Color ansi_colors[16] = {
+static const VtColor ansi_colors[16] = {
     {  0,   0,   0, 255},   /* 0 black         */
     {187,   0,   0, 255},   /* 1 dark red       */
     {  0, 187,   0, 255},   /* 2 dark green     */
@@ -76,8 +88,8 @@ static const SDL_Color ansi_colors[16] = {
 };
 
 /* Default colors: green-on-black matching reference InitFColor = $89FDAF */
-#define DEFAULT_FG ((SDL_Color){0xAF, 0xFD, 0x89, 0xFF})
-#define DEFAULT_BG ((SDL_Color){0x00, 0x00, 0x00, 0xFF})
+#define DEFAULT_FG ((VtColor){0xAF, 0xFD, 0x89, 0xFF})
+#define DEFAULT_BG ((VtColor){0x00, 0x00, 0x00, 0xFF})
 
 /* ── VT100 Special Graphics map ──────────────────────────────────────────── */
 
@@ -132,16 +144,26 @@ static void build_graphics_map(void) {
 /* ── Main state struct ───────────────────────────────────────────────────── */
 
 struct Vt100State {
-    /* SDL */
+    bool gdi;                     /* the native window, not SDL's */
+#ifdef VT_SDL
     SDL_Window   *window;
     SDL_Renderer *renderer;
     TTF_Font     *font;
     uint32_t      window_id;
+#endif
+#ifdef VT_GDI
+    HWND     hwnd;
+    HANDLE   font_res;            /* the embedded font, added for this process */
+    HFONT    hfont, old_font;
+    HDC      memdc;               /* the picture, copied to the window */
+    HBITMAP  bmp, old_bmp;
+    int      font_h;
+#endif
 
     /* Screen buffers [line][col] (0-indexed) */
     char      text   [VT100_LINES][VT100_COLS];
-    SDL_Color fcolor [VT100_LINES][VT100_COLS];
-    SDL_Color bcolor [VT100_LINES][VT100_COLS];
+    VtColor fcolor [VT100_LINES][VT100_COLS];
+    VtColor bcolor [VT100_LINES][VT100_COLS];
     uint8_t   style  [VT100_LINES][VT100_COLS];
     VtCharset charset[VT100_LINES][VT100_COLS];
     bool      dirty  [VT100_LINES][VT100_COLS];
@@ -175,11 +197,11 @@ struct Vt100State {
     int saved_line, saved_col;
 
     /* Current render attributes */
-    SDL_Color cur_fg, cur_bg;
+    VtColor cur_fg, cur_bg;
     uint8_t   cur_style;
 
     /* Default colors */
-    SDL_Color def_fg, def_bg;
+    VtColor def_fg, def_bg;
 
     /* Key buffer */
     uint8_t  key_buf[KEY_BUF_SIZE];
@@ -216,6 +238,7 @@ static void key_push_str(Vt100State *t, const char *s) {
     while (*s) key_push(t, (uint8_t)*s++);
 }
 
+#ifdef VT_SDL   /* text SDL hands the window for the machine */
 static void fwd_push(Vt100State *t, uint8_t ch) {
     int next = (t->fwd_head + 1) & (KEY_BUF_SIZE - 1);
     if (next != t->fwd_tail) {
@@ -223,6 +246,7 @@ static void fwd_push(Vt100State *t, uint8_t ch) {
         t->fwd_head = next;
     }
 }
+#endif
 
 /* ── Screen helpers ──────────────────────────────────────────────────────── */
 
@@ -246,8 +270,8 @@ static void scroll_up_region(Vt100State *t) {
     int top = t->scroll_top, bot = t->scroll_bottom;
     for (int l = top; l < bot; l++) {
         memcpy(t->text   [l], t->text   [l+1], VT100_COLS);
-        memcpy(t->fcolor [l], t->fcolor [l+1], VT100_COLS * sizeof(SDL_Color));
-        memcpy(t->bcolor [l], t->bcolor [l+1], VT100_COLS * sizeof(SDL_Color));
+        memcpy(t->fcolor [l], t->fcolor [l+1], VT100_COLS * sizeof(VtColor));
+        memcpy(t->bcolor [l], t->bcolor [l+1], VT100_COLS * sizeof(VtColor));
         memcpy(t->style  [l], t->style  [l+1], VT100_COLS);
         memcpy(t->charset[l], t->charset[l+1], VT100_COLS * sizeof(VtCharset));
     }
@@ -259,8 +283,8 @@ static void scroll_down_region(Vt100State *t) {
     int top = t->scroll_top, bot = t->scroll_bottom;
     for (int l = bot; l > top; l--) {
         memcpy(t->text   [l], t->text   [l-1], VT100_COLS);
-        memcpy(t->fcolor [l], t->fcolor [l-1], VT100_COLS * sizeof(SDL_Color));
-        memcpy(t->bcolor [l], t->bcolor [l-1], VT100_COLS * sizeof(SDL_Color));
+        memcpy(t->fcolor [l], t->fcolor [l-1], VT100_COLS * sizeof(VtColor));
+        memcpy(t->bcolor [l], t->bcolor [l-1], VT100_COLS * sizeof(VtColor));
         memcpy(t->style  [l], t->style  [l-1], VT100_COLS);
         memcpy(t->charset[l], t->charset[l-1], VT100_COLS * sizeof(VtCharset));
     }
@@ -367,8 +391,8 @@ static void insert_line(Vt100State *t) {
     int bot = t->scroll_bottom;
     for (int l = bot; l > t->cur_line; l--) {
         memcpy(t->text   [l], t->text   [l-1], VT100_COLS);
-        memcpy(t->fcolor [l], t->fcolor [l-1], VT100_COLS * sizeof(SDL_Color));
-        memcpy(t->bcolor [l], t->bcolor [l-1], VT100_COLS * sizeof(SDL_Color));
+        memcpy(t->fcolor [l], t->fcolor [l-1], VT100_COLS * sizeof(VtColor));
+        memcpy(t->bcolor [l], t->bcolor [l-1], VT100_COLS * sizeof(VtColor));
         memcpy(t->style  [l], t->style  [l-1], VT100_COLS);
         memcpy(t->charset[l], t->charset[l-1], VT100_COLS * sizeof(VtCharset));
     }
@@ -381,8 +405,8 @@ static void delete_line(Vt100State *t) {
     int bot = t->scroll_bottom;
     for (int l = t->cur_line; l < bot; l++) {
         memcpy(t->text   [l], t->text   [l+1], VT100_COLS);
-        memcpy(t->fcolor [l], t->fcolor [l+1], VT100_COLS * sizeof(SDL_Color));
-        memcpy(t->bcolor [l], t->bcolor [l+1], VT100_COLS * sizeof(SDL_Color));
+        memcpy(t->fcolor [l], t->fcolor [l+1], VT100_COLS * sizeof(VtColor));
+        memcpy(t->bcolor [l], t->bcolor [l+1], VT100_COLS * sizeof(VtColor));
         memcpy(t->style  [l], t->style  [l+1], VT100_COLS);
         memcpy(t->charset[l], t->charset[l+1], VT100_COLS * sizeof(VtCharset));
     }
@@ -811,85 +835,135 @@ static void vt100_write(Vt100State *t, uint8_t ch) {
 
 /* ── Rendering ───────────────────────────────────────────────────────────── */
 
+/* What a cell shows: its colours (reverse applied), and the UTF-8 text to
+ * draw - NULL for none (a space, or blinked off). */
+static const char *cell_look(const Vt100State *t, int line, int col,
+                             VtColor *fg, VtColor *bg, char single[2]) {
+    uint8_t st = t->style[line][col];
+    *fg = t->fcolor[line][col];
+    *bg = t->bcolor[line][col];
+    if (st & VT_REVERSE) { VtColor tmp = *fg; *fg = *bg; *bg = tmp; }
+    char ch = t->text[line][col];
+    if (ch == ' ' || ch == '\0' || ((st & VT_BLINK) && !t->cursor_on)) return NULL;
+    if (t->charset[line][col] == CS_GRAPHICS && ch >= '_' && ch <= '~')
+        return graphics_map[(int)(ch - '_')];
+    single[0] = ch;
+    single[1] = '\0';
+    return single;
+}
+
+#ifdef VT_SDL
+static void sdl_fill(Vt100State *t, int x, int y, int w, int h, VtColor c, uint8_t alpha) {
+    SDL_SetRenderDrawColor(t->renderer, c.r, c.g, c.b, alpha);
+    SDL_Rect rect = { x, y, w, h };
+    SDL_RenderFillRect(t->renderer, &rect);
+}
+
+/* text at a cell's left edge, centred in its height; bold is drawn twice */
+static bool sdl_glyph(Vt100State *t, int x, int y, const char *out, VtColor fg, bool bold) {
+    SDL_Surface *surf = TTF_RenderUTF8_Blended(t->font, out, (SDL_Color){ fg.r, fg.g, fg.b, 255 });
+    if (!surf) return false;
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(t->renderer, surf);
+    if (tex) {
+        SDL_Rect dst = { x, y + (CELL_H - surf->h) / 2, surf->w, surf->h };
+        SDL_RenderCopy(t->renderer, tex, NULL, &dst);
+        if (bold) {
+            dst.x++;
+            SDL_RenderCopy(t->renderer, tex, NULL, &dst);
+        }
+        SDL_DestroyTexture(tex);
+    }
+    SDL_FreeSurface(surf);
+    return tex != NULL;
+}
+#endif
+
+#ifdef VT_GDI
+static void gdi_fill(Vt100State *t, int x, int y, int w, int h, VtColor c) {
+    RECT r = { x, y, x + w, y + h };
+    SetDCBrushColor(t->memdc, RGB(c.r, c.g, c.b));
+    FillRect(t->memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+static bool gdi_glyph(Vt100State *t, int x, int y, const char *out, VtColor fg, bool bold) {
+    wchar_t w[4];
+    int n = MultiByteToWideChar(CP_UTF8, 0, out, -1, w, 4) - 1;
+    if (n <= 0) return false;
+    SetTextColor(t->memdc, RGB(fg.r, fg.g, fg.b));
+    int gy = y + (CELL_H - t->font_h) / 2;
+    TextOutW(t->memdc, x, gy, w, n);
+    if (bold) TextOutW(t->memdc, x + 1, gy, w, n);
+    return true;
+}
+#endif
+
+static void fill(Vt100State *t, int x, int y, int w, int h, VtColor c, uint8_t alpha) {
+#ifdef VT_GDI
+    if (t->gdi) { gdi_fill(t, x, y, w, h, c); return; }
+#endif
+#ifdef VT_SDL
+    sdl_fill(t, x, y, w, h, c, alpha);
+#else
+    (void)alpha;
+#endif
+}
+
+static bool glyph(Vt100State *t, int x, int y, const char *out, VtColor fg, bool bold) {
+#ifdef VT_GDI
+    if (t->gdi) return gdi_glyph(t, x, y, out, fg, bold);
+#endif
+#ifdef VT_SDL
+    return sdl_glyph(t, x, y, out, fg, bold);
+#else
+    return false;
+#endif
+}
+
+static void present(Vt100State *t) {
+#ifdef VT_GDI
+    if (t->gdi) {   /* WM_PAINT copies memdc, now */
+        InvalidateRect(t->hwnd, NULL, FALSE);
+        UpdateWindow(t->hwnd);
+        return;
+    }
+#endif
+#ifdef VT_SDL
+    SDL_RenderPresent(t->renderer);
+#endif
+}
+
+static uint32_t now_ms(Vt100State *t) {
+    (void)t;
+#ifdef VT_GDI
+    if (t->gdi) return GetTickCount();
+#endif
+#ifdef VT_SDL
+    return SDL_GetTicks();
+#else
+    return 0;
+#endif
+}
+
 static void render_cell(Vt100State *t, int line, int col) {
     int x = BORDER + col  * CELL_W;
     int y = BORDER + line * CELL_H;
+    uint8_t st = t->style[line][col];
+    VtColor fg, bg;
+    char single[2];
+    const char *out = cell_look(t, line, col, &fg, &bg, single);
 
-    uint8_t st  = t->style  [line][col];
-    SDL_Color fg = t->fcolor [line][col];
-    SDL_Color bg = t->bcolor [line][col];
-
-    if (st & VT_REVERSE) {
-        SDL_Color tmp = fg; fg = bg; bg = tmp;
-    }
-
-    /* Blink-off: render blank */
-    bool blink_off = (st & VT_BLINK) && !t->cursor_on;
-
-    /* Background */
-    SDL_SetRenderDrawColor(t->renderer, bg.r, bg.g, bg.b, 255);
-    SDL_Rect rect = { x, y, CELL_W, CELL_H };
-    SDL_RenderFillRect(t->renderer, &rect);
-
-    char ch = t->text[line][col];
-    if (ch == ' ' || ch == '\0' || blink_off) return;
-
-    /* Determine output string */
-    char single[2] = { ch, '\0' };
-    const char *out = single;
-    if (t->charset[line][col] == CS_GRAPHICS && ch >= '_' && ch <= '~')
-        out = graphics_map[(int)(ch - '_')];
-
-    /* Render glyph */
-    SDL_Color render_fg = fg;
-    SDL_Surface *surf = TTF_RenderUTF8_Blended(t->font, out,
-        (SDL_Color){render_fg.r, render_fg.g, render_fg.b, 255});
-    if (surf) {
-        SDL_Texture *tex = SDL_CreateTextureFromSurface(t->renderer, surf);
-        if (tex) {
-            SDL_Rect dst = { x, y + (CELL_H - surf->h) / 2, surf->w, surf->h };
-            SDL_RenderCopy(t->renderer, tex, NULL, &dst);
-
-            /* Bold: re-render shifted 1px */
-            if (st & VT_BOLD) {
-                dst.x++;
-                SDL_RenderCopy(t->renderer, tex, NULL, &dst);
-                dst.x--;
-            }
-
-            /* Underline */
-            if (st & VT_UNDERLINE) {
-                SDL_SetRenderDrawColor(t->renderer, fg.r, fg.g, fg.b, 255);
-                int uy = y + t->font_ascent + 2;
-                SDL_RenderDrawLine(t->renderer, x, uy, x + CELL_W - 1, uy);
-            }
-
-            /* Strikethrough */
-            if (st & VT_STRIKE) {
-                SDL_SetRenderDrawColor(t->renderer, fg.r, fg.g, fg.b, 255);
-                int sy = y + CELL_H / 2;
-                SDL_RenderDrawLine(t->renderer, x, sy, x + CELL_W - 1, sy);
-            }
-
-            SDL_DestroyTexture(tex);
-        }
-        SDL_FreeSurface(surf);
-    }
+    fill(t, x, y, CELL_W, CELL_H, bg, 255);
+    if (!out || !glyph(t, x, y, out, fg, (st & VT_BOLD) != 0)) return;
+    if (st & VT_UNDERLINE) fill(t, x, y + t->font_ascent + 2, CELL_W, 1, fg, 255);
+    if (st & VT_STRIKE)    fill(t, x, y + CELL_H / 2, CELL_W, 1, fg, 255);
 }
 
 static void render_cursor(Vt100State *t) {
     if (!t->cursor_visible || !t->cursor_on) return;
     int l = t->cur_line, c = t->cur_col;
     if (l < 0 || l >= VT100_LINES || c < 0 || c >= VT100_COLS) return;
-
-    int x = BORDER + c * CELL_W;
-    int y = BORDER + l * CELL_H;
-
-    /* Draw a filled rectangle in inverse of current fg/bg */
-    SDL_Color fg = t->fcolor[l][c];
-    SDL_SetRenderDrawColor(t->renderer, fg.r, fg.g, fg.b, 200);
-    SDL_Rect rect = { x, y + CELL_H - 3, CELL_W, 3 };
-    SDL_RenderFillRect(t->renderer, &rect);
+    /* a bar under the cell, in its foreground colour */
+    fill(t, BORDER + c * CELL_W, BORDER + l * CELL_H + CELL_H - 3, CELL_W, 3, t->fcolor[l][c], 200);
 }
 
 static void vt100_render(Vt100State *t) {
@@ -903,11 +977,8 @@ static void vt100_render(Vt100State *t) {
 
     if (!needs_update) return;
 
-    if (t->full_redraw) {
-        SDL_Color bg = t->def_bg;
-        SDL_SetRenderDrawColor(t->renderer, bg.r, bg.g, bg.b, 255);
-        SDL_RenderClear(t->renderer);
-    }
+    if (t->full_redraw)
+        fill(t, 0, 0, WIN_W, WIN_H, t->def_bg, 255);
 
     for (int l = 0; l < VT100_LINES; l++) {
         for (int c = 0; c < VT100_COLS; c++) {
@@ -919,12 +990,13 @@ static void vt100_render(Vt100State *t) {
     }
 
     render_cursor(t);
-    SDL_RenderPresent(t->renderer);
+    present(t);
     t->full_redraw = false;
 }
 
-/* ── SDL event processing ────────────────────────────────────────────────── */
+/* ── SDL window ──────────────────────────────────────────────────────────── */
 
+#ifdef VT_SDL
 static void process_keydown(Vt100State *t, SDL_KeyboardEvent *ev) {
     SDL_Keycode sym  = ev->keysym.sym;
     SDL_Keymod  mod  = ev->keysym.mod;
@@ -977,11 +1049,7 @@ static void process_keydown(Vt100State *t, SDL_KeyboardEvent *ev) {
     if (sym == SDLK_RETURN) { key_push(t, 0x0D); return; }
 }
 
-/* ── Public API ──────────────────────────────────────────────────────────── */
-
-static void vt100_poll(Vt100State *t) {
-    if (!t) return;
-
+static void sdl_poll_events(Vt100State *t) {
     /*
      * Batch-collect all pending SDL events, handle ours, push the rest back
      * so that gemu_display_poll (called after us) still sees KIM-1 events.
@@ -1041,9 +1109,245 @@ static void vt100_poll(Vt100State *t) {
             break;
         }
     }
+}
+
+static bool sdl_create(Vt100State *t, const char *title, GemuDisplayType dtype) {
+    /* In GTK mode the frame cadence is driven by GLib; SDL VSync would
+     * fight GLib's timing and break the cursor blink accumulator. */
+    bool use_vsync = (dtype != GEMU_DISPLAY_GTK);
+
+    /* Ensure SDL video subsystem is up */
+    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
+            fprintf(stderr, "vt100: SDL_InitSubSystem(VIDEO) failed: %s\n", SDL_GetError());
+            return false;
+        }
+    }
+
+    if (TTF_Init() < 0) {
+        fprintf(stderr, "vt100: TTF_Init failed: %s\n", TTF_GetError());
+        return false;
+    }
+
+    /* Load font from embedded data */
+    SDL_RWops *rw = SDL_RWFromConstMem(
+        vt100_font_ttf,
+        (int)vt100_font_ttf_len);
+    if (!rw) {
+        fprintf(stderr, "vt100: SDL_RWFromConstMem failed\n");
+        return false;
+    }
+
+    t->font = TTF_OpenFontRW(rw, 1 /* freesrc */, FONT_SIZE_PT);
+    if (!t->font) {
+        fprintf(stderr, "vt100: TTF_OpenFontRW failed: %s\n", TTF_GetError());
+        return false;
+    }
+    t->font_ascent = TTF_FontAscent(t->font);
+
+    /* Create window */
+    t->window = SDL_CreateWindow(
+        title,
+        SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+        WIN_W, WIN_H,
+        SDL_WINDOW_SHOWN);
+    if (!t->window) {
+        fprintf(stderr, "vt100: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return false;
+    }
+    t->window_id = SDL_GetWindowID(t->window);
+
+    /* Create renderer.
+     * In GTK mode use software rendering: the accelerated renderer uses OpenGL,
+     * and every SDL_RenderPresent triggers glXSwapBuffers which causes the
+     * compositor to re-composite all windows - making the GTK menu bar flicker. */
+    Uint32 rflags = (dtype == GEMU_DISPLAY_GTK)
+                    ? SDL_RENDERER_SOFTWARE
+                    : (SDL_RENDERER_ACCELERATED | (use_vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
+    t->renderer = SDL_CreateRenderer(t->window, -1, rflags);
+    if (!t->renderer)
+        t->renderer = SDL_CreateRenderer(t->window, -1, SDL_RENDERER_SOFTWARE);
+    if (!t->renderer) {
+        fprintf(stderr, "vt100: SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+static void sdl_destroy(Vt100State *t) {
+    if (t->font)     { TTF_CloseFont(t->font); t->font = NULL; }
+    if (t->renderer) { SDL_DestroyRenderer(t->renderer); t->renderer = NULL; }
+    if (t->window)   { SDL_DestroyWindow(t->window); t->window = NULL; }
+    TTF_Quit();
+}
+#endif /* VT_SDL */
+
+/* ── Native Win32 window ─────────────────────────────────────────────────── */
+
+#ifdef VT_GDI
+#define VT_CLASS L"GemuVt100"
+
+/* The keys SDL's window maps in process_keydown(), from Win32's; the
+ * printable ones come as WM_CHAR. */
+static void gdi_keydown(Vt100State *t, WPARAM vk) {
+    /* AltGr is Ctrl+Alt: its characters come as WM_CHAR, not as controls */
+    bool ctrl = GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0;
+    switch (vk) {
+    case VK_UP:     key_push(t, 0x05); return;   /* Ctrl-E */
+    case VK_DOWN:   key_push(t, 0x18); return;   /* Ctrl-X */
+    case VK_RIGHT:  key_push(t, 0x04); return;   /* Ctrl-D */
+    case VK_LEFT:   key_push(t, 0x13); return;   /* Ctrl-S */
+    case VK_DELETE: key_push(t, 0x7F); return;
+    case VK_F1:     key_push_str(t, "\x1BOP"); return;
+    case VK_F2:     key_push_str(t, "\x1BOQ"); return;
+    case VK_F3:     key_push_str(t, "\x1BOR"); return;
+    case VK_F4:     key_push_str(t, "\x1BOS"); return;
+    case VK_HOME:   key_push(t, 0x01); return;   /* Ctrl-A */
+    case VK_END:    key_push_str(t, "\x1B[F"); return;
+    case VK_PRIOR:  key_push_str(t, "\x1B[5~"); return;
+    case VK_NEXT:   key_push_str(t, "\x1B[6~"); return;
+    case VK_INSERT: key_push_str(t, "\x1B[2~"); return;
+    case VK_ESCAPE: key_push(t, 0x1B); return;
+    case VK_BACK:   key_push(t, 0x08); return;
+    case VK_TAB:    key_push(t, 0x09); return;
+    case VK_RETURN: key_push(t, 0x0D); return;   /* and the keypad's Enter */
+    default: break;
+    }
+    if (!ctrl) return;
+    if (vk >= 'A' && vk <= 'Z') { key_push(t, (uint8_t)(vk - 'A' + 1)); return; }
+    switch (vk) {
+    case VK_OEM_4:     key_push(t, 0x1B); return;   /* [ */
+    case VK_OEM_5:     key_push(t, 0x1C); return;   /* \ */
+    case VK_OEM_6:     key_push(t, 0x1D); return;   /* ] */
+    case '6':          key_push(t, 0x1E); return;
+    case VK_OEM_MINUS: key_push(t, 0x1F); return;
+    default: break;
+    }
+}
+
+static LRESULT CALLBACK gdi_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Vt100State *t = (Vt100State *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!t) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_KEYDOWN:
+        gdi_keydown(t, wp);
+        return 0;
+    case WM_CHAR:
+        if (wp >= 0x20 && wp < 0x7F) key_push(t, (uint8_t)wp);
+        return 0;
+    case WM_CLOSE:
+        t->should_quit = true;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        BitBlt(dc, 0, 0, WIN_W, WIN_H, t->memdc, 0, 0, SRCCOPY);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;                               /* WM_PAINT covers it all */
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* Its messages, when nothing else on the thread has taken them yet (the
+ * native display's poll dispatches them to gdi_wndproc too). */
+static void gdi_poll_events(Vt100State *t) {
+    MSG m;
+    while (PeekMessageW(&m, t->hwnd, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static bool gdi_create(Vt100State *t, const char *title) {
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    static bool registered;
+    if (!registered) {
+        WNDCLASSW wc = {
+            .lpfnWndProc = gdi_wndproc, .hInstance = inst, .lpszClassName = VT_CLASS,
+            .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
+            .hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)),
+        };
+        registered = RegisterClassW(&wc) != 0;
+        if (!registered) {
+            fprintf(stderr, "vt100: RegisterClass failed (error %lu)\n", (unsigned long)GetLastError());
+            return false;
+        }
+    }
+
+    /* The font SDL's window uses (Hack VT100), for this process only; at
+     * the same size: SDL_ttf's points are pixels (72 dpi). */
+    DWORD n_fonts = 0;
+    t->font_res = AddFontMemResourceEx((void *)vt100_font_ttf, vt100_font_ttf_len, NULL, &n_fonts);
+    t->hfont = CreateFontW(-FONT_SIZE_PT, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                           FIXED_PITCH | FF_MODERN, t->font_res ? L"Hack VT100" : L"Courier New");
+
+    wchar_t wtitle[200];
+    if (!MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 200)) wtitle[0] = 0;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT r = { 0, 0, WIN_W, WIN_H };
+    AdjustWindowRect(&r, style, FALSE);
+    t->hwnd = CreateWindowExW(0, VT_CLASS, wtitle, style, CW_USEDEFAULT, CW_USEDEFAULT,
+                              r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    if (!t->hwnd) {
+        fprintf(stderr, "vt100: CreateWindow failed (error %lu)\n", (unsigned long)GetLastError());
+        return false;
+    }
+
+    HDC dc = GetDC(t->hwnd);
+    t->memdc = CreateCompatibleDC(dc);
+    t->bmp = CreateCompatibleBitmap(dc, WIN_W, WIN_H);
+    ReleaseDC(t->hwnd, dc);
+    if (!t->memdc || !t->bmp) {
+        fprintf(stderr, "vt100: no memory for the terminal's picture\n");
+        return false;
+    }
+    t->old_bmp = SelectObject(t->memdc, t->bmp);
+    if (t->hfont) t->old_font = SelectObject(t->memdc, t->hfont);
+    SetBkMode(t->memdc, TRANSPARENT);
+    TEXTMETRICW tm;
+    GetTextMetricsW(t->memdc, &tm);
+    t->font_ascent = tm.tmAscent;
+    t->font_h = tm.tmHeight;
+
+    SetWindowLongPtrW(t->hwnd, GWLP_USERDATA, (LONG_PTR)t);
+    ShowWindow(t->hwnd, SW_SHOWNOACTIVATE);
+    return true;
+}
+
+static void gdi_destroy(Vt100State *t) {
+    if (t->hwnd) {
+        SetWindowLongPtrW(t->hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(t->hwnd);
+    }
+    if (t->memdc) {
+        if (t->old_font) SelectObject(t->memdc, t->old_font);
+        if (t->old_bmp) SelectObject(t->memdc, t->old_bmp);
+        DeleteDC(t->memdc);
+    }
+    if (t->bmp) DeleteObject(t->bmp);
+    if (t->hfont) DeleteObject(t->hfont);
+    if (t->font_res) RemoveFontMemResourceEx(t->font_res);
+}
+#endif /* VT_GDI */
+
+/* ── Public API ──────────────────────────────────────────────────────────── */
+
+static void vt100_poll(Vt100State *t) {
+    if (!t) return;
+
+#ifdef VT_GDI
+    if (t->gdi) gdi_poll_events(t);
+#endif
+#ifdef VT_SDL
+    if (!t->gdi) sdl_poll_events(t);
+#endif
 
     /* Cursor blink */
-    uint32_t now = SDL_GetTicks();
+    uint32_t now = now_ms(t);
     if ((now - t->last_blink_ms) >= BLINK_MS) {
         t->last_blink_ms = now;
         t->cursor_on     = !t->cursor_on;
@@ -1078,80 +1382,41 @@ static uint32_t vt100_pop_fwd_key(Vt100State *t) {
 
 void vt100_destroy(Vt100State *t) {
     if (!t) return;
-    if (t->font)     { TTF_CloseFont(t->font); t->font = NULL; }
-    if (t->renderer) { SDL_DestroyRenderer(t->renderer); t->renderer = NULL; }
-    if (t->window)   { SDL_DestroyWindow(t->window); t->window = NULL; }
-    TTF_Quit();
+#ifdef VT_GDI
+    if (t->gdi) gdi_destroy(t);
+#endif
+#ifdef VT_SDL
+    if (!t->gdi) sdl_destroy(t);
+#endif
     free(t);
 }
 
 Vt100State *vt100_create(GemuDisplayType dtype, const char *role) {
-    /* In GTK mode the frame cadence is driven by GLib; SDL VSync would
-     * fight GLib's timing and break the cursor blink accumulator. */
     char title[200];
     gemu_window_title(title, sizeof(title), role, false);
-    bool use_vsync = (dtype != GEMU_DISPLAY_GTK);
 
     build_graphics_map();
 
-    /* Ensure SDL video subsystem is up */
-    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
-            fprintf(stderr, "vt100: SDL_InitSubSystem(VIDEO) failed: %s\n", SDL_GetError());
-            return NULL;
-        }
-    }
-
-    if (TTF_Init() < 0) {
-        fprintf(stderr, "vt100: TTF_Init failed: %s\n", TTF_GetError());
-        return NULL;
-    }
-
     Vt100State *t = calloc(1, sizeof(*t));
-    if (!t) { TTF_Quit(); return NULL; }
+    if (!t) return NULL;
 
-    /* Load font from embedded data */
-    SDL_RWops *rw = SDL_RWFromConstMem(
-        vt100_font_ttf,
-        (int)vt100_font_ttf_len);
-    if (!rw) {
-        fprintf(stderr, "vt100: SDL_RWFromConstMem failed\n");
-        free(t); TTF_Quit(); return NULL;
-    }
-
-    t->font = TTF_OpenFontRW(rw, 1 /* freesrc */, FONT_SIZE_PT);
-    if (!t->font) {
-        fprintf(stderr, "vt100: TTF_OpenFontRW failed: %s\n", TTF_GetError());
-        free(t); TTF_Quit(); return NULL;
-    }
-    t->font_ascent = TTF_FontAscent(t->font);
-
-    /* Create window */
-    t->window = SDL_CreateWindow(
-        title,
-        SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        WIN_W, WIN_H,
-        SDL_WINDOW_SHOWN);
-    if (!t->window) {
-        fprintf(stderr, "vt100: SDL_CreateWindow failed: %s\n", SDL_GetError());
-        vt100_destroy(t); return NULL;
-    }
-    t->window_id = SDL_GetWindowID(t->window);
-
-    /* Create renderer.
-     * In GTK mode use software rendering: the accelerated renderer uses OpenGL,
-     * and every SDL_RenderPresent triggers glXSwapBuffers which causes the
-     * compositor to re-composite all windows - making the GTK menu bar flicker. */
-    Uint32 rflags = (dtype == GEMU_DISPLAY_GTK)
-                    ? SDL_RENDERER_SOFTWARE
-                    : (SDL_RENDERER_ACCELERATED | (use_vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
-    t->renderer = SDL_CreateRenderer(t->window, -1, rflags);
-    if (!t->renderer)
-        t->renderer = SDL_CreateRenderer(t->window, -1, SDL_RENDERER_SOFTWARE);
-    if (!t->renderer) {
-        fprintf(stderr, "vt100: SDL_CreateRenderer failed: %s\n", SDL_GetError());
-        vt100_destroy(t); return NULL;
-    }
+    /* The native window beside the native display, and wherever SDL
+     * can't be had (no SDL2.dll; PiXP) */
+#if defined(VT_GDI) && defined(VT_SDL)
+    t->gdi = dtype == GEMU_DISPLAY_WIN32 || gemu_sdl_dll_missing(false);
+#elif defined(VT_GDI)
+    t->gdi = true;
+#endif
+    bool ok = false;
+#ifdef VT_GDI
+    if (t->gdi) ok = gdi_create(t, title);
+#endif
+#ifdef VT_SDL
+    if (!t->gdi) ok = sdl_create(t, title, dtype);
+#else
+    (void)dtype;
+#endif
+    if (!ok) { vt100_destroy(t); return NULL; }
 
     /* Initialise state */
     t->def_fg   = DEFAULT_FG;
@@ -1166,7 +1431,7 @@ Vt100State *vt100_create(GemuDisplayType dtype, const char *role) {
     t->charset_g0     = CS_ASCII;
     t->charset_g1     = CS_ASCII;
     t->state          = STATE_NORMAL;
-    t->last_blink_ms  = SDL_GetTicks();
+    t->last_blink_ms  = now_ms(t);
     t->full_redraw    = true;
 
     /* Fill screen with spaces */
@@ -1187,7 +1452,7 @@ Vt100State *vt100_create(GemuDisplayType dtype, const char *role) {
     return t;
 }
 
-#else /* !HAVE_TTF - spawn xterm (or fall back to stdin/stdout) */
+#else /* neither SDL_ttf nor Windows - spawn xterm (or fall back to stdin/stdout) */
 
 #ifndef _WIN32
 #  if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
@@ -1364,7 +1629,7 @@ static bool vt100_should_quit(Vt100State *t)
 
 static uint32_t vt100_pop_fwd_key(Vt100State *t) { (void)t; return 0; }
 
-#endif /* HAVE_TTF */
+#endif /* HAVE_TTF || _WIN32 */
 
 /* ── GemuSerial adapter (SDL and TTY modes) ──────────────────────────────── */
 

@@ -42,7 +42,7 @@ CORE_SRC = [
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
     'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c',
     'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
-    'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c',
+    'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c', 'core/src/gamepad.c',
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
@@ -280,7 +280,12 @@ FAMILY_SRC_WINMIDI = {
 }
 
 FAMILY_SRC_ROB = {
-    'mos': ['hardware/device/input/rob.c', 'window/rob_window.c'],
+    'mos': ['hardware/device/input/rob.c', 'window/rob_view.c', 'window/rob_window.c'],
+}
+
+# On Windows the R.O.B. window draws with GDI and reads the glTF itself
+FAMILY_SRC_ROB_WIN32 = {
+    'mos': ['hardware/device/input/rob.c', 'window/rob_view.c', 'window/rob_window_win32.c'],
 }
 
 FAMILY_SRC_LUA = {
@@ -510,6 +515,7 @@ def delay_load(ld_parts, names, out_dir, cross, cc):
         print(f'  ({nm} or {dlltool} not found - SDL DLLs linked as usual)')
         return ld_parts, []
     dirs = [p[2:] for p in ld_parts if p.startswith('-L')]
+    x86_32 = re.match(r'i[3-6]86-', run([cc, '-dumpmachine']) or '') is not None
     done = []
     for name in names:
         if f'-l{name}' not in ld_parts:
@@ -519,6 +525,8 @@ def delay_load(ld_parts, names, out_dir, cross, cc):
         syms = run([nm, '-g', implib]) if implib else None
         funcs = sorted({line.split()[-1][len('__imp_'):] for line in (syms or '').splitlines()
                         if ' I __imp_' in line})
+        if x86_32:   # 32-bit x86 C names carry a '_' that a .def leaves off
+            funcs = [f[1:] if f.startswith('_') else f for f in funcs]
         if not funcs:
             print(f'  (lib{name}.dll.a not found - {name}.dll linked as usual)')
             continue
@@ -980,8 +988,24 @@ def main():
     build_dir  = args.build_dir
     bin_dir    = args.bindir
 
+    # ia64 (the Merced core) does its arithmetic in __int128, which only
+    # 64-bit targets have: a default build for a 32-bit one leaves it out
+    int128_note = False
+    if 'ia64' in targets:
+        try:
+            subprocess.run([args.cc, '-x', 'c', '-c', '-', '-o', os.devnull],
+                           input='unsigned __int128 x;\n', text=True, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            if any(a.startswith('--target-list') for a in sys.argv[1:]):
+                die(f'ia64 needs __int128, which {args.cc} lacks (a 32-bit target?)')
+            targets.remove('ia64')
+            int128_note = True
+
     print(f'gemu configure')
     print(f'  families  : {", ".join(targets)}')
+    if int128_note:
+        print(f'  (no ia64: its CPU needs __int128, which {args.cc} lacks)')
     print(f'  compiler  : {args.cc}')
     print()
 
@@ -1094,6 +1118,8 @@ def main():
             have_rob    = True
             assimp_libs = lf or ['-lassimp']
             gl_libs     = gl or ['-lGL']
+    if 'mos' in targets and on_windows:
+        have_rob = check('R.O.B. window (GDI)', True)
 
     have_lua    = False
     lua_cflags  = []
@@ -1245,7 +1271,7 @@ def main():
             ld_parts += ['-lutil']
         if have_alsa:
             ld_parts += alsa_libs
-        if have_rob:
+        if have_rob and not on_windows:
             ld_parts += assimp_libs + gl_libs + ['-lepoxy', '-lm']
         if have_lua:
             ld_parts += lua_libs
@@ -1311,7 +1337,7 @@ def main():
             for src in FAMILY_SRC_WINMIDI.get(tname, []):
                 add(src)
         if have_rob:
-            for src in FAMILY_SRC_ROB.get(tname, []):
+            for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB).get(tname, []):
                 add(src)
         if have_lua:
             for src in FAMILY_SRC_LUA.get(tname, []):
@@ -1507,7 +1533,7 @@ def main():
             print( '  MIDI out  : yes (WinMM)')
         else:
             print(f'  ALSA MIDI : {"yes" if have_alsa else "no (MIDI output disabled)"}')
-        print(f'  ROB 3D    : {"yes (assimp + OpenGL)" if have_rob else "no (assimp or OpenGL not found)"}')
+        print(f'  ROB 3D    : {"yes (GDI)" if have_rob and on_windows else "yes (assimp + OpenGL)" if have_rob else "no (assimp or OpenGL not found)"}')
         print(f'  Lua script: {"yes (-lua for NES)" if have_lua else "no (lua5.1 not found)"}')
     print(f'  debug     : {"yes (-O0 -g)" if args.debug else "no (-O3 -flto)"}')
     print(f'  build dir : {build_dir}/')

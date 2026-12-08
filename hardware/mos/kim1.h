@@ -17,8 +17,8 @@
  *   $1700–$170F  6530 U2 I/O registers (display / keypad / cassette / TTY)
  *   $1710–$177F  6530 U2 + U3 internal 64-byte RAMs (mirrored)
  *   $1740–$174F  6530 U3 I/O registers
- *   $1800–$1BFF  6530-002 ROM (1 KB)
- *   $1C00–$1FFF  6530-003 ROM (1 KB)
+ *   $1800–$1BFF  6530-003 ROM (1 KB: the tape routines)
+ *   $1C00–$1FFF  6530-002 ROM (1 KB: the monitor, and the vectors)
  *   $2000–$FFFF  mirrors of $0000–$1FFF
  *
  * CPU vectors ($FFFA–$FFFF) are decoded to $1FFA–$1FFF thanks to
