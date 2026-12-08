@@ -100,6 +100,16 @@ static void print_usage(const GemuArgsDef *def) {
 
 enum { TABLE_PAGER_MIN_ROWS = 15 };
 
+static void table_row(char *buf, size_t len, const GemuDevDesc *devs,
+                      const GemuDevDesc3 *devs3, int i, int maxw) {
+    if (devs3)
+        snprintf(buf, len, "  %-*s  %s [%s]", maxw, devs3[i].name,
+                 devs3[i].desc, devs3[i].machines);
+    else
+        snprintf(buf, len, "  %-*s  %s", maxw, devs[i].name, devs[i].desc);
+}
+
+#ifndef _WIN32
 static bool text_contains_ci(const char *text, const char *needle) {
     if (!needle[0]) return true;
     for (; *text; text++) {
@@ -112,16 +122,6 @@ static bool text_contains_ci(const char *text, const char *needle) {
     return false;
 }
 
-static void table_row(char *buf, size_t len, const GemuDevDesc *devs,
-                      const GemuDevDesc3 *devs3, int i, int maxw) {
-    if (devs3)
-        snprintf(buf, len, "  %-*s  %s [%s]", maxw, devs3[i].name,
-                 devs3[i].desc, devs3[i].machines);
-    else
-        snprintf(buf, len, "  %-*s  %s", maxw, devs[i].name, devs[i].desc);
-}
-
-#ifndef _WIN32
 static struct termios pager_saved_termios;
 static bool pager_termios_active;
 

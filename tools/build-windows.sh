@@ -134,6 +134,9 @@ build() {
     [ -f $OUT/build.ninja.native ] && mv $OUT/build.ninja.native build.ninja
     ninja -f $OUT/build.ninja
 
+    # the DLLs afresh: one left from an earlier build may be for another
+    # C runtime (a UCRT libwinpthread-1.dll beside an msvcrt gemu.exe)
+    rm -f $BIN/*.dll
     # the DLLs gemu.exe imports that aren't part of Windows, beside it -
     # and those it loads on first use (configure's delay_load()), which
     # objdump doesn't list as imports
@@ -167,6 +170,9 @@ copy_dll() {    # one DLL (if it isn't Windows') and what it imports
     for dir in "$SYSROOT/bin" "$cc_dlls" /usr/$HOST/bin /usr/$HOST/lib; do
         if [ -f "$dir/$1" ]; then
             cp "$dir/$1" $BIN/
+            # without the debug info libsdl.org's DLLs carry (SDL2_ttf.dll:
+            # 65 of its 67 MB); the code is the same
+            $HOST-strip --strip-debug "$BIN/$1"
             copy_dlls "$BIN/$1"
             return
         fi

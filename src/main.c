@@ -97,7 +97,11 @@ static void print_usage(const char *prog) {
     fprintf(f, "\n");
 
     fprintf(f, "Display options:\n");
+#ifdef _WIN32
+    OPT("-display <type>",    "Display backend: win32 | sdl | gtk | curses | none (use -display ? to list)");
+#else
     OPT("-display <type>",    "Display backend: sdl | gtk | curses | none (use -display ? to list)");
+#endif
     OPT("-scale N",           "Window scale factor");
     OPT("-vnc <addr>",        "Start VNC server on <addr> (use -vnc ? for address format)");
     fprintf(f, "\n");

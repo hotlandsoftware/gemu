@@ -1415,10 +1415,44 @@ def main():
     test_dev_types = device_types(DEVICE_TYPE_XML + TEST_DEVICE_TYPE_XML)
 
     lines.append('')
+    # Windows: the icon and version information (packaging/windows/gemu.rc),
+    # in every .exe.  The version comes from gemu.h through a header written
+    # here (windres can't take a quoted string in -D everywhere); gemu.h
+    # changing reruns configure.
+    win_res = ''
+    if on_windows:
+        windres = f'{args.cross}-windres' if args.cross else 'windres'
+        if shutil.which(windres):
+            gemu_h = open('core/include/gemu/gemu.h').read()
+            def gemu_ver(name):
+                m = re.search(rf'^#define GEMU_VERSION_{name}\s+"?([^"\s]*)', gemu_h, re.M)
+                return m.group(1) if m else ''
+            num = '.'.join(gemu_ver(n) for n in ('MAJOR', 'MINOR', 'PATCH'))
+            stage = gemu_ver('STAGE')
+            os.makedirs(build_dir, exist_ok=True)
+            with open(os.path.join(build_dir, 'gemu_version.rc.h'), 'w') as f:
+                f.write(f'#define GEMU_MAJOR {gemu_ver("MAJOR")}\n'
+                        f'#define GEMU_MINOR {gemu_ver("MINOR")}\n'
+                        f'#define GEMU_PATCH {gemu_ver("PATCH")}\n'
+                        f'#define GEMU_VERSION_TEXT "{num}{" " + stage if stage else ""}"\n')
+            win_res = f'{build_dir}/packaging/windows/gemu.res.o'
+            lines += [
+                '# The Windows resources (icon, version information).',
+                'rule windres',
+                f'  command = {windres} -I packaging/windows -I {build_dir} -O coff $in -o $out',
+                '  description = WINDRES $in',
+                f'build {win_res}: windres packaging/windows/gemu.rc | packaging/windows/gemu.ico '
+                f'{build_dir}/gemu_version.rc.h',
+                '',
+            ]
+            lines[lines.index(f'build build.ninja: reconfigure configure {" ".join(data_xml_files)}')] += \
+                ' core/include/gemu/gemu.h'
+        check('Windows icon and version (windres)', bool(win_res))
+    res_link = f' {win_res}' if win_res else ''
     # a Windows linker writes gemu.exe whatever it is told; name it so, or
     # ninja would relink every time (native MSYS2 builds keep the old name)
     binary = f'{bin_dir}/gemu.exe' if cross_windows else f'{bin_dir}/gemu'
-    lines.append(f'build {binary}: link {" ".join(all_objs)}')
+    lines.append(f'build {binary}: link {" ".join(all_objs)}{res_link}')
     lines.append(f'  LDFLAGS = {ldflags}')
     lines.append(f'build gemu: phony {binary}')
     for tname in targets:
@@ -1447,7 +1481,7 @@ def main():
                 die(f'--nosse-runtime: no libmingwex.a in {rt_lib}')
             rt = f'-B{rt_lib}/ -L{rt_lib}'
         nosse_binary = f'{bin_dir}/gemu-nosse.exe'
-        lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}')
+        lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}{res_link}')
         # NT 4 starts it: its header says 4.0 (after ldflags' 5.0: the last wins)
         nt4 = ('-Wl,--major-os-version,4 -Wl,--minor-os-version,0 '
                '-Wl,--major-subsystem-version,4 -Wl,--minor-subsystem-version,0')
@@ -1460,7 +1494,7 @@ def main():
     img_obj = f'{build_dir}/src/gemu_img.o'
     lines.append(f'build {img_obj}: cc src/gemu_img.c')
     lines.append(f'  CFLAGS = {unified_cflags}')
-    lines.append(f'build {img_binary}: link {img_obj}')
+    lines.append(f'build {img_binary}: link {img_obj}{res_link}')
     lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
@@ -1565,7 +1599,7 @@ def main():
     print(f'  binary    : {binary}, {img_binary}' + (f', {nosse_binary}' if nosse_binary else ''))
     print(f'  families  : {", ".join(targets)}')
     print(f'  SDL2      : {"yes" if args.sdl else "no"}')
-    print(f'  Window icon: {"yes (SDL2_image)" if have_sdl_image else "no"}')
+    print(f'  Window icon: {"yes (gemu.exe resource)" if win_res else "yes (SDL2_image)" if have_sdl_image else "no"}')
     print(f'  -rom *.zip  : {"yes (libzip)" if have_libzip else "no"}')
     print(f'  -netdev user: {"yes (libslirp)" if have_slirp else "no"}')
     print(f'  GTK 3     : {"yes" if want_gtk else "no"}')

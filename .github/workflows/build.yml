@@ -23,7 +23,7 @@ jobs:
             libsdl2-dev libsdl2-ttf-dev libncurses-dev
 
       - name: Configure
-        run: ./configure --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80"
+        run: ./configure --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80,engine"
 
       - name: Build
         run: ninja
@@ -35,7 +35,11 @@ jobs:
         run: python3 tools/check-third-party.py
 
       - name: Package
-        run: tar czf gemu-linux-x86_64.tar.gz -C bin gemu gemu-img gemu-chip8 gemu-mos gemu-rca gemu-ia64 gemu-x86 gemu-mitsu gemu-other gemu-z80
+        # with the R.O.B. window's model, which gemu finds in mdl/rob (run it
+        # from the folder the archive is unpacked in)
+        run: >-
+          tar czf gemu-linux-x86_64.tar.gz -C bin gemu gemu-img gemu-chip8 gemu-mos gemu-rca
+          gemu-ia64 gemu-x86 gemu-mitsu gemu-other gemu-z80 gemu-engine -C .. mdl/rob/ROB.gltf mdl/rob/ROB.bin
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -65,7 +69,7 @@ jobs:
             mingw-w64-x86_64-python
 
       - name: Configure
-        run: python3 configure --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80"
+        run: python3 configure --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80,engine"
 
       - name: Build
         run: ninja
@@ -75,11 +79,23 @@ jobs:
 
       - name: Gather runtime DLLs
         run: |
-          for exe in bin/*.exe; do
+          # SDL2.dll (and SDL2_ttf.dll) load on first use (configure's
+          # delay_load(): build/delayload/*.def), so ldd doesn't list them
+          for def in build/delayload/*.def; do
+            [ -f "$def" ] || continue
+            dll=$(awk '/^LIBRARY/ {print $2}' "$def")
+            cp -n "/mingw64/bin/$dll" bin/
+          done
+          for exe in bin/*.exe bin/*.dll; do
             { ldd "$exe" 2>/dev/null || true; } | awk '/mingw64/{print $3}' | while IFS= read -r dll; do
               cp -n "$dll" bin/ 2>/dev/null || true
             done
           done
+          # the R.O.B. window's model (gemu looks in mdl/rob, then beside gemu.exe)
+          mkdir -p bin/mdl/rob
+          cp mdl/rob/ROB.gltf mdl/rob/ROB.bin bin/mdl/rob/
+          # without the debug info some DLLs carry (the code is the same)
+          strip --strip-debug bin/*.dll
 
       - name: Package
         shell: pwsh
@@ -122,7 +138,7 @@ jobs:
       # SDL2_ttf: as the i686 job, which has no SDL2_ttf.dll to ship
       - name: Build
         env:
-          CONFIGURE_ARGS: --target-list=chip8,mos,rca,x86,mitsu,other,z80 --disable-ttf
+          CONFIGURE_ARGS: --target-list=chip8,mos,rca,x86,mitsu,other,z80,engine --disable-ttf
         run: tools/build-windows.sh --32
 
       - name: No SSE left
@@ -184,7 +200,7 @@ jobs:
       # subsystem version (5.0).
       - name: Configure
         run: >-
-          python3 configure --target-list="chip8,mos,rca,x86,mitsu,other,z80" --disable-crypto
+          python3 configure --target-list="chip8,mos,rca,x86,mitsu,other,z80,engine" --disable-crypto
           --extra-cflags="-D_WIN32_WINNT=0x0502 -DWINVER=0x0502"
 
       - name: Build
@@ -198,7 +214,15 @@ jobs:
         # the PE import tables with objdump instead (recursively, resolving
         # against /mingw32/bin; system DLLs are not there and get skipped).
         run: |
+          # SDL2.dll loads on first use (configure's delay_load():
+          # build/delayload/*.def), so it's not in gemu.exe's import table
           queue=(bin/*.exe)
+          for def in build/delayload/*.def; do
+            [ -f "$def" ] || continue
+            dll=$(awk '/^LIBRARY/ {print $2}' "$def")
+            cp -n "/mingw32/bin/$dll" bin/
+            queue+=("/mingw32/bin/$dll")
+          done
           seen=" "
           while [ ${#queue[@]} -gt 0 ]; do
             f="${queue[0]}"; queue=("${queue[@]:1}")
@@ -211,6 +235,11 @@ jobs:
               fi
             done
           done
+          # the R.O.B. window's model (gemu looks in mdl/rob, then beside gemu.exe)
+          mkdir -p bin/mdl/rob
+          cp mdl/rob/ROB.gltf mdl/rob/ROB.bin bin/mdl/rob/
+          # without the debug info some DLLs carry (the code is the same)
+          strip --strip-debug bin/*.dll
           echo "Bundled:"; ls -la bin/
 
       # gemu-nosse.exe beside gemu.exe: it needs no DLLs but Windows' own

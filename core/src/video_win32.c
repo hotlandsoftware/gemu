@@ -498,7 +498,7 @@ static bool register_class(HINSTANCE inst) {
         .style         = CS_HREDRAW | CS_VREDRAW,
         .lpfnWndProc   = video_wndproc,
         .hInstance     = inst,
-        .hIcon         = LoadIconW(inst, MAKEINTRESOURCEW(1)),   /* packaging/gemu.rc */
+        .hIcon         = LoadIconW(inst, MAKEINTRESOURCEW(1)),   /* packaging/windows/gemu.rc */
         .hCursor       = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
         .lpszClassName = VIDEO_CLASS,
     };
