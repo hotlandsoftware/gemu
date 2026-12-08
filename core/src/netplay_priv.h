@@ -7,6 +7,7 @@
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
 typedef SOCKET np_sock_t;
 #  define NP_BAD_SOCK INVALID_SOCKET
 #  define np_closesocket closesocket

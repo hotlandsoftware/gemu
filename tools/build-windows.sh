@@ -10,14 +10,15 @@
 # Debian/Ubuntu: apt install gcc-mingw-w64-x86-64, or -i686 for --32) and,
 # for "run", Wine.
 #
-# The 32-bit build (i686) is for 32-bit Windows, XP on.  It leaves out the
+# The 32-bit build (i686) is for 32-bit Windows, 2000 on (what first came
+# in XP goes through core/src/win32_compat.c).  It leaves out the
 # ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
 # everything else is the same.
 #
 # Which Windows it runs on depends on the compiler's C runtime.  Built
 # against msvcrt.dll (Debian/Ubuntu's MinGW-w64, llvm-mingw's msvcrt
-# releases) it runs on everything from Windows XP (x64 Edition for the
-# 64-bit build) on; against
+# releases) it runs on everything from Windows 2000 (XP x64 Edition for
+# the 64-bit build) on; against
 # the Universal C Runtime (Arch's, api-ms-win-crt-*.dll) it needs Windows
 # 10, or Vista SP2 to 8.1 with update KB2999226.  llvm-mingw's msvcrt
 # build is used when there's one in ~/toolchains (or LLVM_MINGW=DIR).
@@ -105,7 +106,7 @@ build() {
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \
              "SP2 to 8.1 with KB2999226; an msvcrt compiler (llvm-mingw msvcrt) makes" \
-             "one for XP x64 on"
+             "one for 2000 (32-bit) or XP x64 on"
     fi
 }
 

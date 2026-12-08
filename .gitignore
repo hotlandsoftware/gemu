@@ -17,3 +17,5 @@ bin-win/
 bin-gtk/
 __pycache__/
 .work
+build-win32/
+bin-win32/

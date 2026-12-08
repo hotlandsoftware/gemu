@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include "gemu/win32_compat.h"   /* SetWindowSubclass on Windows 2000 too */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -58,6 +58,7 @@ CORE_SRC_WIN32 = [
     'core/src/input_dialog_win32.c',
     'core/src/win32_delayload.c',   # SDL2.dll loads or not: the fallback, the error
     'core/src/audio_out_win32.c',   # waveOut audio without SDL2.dll
+    'core/src/win32_compat.c',      # XP's calls, or Windows 2000's ways
 ]
 
 CORE_SRC_GTK = [
@@ -1190,13 +1191,14 @@ def main():
     if args.extra_cflags:
         base_cflags += ' ' + args.extra_cflags
     base_ldflags = '-pthread' + ('' if args.debug else ' -flto')
-    # Windows: the oldest Windows the .exe says it runs on - XP (5.1), or
+    # Windows: the oldest Windows the .exe says it runs on - 2000 (5.0), or
     # XP x64 / Server 2003 (5.2) for 64-bit - whatever the linker's default
-    # (lld's is Vista, 6.0, which XP refuses to start)
+    # (lld's is Vista, 6.0, which older Windows refuses to start).  What
+    # first came in XP goes through core/src/win32_compat.c.
     win_version_ldflags = ''
     if on_windows:
         machine = run([args.cc, '-dumpmachine']) or ''
-        ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '5.1'
+        ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '5.0'
         major, minor = ver.split('.')
         win_version_ldflags = (f'-Wl,--major-os-version,{major} -Wl,--minor-os-version,{minor} '
                                f'-Wl,--major-subsystem-version,{major} '

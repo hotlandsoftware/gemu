@@ -7,6 +7,7 @@
 #  define FD_SETSIZE 1024          /* as net.c: must precede winsock2.h */
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
 typedef SOCKET ws_sock;
 #  define WS_BAD_SOCK INVALID_SOCKET
 #  define ws_close_sock closesocket

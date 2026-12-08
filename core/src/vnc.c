@@ -27,6 +27,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
 typedef SOCKET sock_t;
 #  define INVALID_SOCK    INVALID_SOCKET
 #  define sock_close(s)   closesocket(s)
