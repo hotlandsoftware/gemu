@@ -78,10 +78,10 @@ static void make_tables(void) {
     if (expand8[1]) return;
     for (unsigned b = 0; b < 256; b++)
         for (unsigned i = 0; i < 8; i++)
-            if (b & (0x80u >> i)) expand8[b] |= (uint64_t)0xFF << (8 * i);
-    for (unsigned n = 0; n < 16; n++)
+            if (b & (0x80u >> i)) ((uint8_t *)&expand8[b])[i] = 0xFF;   /* bytes, not shifts: */
+    for (unsigned n = 0; n < 16; n++)                   /* memory order on any host */
         for (unsigned i = 0; i < 4; i++)
-            if (n & (0x8u >> i)) expand16[n] |= (uint64_t)0xFFFF << (16 * i);
+            if (n & (0x8u >> i)) memset((uint8_t *)&expand16[n] + 2 * i, 0xFF, 2);
 }
 static inline void put8(uint8_t *o, uint64_t mask, uint64_t fg, uint64_t bg) {
     uint64_t v = (mask & fg) | (~mask & bg);
@@ -182,10 +182,9 @@ static void render_graphics(const CgaDevice *c, uint8_t *px, int fb_w, int lines
     }
     uint64_t four[256];                          /* a byte's four pixels, each doubled */
     for (unsigned b = 0; b < 256; b++) {
-        uint64_t v = 0;
+        uint8_t *v = (uint8_t *)&four[b];        /* memory order, any host */
         for (unsigned i = 0; i < 4; i++)
-            v |= (uint64_t)(pal[(b >> (6 - 2 * i)) & 3] * 0x0101u) << (16 * i);
-        four[b] = v;
+            v[2 * i] = v[2 * i + 1] = pal[(b >> (6 - 2 * i)) & 3];
     }
     for (int y = 0; y < 200 && y < lines; y++) {
         const uint8_t *src = gfx_line(c, y);

@@ -146,7 +146,7 @@ static void make_expand8(void) {
     if (expand8[1]) return;
     for (unsigned b = 0; b < 256; b++)
         for (unsigned i = 0; i < 8; i++)
-            if (b & (0x80u >> i)) expand8[b] |= (uint64_t)0xFF << (8 * i);
+            if (b & (0x80u >> i)) ((uint8_t *)&expand8[b])[i] = 0xFF;   /* memory order, any host */
 }
 #define ALL8(n) ((uint64_t)(n) * 0x0101010101010101ull)
 

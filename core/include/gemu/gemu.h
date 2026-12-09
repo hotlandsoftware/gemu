@@ -2,11 +2,12 @@
 
 #define GEMU_VERSION_MAJOR 0
 #define GEMU_VERSION_MINOR 0
-#define GEMU_VERSION_PATCH 1
-/* STAGE is "" for a release, or "RC1", "RC2"... for the candidates before
- * one; STR is the numbers, then " " and STAGE when STAGE isn't "". */
-#define GEMU_VERSION_STAGE ""
-#define GEMU_VERSION_STR   "0.0.1"
+#define GEMU_VERSION_PATCH 2
+/* STAGE is "" for a release, "A" while the next one is in development
+ * (alpha), or "RC1", "RC2"... for the candidates before it; STR is the
+ * numbers, then " " and STAGE when STAGE isn't "". */
+#define GEMU_VERSION_STAGE "A"
+#define GEMU_VERSION_STR   "0.0.2 A"
 
 #define GEMU_UNUSED(x) ((void)(x))
 
