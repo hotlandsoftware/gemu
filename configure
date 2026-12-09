@@ -20,7 +20,8 @@ Options:
                        without SSE and Windows NT 4 (x87 floating point)
   --nosse-runtime=DIR  link gemu-nosse.exe against the mingw-w64 runtime and
                        winpthreads (static) built without SSE in DIR, not the
-                       compiler's (tools/build-windows.sh --32 makes one)
+                       compiler's, and gemu.exe against its winpthreads
+                       (DIR/pthread) (tools/build-windows.sh --32 makes one)
   --cc=CC              C compiler (default: gcc)
   --extra-cflags=F     append extra compiler flags
   --extra-ldflags=F    append extra linker flags
@@ -1198,16 +1199,17 @@ def main():
     if args.extra_cflags:
         base_cflags += ' ' + args.extra_cflags
     base_ldflags = '-pthread' + ('' if args.debug else ' -flto')
-    # Windows: the oldest Windows the .exe says it runs on - 2000 (5.0), or
-    # XP x64 / Server 2003 (5.2) for 64-bit - whatever the linker's default
-    # (lld's is Vista, 6.0, which older Windows refuses to start).  What
-    # first came in XP goes through core/src/win32_compat.c.
+    # Windows: the oldest Windows the .exe says it runs on - 4.0 (95 and
+    # NT 4) for 32-bit, or XP x64 / Server 2003 (5.2) for 64-bit - whatever
+    # the linker's default (lld's is Vista, 6.0, which older Windows refuses
+    # to start).  What newer Windows brought goes through
+    # core/src/win32_compat.c.
     win_version_ldflags = ''
     if args.nosse and not on_windows:
         die('--enable-nosse is for 32-bit Windows builds (--cross=i686-w64-mingw32)')
     if on_windows:
         machine = run([args.cc, '-dumpmachine']) or ''
-        ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '5.0'
+        ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '4.0'
         if args.nosse and not re.match(r'i[3-6]86-', machine):
             die(f'--enable-nosse is for 32-bit x86 Windows builds (the compiler targets {machine})')
         major, minor = ver.split('.')
@@ -1290,6 +1292,14 @@ def main():
             ld_parts += lua_libs
     if on_windows:
         ld_parts += ['-lws2_32', '-mconsole', win_version_ldflags]
+        # --nosse-runtime's winpthreads for gemu.exe as well, linked in: the
+        # compiler's libwinpthread-1.dll makes its locks with calls that
+        # are stubs on 95/98/ME (tools/build-windows.sh: its own doesn't)
+        if args.nosse_runtime:
+            pthread_dir = os.path.abspath(os.path.join(args.nosse_runtime, 'pthread'))
+            if not os.path.isfile(os.path.join(pthread_dir, 'libpthread.a')):
+                die(f'--nosse-runtime: no libpthread.a in {pthread_dir}')
+            ld_parts.insert(0, f'-L{pthread_dir}')
         # -display win32 (gemu_display_win32.c): GDI drawing, the file
         # dialog, timeBeginPeriod for millisecond Sleep(), and the list
         # views of its Game Genie and netplay windows
@@ -1312,6 +1322,16 @@ def main():
                 # without SDL2.dll, gemu says so and opens -display win32
                 # (core/src/win32_delayload.c)
                 unified_cflags += ' -DGEMU_DELAY_SDL'
+        # 32-bit: ws2_32.dll (Winsock 2) loaded on first use too - Windows
+        # 95 has it only with the Winsock 2 update; without it the hook in
+        # core/src/win32_delayload.c gives wsock32.dll (Winsock 1.1, which
+        # has every call gemu makes) instead.  lld delays a DLL of any
+        # import library; GNU ld (MSYS2) links it as usual.
+        x86_32 = re.match(r'i[3-6]86-', run([args.cc, '-dumpmachine']) or '') is not None
+        lld = '--delayload' in (run([args.cc, '-Wl,--help']) or '')
+        if x86_32 and check('delay-loading ws2_32.dll (wsock32.dll without it)', lld):
+            ld_parts.append('-Wl,--delayload=ws2_32.dll')
+            unified_cflags += ' -DGEMU_DELAY_WS2'
         ld_parts = [p for p in ld_parts if p != '-lSDL2main']
     ldflags = ' '.join(ld_parts)
 
@@ -1482,10 +1502,7 @@ def main():
             rt = f'-B{rt_lib}/ -L{rt_lib}'
         nosse_binary = f'{bin_dir}/gemu-nosse.exe'
         lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}{res_link}')
-        # NT 4 starts it: its header says 4.0 (after ldflags' 5.0: the last wins)
-        nt4 = ('-Wl,--major-os-version,4 -Wl,--minor-os-version,0 '
-               '-Wl,--major-subsystem-version,4 -Wl,--minor-subsystem-version,0')
-        lines.append(f'  LDFLAGS = {rt} {ldflags} {nosse_flags} {nt4}')
+        lines.append(f'  LDFLAGS = {rt} {ldflags} {nosse_flags}')
         lines.append(f'build gemu-nosse: phony {nosse_binary}')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's

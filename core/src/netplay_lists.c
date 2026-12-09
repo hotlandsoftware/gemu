@@ -143,7 +143,7 @@ void netplay_refresh_servers(Netplay *np) {
     if (np->list_running) { pthread_join(np->list_thread, NULL); np->list_running = false; }
 #ifdef _WIN32
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;   /* no Winsock: no list */
 #endif
     pthread_mutex_lock(&np->lock);
     np->list_busy = true;

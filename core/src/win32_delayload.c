@@ -7,6 +7,14 @@
  * (SDL_Init, SDL_GetTicks, ...) get the stand-ins below, as PiXP's
  * compat/SDL2 gives them, through the delay-load helper's failure hook.
  *
+ * The 32-bit builds load ws2_32.dll (Winsock 2) on first use as well
+ * (GEMU_DELAY_WS2): Windows 95 has it only with the Winsock 2 update.
+ * Without it, wsock32.dll (Winsock 1.1, in every 95) is used in its place:
+ * it has every socket call gemu makes, by the same names.  Without either,
+ * WSAStartup and the calls made before it say Winsock isn't there, so
+ * netplay, VNC, the monitor's TCP port and the rest fail as they would
+ * with no network - and the rest of gemu runs.
+ *
  * Otherwise a call into a DLL that can't be loaded, or a function it lacks
  * (an older SDL2.dll), or one with no stand-in, would make the helper raise
  * an exception and gemu just vanish: the hook says which DLL it was, then
@@ -15,6 +23,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef GEMU_DELAY_WS2
+#include <winsock2.h>
+#endif
 #include <delayimp.h>
 #include <stdio.h>
 #include <string.h>
@@ -164,10 +175,83 @@ static FARPROC standin(const char *dll, const char *fn) {
 }
 #endif /* GEMU_DELAY_SDL */
 
+#ifdef GEMU_DELAY_WS2
+/* ── Winsock: wsock32.dll without ws2_32.dll, stand-ins without either ──── */
+
+static int WSAAPI ws_startup(WORD version, LPWSADATA data) {
+    (void)version;
+    if (data) memset(data, 0, sizeof *data);
+    return WSASYSNOTREADY;
+}
+static int WSAAPI ws_cleanup(void) { return SOCKET_ERROR; }
+static int WSAAPI ws_get_last_error(void) { return WSASYSNOTREADY; }
+static SOCKET WSAAPI ws_socket(int af, int type, int protocol) {
+    (void)af; (void)type; (void)protocol;
+    return INVALID_SOCKET;
+}
+static int WSAAPI ws_closesocket(SOCKET s) { (void)s; return SOCKET_ERROR; }
+static struct hostent *WSAAPI ws_gethostbyname(const char *name) { (void)name; return NULL; }
+static u_short WSAAPI ws_htons(u_short v) { return (u_short)(v << 8 | v >> 8); }
+static u_long WSAAPI ws_htonl(u_long v) {
+    return v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24;
+}
+static unsigned long WSAAPI ws_inet_addr(const char *cp) { (void)cp; return INADDR_NONE; }
+
+static const struct { const char *name; void (*fn)(void); } ws_standins[] = {
+#define S(name, fn) { #name, (void (*)(void))(fn) }
+    S(WSAStartup, ws_startup),       S(WSACleanup, ws_cleanup),
+    S(WSAGetLastError, ws_get_last_error),
+    S(socket, ws_socket),            S(closesocket, ws_closesocket),
+    S(gethostbyname, ws_gethostbyname),
+    S(htons, ws_htons),              S(ntohs, ws_htons),
+    S(htonl, ws_htonl),              S(ntohl, ws_htonl),
+    S(inet_addr, ws_inet_addr),
+#undef S
+};
+
+#ifndef GEMU_WS2_DLL
+#define GEMU_WS2_DLL "ws2_32.dll"     /* another name: a test of the fallback */
+#endif
+static bool is_ws2(const char *dll) { return dll && _stricmp(dll, GEMU_WS2_DLL) == 0; }
+
+/* For the helper's dliFailLoadLib on ws2_32.dll: wsock32.dll, or gemu.exe
+ * (which exports nothing: each call then comes back as dliFailGetProc, for
+ * a stand-in) */
+static HMODULE ws2_instead(void) {
+    static volatile LONG told;
+    HMODULE ws = LoadLibraryA("wsock32.dll");
+    if (ws) return ws;
+    if (!InterlockedExchange(&told, 1)) {
+        fprintf(stderr, "gemu: no Winsock (neither ws2_32.dll nor wsock32.dll): "
+                        "networking is off\n");
+        fflush(stderr);
+    }
+    return GetModuleHandleA(NULL);
+}
+
+static FARPROC ws_standin(const char *fn) {
+    for (size_t i = 0; fn && i < sizeof(ws_standins) / sizeof(ws_standins[0]); i++)
+        if (strcmp(ws_standins[i].name, fn) == 0) return (FARPROC)ws_standins[i].fn;
+    return NULL;
+}
+#endif /* GEMU_DELAY_WS2 */
+
 static FARPROC WINAPI delay_load_failed(unsigned notify, PDelayLoadInfo info) {
     char msg[300], detail[200] = "";
     const char *dll = info && info->szDll ? info->szDll : "a DLL";
     const char *fn = info && info->dlp.fImportByName ? info->dlp.szProcName : NULL;
+#ifdef GEMU_DELAY_WS2
+    if (is_ws2(dll) && notify == dliFailLoadLib) return (FARPROC)ws2_instead();
+    if (is_ws2(dll) && notify == dliFailGetProc && info && info->hmodCur == GetModuleHandleA(NULL)) {
+        FARPROC s = ws_standin(fn);
+        if (s) return s;
+        /* a call needing a socket, which none of the stand-ins ever made */
+        snprintf(msg, sizeof(msg), "No Winsock: %s needs ws2_32.dll or wsock32.dll.",
+                 fn ? fn : "a network call");
+        report(msg, "", MB_ICONERROR);
+        ExitProcess(1);
+    }
+#endif
 #ifdef GEMU_DELAY_SDL
     FARPROC s = standin(dll, fn);
     if (s && notify == dliFailLoadLib) {

@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include "gemu/win32_compat.h"   /* CreateEventW on 95/98/ME */
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>

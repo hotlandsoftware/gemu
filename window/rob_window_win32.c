@@ -12,6 +12,7 @@
 #include "cJSON.h"
 #include <windows.h>
 #include <windowsx.h>
+#include "gemu/win32_compat.h"   /* the W calls on 95/98/ME */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

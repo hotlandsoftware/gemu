@@ -109,7 +109,7 @@ jobs:
           retention-days: 7
 
   # gemu-nosse.exe: the i686 build without SSE (Pentium Pro / II, Athlon,
-  # Windows NT 4).  Cross-compiled with llvm-mingw, as tools/build-windows.sh
+  # Windows 95 and NT 4).  Cross-compiled with llvm-mingw, as tools/build-windows.sh
   # does locally - it also builds the mingw-w64 runtime and winpthreads
   # without SSE, as the toolchain's are SSE2 throughout - with the i686
   # job's machines; that job puts it in its zip.
@@ -194,14 +194,27 @@ jobs:
           rm -rf "$f" SDL2-$SDL2_VERSION
           pkg-config --modversion sdl2
 
-      # Windows 2000 on (XP's calls go through core/src/win32_compat.c): no
-      # OpenSSL (it hard-imports Vista+ SRW locks), Windows headers pinned to
-      # 5.2 so Vista-only APIs fail at compile time; configure sets the PE
-      # subsystem version (5.0).
+      # winpthreads linked in, its locks made with the ANSI calls: the
+      # Unicode ones it uses are stubs on 95/98/ME, and always unnamed, so
+      # the same thing (as tools/build-windows.sh does for its own)
+      - name: winpthreads for 95/98/ME
+        run: |
+          mkdir -p "$HOME/pthread9x"
+          for lib in libwinpthread.a libpthread.a; do
+            objcopy --redefine-sym __imp__CreateEventW@16=__imp__CreateEventA@16 \
+                    --redefine-sym __imp__CreateMutexW@12=__imp__CreateMutexA@12 \
+                    "/mingw32/lib/$lib" "$HOME/pthread9x/$lib"
+          done
+
+      # Windows 95 and NT 4 on (newer Windows' calls go through
+      # core/src/win32_compat.c): no OpenSSL (it hard-imports Vista+ SRW
+      # locks), Windows headers pinned to 5.2 so Vista-only APIs fail at
+      # compile time; configure sets the PE subsystem version (4.0).
       - name: Configure
         run: >-
           python3 configure --target-list="chip8,mos,rca,x86,mitsu,other,z80,engine" --disable-crypto
           --extra-cflags="-D_WIN32_WINNT=0x0502 -DWINVER=0x0502"
+          --extra-ldflags="-L$HOME/pthread9x"
 
       - name: Build
         run: ninja

@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include "gemu/win32_compat.h"   /* joyGetDevCapsW on 95/98/ME */
 #include "gemu/sdl_dll.h"
 #endif
 

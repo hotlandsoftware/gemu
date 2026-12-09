@@ -1,15 +1,19 @@
 /*
- * win32_compat.c - the XP calls, made so gemu.exe also runs on Windows 2000
- * (gemu/win32_compat.h, gemu/win32_net.h).  Each wrapper asks the Windows
- * version: 5.1 (XP) or later, the XP function, looked up in its DLL at run
- * time; before that, the Windows 2000 way.
+ * win32_compat.c - gemu/win32_compat.h and gemu/win32_net.h: the calls
+ * newer Windows has, made so the 32-bit gemu.exe also runs on Windows 2000,
+ * NT 4 and 95/98/ME.  Each wrapper asks the Windows version: where the
+ * call is there, it is made (looked up at run time when the oldest Windows
+ * lacks it); before that, the older Windows' way.
  */
 #ifdef _WIN32
 #define FD_SETSIZE 1024          /* as net.c: must precede winsock2.h */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <shlwapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,51 +30,65 @@
 #undef GetAncestor
 #undef AddFontMemResourceEx
 #undef RemoveFontMemResourceEx
+#undef TrackMouseEvent
+#ifndef _WIN64
+#undef CreateWindowExW
+#undef RegisterClassW
+#undef RegisterClassExW
+#undef DefWindowProcW
+#undef SendMessageW
+#undef GetMessageW
+#undef PeekMessageW
+#undef DispatchMessageW
+#undef IsDialogMessageW
+#undef GetWindowLongW
+#undef SetWindowLongW
+#undef SetWindowTextW
+#undef GetWindowTextW
+#undef GetWindowTextLengthW
+#undef AppendMenuW
+#undef InsertMenuItemW
+#undef LoadIconW
+#undef LoadCursorW
+#undef SystemParametersInfoW
+#undef GetModuleHandleW
+#undef GetModuleFileNameW
+#undef CreateEventW
+#undef CreateFontW
+#undef GetTextMetricsW
+#undef _wfopen
+#undef joyGetDevCapsW
+#endif
 
 #ifndef AI_NUMERICSERV
 #  define AI_NUMERICSERV 0x0008
 #endif
 
-bool gemu_win_at_least(unsigned major, unsigned minor) {
-    /* Asked once; the answer never changes (two threads asking first both
-     * work it out, alike).  GetVersionEx tells an 8.1-or-later Windows as 6.2
-     * without a manifest saying otherwise: still "later than XP". */
-    static volatile LONG ver;    /* major << 8 | minor, 0 until asked */
+/* major << 8 | minor, and 0x10000 on 9x; asked once, the answer never
+ * changes (two threads asking first both work it out, alike).
+ * GetVersionExA: 9x's GetVersionExW may be one of its stubs.  GetVersionEx
+ * tells an 8.1-or-later Windows as 6.2 without a manifest saying otherwise:
+ * still "later than XP". */
+static LONG win_version(void) {
+    static volatile LONG ver;    /* 0 until asked */
     if (!ver) {
-        OSVERSIONINFOW vi = { .dwOSVersionInfoSize = sizeof vi };
-        LONG v = GetVersionExW(&vi) ? (LONG)(vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF))
-                                    : 0x0500;
+        OSVERSIONINFOA vi = { .dwOSVersionInfoSize = sizeof vi };
+        LONG v = 0x0500;
+        if (GetVersionExA(&vi)) {
+            v = (LONG)(vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF));
+            if (vi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) v |= 0x10000;
+        }
         InterlockedExchange(&ver, v);
     }
-    return (unsigned)ver >= (major << 8 | minor);
+    return ver;
 }
 
-/* ── comctl32: subclassing ───────────────────────────────────────────────── */
-
-typedef BOOL (WINAPI *SetSubclassFn)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
-typedef LRESULT (WINAPI *DefSubclassFn)(HWND, UINT, WPARAM, LPARAM);
-
-/* By name from XP on; Windows 2000's comctl32 (5.81) exports them by
- * ordinal only - the same ordinals XP's still has. */
-static FARPROC comctl32_proc(const char *name, WORD ordinal) {
-    HMODULE cc = GetModuleHandleA("comctl32.dll");
-    if (!cc) cc = LoadLibraryA("comctl32.dll");
-    if (!cc) return NULL;
-    return GetProcAddress(cc, gemu_win_at_least(5, 1) ? name : (LPCSTR)(ULONG_PTR)ordinal);
+bool gemu_win_at_least(unsigned major, unsigned minor) {
+    return (unsigned)(win_version() & 0xFFFF) >= (major << 8 | minor);
 }
 
-BOOL gemu_SetWindowSubclass(HWND hwnd, SUBCLASSPROC proc, UINT_PTR id, DWORD_PTR data) {
-    static SetSubclassFn fn;
-    if (!fn) fn = (SetSubclassFn)(void (*)(void))comctl32_proc("SetWindowSubclass", 410);
-    return fn ? fn(hwnd, proc, id, data) : FALSE;
-}
-
-LRESULT gemu_DefSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    static DefSubclassFn fn;
-    if (!fn) fn = (DefSubclassFn)(void (*)(void))comctl32_proc("DefSubclassProc", 413);
-    /* only reached from a subclass procedure, so SetWindowSubclass found
-     * its DLL; DefWindowProc is the last resort all the same */
-    return fn ? fn(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+bool gemu_win_9x(void) {
+    return (win_version() & 0x10000) != 0;
 }
 
 /* A function of a DLL the process has loaded (user32, gdi32, comctl32) */
@@ -78,6 +96,105 @@ static FARPROC dll_proc(const char *dll, const char *name) {
     HMODULE m = GetModuleHandleA(dll);
     if (!m) m = LoadLibraryA(dll);
     return m ? GetProcAddress(m, name) : NULL;
+}
+
+/* ── comctl32: subclassing ───────────────────────────────────────────────── */
+
+typedef BOOL (WINAPI *SetSubclassFn)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
+typedef LRESULT (WINAPI *DefSubclassFn)(HWND, UINT, WPARAM, LPARAM);
+
+static SetSubclassFn cc_set_subclass;
+static DefSubclassFn cc_def_subclass;
+
+/* comctl32's, where it has them: by name from XP on; before, comctl32 5.80
+ * on (Internet Explorer 5, and every 2000) exports them by ordinal only -
+ * the same ordinals XP's still has.  An older comctl32 (95, 98 and NT 4
+ * before IE 5) has other functions at those numbers: asked its version
+ * first, and without them the old subclassing below is used. */
+static bool cc_subclassing(void) {
+    static volatile LONG state;   /* 0 not yet, 1 comctl32's, 2 ours */
+    if (!state) {
+        LONG s = 2;
+        HMODULE cc = GetModuleHandleA("comctl32.dll");
+        if (!cc) cc = LoadLibraryA("comctl32.dll");
+        bool by_name = gemu_win_at_least(5, 1);
+        bool by_ordinal = false;
+        if (cc && !by_name) {
+            DLLGETVERSIONPROC ver = (DLLGETVERSIONPROC)(void (*)(void))
+                GetProcAddress(cc, "DllGetVersion");
+            DLLVERSIONINFO dv = { .cbSize = sizeof dv };
+            by_ordinal = ver && SUCCEEDED(ver(&dv)) &&
+                         (dv.dwMajorVersion > 5 || (dv.dwMajorVersion == 5 && dv.dwMinorVersion >= 80));
+        }
+        if (cc && (by_name || by_ordinal)) {
+            cc_set_subclass = (SetSubclassFn)(void (*)(void))
+                GetProcAddress(cc, by_name ? "SetWindowSubclass" : (LPCSTR)(ULONG_PTR)410);
+            cc_def_subclass = (DefSubclassFn)(void (*)(void))
+                GetProcAddress(cc, by_name ? "DefSubclassProc" : (LPCSTR)(ULONG_PTR)413);
+            if (cc_set_subclass && cc_def_subclass) s = 1;
+        }
+        InterlockedExchange(&state, s);
+    }
+    return state == 1;
+}
+
+/* Without comctl32's: the window procedure swapped for one that calls the
+ * subclass procedure, the window's own kept beside it in a window property.
+ * One subclass a window (all gemu asks for). */
+typedef struct {
+    SUBCLASSPROC proc;
+    UINT_PTR     id;
+    DWORD_PTR    data;
+    WNDPROC      old;
+} OldSubclass;
+
+static const char SUBCLASS_PROP[] = "gemu.subclass";
+
+static LRESULT CALLBACK old_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    OldSubclass *sc = GetPropA(hwnd, SUBCLASS_PROP);
+    if (!sc) return DefWindowProcA(hwnd, msg, wp, lp);   /* not reached */
+    if (msg == WM_NCDESTROY) {    /* the last message: put the window back */
+        WNDPROC old = sc->old;
+        LRESULT r = sc->proc(hwnd, msg, wp, lp, sc->id, sc->data);
+        if (IsWindowUnicode(hwnd)) SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)old);
+        else SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)old);
+        RemovePropA(hwnd, SUBCLASS_PROP);
+        free(sc);
+        return r;
+    }
+    return sc->proc(hwnd, msg, wp, lp, sc->id, sc->data);
+}
+
+BOOL gemu_SetWindowSubclass(HWND hwnd, SUBCLASSPROC proc, UINT_PTR id, DWORD_PTR data) {
+    if (cc_subclassing()) return cc_set_subclass(hwnd, proc, id, data);
+    OldSubclass *sc = GetPropA(hwnd, SUBCLASS_PROP);
+    if (sc) {                     /* as comctl32's: the same one again, new data */
+        if (sc->proc != proc || sc->id != id) return FALSE;
+        sc->data = data;
+        return TRUE;
+    }
+    if (!(sc = calloc(1, sizeof *sc))) return FALSE;
+    sc->proc = proc;
+    sc->id = id;
+    sc->data = data;
+    if (!SetPropA(hwnd, SUBCLASS_PROP, sc)) { free(sc); return FALSE; }
+    bool wide = IsWindowUnicode(hwnd);
+    sc->old = (WNDPROC)(wide ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)old_subclass_proc)
+                             : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)old_subclass_proc));
+    if (!sc->old) {
+        RemovePropA(hwnd, SUBCLASS_PROP);
+        free(sc);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+LRESULT gemu_DefSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (cc_subclassing()) return cc_def_subclass(hwnd, msg, wp, lp);
+    OldSubclass *sc = GetPropA(hwnd, SUBCLASS_PROP);
+    if (!sc) return DefWindowProcA(hwnd, msg, wp, lp);
+    return IsWindowUnicode(hwnd) ? CallWindowProcW(sc->old, hwnd, msg, wp, lp)
+                                 : CallWindowProcA(sc->old, hwnd, msg, wp, lp);
 }
 
 /* ── comctl32: InitCommonControlsEx ──────────────────────────────────────── */
@@ -107,9 +224,9 @@ static HWND ancestor_nt4(HWND hwnd, UINT flags) {
     HWND parent;
     switch (flags) {
     case GA_PARENT:      /* the parent proper - not an owner */
-        return (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) ? GetParent(hwnd) : GetDesktopWindow();
+        return (GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD) ? GetParent(hwnd) : GetDesktopWindow();
     case GA_ROOT:        /* up the parents while it's a child window */
-        while ((GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) && (parent = GetParent(hwnd)))
+        while ((GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD) && (parent = GetParent(hwnd)))
             hwnd = parent;
         return hwnd;
     case GA_ROOTOWNER:   /* up parents and owners alike */
@@ -209,6 +326,327 @@ BOOL gemu_RemoveFontMemResourceEx(HANDLE h) {
     free(f);
     return ok;
 }
+
+/* ── user32: TrackMouseEvent; comdlg32: the OPENFILENAME size ───────────── */
+
+typedef BOOL (WINAPI *TrackMouseFn)(TRACKMOUSEEVENT *);
+
+BOOL WINAPI gemu_TrackMouseEvent(TRACKMOUSEEVENT *t) {
+    static TrackMouseFn fn;
+    static bool looked;
+    if (!looked) {
+        fn = (TrackMouseFn)(void (*)(void))dll_proc("user32.dll", "TrackMouseEvent");
+        if (!fn) fn = (TrackMouseFn)(void (*)(void))dll_proc("comctl32.dll", "_TrackMouseEvent");
+        looked = true;
+    }
+    return fn ? fn(t) : FALSE;
+}
+
+DWORD gemu_ofn_size(void) {
+    return gemu_win_at_least(5, 0) ? sizeof(OPENFILENAMEA) : OPENFILENAME_SIZE_VERSION_400A;
+}
+
+#ifndef _WIN64
+/* ── The Unicode calls: ANSI on 95, 98 and ME ────────────────────────────── */
+
+/* A string in the ANSI code page, malloc'd (NULL for NULL, or no memory);
+ * a resource or class number (MAKEINTRESOURCE, an atom) stays itself. */
+static char *ansi(LPCWSTR w) {
+    if (!w) return NULL;
+    if (IS_INTRESOURCE(w)) return (char *)w;
+    int n = WideCharToMultiByte(CP_ACP, 0, w, -1, NULL, 0, NULL, NULL);
+    char *a = n > 0 ? malloc((size_t)n) : NULL;
+    if (a && !WideCharToMultiByte(CP_ACP, 0, w, -1, a, n, NULL, NULL)) a[0] = 0;
+    return a;
+}
+
+static void ansi_free(LPCWSTR w, char *a) {
+    if (w && !IS_INTRESOURCE(w)) free(a);
+}
+
+/* ANSI text into a wide buffer of n characters (n > 0), always ended: cut
+ * short if it's too long, as GetWindowTextW does */
+static void widen(const char *a, LPWSTR w, int n) {
+    int need = MultiByteToWideChar(CP_ACP, 0, a, -1, NULL, 0);
+    if (need > 0 && need <= n) {
+        if (!MultiByteToWideChar(CP_ACP, 0, a, -1, w, n)) w[0] = 0;
+        return;
+    }
+    wchar_t *all = need > 0 ? malloc((size_t)need * sizeof *all) : NULL;
+    if (all && MultiByteToWideChar(CP_ACP, 0, a, -1, all, need)) {
+        memcpy(w, all, (size_t)(n - 1) * sizeof *w);
+        w[n - 1] = 0;
+    } else {
+        w[0] = 0;
+    }
+    free(all);
+}
+
+HWND WINAPI gemu_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y,
+                          int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
+    if (!gemu_win_9x())
+        return CreateWindowExW(ex, cls, title, style, x, y, w, h, parent, menu, inst, param);
+    char *c = ansi(cls), *t = ansi(title);
+    HWND r = CreateWindowExA(ex, c, t, style, x, y, w, h, parent, menu, inst, param);
+    ansi_free(cls, c);
+    ansi_free(title, t);
+    return r;
+}
+
+ATOM WINAPI gemu_RegisterClassW(const WNDCLASSW *wc) {
+    if (!gemu_win_9x()) return RegisterClassW(wc);
+    WNDCLASSA a;
+    memcpy(&a, wc, sizeof a);     /* the same but for the two names */
+    a.lpszMenuName = ansi(wc->lpszMenuName);
+    a.lpszClassName = ansi(wc->lpszClassName);
+    ATOM r = RegisterClassA(&a);
+    ansi_free(wc->lpszMenuName, (char *)a.lpszMenuName);
+    ansi_free(wc->lpszClassName, (char *)a.lpszClassName);
+    return r;
+}
+
+ATOM WINAPI gemu_RegisterClassExW(const WNDCLASSEXW *wc) {
+    if (!gemu_win_9x()) return RegisterClassExW(wc);
+    WNDCLASSEXA a;
+    memcpy(&a, wc, sizeof a);
+    a.cbSize = sizeof a;
+    a.lpszMenuName = ansi(wc->lpszMenuName);
+    a.lpszClassName = ansi(wc->lpszClassName);
+    ATOM r = RegisterClassExA(&a);
+    ansi_free(wc->lpszMenuName, (char *)a.lpszMenuName);
+    ansi_free(wc->lpszClassName, (char *)a.lpszClassName);
+    return r;
+}
+
+LRESULT WINAPI gemu_DefWindowProcW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return gemu_win_9x() ? DefWindowProcA(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* user32's own messages that carry text; the common controls' (LVM_...W)
+ * take W text on 9x too, and the rest carry none */
+LRESULT WINAPI gemu_SendMessageW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!gemu_win_9x()) return SendMessageW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_SETTEXT: case EM_REPLACESEL:
+    case CB_ADDSTRING: case CB_INSERTSTRING: case CB_FINDSTRING: case CB_FINDSTRINGEXACT:
+    case CB_SELECTSTRING: case CB_DIR:
+    case LB_ADDSTRING: case LB_INSERTSTRING: case LB_FINDSTRING: case LB_FINDSTRINGEXACT:
+    case LB_SELECTSTRING: case LB_DIR: {
+        char *a = ansi((LPCWSTR)lp);
+        if (lp && !a) return msg == WM_SETTEXT ? FALSE : CB_ERR;   /* CB_ERR == LB_ERR */
+        LRESULT r = SendMessageA(hwnd, msg, wp, (LPARAM)a);
+        ansi_free((LPCWSTR)lp, a);
+        return r;
+    }
+    case WM_GETTEXT: {
+        int n = (int)wp;
+        if (n <= 0 || !lp) return 0;
+        char *a = malloc((size_t)n * 2);   /* a character may be two bytes */
+        if (!a) return 0;
+        a[0] = 0;
+        SendMessageA(hwnd, WM_GETTEXT, (WPARAM)n * 2, (LPARAM)a);
+        widen(a, (LPWSTR)lp, n);
+        free(a);
+        return (LRESULT)wcslen((LPWSTR)lp);
+    }
+    default:
+        return SendMessageA(hwnd, msg, wp, lp);
+    }
+}
+
+BOOL WINAPI gemu_GetMessageW(MSG *m, HWND hwnd, UINT first, UINT last) {
+    return gemu_win_9x() ? GetMessageA(m, hwnd, first, last) : GetMessageW(m, hwnd, first, last);
+}
+
+BOOL WINAPI gemu_PeekMessageW(MSG *m, HWND hwnd, UINT first, UINT last, UINT remove) {
+    return gemu_win_9x() ? PeekMessageA(m, hwnd, first, last, remove)
+                         : PeekMessageW(m, hwnd, first, last, remove);
+}
+
+LRESULT WINAPI gemu_DispatchMessageW(const MSG *m) {
+    return gemu_win_9x() ? DispatchMessageA(m) : DispatchMessageW(m);
+}
+
+BOOL WINAPI gemu_IsDialogMessageW(HWND dlg, MSG *m) {
+    return gemu_win_9x() ? IsDialogMessageA(dlg, m) : IsDialogMessageW(dlg, m);
+}
+
+LONG WINAPI gemu_GetWindowLongW(HWND hwnd, int index) {
+    return gemu_win_9x() ? GetWindowLongA(hwnd, index) : GetWindowLongW(hwnd, index);
+}
+
+LONG WINAPI gemu_SetWindowLongW(HWND hwnd, int index, LONG value) {
+    return gemu_win_9x() ? SetWindowLongA(hwnd, index, value) : SetWindowLongW(hwnd, index, value);
+}
+
+BOOL WINAPI gemu_SetWindowTextW(HWND hwnd, LPCWSTR text) {
+    if (!gemu_win_9x()) return SetWindowTextW(hwnd, text);
+    char *a = ansi(text);
+    if (text && !a) return FALSE;
+    BOOL r = SetWindowTextA(hwnd, a);
+    ansi_free(text, a);
+    return r;
+}
+
+int WINAPI gemu_GetWindowTextW(HWND hwnd, LPWSTR buf, int n) {
+    if (!gemu_win_9x()) return GetWindowTextW(hwnd, buf, n);
+    return (int)gemu_SendMessageW(hwnd, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
+}
+
+int WINAPI gemu_GetWindowTextLengthW(HWND hwnd) {
+    /* in bytes there: the same for ASCII, and never too few for a buffer */
+    return gemu_win_9x() ? GetWindowTextLengthA(hwnd) : GetWindowTextLengthW(hwnd);
+}
+
+BOOL WINAPI gemu_AppendMenuW(HMENU menu, UINT flags, UINT_PTR id, LPCWSTR text) {
+    if (!gemu_win_9x()) return AppendMenuW(menu, flags, id, text);
+    /* text is a string only for MF_STRING (0): else a bitmap, or data */
+    if (flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR)) return AppendMenuA(menu, flags, id, (LPCSTR)text);
+    char *a = ansi(text);
+    BOOL r = AppendMenuA(menu, flags, id, a);
+    ansi_free(text, a);
+    return r;
+}
+
+BOOL WINAPI gemu_InsertMenuItemW(HMENU menu, UINT item, BOOL by_pos, LPCMENUITEMINFOW mi) {
+    if (!gemu_win_9x()) return InsertMenuItemW(menu, item, by_pos, mi);
+    MENUITEMINFOA a = { 0 };
+    UINT size = mi->cbSize < sizeof a ? mi->cbSize : sizeof a;
+    memcpy(&a, mi, size);         /* the same but for the text */
+    bool text = (mi->fMask & MIIM_STRING) ||
+                ((mi->fMask & MIIM_TYPE) && !(mi->fType & (MFT_BITMAP | MFT_SEPARATOR | MFT_OWNERDRAW)));
+    if (text) a.dwTypeData = ansi(mi->dwTypeData);
+    BOOL r = InsertMenuItemA(menu, item, by_pos, &a);
+    if (text) ansi_free(mi->dwTypeData, a.dwTypeData);
+    return r;
+}
+
+HICON WINAPI gemu_LoadIconW(HINSTANCE inst, LPCWSTR name) {
+    if (!gemu_win_9x()) return LoadIconW(inst, name);
+    char *a = ansi(name);
+    HICON r = LoadIconA(inst, a);
+    ansi_free(name, a);
+    return r;
+}
+
+HCURSOR WINAPI gemu_LoadCursorW(HINSTANCE inst, LPCWSTR name) {
+    if (!gemu_win_9x()) return LoadCursorW(inst, name);
+    char *a = ansi(name);
+    HCURSOR r = LoadCursorA(inst, a);
+    ansi_free(name, a);
+    return r;
+}
+
+/* the actions gemu asks carry no text (SPI_GETWORKAREA) */
+BOOL WINAPI gemu_SystemParametersInfoW(UINT action, UINT param, PVOID pv, UINT ini) {
+    return gemu_win_9x() ? SystemParametersInfoA(action, param, pv, ini)
+                         : SystemParametersInfoW(action, param, pv, ini);
+}
+
+HMODULE WINAPI gemu_GetModuleHandleW(LPCWSTR name) {
+    if (!gemu_win_9x()) return GetModuleHandleW(name);
+    char *a = ansi(name);
+    if (name && !a) return NULL;
+    HMODULE r = GetModuleHandleA(a);
+    ansi_free(name, a);
+    return r;
+}
+
+DWORD WINAPI gemu_GetModuleFileNameW(HMODULE m, LPWSTR buf, DWORD n) {
+    if (!gemu_win_9x()) return GetModuleFileNameW(m, buf, n);
+    char a[MAX_PATH];
+    if (!n || !GetModuleFileNameA(m, a, sizeof a)) return 0;
+    widen(a, buf, (int)n);
+    return (DWORD)wcslen(buf);
+}
+
+HANDLE WINAPI gemu_CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCWSTR name) {
+    if (!gemu_win_9x()) return CreateEventW(sa, manual, initial, name);
+    char *a = ansi(name);
+    if (name && !a) return NULL;
+    HANDLE r = CreateEventA(sa, manual, initial, a);
+    ansi_free(name, a);
+    return r;
+}
+
+HFONT WINAPI gemu_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic,
+                       DWORD underline, DWORD strike, DWORD charset, DWORD out_prec,
+                       DWORD clip_prec, DWORD quality, DWORD pitch, LPCWSTR face) {
+    if (!gemu_win_9x())
+        return CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset,
+                           out_prec, clip_prec, quality, pitch, face);
+    char *a = ansi(face);
+    HFONT r = CreateFontA(h, w, esc, orient, weight, italic, underline, strike, charset,
+                          out_prec, clip_prec, quality, pitch, a);
+    ansi_free(face, a);
+    return r;
+}
+
+BOOL WINAPI gemu_GetTextMetricsW(HDC dc, TEXTMETRICW *tm) {
+    if (!gemu_win_9x()) return GetTextMetricsW(dc, tm);
+    TEXTMETRICA a;
+    if (!GetTextMetricsA(dc, &a)) return FALSE;
+    tm->tmHeight = a.tmHeight;
+    tm->tmAscent = a.tmAscent;
+    tm->tmDescent = a.tmDescent;
+    tm->tmInternalLeading = a.tmInternalLeading;
+    tm->tmExternalLeading = a.tmExternalLeading;
+    tm->tmAveCharWidth = a.tmAveCharWidth;
+    tm->tmMaxCharWidth = a.tmMaxCharWidth;
+    tm->tmWeight = a.tmWeight;
+    tm->tmOverhang = a.tmOverhang;
+    tm->tmDigitizedAspectX = a.tmDigitizedAspectX;
+    tm->tmDigitizedAspectY = a.tmDigitizedAspectY;
+    tm->tmFirstChar = (BYTE)a.tmFirstChar;
+    tm->tmLastChar = (BYTE)a.tmLastChar;
+    tm->tmDefaultChar = (BYTE)a.tmDefaultChar;
+    tm->tmBreakChar = (BYTE)a.tmBreakChar;
+    tm->tmItalic = a.tmItalic;
+    tm->tmUnderlined = a.tmUnderlined;
+    tm->tmStruckOut = a.tmStruckOut;
+    tm->tmPitchAndFamily = a.tmPitchAndFamily;
+    tm->tmCharSet = a.tmCharSet;
+    return TRUE;
+}
+
+/* msvcrt's _wfopen opens with CreateFileW, a stub on 9x */
+FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode) {
+    if (!gemu_win_9x()) return _wfopen(path, mode);
+    char *p = ansi(path), *m = ansi(mode);
+    FILE *f = p && m ? fopen(p, m) : NULL;
+    free(p);
+    free(m);
+    return f;
+}
+
+MMRESULT WINAPI gemu_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *caps, UINT size) {
+    if (!gemu_win_9x()) return joyGetDevCapsW(id, caps, size);
+    JOYCAPSA a;
+    if (size < sizeof *caps) return MMSYSERR_INVALPARAM;
+    MMRESULT r = joyGetDevCapsA(id, &a, sizeof a);
+    if (r != JOYERR_NOERROR) return r;
+    memset(caps, 0, sizeof *caps);
+    caps->wMid = a.wMid;
+    caps->wPid = a.wPid;
+    widen(a.szPname, caps->szPname, MAXPNAMELEN);
+    caps->wXmin = a.wXmin; caps->wXmax = a.wXmax;
+    caps->wYmin = a.wYmin; caps->wYmax = a.wYmax;
+    caps->wZmin = a.wZmin; caps->wZmax = a.wZmax;
+    caps->wNumButtons = a.wNumButtons;
+    caps->wPeriodMin = a.wPeriodMin;
+    caps->wPeriodMax = a.wPeriodMax;
+    caps->wRmin = a.wRmin; caps->wRmax = a.wRmax;
+    caps->wUmin = a.wUmin; caps->wUmax = a.wUmax;
+    caps->wVmin = a.wVmin; caps->wVmax = a.wVmax;
+    caps->wCaps = a.wCaps;
+    caps->wMaxAxes = a.wMaxAxes;
+    caps->wNumAxes = a.wNumAxes;
+    caps->wMaxButtons = a.wMaxButtons;
+    widen(a.szRegKey, caps->szRegKey, MAXPNAMELEN);
+    widen(a.szOEMVxD, caps->szOEMVxD, MAX_JOYSTICKOEMVXDNAME);
+    return JOYERR_NOERROR;
+}
+#endif
 
 /* ── ws2_32: name lookups ────────────────────────────────────────────────── */
 

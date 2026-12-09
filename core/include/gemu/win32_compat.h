@@ -1,6 +1,7 @@
 #pragma once
 /*
- * Windows 2000 (NT 5.0) and NT 4 support for the 32-bit builds.
+ * Windows 2000 (NT 5.0), NT 4 and Windows 95/98/ME support for the 32-bit
+ * builds.
  *
  * gemu.exe may import nothing the oldest Windows it runs on lacks: the
  * loader refuses an .exe with a missing import before main() runs.  So the
@@ -12,6 +13,15 @@
  *   XP (5.1):   getaddrinfo & co. (gemu/win32_net.h), SetWindowSubclass
  *   2000 (5.0): GetAncestor, SetDCBrushColor, AddFontMemResourceEx
  *   comctl32 4.70 (IE 3; NT 4 has 4.00): InitCommonControlsEx
+ *   98 / NT 4:  TrackMouseEvent (95: comctl32's _TrackMouseEvent, if any)
+ *
+ * Windows 95, 98 and ME (4.0, 4.10, 4.90 - "9x") take the NT 4 ways, and
+ * have one more gap: their Unicode ("...W") calls are mostly stubs that
+ * fail.  So in the 32-bit builds the W calls gemu makes go through the
+ * wrappers further down: on NT they are the W calls themselves; on 9x they
+ * turn the text into the ANSI code page and make the "...A" call instead
+ * (windows there are ANSI windows; the common controls' own W messages,
+ * LVM_INSERTITEMW and the rest, work on 9x as they are).
  *
  * The call sites keep the usual names: the macros below redirect them.
  * Include this after <windows.h> and <commctrl.h> (and, for the socket
@@ -21,9 +31,14 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <stdbool.h>
+#include <stdio.h>
 
-/* True when Windows is major.minor or later (5.0 2000, 5.1 XP, 6.0 Vista). */
+/* True when Windows is major.minor or later (4.0 95 and NT 4, 4.10 98,
+ * 5.0 2000, 5.1 XP, 6.0 Vista). */
 bool gemu_win_at_least(unsigned major, unsigned minor);
+
+/* True on Windows 95, 98 and ME (not NT). */
+bool gemu_win_9x(void);
 
 /* Edit-control subclassing: comctl32 exports these by name from XP on;
  * Windows 2000's comctl32 5.81 has them by ordinal only (410, 413). */
@@ -53,4 +68,76 @@ HANDLE gemu_AddFontMemResourceEx(PVOID data, DWORD len, PVOID reserved, DWORD *n
 BOOL gemu_RemoveFontMemResourceEx(HANDLE h);
 #define AddFontMemResourceEx    gemu_AddFontMemResourceEx
 #define RemoveFontMemResourceEx gemu_RemoveFontMemResourceEx
+
+/* WM_MOUSELEAVE for a window: user32's from 98 and NT 4 on, comctl32's
+ * _TrackMouseEvent on 95 with IE 3 or later; FALSE (no WM_MOUSELEAVE)
+ * where neither is. */
+BOOL WINAPI gemu_TrackMouseEvent(TRACKMOUSEEVENT *t);
+#define TrackMouseEvent gemu_TrackMouseEvent
+
+/* The size of an OPENFILENAMEA for GetOpenFileNameA: 95/98/ME and NT 4
+ * refuse the 2000 one, with the fields it added at the end. */
+DWORD gemu_ofn_size(void);
+
+#ifndef _WIN64
+/* ── The Unicode calls, ANSI on 9x (32-bit builds; 9x is 32-bit only) ──── */
+HWND WINAPI gemu_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y,
+                          int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param);
+ATOM WINAPI gemu_RegisterClassW(const WNDCLASSW *wc);
+ATOM WINAPI gemu_RegisterClassExW(const WNDCLASSEXW *wc);
+LRESULT WINAPI gemu_DefWindowProcW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+LRESULT WINAPI gemu_SendMessageW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+BOOL WINAPI gemu_GetMessageW(MSG *m, HWND hwnd, UINT first, UINT last);
+BOOL WINAPI gemu_PeekMessageW(MSG *m, HWND hwnd, UINT first, UINT last, UINT remove);
+LRESULT WINAPI gemu_DispatchMessageW(const MSG *m);
+BOOL WINAPI gemu_IsDialogMessageW(HWND dlg, MSG *m);
+LONG WINAPI gemu_GetWindowLongW(HWND hwnd, int index);
+LONG WINAPI gemu_SetWindowLongW(HWND hwnd, int index, LONG value);
+BOOL WINAPI gemu_SetWindowTextW(HWND hwnd, LPCWSTR text);
+int WINAPI gemu_GetWindowTextW(HWND hwnd, LPWSTR buf, int n);
+int WINAPI gemu_GetWindowTextLengthW(HWND hwnd);
+BOOL WINAPI gemu_AppendMenuW(HMENU menu, UINT flags, UINT_PTR id, LPCWSTR text);
+BOOL WINAPI gemu_InsertMenuItemW(HMENU menu, UINT item, BOOL by_pos, LPCMENUITEMINFOW mi);
+HICON WINAPI gemu_LoadIconW(HINSTANCE inst, LPCWSTR name);
+HCURSOR WINAPI gemu_LoadCursorW(HINSTANCE inst, LPCWSTR name);
+BOOL WINAPI gemu_SystemParametersInfoW(UINT action, UINT param, PVOID pv, UINT ini);
+HMODULE WINAPI gemu_GetModuleHandleW(LPCWSTR name);
+DWORD WINAPI gemu_GetModuleFileNameW(HMODULE m, LPWSTR buf, DWORD n);
+HANDLE WINAPI gemu_CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCWSTR name);
+HFONT WINAPI gemu_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic,
+                       DWORD underline, DWORD strike, DWORD charset, DWORD out_prec,
+                       DWORD clip_prec, DWORD quality, DWORD pitch, LPCWSTR face);
+BOOL WINAPI gemu_GetTextMetricsW(HDC dc, TEXTMETRICW *tm);
+FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode);
+#define CreateWindowExW      gemu_CreateWindowExW
+#define RegisterClassW       gemu_RegisterClassW
+#define RegisterClassExW     gemu_RegisterClassExW
+#define DefWindowProcW       gemu_DefWindowProcW
+#define SendMessageW         gemu_SendMessageW
+#define GetMessageW          gemu_GetMessageW
+#define PeekMessageW         gemu_PeekMessageW
+#define DispatchMessageW     gemu_DispatchMessageW
+#define IsDialogMessageW     gemu_IsDialogMessageW
+#define GetWindowLongW       gemu_GetWindowLongW
+#define SetWindowLongW       gemu_SetWindowLongW
+#define SetWindowTextW       gemu_SetWindowTextW
+#define GetWindowTextW       gemu_GetWindowTextW
+#define GetWindowTextLengthW gemu_GetWindowTextLengthW
+#define AppendMenuW          gemu_AppendMenuW
+#define InsertMenuItemW      gemu_InsertMenuItemW
+#define LoadIconW            gemu_LoadIconW
+#define LoadCursorW          gemu_LoadCursorW
+#define SystemParametersInfoW gemu_SystemParametersInfoW
+#define GetModuleHandleW     gemu_GetModuleHandleW
+#define GetModuleFileNameW   gemu_GetModuleFileNameW
+#define CreateEventW         gemu_CreateEventW
+#define CreateFontW          gemu_CreateFontW
+#define GetTextMetricsW      gemu_GetTextMetricsW
+#define _wfopen              gemu__wfopen
+/* joystick names: only where <mmsystem.h> came first */
+#ifdef JOYERR_NOERROR
+MMRESULT WINAPI gemu_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *caps, UINT size);
+#define joyGetDevCapsW gemu_joyGetDevCapsW
+#endif
+#endif
 #endif

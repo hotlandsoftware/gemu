@@ -683,7 +683,7 @@ static void w32_ui_choose_file(GemuDisplay *d, const char *title,
     /* ANSI, as the paths the machines open with fopen() are */
     char path[MAX_PATH] = "";
     OPENFILENAMEA ofn = {
-        .lStructSize = sizeof(ofn),
+        .lStructSize = gemu_ofn_size(),   /* 95/98/ME and NT 4: the smaller one */
         .hwndOwner   = gemu_video_win32_window(b->video),
         .lpstrFilter = "All files (*.*)\0*.*\0",
         .lpstrFile   = path,

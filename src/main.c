@@ -149,17 +149,18 @@ static void machine_spec_name(const char *spec, char *out, size_t out_sz) {
  * NT 4 and older - without SSE.  On a machine that can run the stock
  * gemu.exe (SSE2 in the CPU, SSE turned on by Windows), say it's the
  * slow one; then carry on. */
+/* mingw-w64's runtime: CPUID says SSE, and an SSE instruction runs */
+int __mingw_has_sse(void);
+
 static bool stock_build_would_run(void) {
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d) || !(d & bit_SSE2))
         return false;
-    /* Windows saves the SSE registers only from 98/2000 on; NT 4 never
-     * does, whatever the CPU.  IsProcessorFeaturePresent says so - and
-     * where it's missing, so is SSE. */
-    typedef BOOL (WINAPI *FeatureFn)(DWORD);
-    FeatureFn present = (FeatureFn)(void (*)(void))
-        GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsProcessorFeaturePresent");
-    return present && present(PF_XMMI_INSTRUCTIONS_AVAILABLE);
+    /* and Windows saves the SSE registers: 98 and 2000 on do, 95 and NT 4
+     * never, whatever the CPU (there SSE instructions fault).  The runtime
+     * tries one; IsProcessorFeaturePresent won't do - before 2000 it never
+     * says SSE, even where Windows allows it. */
+    return __mingw_has_sse() != 0;
 }
 
 static void nosse_alert(void) {

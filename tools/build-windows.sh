@@ -10,15 +10,16 @@
 # Debian/Ubuntu: apt install gcc-mingw-w64-x86-64, or -i686 for --32) and,
 # for "run", Wine.
 #
-# The 32-bit build (i686) is for 32-bit Windows, 2000 on (what first came
-# in XP goes through core/src/win32_compat.c), and makes gemu-nosse.exe
-# beside gemu.exe: the same without SSE, for older CPUs.  It leaves out the
+# The 32-bit build (i686) is for 32-bit Windows, 95 and NT 4 on (what
+# newer Windows brought goes through core/src/win32_compat.c), and makes
+# gemu-nosse.exe beside gemu.exe: the same without SSE, for older CPUs and
+# for 95 and NT 4, which don't let programs use SSE.  It leaves out the
 # ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
 # everything else is the same.
 #
 # Which Windows it runs on depends on the compiler's C runtime.  Built
 # against msvcrt.dll (Debian/Ubuntu's MinGW-w64, llvm-mingw's msvcrt
-# releases) it runs on everything from Windows 2000 (XP x64 Edition for
+# releases) it runs on everything from Windows 95 (XP x64 Edition for
 # the 64-bit build) on; against
 # the Universal C Runtime (Arch's, api-ms-win-crt-*.dll) it needs Windows
 # 10, or Vista SP2 to 8.1 with update KB2999226.  llvm-mingw's msvcrt
@@ -48,7 +49,7 @@ if [ "$1" = --32 ]; then
     HOST=i686-w64-mingw32
     OUT=build-win32
     BIN=bin-win32
-    EXTRA=--enable-nosse    # gemu-nosse.exe too: no SSE, for NT 4 / old CPUs
+    EXTRA=--enable-nosse    # gemu-nosse.exe too: no SSE, for 95 / NT 4 / old CPUs
 fi
 LLVM_MINGW=${LLVM_MINGW:-$(ls -d "$HOME"/toolchains/llvm-mingw-*-msvcrt-* 2>/dev/null | head -n 1)}
 if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
@@ -84,7 +85,7 @@ fetch() {   # fetch NAME URL: unpack a MinGW devel package into the sysroot
 nosse_runtime() {
     rt=$(pwd)/$OUT/nosse-rt
     stamp="$rt/.built-$MINGW_W64_COMMIT"
-    [ -f "$stamp" ] && return
+    [ -f "$stamp" ] && { winpthreads_9x; return; }
     src=$(pwd)/$DEPS/mingw-w64-$MINGW_W64_COMMIT
     if [ ! -d "$src" ]; then
         echo "fetching mingw-w64 $MINGW_W64_COMMIT"
@@ -108,6 +109,25 @@ nosse_runtime() {
             --disable-shared --enable-static --enable-silent-rules CFLAGS="$NOSSE_FLAGS" >configure.log &&
         make -j"$(nproc)" >make.log && make install >install.log)
     touch "$stamp"
+    winpthreads_9x
+}
+
+# winpthreads makes its locks with CreateEventW and CreateMutexW, stubs that
+# fail on 95/98/ME; always unnamed, so the ANSI calls are the same thing
+# everywhere: its imports renamed to those.  Into nosse-rt/lib (for
+# gemu-nosse.exe) and nosse-rt/pthread, winpthreads alone (for gemu.exe).
+winpthreads_9x() {
+    rt=$(pwd)/$OUT/nosse-rt
+    [ -f "$rt/.9x" ] && return
+    for lib in libwinpthread.a libpthread.a; do
+        $HOST-objcopy \
+            --redefine-sym __imp__CreateEventW@16=__imp__CreateEventA@16 \
+            --redefine-sym __imp__CreateMutexW@12=__imp__CreateMutexA@12 \
+            "$rt/lib/$lib"
+    done
+    mkdir -p "$rt/pthread"
+    cp "$rt/lib/libwinpthread.a" "$rt/lib/libpthread.a" "$rt/pthread/"
+    touch "$rt/.9x"
 }
 
 build() {
@@ -153,7 +173,7 @@ build() {
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \
              "SP2 to 8.1 with KB2999226; an msvcrt compiler (llvm-mingw msvcrt) makes" \
-             "one for 2000 (32-bit) or XP x64 on"
+             "one for 95 (32-bit) or XP x64 on"
     fi
 }
 
