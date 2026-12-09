@@ -109,7 +109,8 @@ jobs:
           retention-days: 7
 
   # gemu-nosse.exe: the i686 build without SSE (Pentium Pro / II, Athlon,
-  # Windows 95 and NT 4).  Cross-compiled with llvm-mingw, as tools/build-windows.sh
+  # Windows 95 and NT 4), and gemu-nosse-crtdll.exe, the same on crtdll.dll
+  # (for a 95 without msvcrt.dll).  Cross-compiled with llvm-mingw, as tools/build-windows.sh
   # does locally - it also builds the mingw-w64 runtime and winpthreads
   # without SSE, as the toolchain's are SSE2 throughout - with the i686
   # job's machines; that job puts it in its zip.
@@ -146,16 +147,26 @@ jobs:
         # instruction under an exception handler) and what it guards
         run: |
           objdump=$(ls -d ~/toolchains/llvm-mingw-*/bin)/i686-w64-mingw32-objdump
-          $objdump -d bin-win32/gemu-nosse.exe | awk '
-            /^[0-9a-f]+ <.*>:$/ { fn = $2 }
-            /xmm|mxcsr|%mm[0-7]/ && fn !~ /^<(___mingw_has_sse|___mingw_setfp_sse|_sse_mxcsr_reset)>:$/ { print fn, $0; bad = 1 }
-            END { exit bad }'
+          for exe in gemu-nosse gemu-nosse-crtdll; do
+            $objdump -d bin-win32/$exe.exe | awk '
+              /^[0-9a-f]+ <.*>:$/ { fn = $2 }
+              /xmm|mxcsr|%mm[0-7]/ && fn !~ /^<(___mingw_has_sse|___mingw_setfp_sse|_sse_mxcsr_reset)>:$/ { print fn, $0; bad = 1 }
+              END { exit bad }'
+          done
+
+      # gemu-nosse-crtdll.exe: crtdll.dll, not msvcrt.dll (95 may lack it)
+      - name: No msvcrt.dll in gemu-nosse-crtdll.exe
+        run: |
+          objdump=$(ls -d ~/toolchains/llvm-mingw-*/bin)/i686-w64-mingw32-objdump
+          ! $objdump -p bin-win32/gemu-nosse-crtdll.exe | grep -i 'DLL Name: msvcrt'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: gemu-windows-nosse
-          path: bin-win32/gemu-nosse.exe
+          path: |
+            bin-win32/gemu-nosse.exe
+            bin-win32/gemu-nosse-crtdll.exe
           retention-days: 7
 
   build-windows-i686:
@@ -255,8 +266,9 @@ jobs:
           strip --strip-debug bin/*.dll
           echo "Bundled:"; ls -la bin/
 
-      # gemu-nosse.exe beside gemu.exe: it needs no DLLs but Windows' own
-      # (and SDL2.dll, already here, which it loads on first use)
+      # gemu-nosse.exe and gemu-nosse-crtdll.exe beside gemu.exe: they need
+      # no DLLs but Windows' own (and SDL2.dll, already here, which they
+      # load on first use)
       - uses: actions/download-artifact@v4
         with:
           name: gemu-windows-nosse

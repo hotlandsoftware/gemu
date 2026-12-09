@@ -152,14 +152,26 @@ static void machine_spec_name(const char *spec, char *out, size_t out_sz) {
 /* mingw-w64's runtime: CPUID says SSE, and an SSE instruction runs */
 int __mingw_has_sse(void);
 
+/* A Windows that saves the SSE registers when it switches threads: 98 and
+ * ME (4.10, 4.90), and NT from 2000 (5.0).  95, NT 3.51 and NT 4 don't -
+ * on a real CPU SSE then faults, but an emulator may run it all the same
+ * (v86 does), and the threads would overwrite each other's registers. */
+static bool windows_saves_sse(void) {
+    OSVERSIONINFOA vi = { .dwOSVersionInfoSize = sizeof vi };
+    if (!GetVersionExA(&vi)) return false;
+    unsigned v = vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF);
+    return vi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS ? v >= 0x40A : v >= 0x500;
+}
+
 static bool stock_build_would_run(void) {
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d) || !(d & bit_SSE2))
         return false;
-    /* and Windows saves the SSE registers: 98 and 2000 on do, 95 and NT 4
-     * never, whatever the CPU (there SSE instructions fault).  The runtime
-     * tries one; IsProcessorFeaturePresent won't do - before 2000 it never
-     * says SSE, even where Windows allows it. */
+    if (!windows_saves_sse())
+        return false;
+    /* and Windows lets programs use it: the runtime tries one SSE
+     * instruction (IsProcessorFeaturePresent won't do - before 2000 it
+     * never says SSE, even where Windows allows it) */
     return __mingw_has_sse() != 0;
 }
 

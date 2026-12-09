@@ -18,6 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#ifdef _WIN32                     /* positions past 2 GiB with any C runtime */
+#include "gemu/win32_file.h"
+#define fseeko gemu_fseek64
+#define ftello gemu_ftell64
+#define off_t  long long
+#endif
 #ifndef _WIN32
 #  include <sys/mman.h>
 #endif

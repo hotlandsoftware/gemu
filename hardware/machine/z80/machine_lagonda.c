@@ -939,9 +939,12 @@ LagondaState *lagonda_create(const Z80Config *cfg) {
 
     /* The RTC's battery kept it running: start it at the host's time. */
     time_t now = time(NULL);
-    struct tm tm;
+    struct tm tm = { .tm_mon = 0, .tm_mday = 1 };
 #ifdef _WIN32
-    localtime_s(&tm, &now);
+    /* once, at power-on; localtime_s isn't in every Windows C runtime
+     * (crtdll.dll's: gemu-nosse-crtdll.exe) */
+    const struct tm *lt = localtime(&now);
+    if (lt) tm = *lt;
 #else
     localtime_r(&now, &tm);
 #endif

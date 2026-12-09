@@ -13,8 +13,9 @@
 #include <sys/stat.h>
 
 #ifdef _WIN32
-#  define gemu_fseek _fseeki64
-#  define gemu_ftell _ftelli64
+#  include "gemu/win32_file.h"
+#  define gemu_fseek gemu_fseek64
+#  define gemu_ftell gemu_ftell64
 #else
 #  define gemu_fseek fseeko
 #  define gemu_ftell ftello

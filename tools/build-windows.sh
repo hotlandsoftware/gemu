@@ -13,7 +13,9 @@
 # The 32-bit build (i686) is for 32-bit Windows, 95 and NT 4 on (what
 # newer Windows brought goes through core/src/win32_compat.c), and makes
 # gemu-nosse.exe beside gemu.exe: the same without SSE, for older CPUs and
-# for 95 and NT 4, which don't let programs use SSE.  It leaves out the
+# for 95 and NT 4, which don't let programs use SSE - and
+# gemu-nosse-crtdll.exe, that again with crtdll.dll for its C runtime (every
+# 95 and NT has it; msvcrt.dll came to 95 only with IE 4 and programs).  It leaves out the
 # ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
 # everything else is the same.
 #
@@ -49,7 +51,10 @@ if [ "$1" = --32 ]; then
     HOST=i686-w64-mingw32
     OUT=build-win32
     BIN=bin-win32
-    EXTRA=--enable-nosse    # gemu-nosse.exe too: no SSE, for 95 / NT 4 / old CPUs
+    # gemu-nosse.exe too: no SSE, for 95 / NT 4 / old CPUs; and
+    # gemu-nosse-crtdll.exe, the same on crtdll.dll (any 95 has it; not
+    # every 95 has msvcrt.dll)
+    EXTRA="--enable-nosse --enable-crtdll"
 fi
 LLVM_MINGW=${LLVM_MINGW:-$(ls -d "$HOME"/toolchains/llvm-mingw-*-msvcrt-* 2>/dev/null | head -n 1)}
 if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
@@ -130,6 +135,14 @@ winpthreads_9x() {
     touch "$rt/.9x"
 }
 
+# gemu-nosse-crtdll.exe's C runtime: crtdll.dll's import library (with
+# mingw-w64's additions) where the compiler driver looks for msvcrt's
+crtdll_runtime() {
+    rt=$(pwd)/$OUT/nosse-rt
+    mkdir -p "$rt/crtdll"
+    cp "$rt/lib/libcrtdll.a" "$rt/crtdll/libmsvcrt.a"
+}
+
 build() {
     command -v $HOST-gcc >/dev/null ||
         { echo "build-windows: $HOST-gcc not found - install mingw-w64-gcc" >&2; exit 1; }
@@ -143,7 +156,7 @@ build() {
     sysroot_abs=$(cd "$SYSROOT" && pwd)
     sed -i "s|^prefix=.*|prefix=$sysroot_abs|" "$SYSROOT"/lib/pkgconfig/*.pc
 
-    [ -n "$EXTRA" ] && { nosse_runtime; EXTRA="$EXTRA --nosse-runtime=$OUT/nosse-rt"; }
+    [ -n "$EXTRA" ] && { nosse_runtime; crtdll_runtime; EXTRA="$EXTRA --nosse-runtime=$OUT/nosse-rt"; }
 
     # configure writes ./build.ninja: keep the native one and park ours
     [ -f build.ninja ] && cp build.ninja $OUT/build.ninja.native
@@ -163,12 +176,13 @@ build() {
     copy_dlls $BIN/gemu.exe
     copy_dlls $BIN/gemu-img.exe
     [ -f $BIN/gemu-nosse.exe ] && copy_dlls $BIN/gemu-nosse.exe
+    [ -f $BIN/gemu-nosse-crtdll.exe ] && copy_dlls $BIN/gemu-nosse-crtdll.exe
     copy_dll SDL2.dll
     copy_dll SDL2_ttf.dll
     # the R.O.B. window's model (it looks in mdl/rob, then beside gemu.exe)
     mkdir -p $BIN/mdl/rob
     cp mdl/rob/ROB.gltf mdl/rob/ROB.bin $BIN/mdl/rob/
-    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")"
+    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")$([ -f $BIN/gemu-nosse-crtdll.exe ] && echo " and $BIN/gemu-nosse-crtdll.exe")"
     if $HOST-objdump -p $BIN/gemu.exe $BIN/libwinpthread-1.dll 2>/dev/null |
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \

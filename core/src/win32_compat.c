@@ -14,12 +14,16 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlwapi.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gemu/win32_compat.h"
 #include "gemu/win32_net.h"
+#include "gemu/win32_file.h"
+#include <io.h>
+#include <limits.h>
 /* below, the names are Windows' own again */
 #undef getaddrinfo
 #undef freeaddrinfo
@@ -508,15 +512,56 @@ BOOL WINAPI gemu_AppendMenuW(HMENU menu, UINT flags, UINT_PTR id, LPCWSTR text) 
     return r;
 }
 
+/* NT 3.51 (before 4.0): no InsertMenuItem; the item made with InsertMenuW,
+ * which every NT has - text or separator, a submenu, the id, checked and
+ * greyed (what gemu's menus use; radio checks show as plain checks). */
+static BOOL insert_menu_item_351(HMENU menu, UINT item, BOOL by_pos, LPCMENUITEMINFOW mi) {
+    UINT flags = by_pos ? MF_BYPOSITION : MF_BYCOMMAND;
+    UINT_PTR id = (mi->fMask & MIIM_ID) ? mi->wID : 0;
+    LPCWSTR text = NULL;
+    UINT type = (mi->fMask & (MIIM_TYPE | MIIM_FTYPE)) ? mi->fType : MFT_STRING;
+    if (type & MFT_SEPARATOR) {
+        flags |= MF_SEPARATOR;
+    } else if (type & (MFT_BITMAP | MFT_OWNERDRAW)) {
+        return FALSE;             /* not asked for by gemu */
+    } else {
+        flags |= MF_STRING;
+        if (mi->fMask & (MIIM_TYPE | MIIM_STRING)) text = mi->dwTypeData;
+        if (!text) text = L"";
+    }
+    if ((mi->fMask & MIIM_SUBMENU) && mi->hSubMenu) {
+        flags |= MF_POPUP;
+        id = (UINT_PTR)mi->hSubMenu;
+    }
+    if (mi->fMask & MIIM_STATE) {
+        if (mi->fState & MFS_CHECKED) flags |= MF_CHECKED;
+        if (mi->fState & MFS_DISABLED) flags |= MF_GRAYED;   /* MFS_GRAYED is the same bits */
+    }
+    return InsertMenuW(menu, item, flags, id, text);
+}
+
+typedef BOOL (WINAPI *InsertMenuItemWFn)(HMENU, UINT, BOOL, LPCMENUITEMINFOW);
+typedef BOOL (WINAPI *InsertMenuItemAFn)(HMENU, UINT, BOOL, LPCMENUITEMINFOA);
+
+/* Looked up, not imported: NT 3.51's user32 hasn't it, and an import it
+ * lacks would keep the .exe from starting at all. */
 BOOL WINAPI gemu_InsertMenuItemW(HMENU menu, UINT item, BOOL by_pos, LPCMENUITEMINFOW mi) {
-    if (!gemu_win_9x()) return InsertMenuItemW(menu, item, by_pos, mi);
+    if (!gemu_win_at_least(4, 0)) return insert_menu_item_351(menu, item, by_pos, mi);
+    if (!gemu_win_9x()) {
+        static InsertMenuItemWFn w;
+        if (!w) w = (InsertMenuItemWFn)(void (*)(void))dll_proc("user32.dll", "InsertMenuItemW");
+        return w ? w(menu, item, by_pos, mi) : FALSE;
+    }
+    static InsertMenuItemAFn fa;
+    if (!fa) fa = (InsertMenuItemAFn)(void (*)(void))dll_proc("user32.dll", "InsertMenuItemA");
+    if (!fa) return FALSE;
     MENUITEMINFOA a = { 0 };
     UINT size = mi->cbSize < sizeof a ? mi->cbSize : sizeof a;
     memcpy(&a, mi, size);         /* the same but for the text */
     bool text = (mi->fMask & MIIM_STRING) ||
                 ((mi->fMask & MIIM_TYPE) && !(mi->fType & (MFT_BITMAP | MFT_SEPARATOR | MFT_OWNERDRAW)));
     if (text) a.dwTypeData = ansi(mi->dwTypeData);
-    BOOL r = InsertMenuItemA(menu, item, by_pos, &a);
+    BOOL r = fa(menu, item, by_pos, &a);
     if (text) ansi_free(mi->dwTypeData, a.dwTypeData);
     return r;
 }
@@ -609,9 +654,12 @@ BOOL WINAPI gemu_GetTextMetricsW(HDC dc, TEXTMETRICW *tm) {
     return TRUE;
 }
 
-/* msvcrt's _wfopen opens with CreateFileW, a stub on 9x */
+/* msvcrt's _wfopen opens with CreateFileW, a stub on 9x; crtdll.dll
+ * (gemu-nosse-crtdll.exe, GEMU_CRTDLL) has no _wfopen at all */
 FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode) {
+#ifndef GEMU_CRTDLL
     if (!gemu_win_9x()) return _wfopen(path, mode);
+#endif
     char *p = ansi(path), *m = ansi(mode);
     FILE *f = p && m ? fopen(p, m) : NULL;
     free(p);
@@ -645,6 +693,56 @@ MMRESULT WINAPI gemu_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *caps, UINT size) {
     widen(a.szRegKey, caps->szRegKey, MAXPNAMELEN);
     widen(a.szOEMVxD, caps->szOEMVxD, MAX_JOYSTICKOEMVXDNAME);
     return JOYERR_NOERROR;
+}
+#endif
+
+/* ── 64-bit file positions (gemu/win32_file.h) ───────────────────────────── */
+
+#ifndef GEMU_CRTDLL
+int gemu_fseek64(FILE *f, long long offset, int whence) { return _fseeki64(f, offset, whence); }
+long long gemu_ftell64(FILE *f) { return _ftelli64(f); }
+#else
+/* crtdll.dll has fseek and ftell, with long (32-bit) positions, and
+ * nothing longer; mingw-w64 makes _fseeki64 of its fgetpos and fsetpos,
+ * which Wine's crtdll gets wrong (it hands them to msvcrt's, with 64-bit
+ * positions).  So: fseek and ftell below 2 GiB; past it, the FILE emptied
+ * (fseek to 0 writes out and drops its buffer) and the handle moved with
+ * _lseeki64, and the position worked out as the C runtimes' ftell does. */
+long long gemu_ftell64(FILE *f) {
+    long long at = _lseeki64(_fileno(f), 0, SEEK_CUR);
+    if (at < 0) return -1;
+    if (f->_flag & _IOREAD)                        /* read ahead, not yet taken */
+        at -= f->_cnt;
+    else if ((f->_flag & (_IOWRT | _IORW)) && f->_base)
+        at += f->_ptr - f->_base;                  /* written, not yet out */
+    return at;
+}
+
+int gemu_fseek64(FILE *f, long long offset, int whence) {
+    if (whence == SEEK_CUR) {
+        long long at = gemu_ftell64(f);
+        if (at < 0) return -1;
+        offset += at;
+    } else if (whence == SEEK_END) {
+        /* the handle's end (mingw-w64's _filelengthi64 for crtdll stops
+         * at 2 GiB), and the handle put back */
+        if (fflush(f)) return -1;
+        int fd = _fileno(f);
+        long long at = _lseeki64(fd, 0, SEEK_CUR);
+        long long size = at < 0 ? -1 : _lseeki64(fd, 0, SEEK_END);
+        if (size < 0 || _lseeki64(fd, at, SEEK_SET) < 0) return -1;
+        offset += size;
+    } else if (whence != SEEK_SET) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset <= LONG_MAX) return fseek(f, (long)offset, SEEK_SET);
+    if (fseek(f, 0, SEEK_SET)) return -1;
+    return _lseeki64(_fileno(f), offset, SEEK_SET) < 0 ? -1 : 0;
 }
 #endif
 

@@ -14,6 +14,7 @@
  *   2000 (5.0): GetAncestor, SetDCBrushColor, AddFontMemResourceEx
  *   comctl32 4.70 (IE 3; NT 4 has 4.00): InitCommonControlsEx
  *   98 / NT 4:  TrackMouseEvent (95: comctl32's _TrackMouseEvent, if any)
+ *   95 / NT 4:  InsertMenuItem (NT 3.51: InsertMenu - 32-bit builds)
  *
  * Windows 95, 98 and ME (4.0, 4.10, 4.90 - "9x") take the NT 4 ways, and
  * have one more gap: their Unicode ("...W") calls are mostly stubs that
