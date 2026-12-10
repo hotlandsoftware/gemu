@@ -6,6 +6,7 @@
  * rather than failing the whole bank where that is possible.
  */
 #include "sf2.h"
+#include "dls.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,8 +284,10 @@ static int preset_cmp(const void *a, const void *b)
 Sf2Bank *sf2_load_mem(const void *data, size_t n, char *err, size_t errlen)
 {
     const uint8_t *d = data;
+    if (d && n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "DLS ", 4))
+        return dls_load_mem(data, n, err, errlen);   /* gm.dls and the like */
     if (!d || n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "sfbk", 4)) {
-        seterr(err, errlen, "not a SoundFont 2 file");
+        seterr(err, errlen, "not a SoundFont 2 or DLS file");
         return NULL;
     }
     size_t body = rd32(d + 4);

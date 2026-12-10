@@ -158,6 +158,7 @@ static void clock_lengths_sweep(Apu2a03 *a) {
 static void clock_frame(Apu2a03 *a, bool half) {
     clock_envelopes(a);
     if (half) clock_lengths_sweep(a);
+    if (a->frame_tap) a->frame_tap(a->write_tap_ud, half);
 }
 
 /* ── APU tick (one CPU cycle) ────────────────────────────────────────────── */
@@ -598,6 +599,7 @@ void apu2a03_reset(Apu2a03 *a) {
     void *mu = a->mem_ud;
     void (*tap)(uint16_t, uint8_t, void*) = a->write_tap;
     void *tu = a->write_tap_ud;
+    void (*ftap)(void *, bool) = a->frame_tap;
     bool sweep_enabled = a->sweep_enabled;
     bool dmc_enabled = a->dmc_enabled;
     bool frame_irq_enabled = a->frame_irq_enabled;
@@ -610,6 +612,7 @@ void apu2a03_reset(Apu2a03 *a) {
     a->mem_ud       = mu;
     a->write_tap    = tap;
     a->write_tap_ud = tu;
+    a->frame_tap    = ftap;
     a->sweep_enabled = sweep_enabled;
     a->dmc_enabled = dmc_enabled;
     a->frame_irq_enabled = frame_irq_enabled;

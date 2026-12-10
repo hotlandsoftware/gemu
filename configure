@@ -181,7 +181,7 @@ FAMILY_SRC = {
         'hardware/engine/zc210/zc210_sound.c', 'hardware/engine/zc210/zc210_title.c',
         'hardware/engine/zc210/zc210_lens.c', 'hardware/engine/zc210/zc210_ending.c',
         'hardware/engine/zc210/zc210_math.c', 'hardware/engine/zc210/zc210_net.c',
-        'audio/sf2.c', 'audio/midisynth.c', 'audio/smf.c',
+        'audio/sf2.c', 'audio/dls.c', 'audio/midisynth.c', 'audio/smf.c',
         'hardware/machine/engine/machine_zc210.c',
         'src/engine_setup.c',
     ],
@@ -195,6 +195,7 @@ FAMILY_SRC = {
         'cpu/mos/mos6502_dev.c',
         'vga/mos/rp2c02.c', 'vga/mos/rp2c02_state.c', 'vga/mos/ppu_sh6578.c', 'vga/mos/ppu_sh6578_state.c',
         'audio/apu2a03.c', 'audio/apu2a03_state.c', 'audio/okim6295.c', 'audio/okim6295_state.c',
+        'audio/apu_midi.c', 'audio/nes_sf2.c', 'audio/sf2.c', 'audio/dls.c', 'audio/midisynth.c',
         'hardware/machine/mos/machine_mos.c', 'hardware/machine/mos/machine_apple1.c',
         'hardware/machine/mos/machine_nes.c', 'hardware/machine/mos/nes/nes_frontend.c',
         'hardware/machine/mos/nes/nes_netplay.c',
@@ -282,11 +283,16 @@ FAMILY_SRC_GTK = {
 }
 
 FAMILY_SRC_ALSA = {
-    'mos': ['audio/midi_out.c', 'audio/apu_midi.c'],
+    'mos': ['audio/midi_out.c'],
 }
 
 FAMILY_SRC_WINMIDI = {
-    'mos': ['audio/midi_out_winmm.c', 'audio/apu_midi.c'],
+    'mos': ['audio/midi_out_winmm.c'],
+}
+
+# neither: the NES's MIDI output plays through its built-in synth alone
+FAMILY_SRC_NOMIDI = {
+    'mos': ['audio/midi_out_none.c'],
 }
 
 FAMILY_SRC_ROB = {
@@ -1374,6 +1380,9 @@ def main():
         if have_winmidi:
             for src in FAMILY_SRC_WINMIDI.get(tname, []):
                 add(src)
+        if not have_alsa and not have_winmidi:
+            for src in FAMILY_SRC_NOMIDI.get(tname, []):
+                add(src)
         if have_rob:
             for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB).get(tname, []):
                 add(src)
@@ -1664,9 +1673,9 @@ def main():
     print(f'  ncursesw  : {"yes" if have_curses else ("n/a (libcaca used)" if have_caca else "no")}')
     if 'mos' in targets:
         if have_winmidi:
-            print( '  MIDI out  : yes (WinMM)')
+            print( '  MIDI out  : yes (WinMM, else the built-in synth)')
         else:
-            print(f'  ALSA MIDI : {"yes" if have_alsa else "no (MIDI output disabled)"}')
+            print(f'  ALSA MIDI : {"yes (else the built-in synth)" if have_alsa else "no (the built-in synth only)"}')
         print(f'  ROB 3D    : {"yes (GDI)" if have_rob and on_windows else "yes (assimp + OpenGL)" if have_rob else "no (assimp or OpenGL not found)"}')
         print(f'  Lua script: {"yes (-lua for NES)" if have_lua else "no (lua5.1 not found)"}')
     print(f'  debug     : {"yes (-O0 -g)" if args.debug else "no (-O3 -flto)"}')

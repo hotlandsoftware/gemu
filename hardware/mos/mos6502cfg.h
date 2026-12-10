@@ -62,9 +62,8 @@ typedef enum {
 typedef enum {
     MOS_SOUND_NONE,
     MOS_SOUND_2A03,             /* Ricoh 2A03 built-in APU → SDL audio output */
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
-    MOS_SOUND_2A03_MIDI,        /* Ricoh 2A03 built-in APU → MIDI output */
-#endif
+    MOS_SOUND_2A03_MIDI,        /* Ricoh 2A03 built-in APU → MIDI output (or the built-in synth) */
+    MOS_SOUND_2A03_MIDI_MARIONES, /* the same, the register writes as they come (apu_midi.h) */
     MOS_SOUND_PCSPK,            /* magicfly/7mezzo: 1-bit delta-sigma bitstream DAC */
     MOS_SOUND_TIA,              /* Atari 2600 TIA audio → SDL */
 } MosSoundType;
@@ -163,6 +162,7 @@ typedef struct MosConfig {
     bool            tape_addr_explicit; /* Apple I: true if -tape gave ADDR:FILE explicitly */
     GemuSerial     *serial;      /* serial terminal attached to this machine (NULL = none) */
     uint32_t        mem_size;  /* generic machine RAM in bytes (0 = default 64KB) */
+    const char     *soundfont; /* -soundfont FILE: the built-in MIDI synth's (NES) */
     const char     *lua_path;  /* -lua FILE: run an FCEUX-Lua-subset script (NES only) */
     const char     *symbols_path; /* -symbols FILE: assembler labels for the monitor */
 } MosConfig;

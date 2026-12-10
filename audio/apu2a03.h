@@ -109,6 +109,10 @@ typedef struct Apu2a03 {
     /* Optional tap: called after every register write (NULL = disabled) */
     void (*write_tap)(uint16_t addr, uint8_t val, void *ud);
     void  *write_tap_ud;
+    /* Optional: called at every frame counter step (240 Hz), after the
+     * envelopes (and on half frames, 120 Hz, the sweeps and length
+     * counters) were clocked; same ud */
+    void (*frame_tap)(void *ud, bool half);
 } Apu2a03;
 
 bool    apu2a03_init   (Apu2a03 *a, uint32_t cpu_clock_hz);   /* opens SDL audio; returns false on failure */

@@ -1874,14 +1874,20 @@ GemuScreen *nes_screen(NesState *s) { return s->core ? s->core->screen : NULL; }
  * each frame (nes_run_frame()) and sends the result to the host audio
  * device; a slow clock that fills the APU's buffer mid-frame brings the
  * stream up to date then (nes_sound_drain()).  MIDI out (-soundhw
- * 2a03-midi) taps the APU's register writes and stays outside. */
+ * 2a03,output=midi) taps the APU's register writes; its built-in synth,
+ * if it has one, plays here in the APU's place, each note at the sample
+ * its register write came in on. */
 static void nes_sound_update(void *ud, float *const *out, unsigned n) {
     NesState *s = ud;
     Apu2a03 *a = &s->apu;
     unsigned have = (unsigned)a->frame_n, take = n < have ? n : have;
-    memcpy(out[0], a->frame_buf, take * sizeof(float));
-    float last = take ? out[0][take - 1] : (have ? a->frame_buf[0] : 0.0f);
-    for (unsigned i = take; i < n; i++) out[0][i] = last;
+    if (s->apu_midi.synth) {
+        apu_midi_render(&s->apu_midi, out[0], n, take);
+    } else {
+        memcpy(out[0], a->frame_buf, take * sizeof(float));
+        float last = take ? out[0][take - 1] : (have ? a->frame_buf[0] : 0.0f);
+        for (unsigned i = take; i < n; i++) out[0][i] = last;
+    }
     if (take < have)
         memmove(a->frame_buf, a->frame_buf + take, (have - take) * sizeof(float));
     a->frame_n = (int)(have - take);
@@ -1993,6 +1999,7 @@ static void nes_board_post_load(GemuDevice *d) {
     nes_maps_sync(s);
     nes_gg_changed(s);
     s->apu_deadline = s->ppu_deadline = 0;
+    apu_midi_silence(&s->apu_midi);   /* the notes playing were the old state's */
 }
 /* The machine's settings (stage N7): -M nes,-frame_irq and the like go to
  * whichever of these devices has the option (gemu_opts_route()). */
@@ -2220,14 +2227,17 @@ NesState *nes_core_create(const MosConfig *cfg) {
             fprintf(stderr, "nes: APU audio init failed (continuing silently)\n");
         s->apu.mem_read = nes_cpu_read;
         s->apu.mem_ud   = s;
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
-    } else if (cfg->sound == MOS_SOUND_2A03_MIDI) {
+    } else if (cfg->sound == MOS_SOUND_2A03_MIDI || cfg->sound == MOS_SOUND_2A03_MIDI_MARIONES) {
         s->apu.mem_read    = nes_cpu_read;
         s->apu.mem_ud      = s;
-        apu_midi_open(&s->apu_midi);
+        bool mariones = cfg->sound == MOS_SOUND_2A03_MIDI_MARIONES;
+        apu_midi_open(&s->apu_midi, mariones ? APU_MIDI_MARIONES : APU_MIDI, cfg->soundfont, &s->apu);
         s->apu.write_tap    = apu_midi_tap;
         s->apu.write_tap_ud = &s->apu_midi;
-#endif
+        s->apu.frame_tap    = apu_midi_frame;
+        /* the built-in synth plays in the APU's place */
+        if (s->apu_midi.synth)
+            s->apu.audio_dev = gemu_audio_open("apu", (int)APU2A03_SAMPLE_RATE);
     }
     s->apu.dma_external = true;   /* the DMC's fetches are DMAs that halt the CPU */
 
@@ -2248,9 +2258,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
 void nes_core_destroy(NesState *s) {
     nes_core_free(s);
     if (s->fds_enabled) free(s->fds.raw_disk);
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
     apu_midi_close(&s->apu_midi);
-#endif
     apu2a03_destroy(&s->apu);
     gemu_monitor_destroy(s->monitor);
     nes_cart_free(&s->cart);

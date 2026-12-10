@@ -1,6 +1,6 @@
 #pragma once
 /*
- * SoundFont 2 bank loader.  A loaded bank is immutable, so one bank can be
+ * SoundFont 2 bank loader (and DLS, through dls.h).  A loaded bank is immutable, so one bank can be
  * shared by any number of synths (see midisynth.h).
  *
  * Loading resolves every preset into a flat list of zones: each zone is one

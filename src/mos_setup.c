@@ -100,10 +100,12 @@ static const GemuArgsDef def = {
         "  -vga NAME          Graphics card\n"
         "  -renderer MODE     Set SDL renderer: auto | software | accelerated (default: auto)\n"
         "  -soundhw CHIP      Insert a sound card (tia: Atari 2600)"
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
-        " | 2a03,output=midi"
-#endif
-        "  (default: 2a03 for NES)\n"
+        " | 2a03,output=midi\n"
+        "                     | 2a03,output=midi-mariones  (default: 2a03 for NES)\n"
+        "  -soundfont FILE    The SoundFont (.sf2) MIDI output plays with when no\n"
+        "                     MIDI synth is connected (default: sf2/default.sf2 in\n"
+        "                     GEMU's settings folder, else the system's GM one);\n"
+        "                     \"nes\": the NES's own pulse, triangle and noise waves\n"
         "  -M nes,-FEATURE    Disable NES feature: sweep_registers, dmc_channel,\n"
         "                     frame_irq, odd_frame_skip\n"
         "  -device NAME       Attach a device (use -device ? to list)\n"
@@ -152,12 +154,14 @@ static bool parse_soundhw(const char *hw, MosSoundType *out, uint32_t *mask) {
         *out = MOS_SOUND_TIA;
         return true;
     }
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
     if (strcmp(hw, "2a03,output=midi") == 0) {
         *out = MOS_SOUND_2A03_MIDI;
         return true;
     }
-#endif
+    if (strcmp(hw, "2a03,output=midi-mariones") == 0) {
+        *out = MOS_SOUND_2A03_MIDI_MARIONES;
+        return true;
+    }
     /* Composable arcade sound cards (QEMU -soundhw-style: comma-separated,
      * independently present chips that OR together, e.g. "ay8910,msm6295"
      * for 5clown's onboard PSG + ADPCM). Unlike the exact-string cases
@@ -579,6 +583,9 @@ int mos_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-symbols") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -symbols requires an argument\n"); return 1; }
             cfg.symbols_path = rem[++i];
+        } else if (strcmp(rem[i], "-soundfont") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundfont requires an argument\n"); return 1; }
+            cfg.soundfont = rem[++i];
         } else if (strcmp(rem[i], "-lua") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -lua requires an argument\n"); return 1; }
             cfg.lua_path = rem[++i];
@@ -651,9 +658,11 @@ int mos_setup(int argc, char *argv[]) {
             if (strcmp(hw, "?") == 0) {
                 printf("Available sound hardware:\n");
                 printf("  2a03               Ricoh 2A03 APU -> SDL audio (default)\n");
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
-                printf("  2a03,output=midi   Ricoh 2A03 APU -> MIDI output\n");
-#endif
+                printf("  2a03,output=midi   Ricoh 2A03 APU -> MIDI output (or the built-in synth):\n"
+                       "                     an instrument per pulse duty cycle, pitch bends,\n"
+                       "                     volume envelopes, DMC drums\n");
+                printf("  2a03,output=midi-mariones  BasicNES's MIDI, as it played: square,\n"
+                       "                     square, recorder, gunshot\n");
                 printf("  none               Disable sound output\n");
                 printf("  ay8910             General Instrument AY-3-8910 PSG (5clown; stub, no synthesis yet)\n");
                 printf("  msm6295            OKI MSM6295 ADPCM (5clown)\n");

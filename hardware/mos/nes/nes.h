@@ -4,9 +4,7 @@
 #include "mos6502.h"
 #include "rp2c02.h"
 #include "apu2a03.h"
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
-#  include "apu_midi.h"
-#endif
+#include "apu_midi.h"
 #include "gemu/monitor.h"
 #include "cart/nes_cart.h"
 #include "nes_pins.h"
@@ -47,9 +45,7 @@ typedef struct NesState {
     NesCart  cart;
 
     Apu2a03  apu;
-#if defined(HAVE_ALSA) || defined(HAVE_WINMIDI)
     ApuMidi  apu_midi;
-#endif
 
     /* OAM DMA state */
     bool     dma_pending;

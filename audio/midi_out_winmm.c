@@ -32,6 +32,8 @@ MidiOut *midi_out_open(void) {
     return m;
 }
 
+bool midi_out_listened(MidiOut *m) { return m != NULL; }
+
 void midi_out_close(MidiOut *m) {
     if (!m) return;
     midiOutReset(m->handle);
@@ -53,6 +55,15 @@ void midi_out_note_off(MidiOut *m, int ch, int note) {
 
 void midi_out_program(MidiOut *m, int ch, int prog) {
     send_short(m, (BYTE)(0xC0 | ch), (BYTE)prog, 0);
+}
+
+void midi_out_cc(MidiOut *m, int ch, int cc, int val) {
+    send_short(m, (BYTE)(0xB0 | ch), (BYTE)cc, (BYTE)val);
+}
+
+void midi_out_bend(MidiOut *m, int ch, int bend) {
+    int v = bend + 8192;
+    send_short(m, (BYTE)(0xE0 | ch), (BYTE)(v & 127), (BYTE)(v >> 7));
 }
 
 void midi_out_all_off(MidiOut *m) {
