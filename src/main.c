@@ -8,10 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32) && defined(GEMU_NOSSE)
+#ifdef _WIN32
 #include <windows.h>
-#include <cpuid.h>
 #include "gemu/win32_compat.h"
+#endif
+#if defined(_WIN32) && defined(GEMU_NOSSE)
+#include <cpuid.h>
 #endif
 
 #ifdef HAVE_CHIP8
@@ -94,7 +96,7 @@ static void print_usage(const char *prog) {
     OPT("-accel <type>",      "Execution engine: jit (IA-64 default) | interpreter");
     OPT("-vga <type>",        "Video chip, if selectable (use -vga ? to list)");
     OPT("-h, -help",          "Show this help");
-    OPT("--disable-warnings", "Don't show start-up warnings (gemu-nosse.exe's SSE alert)");
+    OPT("--disable-warnings", "Don't show start-up warnings (gemu-nosse.exe's SSE alert, an old comctl32.dll)");
     fprintf(f, "\n");
 
     fprintf(f, "Display options:\n");
@@ -199,6 +201,9 @@ int main(int argc, char *argv[]) {
             i--;
         }
     }
+#ifdef _WIN32
+    gemu_win_warnings(warnings);      /* comctl32's, when a window wants it */
+#endif
 #if defined(_WIN32) && defined(GEMU_NOSSE)
     if (warnings) nosse_alert();
 #else

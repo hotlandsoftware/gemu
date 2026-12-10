@@ -611,7 +611,7 @@ HexEditorWin32 *hex_editor_win32_create(const HexRegion *regions, int n_regions)
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_TAB_CLASSES };
     if (!InitCommonControlsEx(&icc)) {          /* NT 3.5: no tab control */
-        gemu_needs_comctl32(GetActiveWindow(), "The hex editor", true);
+        gemu_needs_comctl32(GetActiveWindow());
         return NULL;
     }
 

@@ -65,6 +65,7 @@
 #undef joyGetPosEx
 #undef SetScrollInfo
 #undef GetScrollInfo
+#undef GetSystemMetrics
 #endif
 
 #ifndef AI_NUMERICSERV
@@ -247,13 +248,23 @@ BOOL gemu_InitCommonControlsEx(const INITCOMMONCONTROLSEX *icc) {
     return TRUE;
 }
 
-void gemu_needs_comctl32(HWND owner, const char *what, bool box) {
-    char msg[200];
-    snprintf(msg, sizeof msg, "%s needs the comctl32.dll of Windows NT 3.51, Windows 95 or later.", what);
-    fprintf(stderr, "gemu: %s\n", msg);
-    if (box) MessageBoxA(owner, msg, "GEMU", MB_OK | MB_ICONINFORMATION);
+static bool warnings = true;
+
+void gemu_win_warnings(bool on) {
+    warnings = on;
 }
 
+/* Once a run: the first window that finds no comctl32 says it, for all */
+void gemu_needs_comctl32(HWND owner) {
+    static volatile LONG said;
+    if (!warnings || InterlockedExchange(&said, 1)) return;
+    static const char msg[] =
+        "comctl32.dll not found (Windows version too old?)\n"
+        "Some features may be unavailable.\n"
+        "Use --disable-warnings to suppress this error";
+    fprintf(stderr, "gemu: %s\n", msg);
+    MessageBoxA(owner, msg, "GEMU", MB_OK | MB_ICONINFORMATION);
+}
 /* ── user32: GetAncestor ─────────────────────────────────────────────────── */
 
 typedef HWND (WINAPI *GetAncestorFn)(HWND, UINT);
@@ -509,6 +520,14 @@ BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si) {
     if (si->fMask & SIF_PAGE) si->nPage = 0;
     if (si->fMask & SIF_POS) si->nPos = GetScrollPos(hwnd, bar);
     return TRUE;
+}
+
+/* The metrics up to SM_CMOUSEBUTTONS (43) are Windows 3.1's; 4.0 added the
+ * rest.  Before 4.0, 0 for those, as later Windows give for a metric they
+ * don't know - NT 3.1 doesn't check and reads past its table. */
+int WINAPI gemu_GetSystemMetrics(int index) {
+    if ((unsigned)index > SM_CMOUSEBUTTONS && !gemu_win_at_least(4, 0)) return 0;
+    return GetSystemMetrics(index);
 }
 
 LRESULT WINAPI gemu_DefWindowProcW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

@@ -21,6 +21,7 @@
  *               RegisterClassEx, joyGetPosEx (NT 3.5 and 3.1: the older
  *               calls)
  *   NT 3.5:     GetVersionEx (NT 3.1: GetVersion)
+ *   4.0:        GetSystemMetrics' newer metrics (before: 0)
  *
  * Windows 95, 98 and ME (4.0, 4.10, 4.90 - "9x") take the NT 4 ways, and
  * have one more gap: their Unicode ("...W") calls are mostly stubs that
@@ -58,11 +59,15 @@ LRESULT gemu_DefSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
  * IE 3 on), else InitCommonControls - all of them, the old way.  FALSE
  * where there's no comctl32.dll (NT 3.5), or one without the list view
  * and tab control asked for (NT 3.1's; checked below 3.51 only): the
- * window wanting the controls then calls gemu_needs_comctl32() and
+ * window wanting the controls then calls gemu_needs_comctl32() - a
+ * warning, once a run, that some windows are missing - and
  * doesn't open. */
 BOOL gemu_InitCommonControlsEx(const INITCOMMONCONTROLSEX *icc);
 #define InitCommonControlsEx gemu_InitCommonControlsEx
-void gemu_needs_comctl32(HWND owner, const char *what, bool box);   /* box: a message box too */
+void gemu_needs_comctl32(HWND owner);
+
+/* Start-up warnings (gemu_needs_comctl32's) on or off: --disable-warnings */
+void gemu_win_warnings(bool on);
 
 /* A window's parent, top-level window or root owner (GA_*): from 2000 on
  * GetAncestor; on NT 4 the walk up GetParent it saves. */
@@ -126,6 +131,10 @@ FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode);
  * position, and FALSE for SIF_TRACKPOS (the scroll message's HIWORD has it) */
 int WINAPI gemu_SetScrollInfo(HWND hwnd, int bar, LPCSCROLLINFO si, BOOL redraw);
 BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si);
+/* Before 4.0: 0 for the metrics 4.0 added (SM_CXEDGE on, SM_REMOTESESSION)
+ * - NT 3.1's GetSystemMetrics reads past its table for them and faults */
+int WINAPI gemu_GetSystemMetrics(int index);
+#define GetSystemMetrics     gemu_GetSystemMetrics
 #define SetScrollInfo        gemu_SetScrollInfo
 #define GetScrollInfo        gemu_GetScrollInfo
 #define CreateWindowExW      gemu_CreateWindowExW
