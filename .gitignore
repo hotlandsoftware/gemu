@@ -19,3 +19,5 @@ __pycache__/
 .work
 build-win32/
 bin-win32/
+build-serenity/
+bin-serenity/

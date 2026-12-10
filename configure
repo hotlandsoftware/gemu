@@ -1181,7 +1181,19 @@ def main():
     have_ssl = False
     if args.sdl and args.crypto:
         lf = pkg('libcrypto', '--libs', *pkg_flags)
-        if check('OpenSSL libcrypto (VNC auth)', lf or ['-lcrypto']):
+        if lf is None:
+            # no .pc file: the header and the library themselves (a plain
+            # ['-lcrypto'] would always "pass", then vnc.c fails to compile)
+            try:
+                subprocess.run([args.cc, '-x', 'c', '-', '-lcrypto', '-o', os.devnull],
+                               input='#include <openssl/rand.h>\n'
+                                     'int main(void){unsigned char b[1];return RAND_bytes(b,1);}',
+                               text=True, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                lf = ['-lcrypto']
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                pass
+        if check('OpenSSL libcrypto (VNC auth)', lf):
             crypto_libs = lf or ['-lcrypto']
             have_crypto = True
         else:
@@ -1200,6 +1212,18 @@ def main():
         if check('OpenSSL libssl (wss:// networking)', lf):
             crypto_libs = lf + crypto_libs
             have_ssl = True
+
+    # openpty() (the vt100 terminal): libutil on glibc and the BSDs, libc
+    # itself on SerenityOS, which has no libutil
+    have_libutil = False
+    if not on_windows:
+        try:
+            subprocess.run([args.cc, '-x', 'c', '-', '-lutil', '-o', os.devnull],
+                           input='int main(void){return 0;}', text=True, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            have_libutil = True
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pass
 
     print()
 
@@ -1293,7 +1317,7 @@ def main():
     if 'mos' in targets:
         if have_ttf:
             ld_parts += ttf_libs
-        elif not on_windows:
+        elif not on_windows and have_libutil:
             ld_parts += ['-lutil']
         if have_alsa:
             ld_parts += alsa_libs
