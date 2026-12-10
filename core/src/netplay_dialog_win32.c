@@ -414,7 +414,10 @@ NetplayDialog *netplay_dialog_win32_create(Netplay *np) {
     if (!np) return NULL;
     HINSTANCE inst = GetModuleHandleW(NULL);
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
-    InitCommonControlsEx(&icc);
+    if (!InitCommonControlsEx(&icc)) {          /* NT 3.5: no Netplay menu */
+        gemu_needs_comctl32(NULL, "Netplay's window", false);
+        return NULL;
+    }
     static bool registered;
     if (!registered) {
         WNDCLASSW wc = {

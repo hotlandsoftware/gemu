@@ -44,7 +44,7 @@ import xml.etree.ElementTree as ET
 # ── Source file lists per family ───────────────────────────────────────────────
 
 CORE_SRC = [
-    'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
+    'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/win32_file.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
     'core/src/monitor_cmds.c', 'core/src/monitor_dev.c', 'core/src/monitor_qmp.c',
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c',
     'core/third_party/cjson/cJSON.c',
@@ -323,6 +323,7 @@ I460GX_TEST_LINKS = [
 DEV_CORE_LINKS = ['core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c',
                   'core/src/dev/scheduler.c', 'core/src/dev/line.c',
                   'core/src/dev/option.c', 'core/src/dev/state.c',
+                  'core/src/win32_file.c',   # state.c's file positions (Windows)
                   'core/src/dev/screen.c', 'core/src/dev/stream.c',
                   'core/src/dev/bench.c']
 TESTS = [
@@ -1514,7 +1515,8 @@ def main():
     # mingw-w64's libcrtdll.a stands in for libmsvcrt.a (DIR/crtdll, from
     # tools/build-windows.sh), with what crtdll.dll lacks (stat, _getmainargs
     # ...) made from what it has.  The objects are gemu-nosse.exe's, but for
-    # win32_compat.c (crtdll.dll has no _wfopen).
+    # win32_compat.c (crtdll.dll has no _wfopen) and win32_file.c (nor
+    # 64-bit file positions).
     crtdll_binary = None
     if args.crtdll:
         if not (args.nosse and args.nosse_runtime):
@@ -1522,18 +1524,23 @@ def main():
         crtdll_dir = os.path.abspath(os.path.join(args.nosse_runtime, 'crtdll'))
         if not os.path.isfile(os.path.join(crtdll_dir, 'libmsvcrt.a')):
             die(f'--enable-crtdll: no libmsvcrt.a (crtdll.dll\'s) in {crtdll_dir}')
-        compat_obj = f'{build_dir}/nosse/core/src/win32_compat.o'
-        crtdll_compat = f'{build_dir}/crtdll/core/src/win32_compat.o'
-        lines.append(f'build {crtdll_compat}: cc core/src/win32_compat.c')
-        lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
-        crtdll_objs = [crtdll_compat if o == compat_obj else o for o in nosse_objs]
+        swap = {}
+        for src in ('core/src/win32_compat.c', 'core/src/win32_file.c'):
+            obj = f'{build_dir}/crtdll/{src[:-2]}.o'
+            lines.append(f'build {obj}: cc {src}')
+            lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
+            swap[f'{build_dir}/nosse/{src[:-2]}.o'] = obj
+        assert all(o in nosse_objs for o in swap)
+        crtdll_objs = [swap.get(o, o) for o in nosse_objs]
         crtdll_binary = f'{bin_dir}/gemu-nosse-crtdll.exe'
         lines.append(f'build {crtdll_binary}: link {" ".join(crtdll_objs)}{res_link}')
-        # and its header says NT 3.51, which has crtdll.dll too (after
-        # ldflags' 4.0: the last wins)
-        nt351 = ('-Wl,--major-os-version,3 -Wl,--minor-os-version,51 '
-                 '-Wl,--major-subsystem-version,3 -Wl,--minor-subsystem-version,51')
-        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {nosse_flags} {nt351}')
+        # and its header says NT 3.1, the first NT, which has crtdll.dll
+        # too (after ldflags' 4.0: the last wins).  3.10 is the oldest
+        # version later Windows still load, and they treat it as they did
+        # 3.50: like any program made for before 4.0.
+        nt31 = ('-Wl,--major-os-version,3 -Wl,--minor-os-version,10 '
+                '-Wl,--major-subsystem-version,3 -Wl,--minor-subsystem-version,10')
+        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {nosse_flags} {nt31}')
         lines.append(f'build gemu-nosse-crtdll: phony {crtdll_binary}')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's

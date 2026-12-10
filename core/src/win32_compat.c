@@ -62,6 +62,9 @@
 #undef GetTextMetricsW
 #undef _wfopen
 #undef joyGetDevCapsW
+#undef joyGetPosEx
+#undef SetScrollInfo
+#undef GetScrollInfo
 #endif
 
 #ifndef AI_NUMERICSERV
@@ -72,15 +75,25 @@
  * changes (two threads asking first both work it out, alike).
  * GetVersionExA: 9x's GetVersionExW may be one of its stubs.  GetVersionEx
  * tells an 8.1-or-later Windows as 6.2 without a manifest saying otherwise:
- * still "later than XP". */
+ * still "later than XP".  It came in NT 3.5, so it's looked up: NT 3.1 has
+ * only GetVersion() - major in the low byte, minor in the next, the top
+ * bit set on everything that isn't NT (9x, Win32s). */
+typedef BOOL (WINAPI *GetVersionExAFn)(LPOSVERSIONINFOA);
+
 static LONG win_version(void) {
     static volatile LONG ver;    /* 0 until asked */
     if (!ver) {
         OSVERSIONINFOA vi = { .dwOSVersionInfoSize = sizeof vi };
-        LONG v = 0x0500;
-        if (GetVersionExA(&vi)) {
+        GetVersionExAFn ex = (GetVersionExAFn)(void (*)(void))
+            GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetVersionExA");
+        LONG v;
+        if (ex && ex(&vi)) {
             v = (LONG)(vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF));
             if (vi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) v |= 0x10000;
+        } else {
+            DWORD g = GetVersion();
+            v = (LONG)((g & 0xFF) << 8 | (g >> 8 & 0xFF));
+            if (g & 0x80000000) v |= 0x10000;
         }
         InterlockedExchange(&ver, v);
     }
@@ -204,19 +217,41 @@ LRESULT gemu_DefSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 /* ── comctl32: InitCommonControlsEx ──────────────────────────────────────── */
 
 typedef BOOL (WINAPI *InitCCExFn)(const INITCOMMONCONTROLSEX *);
+typedef void (WINAPI *InitCCFn)(void);
 
-/* Not a version of Windows but of comctl32: NT 4's own is 4.00, without it;
- * Internet Explorer 3 and later bring 4.70+.  Every 2000 has it. */
+/* Not a version of Windows but of comctl32: NT 4's own is 4.00, without
+ * InitCommonControlsEx; Internet Explorer 3 and later bring 4.70+.  Every
+ * 2000 has it.  NT 3.5 has no comctl32.dll at all - looked up, not
+ * imported, so gemu.exe starts there all the same. */
 BOOL gemu_InitCommonControlsEx(const INITCOMMONCONTROLSEX *icc) {
-    static InitCCExFn fn;
+    static InitCCExFn ex;
+    static InitCCFn all;
     static bool looked;
     if (!looked) {
-        fn = (InitCCExFn)(void (*)(void))dll_proc("comctl32.dll", "InitCommonControlsEx");
+        ex = (InitCCExFn)(void (*)(void))dll_proc("comctl32.dll", "InitCommonControlsEx");
+        all = (InitCCFn)(void (*)(void))dll_proc("comctl32.dll", "InitCommonControls");
         looked = true;
     }
-    if (fn) return fn(icc);
-    InitCommonControls();        /* registers every class comctl32 has */
+    if (ex) return ex(icc);
+    if (!all) return FALSE;
+    all();                        /* registers every class comctl32 has */
+    /* NT 3.1's comctl32 is the old one - toolbar, status bar, header,
+     * trackbar, up-down - without the list view and tab control: those
+     * came with 3.51's.  Whatever has them registered now. */
+    if (!gemu_win_at_least(3, 51)) {
+        HINSTANCE cc = GetModuleHandleA("comctl32.dll");
+        WNDCLASSA wc;
+        if ((icc->dwICC & ICC_LISTVIEW_CLASSES) && !GetClassInfoA(cc, WC_LISTVIEWA, &wc)) return FALSE;
+        if ((icc->dwICC & ICC_TAB_CLASSES) && !GetClassInfoA(cc, WC_TABCONTROLA, &wc)) return FALSE;
+    }
     return TRUE;
+}
+
+void gemu_needs_comctl32(HWND owner, const char *what, bool box) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "%s needs the comctl32.dll of Windows NT 3.51, Windows 95 or later.", what);
+    fprintf(stderr, "gemu: %s\n", msg);
+    if (box) MessageBoxA(owner, msg, "GEMU", MB_OK | MB_ICONINFORMATION);
 }
 
 /* ── user32: GetAncestor ─────────────────────────────────────────────────── */
@@ -409,17 +444,71 @@ ATOM WINAPI gemu_RegisterClassW(const WNDCLASSW *wc) {
     return r;
 }
 
+typedef ATOM (WINAPI *RegisterClassExWFn)(const WNDCLASSEXW *);
+typedef ATOM (WINAPI *RegisterClassExAFn)(const WNDCLASSEXA *);
+
+/* Looked up, not imported: NT 3.5 hasn't it (RegisterClass then: the
+ * same but for the small icon) */
 ATOM WINAPI gemu_RegisterClassExW(const WNDCLASSEXW *wc) {
-    if (!gemu_win_9x()) return RegisterClassExW(wc);
+    if (!gemu_win_at_least(3, 51)) {
+        WNDCLASSW w = {
+            .style = wc->style, .lpfnWndProc = wc->lpfnWndProc, .cbClsExtra = wc->cbClsExtra,
+            .cbWndExtra = wc->cbWndExtra, .hInstance = wc->hInstance, .hIcon = wc->hIcon,
+            .hCursor = wc->hCursor, .hbrBackground = wc->hbrBackground,
+            .lpszMenuName = wc->lpszMenuName, .lpszClassName = wc->lpszClassName,
+        };
+        return gemu_RegisterClassW(&w);
+    }
+    if (!gemu_win_9x()) {
+        static RegisterClassExWFn w;
+        if (!w) w = (RegisterClassExWFn)(void (*)(void))dll_proc("user32.dll", "RegisterClassExW");
+        return w ? w(wc) : 0;
+    }
+    static RegisterClassExAFn fa;
+    if (!fa) fa = (RegisterClassExAFn)(void (*)(void))dll_proc("user32.dll", "RegisterClassExA");
+    if (!fa) return 0;
     WNDCLASSEXA a;
     memcpy(&a, wc, sizeof a);
     a.cbSize = sizeof a;
     a.lpszMenuName = ansi(wc->lpszMenuName);
     a.lpszClassName = ansi(wc->lpszClassName);
-    ATOM r = RegisterClassExA(&a);
+    ATOM r = fa(&a);
     ansi_free(wc->lpszMenuName, (char *)a.lpszMenuName);
     ansi_free(wc->lpszClassName, (char *)a.lpszClassName);
     return r;
+}
+
+typedef int (WINAPI *SetScrollInfoFn)(HWND, int, LPCSCROLLINFO, BOOL);
+typedef BOOL (WINAPI *GetScrollInfoFn)(HWND, int, LPSCROLLINFO);
+
+int WINAPI gemu_SetScrollInfo(HWND hwnd, int bar, LPCSCROLLINFO si, BOOL redraw) {
+    if (gemu_win_at_least(3, 51)) {
+        static SetScrollInfoFn fn;
+        if (!fn) fn = (SetScrollInfoFn)(void (*)(void))dll_proc("user32.dll", "SetScrollInfo");
+        if (fn) return fn(hwnd, bar, si, redraw);
+    }
+    /* NT 3.5: no page size, so the range ends where the last page starts */
+    if (si->fMask & SIF_RANGE) {
+        int max = si->nMax;
+        if (si->fMask & SIF_PAGE) max = si->nMax - (int)si->nPage + 1;
+        if (max < si->nMin) max = si->nMin;
+        SetScrollRange(hwnd, bar, si->nMin, max, redraw && !(si->fMask & SIF_POS));
+    }
+    if (si->fMask & SIF_POS) SetScrollPos(hwnd, bar, si->nPos, redraw);
+    return GetScrollPos(hwnd, bar);
+}
+
+BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si) {
+    if (gemu_win_at_least(3, 51)) {
+        static GetScrollInfoFn fn;
+        if (!fn) fn = (GetScrollInfoFn)(void (*)(void))dll_proc("user32.dll", "GetScrollInfo");
+        if (fn) return fn(hwnd, bar, si);
+    }
+    if (si->fMask & SIF_TRACKPOS) return FALSE;    /* in the message's HIWORD there */
+    if (si->fMask & SIF_RANGE) GetScrollRange(hwnd, bar, &si->nMin, &si->nMax);
+    if (si->fMask & SIF_PAGE) si->nPage = 0;
+    if (si->fMask & SIF_POS) si->nPos = GetScrollPos(hwnd, bar);
+    return TRUE;
 }
 
 LRESULT WINAPI gemu_DefWindowProcW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -694,55 +783,31 @@ MMRESULT WINAPI gemu_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *caps, UINT size) {
     widen(a.szOEMVxD, caps->szOEMVxD, MAX_JOYSTICKOEMVXDNAME);
     return JOYERR_NOERROR;
 }
-#endif
 
-/* ── 64-bit file positions (gemu/win32_file.h) ───────────────────────────── */
+typedef MMRESULT (WINAPI *JoyGetPosExFn)(UINT, JOYINFOEX *);
 
-#ifndef GEMU_CRTDLL
-int gemu_fseek64(FILE *f, long long offset, int whence) { return _fseeki64(f, offset, whence); }
-long long gemu_ftell64(FILE *f) { return _ftelli64(f); }
-#else
-/* crtdll.dll has fseek and ftell, with long (32-bit) positions, and
- * nothing longer; mingw-w64 makes _fseeki64 of its fgetpos and fsetpos,
- * which Wine's crtdll gets wrong (it hands them to msvcrt's, with 64-bit
- * positions).  So: fseek and ftell below 2 GiB; past it, the FILE emptied
- * (fseek to 0 writes out and drops its buffer) and the handle moved with
- * _lseeki64, and the position worked out as the C runtimes' ftell does. */
-long long gemu_ftell64(FILE *f) {
-    long long at = _lseeki64(_fileno(f), 0, SEEK_CUR);
-    if (at < 0) return -1;
-    if (f->_flag & _IOREAD)                        /* read ahead, not yet taken */
-        at -= f->_cnt;
-    else if ((f->_flag & (_IOWRT | _IORW)) && f->_base)
-        at += f->_ptr - f->_base;                  /* written, not yet out */
-    return at;
-}
-
-int gemu_fseek64(FILE *f, long long offset, int whence) {
-    if (whence == SEEK_CUR) {
-        long long at = gemu_ftell64(f);
-        if (at < 0) return -1;
-        offset += at;
-    } else if (whence == SEEK_END) {
-        /* the handle's end (mingw-w64's _filelengthi64 for crtdll stops
-         * at 2 GiB), and the handle put back */
-        if (fflush(f)) return -1;
-        int fd = _fileno(f);
-        long long at = _lseeki64(fd, 0, SEEK_CUR);
-        long long size = at < 0 ? -1 : _lseeki64(fd, 0, SEEK_END);
-        if (size < 0 || _lseeki64(fd, at, SEEK_SET) < 0) return -1;
-        offset += size;
-    } else if (whence != SEEK_SET) {
-        errno = EINVAL;
-        return -1;
+/* NT 3.5: joyGetPos (x, y, z and four buttons), the rest centred */
+MMRESULT WINAPI gemu_joyGetPosEx(UINT id, JOYINFOEX *ji) {
+    if (gemu_win_at_least(3, 51)) {
+        static JoyGetPosExFn fn;
+        if (!fn) fn = (JoyGetPosExFn)(void (*)(void))dll_proc("winmm.dll", "joyGetPosEx");
+        return fn ? fn(id, ji) : JOYERR_NOCANDO;
     }
-    if (offset < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (offset <= LONG_MAX) return fseek(f, (long)offset, SEEK_SET);
-    if (fseek(f, 0, SEEK_SET)) return -1;
-    return _lseeki64(_fileno(f), offset, SEEK_SET) < 0 ? -1 : 0;
+    JOYINFO j;
+    MMRESULT r = joyGetPos(id, &j);
+    if (r != JOYERR_NOERROR) return r;
+    DWORD size = ji->dwSize, flags = ji->dwFlags;
+    memset(ji, 0, sizeof *ji);
+    ji->dwSize = size;
+    ji->dwFlags = flags;
+    ji->dwXpos = j.wXpos;
+    ji->dwYpos = j.wYpos;
+    ji->dwZpos = j.wZpos;
+    ji->dwRpos = ji->dwUpos = ji->dwVpos = 0x7FFF;
+    ji->dwButtons = j.wButtons & 0xF;
+    for (UINT b = ji->dwButtons; b; b &= b - 1) ji->dwButtonNumber++;
+    ji->dwPOV = JOY_POVCENTERED;
+    return JOYERR_NOERROR;
 }
 #endif
 

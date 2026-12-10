@@ -11,6 +11,7 @@
 #if defined(_WIN32) && defined(GEMU_NOSSE)
 #include <windows.h>
 #include <cpuid.h>
+#include "gemu/win32_compat.h"
 #endif
 
 #ifdef HAVE_CHIP8
@@ -157,10 +158,7 @@ int __mingw_has_sse(void);
  * on a real CPU SSE then faults, but an emulator may run it all the same
  * (v86 does), and the threads would overwrite each other's registers. */
 static bool windows_saves_sse(void) {
-    OSVERSIONINFOA vi = { .dwOSVersionInfoSize = sizeof vi };
-    if (!GetVersionExA(&vi)) return false;
-    unsigned v = vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF);
-    return vi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS ? v >= 0x40A : v >= 0x500;
+    return gemu_win_9x() ? gemu_win_at_least(4, 10) : gemu_win_at_least(5, 0);
 }
 
 static bool stock_build_would_run(void) {

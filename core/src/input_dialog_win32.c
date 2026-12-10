@@ -186,7 +186,10 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
     HWND owner = owner_hwnd;
     HINSTANCE inst = GetModuleHandleW(NULL);
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
-    InitCommonControlsEx(&icc);
+    if (!InitCommonControlsEx(&icc)) {          /* NT 3.5: no list views */
+        gemu_needs_comctl32(owner, "The input window", true);
+        return false;
+    }
     static bool registered;
     if (!registered) {
         WNDCLASSW wc = {

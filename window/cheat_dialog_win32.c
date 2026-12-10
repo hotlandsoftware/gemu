@@ -278,7 +278,10 @@ static void w32_destroy(CheatDialog *base) {
 CheatDialog *cheat_dialog_win32_create(NesCheats *cheats) {
     HINSTANCE inst = GetModuleHandleW(NULL);
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
-    InitCommonControlsEx(&icc);
+    if (!InitCommonControlsEx(&icc)) {          /* NT 3.5: no Game Genie item */
+        gemu_needs_comctl32(NULL, "The Game Genie window", false);
+        return NULL;
+    }
     static bool registered;
     if (!registered) {
         WNDCLASSW wc = {

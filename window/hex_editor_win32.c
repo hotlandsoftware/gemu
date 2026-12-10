@@ -377,8 +377,8 @@ static LRESULT CALLBACK view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case SB_PAGEDOWN: pos += visible; break;
         case SB_THUMBTRACK: case SB_THUMBPOSITION: {
             SCROLLINFO si = { .cbSize = sizeof(si), .fMask = SIF_TRACKPOS };
-            GetScrollInfo(hwnd, SB_VERT, &si);
-            pos = si.nTrackPos;
+            /* NT 3.5 has no track position but the message's (16 bits) */
+            pos = GetScrollInfo(hwnd, SB_VERT, &si) ? si.nTrackPos : HIWORD(wp);
             break;
         }
         default: break;
@@ -610,7 +610,10 @@ HexEditorWin32 *hex_editor_win32_create(const HexRegion *regions, int n_regions)
     if (!regions || n_regions <= 0 || n_regions > HEX_MAX_TABS) return NULL;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_TAB_CLASSES };
-    InitCommonControlsEx(&icc);
+    if (!InitCommonControlsEx(&icc)) {          /* NT 3.5: no tab control */
+        gemu_needs_comctl32(GetActiveWindow(), "The hex editor", true);
+        return NULL;
+    }
 
     HINSTANCE hinst = GetModuleHandleA(NULL);
 

@@ -1,6 +1,6 @@
 #pragma once
 /*
- * 64-bit file positions on Windows (core/src/win32_compat.c), for disk
+ * 64-bit file positions on Windows (core/src/win32_file.c), for disk
  * images and save states past 2 GiB: _fseeki64 and _ftelli64 - but in
  * gemu-nosse-crtdll.exe (GEMU_CRTDLL) its own, as crtdll.dll has 32-bit
  * positions only.  No <windows.h> here: the callers are portable code.

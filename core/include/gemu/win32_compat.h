@@ -15,6 +15,12 @@
  *   comctl32 4.70 (IE 3; NT 4 has 4.00): InitCommonControlsEx
  *   98 / NT 4:  TrackMouseEvent (95: comctl32's _TrackMouseEvent, if any)
  *   95 / NT 4:  InsertMenuItem (NT 3.51: InsertMenu - 32-bit builds)
+ *   NT 3.51:    comctl32.dll with the list view and tab control (NT 3.5
+ *               has no comctl32, NT 3.1 an older one: the windows that
+ *               need it say so); GetScrollInfo, SetScrollInfo,
+ *               RegisterClassEx, joyGetPosEx (NT 3.5 and 3.1: the older
+ *               calls)
+ *   NT 3.5:     GetVersionEx (NT 3.1: GetVersion)
  *
  * Windows 95, 98 and ME (4.0, 4.10, 4.90 - "9x") take the NT 4 ways, and
  * have one more gap: their Unicode ("...W") calls are mostly stubs that
@@ -49,9 +55,14 @@ LRESULT gemu_DefSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 #define DefSubclassProc   gemu_DefSubclassProc
 
 /* comctl32's controls: InitCommonControlsEx where comctl32 has it (4.70,
- * IE 3 on), else InitCommonControls - all of them, the old way. */
+ * IE 3 on), else InitCommonControls - all of them, the old way.  FALSE
+ * where there's no comctl32.dll (NT 3.5), or one without the list view
+ * and tab control asked for (NT 3.1's; checked below 3.51 only): the
+ * window wanting the controls then calls gemu_needs_comctl32() and
+ * doesn't open. */
 BOOL gemu_InitCommonControlsEx(const INITCOMMONCONTROLSEX *icc);
 #define InitCommonControlsEx gemu_InitCommonControlsEx
+void gemu_needs_comctl32(HWND owner, const char *what, bool box);   /* box: a message box too */
 
 /* A window's parent, top-level window or root owner (GA_*): from 2000 on
  * GetAncestor; on NT 4 the walk up GetParent it saves. */
@@ -110,6 +121,13 @@ HFONT WINAPI gemu_CreateFontW(int h, int w, int esc, int orient, int weight, DWO
                        DWORD clip_prec, DWORD quality, DWORD pitch, LPCWSTR face);
 BOOL WINAPI gemu_GetTextMetricsW(HDC dc, TEXTMETRICW *tm);
 FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode);
+/* NT 3.5: SetScrollRange and SetScrollPos (no page size: the range made
+ * to end where the last page starts); GetScrollInfo gives the range and
+ * position, and FALSE for SIF_TRACKPOS (the scroll message's HIWORD has it) */
+int WINAPI gemu_SetScrollInfo(HWND hwnd, int bar, LPCSCROLLINFO si, BOOL redraw);
+BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si);
+#define SetScrollInfo        gemu_SetScrollInfo
+#define GetScrollInfo        gemu_GetScrollInfo
 #define CreateWindowExW      gemu_CreateWindowExW
 #define RegisterClassW       gemu_RegisterClassW
 #define RegisterClassExW     gemu_RegisterClassExW
@@ -139,6 +157,9 @@ FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode);
 #ifdef JOYERR_NOERROR
 MMRESULT WINAPI gemu_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *caps, UINT size);
 #define joyGetDevCapsW gemu_joyGetDevCapsW
+/* NT 3.5: joyGetPos - x, y, z and four buttons */
+MMRESULT WINAPI gemu_joyGetPosEx(UINT id, JOYINFOEX *ji);
+#define joyGetPosEx gemu_joyGetPosEx
 #endif
 #endif
 #endif
