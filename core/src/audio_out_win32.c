@@ -183,6 +183,15 @@ static DWORD WINAPI playback(void *ud) {
     return 0;
 }
 
+/* What CALLBACK_EVENT does, for a winmm without it (NT 3.1): the event set
+ * on open, on each buffer done and on close.  SetEvent is one of the few
+ * calls a waveOut callback may make. */
+static void CALLBACK wake_by_function(HWAVEOUT wo, UINT msg, DWORD_PTR event, DWORD_PTR p1,
+                                      DWORD_PTR p2) {
+    (void)wo; (void)msg; (void)p1; (void)p2;
+    SetEvent((HANDLE)event);
+}
+
 GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
     if (rate <= 0 || (channels != 1 && channels != 2)) return NULL;
     GemuWaveOut *a = calloc(1, sizeof(*a));
@@ -208,6 +217,9 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
     MMRESULT mr = a->wake ? waveOutOpen(&a->wo, WAVE_MAPPER, &fmt, (DWORD_PTR)a->wake, 0,
                                         CALLBACK_EVENT)
                           : MMSYSERR_NOMEM;
+    if (mr == MMSYSERR_INVALFLAG)    /* NT 3.1: no CALLBACK_EVENT - the same, by function */
+        mr = waveOutOpen(&a->wo, WAVE_MAPPER, &fmt, (DWORD_PTR)wake_by_function,
+                         (DWORD_PTR)a->wake, CALLBACK_FUNCTION);
     if (mr != MMSYSERR_NOERROR) {
         fprintf(stderr, "%s: no audio output (waveOutOpen failed: %u)\n", who, (unsigned)mr);
         if (a->wake) CloseHandle(a->wake);
@@ -223,7 +235,10 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
     st_rate = rate;
     st_bufs = a->nbufs;
     st_open = 1;
-    a->thread = CreateThread(NULL, 0, playback, a, 0, NULL);
+    /* the thread id isn't wanted, but NT 3.1 writes it without checking
+     * for NULL (later Windows allow NULL) */
+    DWORD tid;
+    a->thread = CreateThread(NULL, 0, playback, a, 0, &tid);
     if (!a->thread) {
         fprintf(stderr, "%s: no audio output (CreateThread failed)\n", who);
         gemu_waveout_close(a);
