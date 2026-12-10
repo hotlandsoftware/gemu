@@ -48,6 +48,45 @@ jobs:
           path: gemu-linux-x86_64.tar.gz
           retention-days: 7
 
+  # The same build against musl, in Alpine (whose C library it is): for
+  # Alpine, Void (musl), Chimera, postmarketOS...  Linked to the system's
+  # libraries like the glibc one, so it runs where musl and SDL2 are
+  # installed (apk add sdl2 sdl2_ttf ncurses-libs alsa-lib libcrypto3).
+  build-linux-musl:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+
+    steps:
+      - name: Install dependencies
+        # (openssl-dev: libcrypto's headers - Ubuntu's runner has them already)
+        run: |
+          apk add --no-cache git tar \
+            gcc musl-dev linux-headers make ninja python3 pkgconf \
+            sdl2-dev sdl2_ttf-dev ncurses-dev alsa-lib-dev openssl-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: ./configure --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80,engine"
+
+      - name: Build
+        run: ninja
+
+      - name: Unit tests
+        run: ninja check
+
+      - name: Package
+        run: >-
+          tar czf gemu-linux-musl-x86_64.tar.gz -C bin gemu gemu-img gemu-chip8 gemu-mos gemu-rca
+          gemu-ia64 gemu-x86 gemu-mitsu gemu-other gemu-z80 gemu-engine -C .. mdl/rob/ROB.gltf mdl/rob/ROB.bin
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemu-linux-musl-x86_64
+          path: gemu-linux-musl-x86_64.tar.gz
+          retention-days: 7
+
   build-windows:
     runs-on: windows-latest
     defaults:
@@ -286,7 +325,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [build-linux, build-windows, build-windows-i686]   # (i686 waits for nosse)
+    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686]   # (i686 waits for nosse)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -294,6 +333,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: gemu-linux-x86_64
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gemu-linux-musl-x86_64
           path: .
 
       - uses: actions/download-artifact@v4
@@ -314,5 +358,6 @@ jobs:
           body: "NIGHTLY BUILD OF GEMU, THIS IS UNSTABLE!"
           files: |
             gemu-linux-x86_64.tar.gz
+            gemu-linux-musl-x86_64.tar.gz
             gemu-windows-x86_64.zip
             gemu-windows-i686.zip
