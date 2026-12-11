@@ -40,6 +40,8 @@ for a in "$@"; do
     esac
 done
 
+[ -z "$UPLOAD" ] || command -v gh >/dev/null ||
+    { echo "build-serenity: --upload needs gh, the GitHub CLI (Arch: pacman -S github-cli; then gh auth login)" >&2; exit 1; }
 [ -n "$SERENITY_DIR" ] ||
     { echo "build-serenity: set SERENITY_DIR to a SerenityOS checkout built for x86_64" >&2; exit 1; }
 SERENITY_DIR=$(cd "$SERENITY_DIR" && pwd)
@@ -150,7 +152,6 @@ if [ -n "$INSTALL" ]; then
 fi
 
 if [ -n "$UPLOAD" ]; then
-    command -v gh >/dev/null || { echo "build-serenity: --upload needs gh" >&2; exit 1; }
     gh release upload nightly "$ZIP" --clobber
     echo "attached $(basename $ZIP) to the nightly release"
 fi
