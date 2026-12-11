@@ -177,8 +177,8 @@ typedef struct {
 #define VIEW(fields) ((BoardView){ fields, sizeof fields / sizeof fields[0] })
 
 /* The view of m the board uses (see each board file's c->m.<view>).
- * The boards of nes_simple.c but m178 and m28 (NROM, UxROM, CNROM, AxROM, GxROM,
- * Action 52, the VS. System) keep everything in the generic windows. */
+ * The boards of nes_simple.c but m178 and m28 (NROM, UxROM, CNROM, AxROM,
+ * BNROM/NINA-001, GxROM, Action 52, the VS. System) keep everything in the generic windows. */
 static BoardView board_view(const NesCart *c) {
     const NesMapper *o = c->ops;
     if (!o)                                                  return (BoardView){ NULL, 0 };
@@ -193,6 +193,7 @@ static BoardView board_view(const NesCart *c) {
         if (o == nes_boards[i])                              return VIEW(board_fields);
     if (o == &nes_mapper_nrom || o == &nes_mapper_uxrom || o == &nes_mapper_cnrom ||
         o == &nes_mapper_axrom || o == &nes_mapper_gxrom || o == &nes_mapper_m228 ||
+        o == &nes_mapper_m34 ||
         o == &nes_mapper_vs)                                 return (BoardView){ NULL, 0 };
     return VIEW(whole_union);
 }

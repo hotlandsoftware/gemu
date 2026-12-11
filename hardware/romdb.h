@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef struct {
     const char *sha256;   /* 64-char lowercase hex digest; "" if only the CRC is known */
@@ -34,3 +35,9 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
  * still be routed through romdb_load_dir() instead of treated as a single
  * raw ROM file. */
 bool romdb_is_zip(const char *path);
+
+/* A cartridge or ROM file's bytes: the file at path, or - path a .zip, in a
+ * build with libzip - the file inside it whose name ends in ext (".nes";
+ * case ignored), else the zip's only file.  malloc'd, the size in *len;
+ * NULL, having said why on stderr, if there's none or it can't be read. */
+uint8_t *romdb_read_file(const char *path, const char *ext, size_t *len);

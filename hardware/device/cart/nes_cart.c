@@ -8,7 +8,7 @@ static const NesMapper *const mappers[] = {
     &nes_mapper_nrom, &nes_mapper_mmc1, &nes_mapper_uxrom, &nes_mapper_cnrom,
     &nes_mapper_mmc3, &nes_mapper_mmc5, &nes_mapper_axrom, &nes_mapper_mmc2,
     &nes_mapper_vrc6a, &nes_mapper_vrc6b, &nes_mapper_gxrom, &nes_mapper_tqrom,
-    &nes_mapper_m28, &nes_mapper_m178, &nes_mapper_m228,
+    &nes_mapper_m28, &nes_mapper_m34, &nes_mapper_m178, &nes_mapper_m228,
 };
 
 static const NesMapper *find_mapper(unsigned number) {

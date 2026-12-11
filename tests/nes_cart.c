@@ -332,6 +332,38 @@ static void test_action53(void) {
     eject(c);
 }
 
+/* 34: BNROM (CHR RAM) switches 32 KB at $8000+ with bus conflicts;
+ * NINA-001 (CHR ROM) at $7FFD-$7FFF, its PRG-RAM taking the writes too. */
+static void test_m34(void) {
+    NesCart *c = insert(34, 16, 0, 0x01);   /* 256 KB BNROM, vertical */
+    CHECK(!nes_cart_prg_ram_mapped(c));
+    CHECK(nes_cart_prg(c, 0x8000) == 0 && nes_cart_prg(c, 0xE000) == 3);
+    c->prg[0x8000 * 0 + 0x0123] = 0xFF;    /* a $FF byte at $8123 in bank 0 */
+    nes_cart_write(c, 0x8123, 5);
+    CHECK(nes_cart_prg(c, 0x8000) == 20 && nes_cart_prg(c, 0xE000) == 23);
+    nes_cart_write(c, 0x8000, 0xFF);        /* bank 5's byte there is 20: 0xFF & 20 = 20 */
+    CHECK(nes_cart_prg(c, 0x8000) == (20 % 8) * 4); /* bank 20 % 8 = 4 */
+    nes_cart_chr_write(0x1000, 0x77, c);
+    CHECK(nes_cart_chr_read(0x1000, c) == 0x77);
+    eject(c);
+
+    c = insert(34, 4, 8, 0);                /* 64 KB PRG, 64 KB CHR: NINA-001 */
+    CHECK(nes_cart_prg_ram_mapped(c));
+    CHECK(nes_cart_prg(c, 0x8000) == 0 && nes_cart_chr_read(0x1000, c) == 4);
+    nes_cart_write(c, 0x7FFD, 1);
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && nes_cart_prg(c, 0xE000) == 7);
+    nes_cart_write(c, 0x7FFE, 3);           /* 4 KB bank 3 = 1 KB banks 12-15 */
+    nes_cart_write(c, 0x7FFF, 0x0F);        /* bank 15: 1 KB 60-63 */
+    CHECK(nes_cart_chr_read(0x0000, c) == 12 && nes_cart_chr_read(0x0C00, c) == 15);
+    CHECK(nes_cart_chr_read(0x1000, c) == 60);
+    CHECK(nes_cart_read(c, 0x7FFE, 0) == 3);    /* the RAM kept the value */
+    nes_cart_write(c, 0x8000, 0);               /* no register up there */
+    CHECK(nes_cart_prg(c, 0x8000) == 4);
+    nes_cart_write(c, 0x6000, 0x42);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x42);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -340,6 +372,7 @@ int main(void) {
     test_mmc5();
     test_vrc6();
     test_action53();
+    test_m34();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

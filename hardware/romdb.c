@@ -159,6 +159,83 @@ bool romdb_is_zip(const char *path) {
  * 4 GiB disk image hashing for half a minute. */
 #define ROMDB_MAX_ROM_SIZE (64u << 20)
 
+static uint8_t *read_plain(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "gemu: cannot open '%s'\n", path); return NULL; }
+    uint8_t *buf = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        if (n == cap) {
+            cap = cap ? cap * 2 : 1u << 16;
+            uint8_t *p = realloc(buf, cap);
+            if (!p) { free(buf); fclose(f); return NULL; }
+            buf = p;
+        }
+        size_t got = fread(buf + n, 1, cap - n, f);
+        if (!got) break;
+        n += got;
+    }
+    fclose(f);
+    *len = n;
+    return buf;
+}
+
+#ifdef HAVE_LIBZIP
+static bool ends_with(const char *s, const char *ext) {
+    size_t a = strlen(s), b = strlen(ext);
+    return a >= b && strcasecmp(s + a - b, ext) == 0;
+}
+
+static uint8_t *read_from_zip(const char *path, const char *ext, size_t *len) {
+    int err = 0;
+    zip_t *za = zip_open(path, ZIP_RDONLY, &err);
+    if (!za) { fprintf(stderr, "gemu: cannot open zip '%s'\n", path); return NULL; }
+    zip_int64_t pick = -1, only = -1;
+    int files = 0;
+    zip_int64_t n = zip_get_num_entries(za, 0);
+    for (zip_int64_t i = 0; i < n; i++) {
+        const char *name = zip_get_name(za, i, 0);
+        if (!name || !*name || name[strlen(name) - 1] == '/') continue;   /* a folder */
+        files++;
+        only = i;
+        if (pick < 0 && ext && ends_with(name, ext)) pick = i;
+    }
+    if (pick < 0 && files == 1) pick = only;
+    if (pick < 0) {
+        fprintf(stderr, "gemu: no %s file in '%s'\n", ext ? ext : "ROM", path);
+        zip_close(za);
+        return NULL;
+    }
+    zip_stat_t st;
+    uint8_t *buf = NULL;
+    zip_file_t *zf = NULL;
+    if (zip_stat_index(za, pick, 0, &st) == 0 && (st.valid & ZIP_STAT_SIZE) &&
+        st.size <= ROMDB_MAX_ROM_SIZE && (buf = malloc(st.size ? st.size : 1)) &&
+        (zf = zip_fopen_index(za, pick, 0)) &&
+        zip_fread(zf, buf, st.size) == (zip_int64_t)st.size) {
+        zip_fclose(zf);
+        zip_close(za);
+        *len = (size_t)st.size;
+        return buf;
+    }
+    fprintf(stderr, "gemu: cannot read '%s' in '%s'\n", zip_get_name(za, pick, 0), path);
+    if (zf) zip_fclose(zf);
+    free(buf);
+    zip_close(za);
+    return NULL;
+}
+#endif
+
+uint8_t *romdb_read_file(const char *path, const char *ext, size_t *len) {
+#ifdef HAVE_LIBZIP
+    if (romdb_is_zip(path)) return read_from_zip(path, ext, len);
+#else
+    (void)ext;
+#endif
+    return read_plain(path, len);
+}
+
+
 int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud) {
 #ifdef HAVE_LIBZIP
     if (romdb_is_zip(dir)) {

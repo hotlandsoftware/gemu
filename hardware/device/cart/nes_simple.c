@@ -1,5 +1,5 @@
 /* NES boards with a latch or two: NROM (0), UxROM (2), CNROM (3), AxROM
- * (7), Action 53 (28), GxROM (66), Waixing (178), Action 52 (228) and the
+ * (7), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Waixing (178), Action 52 (228) and the
  * VS. System's board. */
 #include "cart/nes_cart_internal.h"
 #include <stdio.h>
@@ -142,6 +142,47 @@ static void m28_dump(const NesCart *c, char *buf, size_t len) {
 
 const NesMapper nes_mapper_m28 = {
     28, "Action 53", .reset = m28_reset, .write = m28_write, .dump = m28_dump,
+};
+
+/* ── 34: BNROM / AVE NINA-001 ────────────────────────────────────────────
+ * Two boards under one number, told apart (as an iNES 1.0 header can't
+ * say) by the CHR: more than 8 KB of CHR ROM is NINA-001.
+ *   BNROM (Deadly Towers): a write to $8000-$FFFF picks the 32 KB PRG
+ *     bank, with bus conflicts; 8 KB of CHR RAM; mirroring from the pads.
+ *   NINA-001 (Impossible Mission II): 8 KB of PRG-RAM at $6000-$7FFF;
+ *     writes to $7FFD (32 KB PRG bank, bit 0), $7FFE and $7FFF (4 KB CHR
+ *     banks at $0000 and $1000) set the banks and land in the RAM too. */
+
+static bool m34_nina(const NesCart *c) { return !c->chr_is_ram && c->info.chr_banks > 1; }
+
+static void m34_prg(NesCart *c, unsigned bank) {
+    uint32_t off = (bank * 0x8000u) % nc_prg_size(c);
+    nc_prg16_at(c, 0, off);
+    nc_prg16_at(c, 1, (off + 0x4000u) % nc_prg_size(c));
+}
+
+static void m34_reset(NesCart *c) {
+    m34_prg(c, 0);
+    nc_chr4_at(c, 0, 0);
+    nc_chr4_at(c, 1, 0x1000u);
+}
+
+static bool m34_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (m34_nina(c)) {
+        if (addr == 0x7FFD) m34_prg(c, val & 1u);
+        else if (addr == 0x7FFE || addr == 0x7FFF)
+            nc_chr4_at(c, addr & 1, ((uint32_t)(val & 0x0Fu) * 0x1000u) % nc_chr_size(c));
+        return false;                       /* the RAM takes the write as well */
+    }
+    if (addr < 0x8000) return false;
+    m34_prg(c, val & nc_rom_at(c, addr));   /* bus conflicts */
+    return true;
+}
+
+static bool m34_prg_ram(const NesCart *c) { return m34_nina(c); }
+
+const NesMapper nes_mapper_m34 = {
+    34, "BNROM/NINA-001", .reset = m34_reset, .write = m34_write, .prg_ram = m34_prg_ram,
 };
 
 /* ── 66: GxROM ───────────────────────────────────────────────────────────── */

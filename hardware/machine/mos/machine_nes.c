@@ -190,7 +190,12 @@ static void nes_cart_wire(NesState *s) {
 
 /* Load a cartridge into the (empty) slot. */
 static bool nes_cart_insert(NesState *s, const char *path) {
-    if (!nes_cart_load(&s->cart, path)) return false;
+    size_t len;
+    uint8_t *data = romdb_read_file(path, ".nes", &len);   /* a .nes, or one in a .zip */
+    if (!data) return false;
+    bool ok = nes_cart_load_mem(&s->cart, data, len, path);
+    free(data);
+    if (!ok) return false;
     snprintf(s->cart_path_buf, sizeof(s->cart_path_buf), "%s", path);
     return true;
 }

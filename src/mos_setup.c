@@ -88,6 +88,9 @@ static const GemuArgsDef def = {
 #endif
         "  -start ADDR        Override reset vector and start execution at ADDR\n"
         "  -cartridge FILE    Insert a cartridge\n"
+#ifdef HAVE_LIBZIP
+        "                     (NES: a .nes, or a .zip holding one)\n"
+#endif
         "  -symbols FILE      Load assembler labels for the monitor (DASM -s, VICE)\n"
         "  -fda FILE          Insert a floppy disk image (-floppy is an alias;\n"
         "                     also -drive file=FILE[,if=floppy]): NES -device fds,\n"
