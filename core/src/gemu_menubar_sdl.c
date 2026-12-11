@@ -67,6 +67,11 @@ struct GemuMenubar {
     SDL_Rect      title_rect[16];   /* bar titles, for hit testing */
     int           n_titles;
     int           hover;            /* title under the mouse, -1 = none */
+    /* A submenu that would cover its parent (a narrow window) opens once
+     * the pointer has rested on its item: levels[pending_l].sel, at
+     * pending_at.  pending_l -1 = none. */
+    int           pending_l;
+    Uint32        pending_at;
     int           scale;            /* UI scale used for the last frame */
     int           out_w, out_h;
 
@@ -191,6 +196,7 @@ static void rebuild(GemuMenubar *mb) {
 static void close_menus(GemuMenubar *mb) {
     mb->open = -1;
     mb->depth = 0;
+    mb->pending_l = -1;
 }
 
 static void open_menu(GemuMenubar *mb, int index, bool select_first) {
@@ -198,6 +204,7 @@ static void open_menu(GemuMenubar *mb, int index, bool select_first) {
     if (mb->open < 0) rebuild(mb);          /* fresh checkmarks / drive names */
     mb->open = index;
     mb->depth = 1;
+    mb->pending_l = -1;
     mb->levels[0].menu = mb->bar->items[index].submenu;
     mb->levels[0].sel = -1;
     if (select_first && mb->levels[0].menu) {
@@ -213,6 +220,7 @@ GemuMenubar *gemu_menubar_create(GemuDisplay *d) {
     mb->open = -1;
     mb->scale = 1;
     mb->hover = -1;
+    mb->pending_l = -1;
     rebuild(mb);
     mb->bar_built = 0;      /* rebuild at the first frame: the monitor is attached later */
     return mb;
@@ -443,6 +451,8 @@ static void draw_file(GemuMenubar *mb, SDL_Renderer *r) {
     button(mb, r, mb->btn_rect[1], "Cancel", false);
 }
 
+static void open_pending(GemuMenubar *mb);
+
 void gemu_menubar_render(GemuMenubar *mb, SDL_Renderer *r) {
     if (!mb) return;
     SDL_GetRendererOutputSize(r, &mb->out_w, &mb->out_h);
@@ -469,6 +479,7 @@ void gemu_menubar_render(GemuMenubar *mb, SDL_Renderer *r) {
     }
 
     if (mb->open >= 0 && mb->open < mb->n_titles) {
+        open_pending(mb);
         int lx = mb->title_rect[mb->open].x, ly = bh;
         for (int l = 0; l < mb->depth; l++) {
             draw_level(mb, r, &mb->levels[l], lx, ly);
@@ -585,6 +596,7 @@ static int hit_item(GemuMenubar *mb, int l, int x, int y) {
 
 /* Select item i in level l, opening its submenu if it has one. */
 static void select_item(GemuMenubar *mb, int l, int i) {
+    mb->pending_l = -1;
     mb->depth = l + 1;
     mb->levels[l].sel = i;
     const GemuMenuItem *it = &mb->levels[l].menu->items[i];
@@ -592,6 +604,46 @@ static void select_item(GemuMenubar *mb, int l, int i) {
         mb->levels[l + 1] = (Level){ .menu = it->submenu, .sel = -1 };
         mb->depth = l + 2;
     }
+}
+
+#define SUBMENU_DELAY_MS 1000    /* a submenu that covers its parent */
+
+/* Whether item i's submenu, opened beside level l, would have to cover it:
+ * not room enough in the window right of it. */
+static bool submenu_covers(const GemuMenubar *mb, int l, int i) {
+    const GemuMenu *sub = mb->levels[l].menu->items[i].submenu;
+    if (!sub) return false;
+    int lw, sw;
+    level_text_w(mb, sub, &lw, &sw);
+    const SDL_Rect *p = &mb->levels[l].rect;
+    return p->x + p->w - 2 * mb->scale + level_chrome_w(mb, sw) + lw > mb->out_w;
+}
+
+/* The pointer is on item i of level l: a submenu opens at once, unless it
+ * would cover the menu the pointer is in - then after SUBMENU_DELAY_MS
+ * there (a click opens it at once), so the menu can still be read and
+ * moved through. */
+static void hover_item(GemuMenubar *mb, int l, int i) {
+    if (mb->levels[l].sel == i && (mb->depth > l + 1 || mb->pending_l == l)) return;
+    const GemuMenuItem *it = &mb->levels[l].menu->items[i];
+    if (it->type == GEMU_MENU_SUBMENU && gemu_menu_item_enabled(it) && submenu_covers(mb, l, i)) {
+        mb->depth = l + 1;
+        mb->levels[l].sel = i;
+        mb->pending_l = l;
+        mb->pending_at = SDL_GetTicks() + SUBMENU_DELAY_MS;
+        return;
+    }
+    mb->pending_l = -1;
+    select_item(mb, l, i);
+}
+
+/* Open a waiting submenu once its time comes (each frame). */
+static void open_pending(GemuMenubar *mb) {
+    int l = mb->pending_l;
+    if (l < 0 || (Sint32)(SDL_GetTicks() - mb->pending_at) < 0) return;
+    mb->pending_l = -1;
+    if (mb->open >= 0 && l < mb->depth && mb->levels[l].sel >= 0)
+        select_item(mb, l, mb->levels[l].sel);
 }
 
 /* Activate the highlighted item of the deepest level. */
@@ -737,7 +789,7 @@ bool gemu_menubar_handle_event(GemuMenubar *mb, const SDL_Event *ev,
                 if (title >= 0 && title != mb->open) open_menu(mb, title, false);
                 for (int l = mb->depth - 1; l >= 0; l--) {
                     int i = hit_item(mb, l, mx, my);
-                    if (i >= 0) { select_item(mb, l, i); break; }
+                    if (i >= 0) { hover_item(mb, l, i); break; }
                 }
                 return true;
             }
