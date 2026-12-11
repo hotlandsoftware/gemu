@@ -8,7 +8,7 @@ static const NesMapper *const mappers[] = {
     &nes_mapper_nrom, &nes_mapper_mmc1, &nes_mapper_uxrom, &nes_mapper_cnrom,
     &nes_mapper_mmc3, &nes_mapper_mmc5, &nes_mapper_axrom, &nes_mapper_mmc2,
     &nes_mapper_vrc6a, &nes_mapper_vrc6b, &nes_mapper_gxrom, &nes_mapper_tqrom,
-    &nes_mapper_m178, &nes_mapper_m228,
+    &nes_mapper_m28, &nes_mapper_m178, &nes_mapper_m228,
 };
 
 static const NesMapper *find_mapper(unsigned number) {
@@ -102,11 +102,12 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
         memcpy(chr, data + data_start + prg_bytes, chr_bytes);
         chr_is_ram = false;
     } else {
-        /* CHR RAM: 8 KB writable by PPU */
-        chr = calloc(1, 0x2000);
+        /* CHR RAM: 8 KB writable by PPU (Action 53: 32 KB, four banks) */
+        unsigned ram_banks = ops == &nes_mapper_m28 ? 4u : 1u;
+        chr = calloc(ram_banks, 0x2000);
         if (!chr) { free(prg); return false; }
         chr_is_ram = true;
-        info.chr_banks = 1;
+        info.chr_banks = (uint8_t)ram_banks;
     }
 
     c->info = info;

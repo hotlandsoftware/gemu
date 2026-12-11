@@ -270,6 +270,68 @@ static void test_mmc5(void) {
     eject(c);
 }
 
+/* Action 53 (28): 512 KB of PRG, 32 KB of CHR RAM.  A $5xxx write picks
+ * the register, a $8000+ write loads it. */
+static void m28_set(NesCart *c, uint8_t reg, uint8_t val) {
+    nes_cart_write(c, 0x5000, reg);
+    nes_cart_write(c, 0x8000, val);
+}
+
+static void test_action53(void) {
+    NesCart *c = insert(28, 32, 0, 0);
+    size_t ram_len;
+    CHECK(c->chr_is_ram && nes_cart_chr_ram(c, &ram_len) && ram_len == 0x8000);
+    /* power-on: the last 32 KB (8 KB banks 60-63), one-screen A */
+    CHECK(nes_cart_prg(c, 0x8000) == 60 && nes_cart_prg(c, 0xE000) == 63);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_A);
+
+    /* CHR RAM banks: each 8 KB its own */
+    for (uint8_t b = 0; b < 4; b++) {
+        m28_set(c, 0x00, b);
+        nes_cart_chr_write(0x0010, (uint8_t)(0xA0 + b), c);
+    }
+    for (uint8_t b = 0; b < 4; b++) {
+        m28_set(c, 0x00, b);
+        CHECK(nes_cart_chr_read(0x0010, c) == 0xA0 + b);
+    }
+    /* one-screen: bit 4 of the CHR and inner writes picks the screen */
+    m28_set(c, 0x00, 0x10);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+    m28_set(c, 0x01, 0x00);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_A);
+
+    /* a 128 KB UNROM game at 32 KB bank 4 (16 KB banks 8-15), $C000 fixed
+     * to the outer bank's top half, vertical */
+    m28_set(c, 0x81, 0x05);              /* outer: its last 32 KB is bank 5 */
+    m28_set(c, 0x80, 0x2E);              /* 128 KB, mode 3, V */
+    CHECK(ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    CHECK(nes_cart_prg(c, 0xC000) == 22 && nes_cart_prg(c, 0xE000) == 23); /* 16 KB bank 11 */
+    m28_set(c, 0x01, 0x02);              /* inner 2: 16 KB bank 8 + 2 = 10 */
+    CHECK(nes_cart_prg(c, 0x8000) == 20 && nes_cart_prg(c, 0xA000) == 21);
+    m28_set(c, 0x01, 0x1F);              /* masked to 7: bank 15; bit 4 ignored in V */
+    CHECK(nes_cart_prg(c, 0x8000) == 30 && ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    CHECK(nes_cart_prg(c, 0xC000) == 22);
+
+    /* mode 2: $8000 fixed to the outer bank's bottom, $C000 switches; H */
+    m28_set(c, 0x80, 0x2B);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    CHECK(nes_cart_prg(c, 0x8000) == 20 && nes_cart_prg(c, 0xC000) == 30);
+
+    /* 32 KB mode, a 64 KB game: the inner bank's bit 0 picks the 32 KB */
+    m28_set(c, 0x81, 0x02);
+    m28_set(c, 0x80, 0x10);
+    m28_set(c, 0x01, 0x00);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_prg(c, 0xE000) == 11);
+    m28_set(c, 0x01, 0x01);
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xE000) == 15);
+    m28_set(c, 0x01, 0x02);              /* outside the game: wraps within it */
+    CHECK(nes_cart_prg(c, 0x8000) == 8);
+
+    /* $6000-$7FFF isn't the board's: no PRG-RAM, no register */
+    CHECK(nes_cart_read(c, 0x6000, 0x5C) == 0x5C);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -277,6 +339,7 @@ int main(void) {
     test_mmc3();
     test_mmc5();
     test_vrc6();
+    test_action53();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

@@ -22,7 +22,7 @@
  * The cartridge's /IRQ is `irq`; irq_changed() is called when it changes.
  *
  * Mappers: 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM,
- * 9 MMC2, 24/26 VRC6, 66 GxROM, 119 TQROM, 178 Waixing, 228 Action 52, the
+ * 9 MMC2, 28 Action 53, 24/26 VRC6, 66 GxROM, 119 TQROM, 178 Waixing, 228 Action 52, the
  * boards in nes_boards.c, and the VS. System's board (nes_cart_init_vs).
  */
 #include <stdbool.h>
@@ -183,6 +183,11 @@ typedef struct {                 /* mapper 178 (Waixing) */
     uint8_t  prg_hi;             /* $4802: outer 128 KB block */
 } NesM178;
 
+typedef struct {                 /* mapper 28 (Action 53) */
+    uint8_t  sel;                /* the register $5xxx picked: $00 $01 $80 $81 as 0-3 */
+    uint8_t  regs[4];            /* CHR, inner PRG, mode, outer PRG */
+} NesM28;
+
 typedef struct NesCart {
     NesCartInfo info;
     const NesMapper *ops;
@@ -209,6 +214,7 @@ typedef struct NesCart {
         NesMmc2  mmc2;
         NesVrc6  vrc6;
         NesM178  m178;
+        NesM28   m28;
     } m;
 } NesCart;
 

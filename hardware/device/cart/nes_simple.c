@@ -1,6 +1,6 @@
 /* NES boards with a latch or two: NROM (0), UxROM (2), CNROM (3), AxROM
- * (7), GxROM (66), Waixing (178), Action 52 (228) and the VS. System's
- * board. */
+ * (7), Action 53 (28), GxROM (66), Waixing (178), Action 52 (228) and the
+ * VS. System's board. */
 #include "cart/nes_cart_internal.h"
 #include <stdio.h>
 
@@ -71,6 +71,78 @@ static bool axrom_write(NesCart *c, uint16_t addr, uint8_t val) {
 }
 
 const NesMapper nes_mapper_axrom = { 7, "AxROM", .reset = axrom_reset, .write = axrom_write };
+
+/* ── 28: Action 53 ───────────────────────────────────────────────────────
+ * The multicart board of the Action 53 compilations (NESdev "Action 53
+ * mapper").  A write to $5000-$5FFF picks a register by bits 7 and 0; a
+ * write to $8000-$FFFF loads it:
+ *   $00 CHR      ...M ..CC   8 KB CHR RAM bank (32 KB of it)
+ *   $01 inner    ...M PPPP   the game's PRG bank
+ *   $80 mode     ..SS PPMM   S game size (32/64/128/256 KB), P PRG mode
+ *                            (0-1 32 KB, 2 $8000 fixed, 3 $C000 fixed),
+ *                            M mirroring (one-screen A/B, V, H)
+ *   $81 outer    PPPPPPPP    the 32 KB bank the game sits in
+ * In a one-screen mode M of $00 and $01 also picks the screen.  The outer
+ * bank supplies the 16 KB bank number's bits above the game size, the
+ * inner bank those within it; the fixed half of the 16 KB modes is that
+ * end of the outer bank. */
+
+static void m28_update(NesCart *c) {
+    const uint8_t *r = c->m.m28.regs;
+    unsigned mode  = r[2];
+    unsigned outer = (unsigned)r[3] << 1;                  /* in 16 KB banks */
+    unsigned mask  = (2u << ((mode >> 4) & 3u)) - 1u;     /* 1, 3, 7, 15 */
+    unsigned inner = r[1] & 0x0Fu;
+    unsigned prg16 = nc_prg_8k(c) / 2u;
+    if (mode & 0x08u) {                                    /* 16 KB: one half fixed */
+        unsigned fixed_half = (mode >> 2) & 1u;            /* 0: $8000, 1: $C000 */
+        unsigned sw = (outer & ~mask) | (inner & mask);
+        nc_prg16_at(c, (int)fixed_half, ((outer | fixed_half) % prg16) * 0x4000u);
+        nc_prg16_at(c, (int)!fixed_half, (sw % prg16) * 0x4000u);
+    } else {                                               /* 32 KB */
+        unsigned bank = (outer & ~mask) | ((inner << 1) & mask);
+        nc_prg16_at(c, 0, (bank % prg16) * 0x4000u);
+        nc_prg16_at(c, 1, ((bank | 1u) % prg16) * 0x4000u);
+    }
+    uint32_t chr = ((uint32_t)(r[0] & 3u) * 0x2000u) % nc_chr_size(c);
+    nc_chr4_at(c, 0, chr);
+    nc_chr4_at(c, 1, chr + 0x1000u);
+    static const uint8_t mirror[] = {
+        RP2C02_MIRROR_SINGLE_A, RP2C02_MIRROR_SINGLE_B,
+        RP2C02_MIRROR_VERTICAL, RP2C02_MIRROR_HORIZONTAL,
+    };
+    c->ppu->mirror = mirror[mode & 3u];
+}
+
+/* The outer bank starts at $FF: the last 32 KB, where the menu is. */
+static void m28_reset(NesCart *c) {
+    c->m.m28 = (NesM28){ .regs = { 0, 0, 0, 0xFF } };
+    m28_update(c);
+}
+
+static bool m28_write(NesCart *c, uint16_t addr, uint8_t val) {
+    NesM28 *m = &c->m.m28;
+    if (addr >= 0x5000 && addr < 0x6000) {
+        m->sel = (uint8_t)(((val >> 6) & 2u) | (val & 1u));   /* $00 $01 $80 $81: 0-3 */
+        return true;
+    }
+    if (addr < 0x8000) return false;
+    m->regs[m->sel] = val;
+    if (m->sel < 2 && !(m->regs[2] & 2u))                     /* one-screen: M picks it */
+        m->regs[2] = (uint8_t)((m->regs[2] & ~1u) | ((val >> 4) & 1u));
+    m28_update(c);
+    return true;
+}
+
+static void m28_dump(const NesCart *c, char *buf, size_t len) {
+    const NesM28 *m = &c->m.m28;
+    snprintf(buf, len, "select=$%02X chr=%02X inner=%02X mode=%02X outer=%02X\n",
+             (m->sel & 2u) << 6 | (m->sel & 1u), m->regs[0], m->regs[1], m->regs[2], m->regs[3]);
+}
+
+const NesMapper nes_mapper_m28 = {
+    28, "Action 53", .reset = m28_reset, .write = m28_write, .dump = m28_dump,
+};
 
 /* ── 66: GxROM ───────────────────────────────────────────────────────────── */
 

@@ -165,6 +165,7 @@ static const GemuStateField vrc6_fields[] = {
 static const GemuStateField m178_fields[] = {
     F(NesM178, mode), F(NesM178, prg_lo), F(NesM178, prg_hi),
 };
+static const GemuStateField m28_fields[] = { F(NesM28, sel), F(NesM28, regs) };
 #undef F
 /* A board this file doesn't know (added after it): the whole union, raw. */
 static const GemuStateField whole_union[] = { { 0, sizeof(((NesCart *)0)->m) } };
@@ -176,7 +177,7 @@ typedef struct {
 #define VIEW(fields) ((BoardView){ fields, sizeof fields / sizeof fields[0] })
 
 /* The view of m the board uses (see each board file's c->m.<view>).
- * The boards of nes_simple.c but m178 (NROM, UxROM, CNROM, AxROM, GxROM,
+ * The boards of nes_simple.c but m178 and m28 (NROM, UxROM, CNROM, AxROM, GxROM,
  * Action 52, the VS. System) keep everything in the generic windows. */
 static BoardView board_view(const NesCart *c) {
     const NesMapper *o = c->ops;
@@ -187,6 +188,7 @@ static BoardView board_view(const NesCart *c) {
     if (o == &nes_mapper_mmc2)                               return VIEW(mmc2_fields);
     if (o == &nes_mapper_vrc6a || o == &nes_mapper_vrc6b)    return VIEW(vrc6_fields);
     if (o == &nes_mapper_m178)                               return VIEW(m178_fields);
+    if (o == &nes_mapper_m28)                                return VIEW(m28_fields);
     for (int i = 0; nes_boards[i]; i++)
         if (o == nes_boards[i])                              return VIEW(board_fields);
     if (o == &nes_mapper_nrom || o == &nes_mapper_uxrom || o == &nes_mapper_cnrom ||
