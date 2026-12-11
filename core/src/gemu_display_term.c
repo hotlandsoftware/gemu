@@ -554,6 +554,28 @@ static bool term_detect_truecolor(void) {
     return ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"));
 }
 
+static void term_build_bindings(TermBackend *b, const GemuDisplayConfig *cfg) {
+    b->n_bindings = 0;
+    for (int i = 0; i < cfg->n_actions && b->n_bindings < TERM_MAX_BINDINGS; i++) {
+        const GemuActionDef *def = &cfg->actions[i];
+        char val[64] = "";
+        bool bound = false;
+        if (cfg->ini_section)
+            bound = gemu_ini_read(cfg->ini_section, def->name, val, sizeof(val));
+        int tk = name_to_token(bound ? val : def->default_key);
+        if (!tk) continue;
+        b->bindings[b->n_bindings].key = tk;
+        b->bindings[b->n_bindings].bit = def->bit;
+        b->bindings[b->n_bindings].held_until = 0;
+        b->bindings[b->n_bindings].held_now = false;
+        b->n_bindings++;
+    }
+}
+
+static void term_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    term_build_bindings(d->backend, cfg);
+}
+
 GemuDisplay *gemu_display_term_create(const GemuDisplayConfig *cfg) {
     TermBackend *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
@@ -588,26 +610,14 @@ GemuDisplay *gemu_display_term_create(const GemuDisplayConfig *cfg) {
     (void)rc;
     b->screen_active = true;
 
-    b->n_bindings = 0;
-    for (int i = 0; i < cfg->n_actions && b->n_bindings < TERM_MAX_BINDINGS; i++) {
-        const GemuActionDef *def = &cfg->actions[i];
-        char val[64] = "";
-        bool bound = false;
-        if (cfg->ini_section)
-            bound = gemu_ini_read(cfg->ini_section, def->name, val, sizeof(val));
-        int tk = name_to_token(bound ? val : def->default_key);
-        if (!tk) continue;
-        b->bindings[b->n_bindings].key = tk;
-        b->bindings[b->n_bindings].bit = def->bit;
-        b->bindings[b->n_bindings].held_until = 0;
-        b->n_bindings++;
-    }
+    term_build_bindings(b, cfg);
 
     GemuDisplay *d = calloc(1, sizeof(*d));
     if (!d) { term_do_destroy(&(GemuDisplay){ .backend = b }); return NULL; }
     d->backend      = b;
     d->do_render    = term_do_render;
     d->do_poll      = term_do_poll;
+    d->do_set_input = term_do_set_input;
     d->do_set_title = term_do_set_title;
     d->do_destroy   = term_do_destroy;
     gemu_window_title(d->title, sizeof(d->title), NULL, false);

@@ -38,6 +38,8 @@ every reply echoes the request's `id`. Requests may span lines or share one.
 | `blockdev-insert-medium` | put a node (`"node-name"`) into an open, empty tray |
 | `blockdev-del` | delete a node that isn't in a drive |
 | `blockdev-change-medium` | swap the medium for `"filename"` in one step (`format`, `read-only-mode` and `force` are accepted and ignored) |
+| `device_add` | plug an input device into one of the machine's ports: `{"driver": D}`, with `"id"` and `"bus"` (the port) optional |
+| `device_del` | unplug a device (`"id"`: its id, its port, or its driver when only one is plugged in); a `DEVICE_DELETED` event follows the reply |
 
 ```
 -> {"execute": "qmp_capabilities"}
@@ -57,6 +59,16 @@ Swapping a floppy the long way, as libvirt does:
 ```
 
 The `eject` monitor command leaves the tray open and `change` closes it, as in QEMU.
+
+Swapping a controller:
+
+```
+-> {"execute": "device_del", "arguments": {"id": "port2"}}
+<- {"return": {}}
+<- {"event": "DEVICE_DELETED", "data": {"path": "/machine/peripheral-anon/port2"}, "timestamp": {...}}
+-> {"execute": "device_add", "arguments": {"driver": "zapper", "bus": "port2", "id": "gun"}}
+<- {"return": {}}
+```
 
 > ``-monitor none``
 
@@ -168,6 +180,29 @@ Ejects media from a device.
 > ``flip <device>``
 
 Flips disk media to the next side, useful for e.g. Famicom floppies or dual-sided DVDs.
+
+## Input devices
+Machines with sockets for input devices (controller ports, an expansion port) list them as buses in `info qtree`, and devices can be plugged in and out while the machine runs, as in QEMU. Only the devices that fit the machine's ports are accepted. The window's Input menu has the same choices, one submenu per port.
+
+| Machine | Ports (bus) | Devices |
+|---------|-------------|---------|
+| NES, Famicom | `port1` | `nes-controller` |
+| | `port2` | `nes-controller`, `zapper`, `famicom-mic`, `rob` (and `rob-famicom` on the Famicom) |
+| Famicom | `expansion` | `famicom-keyboard` |
+| Atari 2600 | `left`, `right` | `cx40`, `cx10`, `cx30` |
+| UM6578 | `port1` | `nes-controller`, `subor-mouse` |
+| Atari 400/800 | `keyboard` | `keyboard` |
+| COSMAC VIP | `keypad`, `keyboard` | `vip-keypad`, `vp601` |
+
+Devices that the guest finds only when it boots (the IBM 5150's serial mouse, the i2000's PS/2 mouse) are still chosen with `-device` at startup.
+
+> ``device_add <driver>[,id=<id>][,bus=<port>]``
+
+Plugs a device in: into the named port, or the first free one it fits. `device_add help` lists the devices this machine takes.
+
+> ``device_del <id>``
+
+Unplugs a device, named by its id, its port, or its driver when only one of that kind is plugged in (devices plugged in with `-device` have no id).
 
 ## VNC
 Every machine can be shown over VNC with `-vnc`, using QEMU's syntax: `-vnc :1` (all interfaces, port 5901), `-vnc localhost:1`, `-vnc unix:/path`, with options `password=on`, `to=L` and `share=`. Without `-display`, `-vnc` runs with no local window. See `-vnc ?`.

@@ -306,3 +306,11 @@ bool gemu_display_is_key_held(GemuDisplay *d, const char *key_name);
 
 void gemu_display_reset_input_bindings(GemuDisplay *d);
 void gemu_display_reset_input_bindings_ud(void *d);
+
+/* The machine's input devices changed while it runs (device_add/device_del,
+ * the Input menu): new actions, ini_section and pages, read from cfg as
+ * gemu_display_create() reads them (also no_rebind and capture_pointer;
+ * every other field is ignored).  The Input menu, the key and controller
+ * bindings and the held keys follow.  cfg's tables must stay valid, as at
+ * creation. */
+void gemu_display_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg);

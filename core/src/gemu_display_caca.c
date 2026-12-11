@@ -93,6 +93,10 @@ static void build_bindings(CacaBackend *b, const GemuDisplayConfig *cfg) {
     }
 }
 
+static void caca_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    build_bindings(d->backend, cfg);
+}
+
 /* ── Backend callbacks ───────────────────────────────────────────────────── */
 
 static void caca_do_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
@@ -283,6 +287,7 @@ GemuDisplay *gemu_display_caca_create(const GemuDisplayConfig *cfg) {
         d->do_render = caca_do_render;
         d->do_render_text = caca_do_render_text;
         d->do_poll = caca_do_poll;
+        d->do_set_input = caca_do_set_input;
         d->do_destroy = caca_do_destroy;
         gemu_window_title(d->title, sizeof(d->title), NULL, false);
         d->pointer.x = d->pointer.y = -1;

@@ -1204,6 +1204,29 @@ static void a400_run_frame(Atari400State *s) {
 
 /* ── Create / destroy ───────────────────────────────────────────────────── */
 
+/* ── Input port: device_add / device_del keyboard ────────────────────────
+ * The host keyboard typing on the Atari's (-device keyboard); the machine
+ * checks cfg->generic_keyboard as it runs.  The joystick port is always
+ * wired. */
+
+static const char *const a400_keyboard_devs[] = { "keyboard", NULL };
+
+static bool a400_keyboard_plug(void *ud, int arg, const char *driver, char *err, size_t err_len) {
+    (void)arg; (void)err; (void)err_len;
+    Atari400State *s = ud;
+    ((MosConfig *)s->cfg)->generic_keyboard = driver != NULL;   /* the setup's */
+    return true;
+}
+
+static void a400_keyboard_register(Atari400State *s) {
+    GemuInputPort port = {
+        .name = "keyboard", .label = "Keyboard", .drivers = a400_keyboard_devs,
+        .ud = s, .plug = a400_keyboard_plug,
+    };
+    snprintf(port.driver, sizeof port.driver, "%s", s->cfg->generic_keyboard ? "keyboard" : "");
+    gemu_monitor_register_input_port(s->monitor, &port);
+}
+
 Atari400State *atari400_create(const MosConfig *cfg) {
     Atari400State *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
@@ -1279,6 +1302,7 @@ Atari400State *atari400_create(const MosConfig *cfg) {
     if (cfg->cart_path)
         snprintf(cart_dev.file, sizeof(cart_dev.file), "%s", cfg->cart_path);
     gemu_monitor_register_media(s->monitor, &cart_dev);
+    a400_keyboard_register(s);
 
     if (gemu_display_wanted(cfg->display_type)) {
         s->display = gemu_display_create(cfg->display_type, &(GemuDisplayConfig){

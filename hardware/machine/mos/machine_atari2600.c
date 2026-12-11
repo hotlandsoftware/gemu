@@ -92,20 +92,6 @@ static const GemuActionDef a26_actions[A26_NUM_ACTIONS] = {
     { "Right Difficulty", GEMU_ACTION(A26_ACT_RIGHT_DIFF), "F6"         },
 };
 
-/* One controller: P1 actions + console switches. */
-static const GemuActionDef a26_actions_1p[10] = {
-    { "Up",               GEMU_ACTION(A26_ACT_P1_UP),      "Up"    },
-    { "Down",             GEMU_ACTION(A26_ACT_P1_DOWN),    "Down"  },
-    { "Left",             GEMU_ACTION(A26_ACT_P1_LEFT),    "Left"  },
-    { "Right",            GEMU_ACTION(A26_ACT_P1_RIGHT),   "Right" },
-    { "Fire",             GEMU_ACTION(A26_ACT_P1_FIRE),    "Space" },
-    { "Game Reset",       GEMU_ACTION(A26_ACT_RESET),      "F2"    },
-    { "Game Select",      GEMU_ACTION(A26_ACT_SELECT),     "F1"    },
-    { "Color/B&W",        GEMU_ACTION(A26_ACT_COLOR),      "F3"    },
-    { "Left Difficulty",  GEMU_ACTION(A26_ACT_LEFT_DIFF),  "F5"    },
-    { "Right Difficulty", GEMU_ACTION(A26_ACT_RIGHT_DIFF), "F6"    },
-};
-
 static const char *ctrl_name(A2600Controller c) {
     switch (c) {
     case A2600_CTRL_CX10: return "cx10";
@@ -124,6 +110,67 @@ static int player_paddle(const Atari2600State *s, int p) {
     if (s->cfg->a2600_ports[0] == A2600_CTRL_CX30) return p;
     if (s->cfg->a2600_ports[1] == A2600_CTRL_CX30) return 2 + p;
     return -1;
+}
+
+/* The window's actions for what's plugged in: one page of five per
+ * controller (a26_actions' P1 or P2 five), then the console's five, all in
+ * [atari2600].  Sets in's actions, n_actions, ini_section, pages, n_pages. */
+static void a26_input_cfg(const MosConfig *cfg, GemuDisplayConfig *in) {
+    static GemuActionDef actions[A26_NUM_ACTIONS];
+    static GemuInputPage pages[3];
+    int n = 0, n_pages = 0;
+    for (int port = 0; port < 2; port++) {
+        if (cfg->a2600_ports[port] == A2600_CTRL_NONE) continue;
+        memcpy(&actions[n], &a26_actions[port * 5], 5 * sizeof(actions[0]));
+        n += 5;
+        pages[n_pages++] = (GemuInputPage){ ctrl_name(cfg->a2600_ports[port]), 5 };
+    }
+    memcpy(&actions[n], &a26_actions[10], 5 * sizeof(actions[0]));   /* the console */
+    n += 5;
+    pages[n_pages++] = (GemuInputPage){ "console", 5 };
+    in->actions     = actions;
+    in->n_actions   = n;
+    in->ini_section = "atari2600";
+    in->pages       = pages;
+    in->n_pages     = n_pages;
+}
+
+/* ── Input ports: device_add / device_del and Input > Left/Right controller
+ * The RIOT and TIA read cfg->a2600_ports as they go, so a plug changes it
+ * and the window's bindings. */
+
+static const char *const a26_jack_devs[] = { "cx40", "cx10", "cx30", NULL };
+
+static bool a26_jack_plug(void *ud, int port, const char *driver, char *err, size_t err_len) {
+    (void)err; (void)err_len;
+    Atari2600State *s = ud;
+    MosConfig *cfg = (MosConfig *)s->cfg;   /* the setup's, not a constant */
+    A2600Controller c = !driver                  ? A2600_CTRL_NONE
+                      : !strcmp(driver, "cx10")  ? A2600_CTRL_CX10
+                      : !strcmp(driver, "cx30")  ? A2600_CTRL_CX30 : A2600_CTRL_CX40;
+    cfg->a2600_ports[port] = c;
+    if (cfg->n_a2600_ports < port + 1) cfg->n_a2600_ports = port + 1;
+    s->paddle[port * 2] = s->paddle[port * 2 + 1] = 0.5;    /* a pair, centred */
+    if (s->display) {
+        GemuDisplayConfig in = { 0 };
+        a26_input_cfg(cfg, &in);
+        gemu_display_set_input(s->display, &in);
+    }
+    return true;
+}
+
+static void a26_jacks_register(Atari2600State *s) {
+    static const char *const names[2]  = { "left", "right" };
+    static const char *const labels[2] = { "Left controller", "Right controller" };
+    for (int port = 0; port < 2; port++) {
+        A2600Controller c = s->cfg->a2600_ports[port];
+        GemuInputPort jack = {
+            .name = names[port], .label = labels[port], .drivers = a26_jack_devs,
+            .ud = s, .arg = port, .plug = a26_jack_plug,
+        };
+        snprintf(jack.driver, sizeof jack.driver, "%s", c == A2600_CTRL_NONE ? "" : ctrl_name(c));
+        gemu_monitor_register_input_port(s->monitor, &jack);
+    }
 }
 
 /* ── RIOT ports ──────────────────────────────────────────────────────────── */
@@ -862,25 +909,21 @@ Atari2600State *atari2600_create(const MosConfig *cfg) {
     gemu_monitor_register_media(mon, &cart_dev);
 
     make_hex_editor(s);
+    a26_jacks_register(s);
 
     if (gemu_display_wanted(cfg->display_type)) {
-        /* One input page per plugged-in controller, then the console. */
-        static GemuInputPage pages[3];
-        int n_pages = 0;
-        bool two = cfg->a2600_ports[1] != A2600_CTRL_NONE;
-        pages[n_pages++] = (GemuInputPage){ ctrl_name(cfg->a2600_ports[0]), 5 };
-        if (two) pages[n_pages++] = (GemuInputPage){ ctrl_name(cfg->a2600_ports[1]), 5 };
-        pages[n_pages++] = (GemuInputPage){ "console", 5 };
+        GemuDisplayConfig in = { 0 };
+        a26_input_cfg(cfg, &in);
         s->display = gemu_display_create(cfg->display_type, &(GemuDisplayConfig){
             .fb_width    = A2600_FB_W,
             .fb_height   = A2600_FB_H,
             .scale       = cfg->display_scale,
             .renderer    = cfg->display_renderer,
-            .actions     = two ? a26_actions : a26_actions_1p,
-            .n_actions   = two ? A26_NUM_ACTIONS : 10,
-            .ini_section = "atari2600",
-            .pages       = pages,
-            .n_pages     = n_pages,
+            .actions     = in.actions,
+            .n_actions   = in.n_actions,
+            .ini_section = in.ini_section,
+            .pages       = in.pages,
+            .n_pages     = in.n_pages,
             .monitor     = s->monitor,
             .gtk         = &(GemuDisplayGtkExtras){
                 .monitor       = s->monitor,

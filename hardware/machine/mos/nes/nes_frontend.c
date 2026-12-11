@@ -88,19 +88,7 @@ static void nes_hex_cart(NesState *s);
 
 /* ── NES controller action table ─────────────────────────────────────────── */
 /* GEMU_ACTION(n) = 1u<<n; NES_BTN_* happen to match, so ctrl_state[0] = held & 0xFF */
-#define NES_N_ACTIONS 8
 #define NES_2P_N_ACTIONS 16
-
-static const GemuActionDef nes_actions[NES_N_ACTIONS] = {
-    { "A",      GEMU_ACTION(0), "z"           },  /* NES_BTN_A      = 0x01 */
-    { "B",      GEMU_ACTION(1), "x"           },  /* NES_BTN_B      = 0x02 */
-    { "Select", GEMU_ACTION(2), "Right Shift" },  /* NES_BTN_SELECT = 0x04 */
-    { "Start",  GEMU_ACTION(3), "Return"      },  /* NES_BTN_START  = 0x08 */
-    { "Up",     GEMU_ACTION(4), "Up"          },  /* NES_BTN_UP     = 0x10 */
-    { "Down",   GEMU_ACTION(5), "Down"        },  /* NES_BTN_DOWN   = 0x20 */
-    { "Left",   GEMU_ACTION(6), "Left"        },  /* NES_BTN_LEFT   = 0x40 */
-    { "Right",  GEMU_ACTION(7), "Right"       },  /* NES_BTN_RIGHT  = 0x80 */
-};
 
 #define NES_FC2MIC_N_ACTIONS 15
 static const GemuActionDef nes_fc2mic_actions[NES_FC2MIC_N_ACTIONS] = {
@@ -158,16 +146,6 @@ static void nes_kb_poll(NesState *s) {
         if (held) s->kb_keys[nes_kb_map[i].row][nes_kb_map[i].col] |= (uint8_t)(1u << nes_kb_map[i].bit);
     }
 }
-
-static const GemuInputPage nes_fc2mic_pages[] = {
-    { "nes-controller", 8 },   /* P1: A, B, Select, Start, Up, Down, Left, Right */
-    { "famicom-mic",    7 },   /* P2: A, B, Up, Down, Left, Right, Send Mic */
-};
-
-static const GemuInputPage nes_2p_pages[] = {
-    { "nes-controller", 8 },   /* P1 */
-    { "nes-controller", 8 },   /* P2 */
-};
 
 static const GemuActionDef nes_2p_actions[NES_2P_N_ACTIONS] = {
     { "A",        GEMU_ACTION(0),  "z"           },
@@ -651,7 +629,7 @@ static void nes_handle_keys(NesState *s, uint32_t held) {
         GemuPointerState ptr = gemu_display_get_pointer(g_display);
         s->zapper_x = ptr.x;
         s->zapper_y = ptr.y;
-        if (s->cfg->ports[1] == NES_DEVICE_ZAPPER) {
+        if (s->cfg->ports[0] == NES_DEVICE_ZAPPER || s->cfg->ports[1] == NES_DEVICE_ZAPPER) {
             /* Real light-gun games need the trigger held "on" for a short
              * pulse for the CRT light-sensing to register - a single-frame
              * click would be invisible to the game's polling loop. */
@@ -666,6 +644,160 @@ static void nes_handle_keys(NesState *s, uint32_t held) {
     if (s->ctrl_inject_frames > 0) {
         s->ctrl_state[0] |= s->ctrl_inject_mask;
         s->ctrl_inject_frames--;
+    }
+}
+
+/* ── Input: the window's actions and Input pages for what's plugged in ──── */
+
+/* The bindings for the devices in cfg's ports: player 1's controller (bits
+ * 0-7), player 2's (8-15) or the Famicom's microphone controller (8-16), the
+ * Family BASIC keyboard listed first (its keys aren't bindings: nes_kb_map).
+ * All in [nes-controller], so a pad keeps its keys when another comes and
+ * goes.  Sets in's actions, n_actions, ini_section, pages and n_pages. */
+static void nes_input_cfg(const MosConfig *cfg, GemuDisplayConfig *in) {
+    static GemuInputPage pages[4];
+    int n = 0;
+    in->ini_section = "nes-controller";
+    if (cfg->is_arcade) {
+        in->actions     = vs_nes_actions;
+        in->n_actions   = VS_NES_N_ACTIONS;
+        in->ini_section = "vssmb";
+        in->pages       = NULL;
+        in->n_pages     = 0;
+        return;
+    }
+    bool p1 = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_CONTROLLER;
+    NesDeviceType two = cfg->n_ports > 1 ? cfg->ports[1] : NES_DEVICE_NONE;
+    bool p2 = two == NES_DEVICE_CONTROLLER, mic = two == NES_DEVICE_FC2_MIC;
+    if (cfg->famicom_keyboard) pages[n++] = (GemuInputPage){ "famicom-keyboard", 0 };
+    if (mic) {              /* nes_fc2mic_actions: P1's 8, then the mic pad's 7 */
+        in->actions   = p1 ? nes_fc2mic_actions : nes_fc2mic_actions + 8;
+        in->n_actions = p1 ? NES_FC2MIC_N_ACTIONS : NES_FC2MIC_N_ACTIONS - 8;
+    } else {                /* nes_2p_actions: P1's 8, then P2's 8 */
+        in->actions   = p1 ? nes_2p_actions : p2 ? nes_2p_actions + 8 : NULL;
+        in->n_actions = (p1 ? 8 : 0) + (p2 ? 8 : 0);
+    }
+    if (p1)  pages[n++] = (GemuInputPage){ "nes-controller", 8 };
+    if (p2)  pages[n++] = (GemuInputPage){ "nes-controller", 8 };
+    if (mic) pages[n++] = (GemuInputPage){ "famicom-mic", 7 };
+    /* one controller alone has the whole page: no page list, as before */
+    bool single = n == 1 && p1;
+    in->pages   = single ? NULL : pages;
+    in->n_pages = single ? 0 : n;
+}
+
+/* ── Input ports: device_add / device_del and Input > Port N ──────────────
+ * Port 1 takes a controller or the Zapper, port 2 those, the Famicom's
+ * microphone controller or R.O.B.; the Famicom's expansion port the Family
+ * BASIC keyboard.  The machine reads its ports as it runs (cfg->ports,
+ * cfg->famicom_keyboard), so changing them is all a plug takes, with the
+ * window's bindings to match. */
+
+enum { NES_PORT1, NES_PORT2, NES_EXPANSION };
+
+static const struct { const char *name; NesDeviceType type; } nes_port_devs[] = {
+    { "nes-controller", NES_DEVICE_CONTROLLER },
+    { "zapper",         NES_DEVICE_ZAPPER },
+    { "famicom-mic",    NES_DEVICE_FC2_MIC },
+    { "rob",            NES_DEVICE_ROB },
+    { "rob-famicom",    NES_DEVICE_ROB_FAMICOM },
+    { "mouse",          NES_DEVICE_MOUSE },
+};
+
+static const char *nes_dev_name(NesDeviceType t) {
+    for (size_t i = 0; i < sizeof nes_port_devs / sizeof nes_port_devs[0]; i++)
+        if (nes_port_devs[i].type == t) return nes_port_devs[i].name;
+    return "";
+}
+
+static NesDeviceType nes_dev_type(const char *name) {
+    for (size_t i = 0; i < sizeof nes_port_devs / sizeof nes_port_devs[0]; i++)
+        if (strcmp(nes_port_devs[i].name, name) == 0) return nes_port_devs[i].type;
+    return NES_DEVICE_NONE;
+}
+
+static const char *const nes_port1_devs[] = { "nes-controller", "zapper", NULL };
+static const char *const nes_port2_devs[] = {
+    "nes-controller", "zapper", "famicom-mic",
+#ifdef HAVE_ROB
+    "rob",
+#endif
+    NULL };
+static const char *const fc_port2_devs[] = {
+    "nes-controller", "zapper", "famicom-mic",
+#ifdef HAVE_ROB
+    "rob", "rob-famicom",
+#endif
+    NULL };
+static const char *const fc_expansion_devs[] = { "famicom-keyboard", NULL };
+
+static void nes_input_changed(NesState *s) {
+    if (!g_display) return;
+    GemuDisplayConfig in = { 0 };
+    nes_input_cfg(s->cfg, &in);
+    gemu_display_set_input(g_display, &in);
+}
+
+static bool nes_port_plug(void *ud, int port, const char *driver, char *err, size_t err_len) {
+    NesState *s = ud;
+    if (nes_np_active()) {
+        snprintf(err, err_len, "can't change controllers during a netplay game");
+        return false;
+    }
+    /* the setup's configuration, not a constant: only read elsewhere */
+    MosConfig *cfg = (MosConfig *)s->cfg;
+    if (port == NES_EXPANSION) {
+        cfg->famicom_keyboard = driver != NULL;
+        memset(s->kb_keys, 0, sizeof s->kb_keys);
+        nes_input_changed(s);
+        return true;
+    }
+    NesDeviceType was = cfg->ports[port];
+    NesDeviceType now = driver ? nes_dev_type(driver) : NES_DEVICE_NONE;
+    cfg->ports[port] = now;
+    if (cfg->n_ports < port + 1) cfg->n_ports = port + 1;
+    s->ctrl_state[port] = 0;
+    s->zapper_trigger_ttl = 0;
+    if (port == NES_PORT2) {
+        s->mic_noise = false;
+        if (nes_device_is_rob(now) && !nes_device_is_rob(was))
+            rob_init(&s->rob);
+    }
+#ifdef HAVE_ROB
+    if (nes_device_is_rob(was) && !nes_device_is_rob(now) && g_rob_window) {
+        rob_window_destroy(g_rob_window);
+        g_rob_window = NULL;
+    }
+    if (nes_device_is_rob(now) && !g_rob_window && g_display)
+        g_rob_window = rob_window_create("mdl/rob", now == NES_DEVICE_ROB_FAMICOM);
+#endif
+    nes_input_changed(s);
+    return true;
+}
+
+static void nes_ports_register(NesState *s) {
+    const MosConfig *cfg = s->cfg;
+    bool famicom = cfg->machine_name && strcmp(cfg->machine_name, "famicom") == 0;
+    GemuInputPort port = { .ud = s, .plug = nes_port_plug };
+
+    port.name = "port1"; port.label = "Port 1"; port.arg = NES_PORT1;
+    port.drivers = nes_port1_devs;
+    snprintf(port.driver, sizeof port.driver, "%s",
+             cfg->n_ports > 0 ? nes_dev_name(cfg->ports[0]) : "");
+    gemu_monitor_register_input_port(s->monitor, &port);
+
+    port.name = "port2"; port.label = "Port 2"; port.arg = NES_PORT2;
+    port.drivers = famicom ? fc_port2_devs : nes_port2_devs;
+    snprintf(port.driver, sizeof port.driver, "%s",
+             cfg->n_ports > 1 ? nes_dev_name(cfg->ports[1]) : "");
+    gemu_monitor_register_input_port(s->monitor, &port);
+
+    if (famicom || cfg->famicom_keyboard) {
+        port.name = "expansion"; port.label = "Expansion port"; port.arg = NES_EXPANSION;
+        port.drivers = fc_expansion_devs;
+        snprintf(port.driver, sizeof port.driver, "%s",
+                 cfg->famicom_keyboard ? "famicom-keyboard" : "");
+        gemu_monitor_register_input_port(s->monitor, &port);
     }
 }
 
@@ -752,50 +884,19 @@ NesState *nes_create(const MosConfig *cfg) {
     }
 
     if (gemu_display_wanted(cfg->display_type)) {
-        bool two_controllers = cfg->ports[0] == NES_DEVICE_CONTROLLER &&
-                               cfg->ports[1] == NES_DEVICE_CONTROLLER;
-        bool has_fc2_mic     = cfg->ports[1] == NES_DEVICE_FC2_MIC;
-        const GemuActionDef  *acts      = nes_actions;
-        int                   n_acts    = NES_N_ACTIONS;
-        const GemuInputPage  *act_pages = NULL;
-        int                   n_pages   = 0;
-        const char           *ini_sec   = "nes-controller";
-        if (cfg->is_arcade) {
-            acts    = vs_nes_actions;
-            n_acts  = VS_NES_N_ACTIONS;
-            ini_sec = "vssmb";
-        } else if (two_controllers) {
-            acts      = nes_2p_actions; n_acts  = NES_2P_N_ACTIONS;
-            act_pages = nes_2p_pages;   n_pages = 2;
-        } else if (has_fc2_mic) {
-            acts      = nes_fc2mic_actions; n_acts  = NES_FC2MIC_N_ACTIONS;
-            act_pages = nes_fc2mic_pages;   n_pages = 2;
-        }
-        /* The Family BASIC keyboard first in the Input menu: listed, though
-         * its keys aren't bindings (nes_kb_map), then the controllers */
-        static GemuInputPage kb_pages[3];
-        if (cfg->famicom_keyboard && !cfg->is_arcade) {
-            kb_pages[0] = (GemuInputPage){ "famicom-keyboard", 0 };
-            if (act_pages) {
-                for (int i = 0; i < n_pages; i++) kb_pages[1 + i] = act_pages[i];
-                n_pages++;
-            } else {
-                kb_pages[1] = (GemuInputPage){ "nes-controller", n_acts };
-                n_pages = 2;
-            }
-            act_pages = kb_pages;
-        }
+        GemuDisplayConfig in = { 0 };
+        nes_input_cfg(cfg, &in);
         g_display = gemu_display_create(cfg->display_type,
             &(GemuDisplayConfig){
                 .fb_width    = NES_CRT_WIDTH,
                 .fb_height   = NES_CRT_HEIGHT,
                 .scale       = cfg->display_scale,
                 .renderer    = cfg->display_renderer,
-                .actions     = acts,
-                .n_actions   = n_acts,
-                .ini_section = ini_sec,
-                .pages       = act_pages,
-                .n_pages     = n_pages,
+                .actions     = in.actions,
+                .n_actions   = in.n_actions,
+                .ini_section = in.ini_section,
+                .pages       = in.pages,
+                .n_pages     = in.n_pages,
                 .gtk         = &(GemuDisplayGtkExtras){
                     .monitor       = s->monitor,
                     .hex_toggle_cb = nes_hex_toggle,
@@ -857,6 +958,9 @@ NesState *nes_create(const MosConfig *cfg) {
             free(g_crt_argb);         g_crt_argb   = NULL;
         }
     }
+
+    if (!cfg->is_arcade)
+        nes_ports_register(s);
 
     if (!s->fds_enabled)
         nes_battery_setup(s);

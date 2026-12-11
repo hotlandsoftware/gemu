@@ -729,6 +729,47 @@ static void vip_present(RcaVipState *s, const RcaConfig *cfg, GemuDisplay *displ
     }
 }
 
+/* ── Input ports: device_add / device_del and Input > Keypad / Keyboard ───
+ * The hex keypad and the VP-601 ASCII keyboard each have their own socket;
+ * the machine reads cfg->keyboard as it goes (rca_vip_has_keypad/_vp601). */
+
+enum { VIP_SOCKET_KEYPAD, VIP_SOCKET_KEYBOARD };
+static const char *const vip_keypad_devs[]   = { "vip-keypad", NULL };
+static const char *const vip_keyboard_devs[] = { "vp601", NULL };
+
+static bool vip_socket_plug(void *ud, int socket, const char *driver, char *err, size_t err_len) {
+    (void)err; (void)err_len;
+    RcaVipState *s = ud;
+    RcaConfig *cfg = (RcaConfig *)s->cfg;   /* the setup's, not a constant */
+    bool keypad = rca_vip_has_keypad(cfg), vp601 = rca_vip_has_vp601(cfg);
+    if (socket == VIP_SOCKET_KEYPAD) keypad = driver != NULL;
+    else                             vp601  = driver != NULL;
+    cfg->keyboard = keypad && vp601 ? RCA_KEYBOARD_BOTH
+                  : keypad          ? RCA_KEYBOARD_KEYPAD
+                  : vp601           ? RCA_KEYBOARD_VP601 : RCA_KEYBOARD_NONE;
+    memset(s->keys, 0, sizeof s->keys);    /* nothing held on what came out */
+    s->key_down = -1;
+    s->ascii_key = -1;
+    return true;
+}
+
+static void vip_sockets_register(RcaVipState *s) {
+    GemuInputPort socket = {
+        .name = "keypad", .label = "Hex keypad", .drivers = vip_keypad_devs,
+        .ud = s, .arg = VIP_SOCKET_KEYPAD, .plug = vip_socket_plug,
+    };
+    snprintf(socket.driver, sizeof socket.driver, "%s",
+             rca_vip_has_keypad(s->cfg) ? "vip-keypad" : "");
+    gemu_monitor_register_input_port(s->monitor, &socket);
+    socket = (GemuInputPort){
+        .name = "keyboard", .label = "ASCII keyboard", .drivers = vip_keyboard_devs,
+        .ud = s, .arg = VIP_SOCKET_KEYBOARD, .plug = vip_socket_plug,
+    };
+    snprintf(socket.driver, sizeof socket.driver, "%s",
+             rca_vip_has_vp601(s->cfg) ? "vp601" : "");
+    gemu_monitor_register_input_port(s->monitor, &socket);
+}
+
 void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
     vip_install_crash_handlers(s);
 
@@ -756,6 +797,7 @@ void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
                                         gemu_display_reset_input_bindings_ud,
                                         display);
     }
+    vip_sockets_register(s);
     gemu_monitor_start(s->monitor);
 
     const bool is_pal = (cfg->vga == RCA_VGA_CDP1869);

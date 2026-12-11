@@ -303,7 +303,12 @@ static void draw_level(GemuMenubar *mb, SDL_Renderer *r, Level *lv, int x, int y
     for (int i = 0; i < m->n; i++) h += item_h(mb, &m->items[i]);
     int chrome = level_chrome_w(mb, short_w), child = widest_child_w(mb, m);
     int max_w = mb->out_w - (child ? child - 2 * sc : 0);    /* submenus overlap by 2 */
-    if (max_w < chrome + 8 * GLYPH_W * sc) max_w = chrome + 8 * GLYPH_W * sc; /* narrow */
+    /* A narrow window: labels of up to 28 characters stay whole (only long
+     * ones, like file names, are cut) while the window is that wide */
+    int least = chrome + 28 * GLYPH_W * sc;
+    if (least > mb->out_w) least = mb->out_w;
+    if (least < chrome + 8 * GLYPH_W * sc) least = chrome + 8 * GLYPH_W * sc;
+    if (max_w < least) max_w = least;
     int room[2] = { max_w - chrome, GLYPH_W * sc };
     if (label_w > room[0]) label_w = room[0] / room[1] * room[1];
     int w = chrome + label_w;

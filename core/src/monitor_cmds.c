@@ -42,6 +42,7 @@ enum {
     NEED_SCREEN    = 1 << 2,
     NEED_FLIP      = 1 << 3,   /* some media device can flip sides */
     NEED_MACHINE   = 1 << 4,   /* a core machine is attached (monitor_dev.c) */
+    NEED_PORTS     = 1 << 5,   /* the machine has input ports (monitor_input.c) */
 };
 
 typedef struct {
@@ -111,6 +112,10 @@ static const MonCmdDef mon_cmds[] = {
       "draw each TIA object in a fixed colour; show blanking", NULL, 0 },
     { "delete",      "del",          "[N]",
       "delete breakpoint N (or all if N omitted)", cmd_delete, 0 },
+    { "device_add",  NULL,           "<driver>[,id=<id>][,bus=<port>] | help",
+      "plug in an input device ('device_add help' lists them)", mon_cmd_device_add, NEED_PORTS },
+    { "device_del",  NULL,           "<id>",
+      "unplug a device (an id, a port or a driver from 'info qtree')", mon_cmd_device_del, NEED_PORTS },
     { "dipswitch",   "dip",          "[list | <switch> <value>]",
       "list or set DIP switches", NULL, 0 },
     { "disas",       "u",            "[addr] [count]",
@@ -351,6 +356,8 @@ static MonAvail availability(const GemuMonitor *mon, const MonCmdDef *def) {
         !mon_dev_has_spaces(mon))
         return AVAIL_UNSUPPORTED;
     if ((def->needs & NEED_MACHINE) && !mon->machine)
+        return AVAIL_UNSUPPORTED;
+    if ((def->needs & NEED_PORTS) && !mon->n_ports)
         return AVAIL_UNSUPPORTED;
     if ((def->needs & NEED_SCREEN) && !mon->screendump_cb)
         return AVAIL_UNSUPPORTED;
@@ -643,6 +650,11 @@ static GemuMonCmd cmd_info(GemuMonitor *mon, const char *args) {
             return GEMU_MON_NONE;
         }
     }
+    if (!strcasecmp(sub, "qtree") && mon->n_ports) {   /* the core tree, then the ports */
+        mon_dev_info(mon, sub, args);
+        mon_input_qtree(mon);
+        return GEMU_MON_NONE;
+    }
     if (mon_dev_info(mon, sub, args))                   /* qtree, mtree, a device */
         return GEMU_MON_NONE;
     mon_printf(mon, "info: unknown subcommand '%s' (try 'help info')\n", sub);
@@ -719,6 +731,8 @@ static void help_command(GemuMonitor *mon, const MonCmdDef *def) {
             print_help_row(mon, ' ', name, info_cmds[i].help, "");
         }
         mon_dev_info_help(mon, help_row);
+        if (mon->n_ports && !mon->machine)
+            help_row(mon, "info qtree", "show the input ports and their devices");
     }
 }
 

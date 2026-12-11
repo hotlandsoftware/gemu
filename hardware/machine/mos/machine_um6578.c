@@ -1116,6 +1116,60 @@ static void um6578_frame(Um6578State *s) {
     }
 }
 
+/* ── The controller port: device_add / device_del and Input > Port ───────
+ * A pad or the Subor mouse on $4016 (the machine reads cfg->ports[0] as it
+ * goes). */
+
+/* The window's input for what's plugged in.  The pad is the NES's standard
+ * controller: it shares its gemu.ini section (and the "nes-controller"
+ * heading of the binding screen) rather than having a machine-specific one;
+ * the mouse captures the host pointer. */
+static void um6578_input_cfg(const MosConfig *cfg, GemuDisplayConfig *in) {
+    bool has_pad   = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_CONTROLLER;
+    bool has_mouse = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_MOUSE;
+    in->actions         = um6578_actions;
+    in->n_actions       = UM6578_NUM_ACTIONS;
+    in->ini_section     = has_pad ? "nes-controller" : "um6578";
+    in->capture_pointer = has_mouse;
+}
+
+static const char *const um6578_port_devs[] = { "nes-controller", "subor-mouse", NULL };
+
+static bool um6578_port_plug(void *ud, int port, const char *driver, char *err, size_t err_len) {
+    (void)port; (void)err; (void)err_len;
+    Um6578State *s = ud;
+    MosConfig *cfg = (MosConfig *)s->cfg;   /* the setup's, not a constant */
+    cfg->ports[0] = !driver ? NES_DEVICE_NONE
+                  : strcmp(driver, "nes-controller") == 0 ? NES_DEVICE_CONTROLLER
+                  : NES_DEVICE_MOUSE;
+    if (cfg->n_ports < 1) cfg->n_ports = 1;
+    /* a mouse plugged in starts as one just powered on */
+    s->mouse_qhead = s->mouse_qtail = 0;
+    s->mouse_stream_enabled = false;
+    s->mouse_have_pos = s->mouse_legacy_have_pos = false;
+    s->mouse_cmd_resp_len = s->mouse_cmd_resp_pos = 0;
+    s->mouse_param_cmd = 0;
+    if (s->display) {
+        GemuDisplayConfig in = { 0 };
+        um6578_input_cfg(cfg, &in);
+        gemu_display_set_input(s->display, &in);
+    }
+    return true;
+}
+
+static void um6578_port_register(Um6578State *s) {
+    const MosConfig *cfg = s->cfg;
+    NesDeviceType t = cfg->n_ports > 0 ? cfg->ports[0] : NES_DEVICE_NONE;
+    GemuInputPort port = {
+        .name = "port1", .label = "Port", .drivers = um6578_port_devs,
+        .ud = s, .plug = um6578_port_plug,
+    };
+    snprintf(port.driver, sizeof port.driver, "%s",
+             t == NES_DEVICE_CONTROLLER ? "nes-controller"
+             : t == NES_DEVICE_MOUSE    ? "subor-mouse" : "");
+    gemu_monitor_register_input_port(s->monitor, &port);
+}
+
 Um6578State *um6578_create(const MosConfig *cfg) {
     Um6578State *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
@@ -1194,24 +1248,21 @@ Um6578State *um6578_create(const MosConfig *cfg) {
     }
 
     if (gemu_display_wanted(cfg->display_type)) {
-        /* Same physical device as NES's standard controller - share its
-         * gemu.ini section (and the "nes-controller" heading shown at the
-         * top of the Tab key-binding overlay) rather than inventing a
-         * separate, machine-specific one. */
-        bool has_pad = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_CONTROLLER;
-        bool has_mouse = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_MOUSE;
+        GemuDisplayConfig in = { 0 };
+        um6578_input_cfg(cfg, &in);
         s->display = gemu_display_create(cfg->display_type, &(GemuDisplayConfig){
             .fb_width    = SH6578_WIDTH,
             .monitor     = s->monitor,
             .fb_height   = SH6578_HEIGHT,
             .scale       = cfg->display_scale,
             .renderer    = cfg->display_renderer,
-            .actions     = um6578_actions,
-            .n_actions   = UM6578_NUM_ACTIONS,
-            .ini_section = has_pad ? "nes-controller" : "um6578",
-            .capture_pointer = has_mouse,
+            .actions     = in.actions,
+            .n_actions   = in.n_actions,
+            .ini_section = in.ini_section,
+            .capture_pointer = in.capture_pointer,
         });
     }
+    um6578_port_register(s);
 
     mos6502_reset(s->cpu);
     return s;

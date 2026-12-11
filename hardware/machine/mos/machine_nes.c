@@ -646,6 +646,28 @@ static void bus_ppu_w(void *ud, uint64_t off, uint8_t val) {
     nes_ppu_deadline_update(s);
 }
 
+/* A Zapper's lines: D4 the trigger (1 = half-pulled), D3 light sense (0 =
+ * the photodiode sees a bright pixel near the beam). */
+static uint8_t nes_zapper_bits(const NesState *s) {
+    uint8_t trigger = (s->zapper_trigger_ttl > 0) ? 0x10u : 0u;
+    uint8_t light   = 0x08u; /* default: not detected */
+    int sl = s->ppu.scanline;
+    if (sl >= 0 && sl < 240 &&
+        s->zapper_x >= 0 && s->zapper_x < 256 &&
+        s->zapper_y >= 0 && s->zapper_y < 240 &&
+        abs(sl - s->zapper_y) <= 8) {
+        size_t at = (size_t)s->zapper_y * RP2C02_WIDTH + (size_t)s->zapper_x;
+        uint32_t argb = s->ppu.no_argb ? rp2c02_rgb(&s->ppu)[s->ppu.pixels[at] & 0x3Fu]
+                                       : s->ppu.pixels_argb[at];
+        uint8_t r = (uint8_t)(argb >> 16);
+        uint8_t g = (uint8_t)(argb >>  8);
+        uint8_t b = (uint8_t)(argb);
+        uint8_t luma = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
+        if (luma >= 85) light = 0; /* bright pixel → light detected */
+    }
+    return trigger | light;
+}
+
 /* $4000-$401F */
 static uint8_t bus_io_r(void *ud, uint64_t off) {
     NesState *s = ud;
@@ -698,6 +720,8 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
      * Famicom's microphone D2, the Zapper D3-D4); D5-D7 are open bus. */
     uint8_t ctrl_open = s->cpu_bus & 0xE0u;
     if (addr == 0x4016) {
+        if (s->cfg->ports[0] == NES_DEVICE_ZAPPER)   /* a Zapper works in either port */
+            return ctrl_open | nes_zapper_bits(s);
         if (s->cfg->ports[0] != NES_DEVICE_CONTROLLER) return ctrl_open;
         if (s->ctrl_strobe) return ctrl_open | ((s->ctrl_state[0] & NES_BTN_A) ? 1u : 0u);
         uint8_t bit = s->ctrl_shift[0] & 1;
@@ -714,26 +738,8 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
         if (s->cfg->famicom_keyboard && s->kb_enabled)
             kb = s->kb_row < 9 ? (uint8_t)(~s->kb_keys[s->kb_row][s->kb_col] & 0x1Eu) : 0x1Eu;
         ctrl_open |= kb;
-        if (s->cfg->ports[1] == NES_DEVICE_ZAPPER) {
-            /* Bit 4: trigger (1 = half-pulled); bit 3: light sense (0 = detected) */
-            uint8_t trigger = (s->zapper_trigger_ttl > 0) ? 0x10u : 0u;
-            uint8_t light   = 0x08u; /* default: not detected */
-            int sl = s->ppu.scanline;
-            if (sl >= 0 && sl < 240 &&
-                s->zapper_x >= 0 && s->zapper_x < 256 &&
-                s->zapper_y >= 0 && s->zapper_y < 240 &&
-                abs(sl - s->zapper_y) <= 8) {
-                size_t at = (size_t)s->zapper_y * RP2C02_WIDTH + (size_t)s->zapper_x;
-                uint32_t argb = s->ppu.no_argb ? rp2c02_rgb(&s->ppu)[s->ppu.pixels[at] & 0x3Fu]
-                                               : s->ppu.pixels_argb[at];
-                uint8_t r = (uint8_t)(argb >> 16);
-                uint8_t g = (uint8_t)(argb >>  8);
-                uint8_t b = (uint8_t)(argb);
-                uint8_t luma = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
-                if (luma >= 85) light = 0; /* bright pixel → light detected */
-            }
-            return ctrl_open | trigger | light;
-        }
+        if (s->cfg->ports[1] == NES_DEVICE_ZAPPER)
+            return ctrl_open | nes_zapper_bits(s);
         if (s->cfg->ports[1] != NES_DEVICE_CONTROLLER &&
             s->cfg->ports[1] != NES_DEVICE_FC2_MIC &&
             !nes_device_is_rob(s->cfg->ports[1]) && !s->port2_controller) return ctrl_open;

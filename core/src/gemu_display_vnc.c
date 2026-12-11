@@ -100,11 +100,8 @@ GemuDisplay *gemu_display_headless_create(const GemuDisplayConfig *cfg) {
 
 /* ── Attach / per-frame hooks ────────────────────────────────────────────── */
 
-void gemu_display_vnc_attach(GemuDisplay *d, GemuVncServer *server,
-                             const GemuDisplayConfig *cfg) {
-    struct GemuDisplayVnc *v = calloc(1, sizeof(*v));
-    if (!v) return;
-    v->server = server;
+static void vnc_build_bindings(struct GemuDisplayVnc *v, const GemuDisplayConfig *cfg) {
+    v->n_bindings = 0;
     for (int i = 0; i < cfg->n_actions && v->n_bindings < GEMU_DISPLAY_MAX_ACTIONS; i++) {
         const GemuActionDef *def = &cfg->actions[i];
         char val[64] = "";
@@ -117,7 +114,19 @@ void gemu_display_vnc_attach(GemuDisplay *d, GemuVncServer *server,
         v->bindings[v->n_bindings].bit = def->bit;
         v->n_bindings++;
     }
+}
+
+void gemu_display_vnc_attach(GemuDisplay *d, GemuVncServer *server,
+                             const GemuDisplayConfig *cfg) {
+    struct GemuDisplayVnc *v = calloc(1, sizeof(*v));
+    if (!v) return;
+    v->server = server;
+    vnc_build_bindings(v, cfg);
     d->vnc = v;
+}
+
+void gemu_display_vnc_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    if (d->vnc) vnc_build_bindings(d->vnc, cfg);
 }
 
 void gemu_display_vnc_detach(GemuDisplay *d) {

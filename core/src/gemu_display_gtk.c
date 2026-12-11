@@ -478,6 +478,27 @@ static void gtk_do_set_geometry(GemuDisplay *d, int w, int h, int aspect_w, int 
     gemu_video_gtk_set_geometry(b->video, w, h, aspect_w, aspect_h);
 }
 
+/* The Input menu's pages, when the machine has any bindings to change */
+static void gtk_offer_input_ui(GemuDisplay *d, GtkBackend *b) {
+    bool any = gemu_input_page_count(&b->inputs) > 0;
+    d->ui_input_pages      = any ? gtk_ui_input_pages : NULL;
+    d->ui_input_page_label = any ? gtk_ui_input_page_label : NULL;
+    d->ui_input_config     = any ? gtk_ui_input_config : NULL;
+    d->do_reset_input_bindings = any ? gtk_do_reset_input_bindings : NULL;
+}
+
+/* gemu_display_set_input(): a device was plugged in or out */
+static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    GtkBackend *b = d->backend;
+    b->action_defs = cfg->actions;
+    b->n_actions   = cfg->n_actions;
+    b->ini_section = cfg->ini_section;
+    build_bindings(b);
+    gemu_input_set_free(&b->inputs);
+    gemu_input_set_init(&b->inputs, cfg);
+    gtk_offer_input_ui(d, b);
+}
+
 /* ── Create ──────────────────────────────────────────────────────────────── */
 
 GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
@@ -523,12 +544,8 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_file = gtk_ui_choose_file;
     d->ui_get_scale   = gtk_ui_get_scale;
     d->ui_set_scale   = gtk_ui_set_scale;
-    if (gemu_input_page_count(&b->inputs) > 0) {
-        d->ui_input_pages      = gtk_ui_input_pages;
-        d->ui_input_page_label = gtk_ui_input_page_label;
-        d->ui_input_config     = gtk_ui_input_config;
-        d->do_reset_input_bindings = gtk_do_reset_input_bindings;
-    }
+    gtk_offer_input_ui(d, b);
+    d->do_set_input = gtk_do_set_input;
     d->do_set_geometry = gtk_do_set_geometry;
     d->do_detach_head  = gtk_do_detach_head;
     d->do_present_head = gtk_do_present_head;

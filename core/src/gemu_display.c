@@ -690,3 +690,10 @@ void gemu_display_reset_input_bindings(GemuDisplay *d) {
 void gemu_display_reset_input_bindings_ud(void *d) {
     gemu_display_reset_input_bindings((GemuDisplay *)d);
 }
+
+void gemu_display_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    if (!d || !cfg) return;
+    if (d->do_set_input) d->do_set_input(d, cfg);
+    if (d->vnc) gemu_display_vnc_set_input(d, cfg);
+    d->held = d->held_prev = d->last_pressed = 0;   /* old actions' bits */
+}

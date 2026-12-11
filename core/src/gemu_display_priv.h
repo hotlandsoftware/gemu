@@ -86,6 +86,8 @@ struct GemuDisplay {
     uint32_t (*do_poll)       (struct GemuDisplay *);  /* returns new held mask */
     bool     (*do_is_key_held)(struct GemuDisplay *, const char *);
     void     (*do_reset_input_bindings)(struct GemuDisplay *);
+    /* gemu_display_set_input(): rebuild the bindings and Input pages; NULL = can't */
+    void     (*do_set_input)  (struct GemuDisplay *, const GemuDisplayConfig *);
     void     (*do_set_title)   (struct GemuDisplay *, const char *);
     /* New framebuffer size/shape (switching monitors); NULL = takes any size */
     void     (*do_set_geometry)(struct GemuDisplay *, int w, int h, int aspect_w, int aspect_h);
@@ -123,6 +125,8 @@ GemuDisplay *gemu_display_headless_create(const GemuDisplayConfig *cfg);
 void     gemu_display_vnc_attach(GemuDisplay *d, GemuVncServer *server,
                                  const GemuDisplayConfig *cfg);
 void     gemu_display_vnc_detach(GemuDisplay *d);
+/* gemu_display_set_input(): the VNC key bindings for new actions */
+void     gemu_display_vnc_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg);
 void     gemu_display_vnc_frame(GemuDisplay *d, const uint32_t *argb, int w, int h);
 uint32_t gemu_display_vnc_poll(GemuDisplay *d);
 bool     gemu_display_vnc_key_held(GemuDisplay *d, const char *name);

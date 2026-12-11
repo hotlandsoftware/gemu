@@ -124,7 +124,8 @@ static int label_room(const Measure *ms, const GemuMenu *m) {
     }
     int own = ms->chrome + (shortcut ? shortcut + 16 : 0);
     int room = ms->win_w - child - own;
-    int least = text_px(ms, "nnnnnnnn");    /* a narrow window: at least this */
+    /* a narrow window: labels of up to 28 characters stay whole */
+    int least = text_px(ms, "nnnnnnnnnnnnnnnnnnnnnnnnnnnn");
     return room > least ? room : least;
 }
 

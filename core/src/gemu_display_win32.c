@@ -730,6 +730,27 @@ static void w32_ui_set_scale(GemuDisplay *d, int scale) {
     gemu_video_win32_set_scale(b->video, scale);
 }
 
+/* The Input menu's pages, when the machine has any bindings to change */
+static void w32_offer_input_ui(GemuDisplay *d, W32Backend *b) {
+    bool any = gemu_input_page_count(&b->inputs) > 0;
+    d->ui_input_pages      = any ? w32_ui_input_pages : NULL;
+    d->ui_input_page_label = any ? w32_ui_input_page_label : NULL;
+    d->ui_input_config     = any ? w32_ui_input_config : NULL;
+    d->do_reset_input_bindings = any ? w32_do_reset_input_bindings : NULL;
+}
+
+/* gemu_display_set_input(): a device was plugged in or out */
+static void w32_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
+    W32Backend *b = d->backend;
+    b->action_defs = cfg->actions;
+    b->n_actions   = cfg->n_actions;
+    b->ini_section = cfg->ini_section;
+    build_bindings(b);
+    gemu_input_set_free(&b->inputs);
+    gemu_input_set_init(&b->inputs, cfg);
+    w32_offer_input_ui(d, b);
+}
+
 /* ── Create ──────────────────────────────────────────────────────────────── */
 
 GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
@@ -789,12 +810,8 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_file = w32_ui_choose_file;
     d->ui_get_scale   = w32_ui_get_scale;
     d->ui_set_scale   = w32_ui_set_scale;
-    if (gemu_input_page_count(&b->inputs) > 0) {
-        d->ui_input_pages      = w32_ui_input_pages;
-        d->ui_input_page_label = w32_ui_input_page_label;
-        d->ui_input_config     = w32_ui_input_config;
-        d->do_reset_input_bindings = w32_do_reset_input_bindings;
-    }
+    w32_offer_input_ui(d, b);
+    d->do_set_input = w32_do_set_input;
     d->do_detach_head  = w32_do_detach_head;
     d->do_present_head = w32_do_present_head;
     d->do_raise_head   = w32_do_raise_head;

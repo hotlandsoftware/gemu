@@ -85,7 +85,8 @@ static int label_room(GtkWidget *ref, const GemuMenu *m, int left) {
             if (w > child) child = w;
         }
     int room = win_w - child - ITEM_CHROME - (has_submenus(m) ? ARROW_W : 0);
-    int least = text_px(ref, "nnnnnnnn");   /* a narrow window: at least this */
+    /* a narrow window: labels of up to 28 characters stay whole */
+    int least = text_px(ref, "nnnnnnnnnnnnnnnnnnnnnnnnnnnn");
     return room > least ? room : least;
 }
 

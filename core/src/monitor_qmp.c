@@ -18,6 +18,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* How long to wait for the emulator thread to run a command. */
 #define QMP_WAIT_MS   10000
@@ -34,6 +35,8 @@ typedef struct {
     size_t       len, cap;
     int          depth;
     bool         in_string, escape;
+
+    cJSON       *event;        /* sent after the reply (DEVICE_DELETED) */
 } QmpConn;
 
 typedef struct {
@@ -435,6 +438,113 @@ static cJSON *qmp_blockdev_change_medium(QmpConn *c, const cJSON *args, QmpError
     return run_block(c, r, err);
 }
 
+/* ── device_add / device_del: the input ports (monitor_input.c) ────────── */
+
+typedef struct {
+    bool        del;
+    char        driver[32], id[32], bus[32];
+    char        gone_id[32], gone_port[32];   /* device_del: what went */
+    const char *klass;
+    char        desc[256];
+} QmpDevReq;
+
+static GemuMonCmd dev_req_run(GemuMonitor *mon, void *ud) {
+    QmpDevReq *r = ud;
+    if (r->del) mon_input_del(mon, r->id, r->gone_id, r->gone_port,
+                              &r->klass, r->desc, sizeof(r->desc));
+    else        mon_input_add(mon, r->driver, r->id, r->bus,
+                              &r->klass, r->desc, sizeof(r->desc));
+    return GEMU_MON_NONE;
+}
+
+/* Run r on the emulator thread; true if it went through.  Frees r, except
+ * after a timeout: the emulator thread may still write to it later.  *out
+ * (if not NULL) gets a copy of r first. */
+static bool run_dev(QmpConn *c, QmpDevReq *r, QmpDevReq *out, QmpError *err) {
+    switch (mon_run_fn(c->mon, dev_req_run, r, QMP_WAIT_MS)) {
+    case MON_RUN_OK:
+        if (r->klass) {
+            err->klass = r->klass;
+            snprintf(err->desc, sizeof(err->desc), "%s", r->desc);
+        }
+        if (out) *out = *r;
+        break;
+    case MON_RUN_QUEUE_FULL:
+        set_error(err, "GenericError", "%s", "monitor command queue is full");
+        break;
+    case MON_RUN_TIMEOUT:
+        set_error(err, "GenericError", "%s",
+                  "timed out waiting for the machine to run the command");
+        return false;
+    }
+    free(r);
+    return !err->klass;
+}
+
+static QmpDevReq *new_dev_req(QmpError *err) {
+    QmpDevReq *r = calloc(1, sizeof(*r));
+    if (!r) set_error(err, "GenericError", "%s", "out of memory");
+    return r;
+}
+
+/* device_add {"driver": D, "id": ID, "bus": PORT}: QEMU's, for the input
+ * devices that plug into this machine's ports. */
+static cJSON *qmp_device_add(QmpConn *c, const cJSON *args, QmpError *err) {
+    const cJSON *member;
+    cJSON_ArrayForEach(member, args) {
+        if (strcmp(member->string, "driver") && strcmp(member->string, "id") &&
+            strcmp(member->string, "bus")) {
+            set_error(err, "GenericError", "Property '%s' not found", member->string);
+            return NULL;
+        }
+    }
+    QmpDevReq *r = new_dev_req(err);
+    if (!r) return NULL;
+    if (!str_arg(args, "driver", true, r->driver, sizeof(r->driver), err) ||
+        (!str_arg(args, "id", false, r->id, sizeof(r->id), err) && err->klass) ||
+        (!str_arg(args, "bus", false, r->bus, sizeof(r->bus), err) && err->klass)) {
+        free(r);
+        return NULL;
+    }
+    run_dev(c, r, NULL, err);
+    return NULL;
+}
+
+/* device_del {"id": ID}; DEVICE_DELETED follows the reply, as QEMU's does
+ * once the guest lets go - here the device simply comes out. */
+static cJSON *qmp_device_del(QmpConn *c, const cJSON *args, QmpError *err) {
+    QmpDevReq *r = new_dev_req(err), done;
+    if (!r) return NULL;
+    r->del = true;
+    if (!str_arg(args, "id", true, r->id, sizeof(r->id), err)) {
+        free(r);
+        return NULL;
+    }
+    if (!run_dev(c, r, &done, err)) return NULL;
+
+    cJSON *data = cJSON_CreateObject();
+    char path[96];
+    if (done.gone_id[0]) {
+        cJSON_AddStringToObject(data, "device", done.gone_id);
+        snprintf(path, sizeof(path), "/machine/peripheral/%s", done.gone_id);
+    } else {
+        snprintf(path, sizeof(path), "/machine/peripheral-anon/%s", done.gone_port);
+    }
+    cJSON_AddStringToObject(data, "path", path);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    cJSON *stamp = cJSON_CreateObject();
+    cJSON_AddNumberToObject(stamp, "seconds", (double)ts.tv_sec);
+    cJSON_AddNumberToObject(stamp, "microseconds", (double)(ts.tv_nsec / 1000));
+    cJSON *ev = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev, "event", "DEVICE_DELETED");
+    cJSON_AddItemToObject(ev, "data", data);
+    cJSON_AddItemToObject(ev, "timestamp", stamp);
+    cJSON_Delete(c->event);
+    c->event = ev;
+    return NULL;
+}
+
 static const struct {
     const char *name;
     QmpFn       fn;
@@ -447,6 +557,8 @@ static const struct {
     { "blockdev-open-tray",      qmp_blockdev_open_tray },
     { "blockdev-remove-medium",  qmp_blockdev_remove_medium },
     { "cont",                  qmp_cont },
+    { "device_add",            qmp_device_add },
+    { "device_del",            qmp_device_del },
     { "expire_password",       qmp_expire_password },
     { "human-monitor-command", qmp_human_monitor_command },
     { "qmp_capabilities",      qmp_capabilities },
@@ -532,6 +644,10 @@ static void qmp_handle_request(QmpConn *c, const cJSON *req) {
             qmp_send_error(c, err.klass, err.desc, id);
         } else {
             qmp_send_return(c, result, id);
+        }
+        if (c->event) {
+            qmp_send_json(c, c->event);   /* frees it */
+            c->event = NULL;
         }
         return;
     }

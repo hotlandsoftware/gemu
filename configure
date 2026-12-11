@@ -46,7 +46,7 @@ import xml.etree.ElementTree as ET
 CORE_SRC = [
     'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/win32_file.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
     'core/src/monitor_cmds.c', 'core/src/monitor_dev.c', 'core/src/monitor_qmp.c',
-    'core/src/monitor_block.c', 'core/src/monitor_symbols.c',
+    'core/src/monitor_block.c', 'core/src/monitor_symbols.c', 'core/src/monitor_input.c',
     'core/third_party/cjson/cJSON.c',
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
     'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c',

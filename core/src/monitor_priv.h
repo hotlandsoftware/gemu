@@ -19,6 +19,7 @@ typedef int sock_t;
 #define BP_MAX           32
 #define MON_BIND_MAX     64
 #define BLOCK_NODE_MAX   16
+#define INPUT_PORT_MAX   8
 
 typedef struct {
     uint32_t addr;
@@ -118,6 +119,8 @@ struct GemuMonitor {
     MonTray         tray[MEDIA_DEVICE_MAX];
     int             n_media;
     MonBlockNode    nodes[BLOCK_NODE_MAX];
+    GemuInputPort   ports[INPUT_PORT_MAX];   /* monitor_input.c */
+    int             n_ports;
     void          (*input_reset_cb)(void *ud);
     void           *input_reset_ud;
     MonRomEntry     rom_entries[ROM_ENTRY_MAX];
@@ -222,6 +225,21 @@ bool mon_dev_has_spaces(const GemuMonitor *mon);
  * or the default space.  false (message printed) if there is none. */
 bool mon_dev_view(GemuMonitor *mon, const char *cmd, const char *tok, GemuMonMemory *view,
                   const char **addr_text);
+
+/* monitor_input.c - device_add / device_del on the input ports */
+/* Plug driver in (bus: that port, else the first free one that takes it).
+ * On failure returns false with a QMP error class and description. */
+bool mon_input_add(GemuMonitor *mon, const char *driver, const char *id,
+                   const char *bus, const char **klass, char *desc, size_t desc_len);
+/* Unplug the device with this id (or on this port, or the one plugged-in
+ * device of this driver).  For DEVICE_DELETED, *gone_id gets its id ("" if
+ * it had none) and *gone_port its port; both may be NULL, else 32 bytes. */
+bool mon_input_del(GemuMonitor *mon, const char *id, char *gone_id, char *gone_port,
+                   const char **klass, char *desc, size_t desc_len);
+GemuMonCmd mon_cmd_device_add(GemuMonitor *mon, const char *args);
+GemuMonCmd mon_cmd_device_del(GemuMonitor *mon, const char *args);
+/* info qtree's input ports (after a core machine's tree, if any) */
+void       mon_input_qtree(GemuMonitor *mon);
 
 /* monitor_symbols.c */
 GemuMonCmd mon_cmd_symbols(GemuMonitor *mon, const char *args);
