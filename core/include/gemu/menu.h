@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 
 /*
  * Window menus: one description of the menu bar that every front end draws -
@@ -48,6 +49,14 @@ GemuMenuItem *gemu_menu_add(GemuMenu *m, GemuMenuItemType type, const char *labe
                             void (*activate)(void *ud, int arg), void *ud, int arg);
 void          gemu_menu_add_separator(GemuMenu *m);
 GemuMenu     *gemu_menu_add_submenu(GemuMenu *m, const char *label);
+
+/* Shorten a label that's too long to show (a long file name in the Blocks
+ * menu): the middle becomes "...", keeping the start and the end (its
+ * extension), the most characters for which fits(text, ud) is true.  A label
+ * that fits as it is is copied unchanged.  Counts UTF-8 characters, never
+ * splitting one; each front end says what fits in its own font and room. */
+void          gemu_menu_ellipsize(const char *label, char *out, size_t out_size,
+                                  bool (*fits)(const char *text, void *ud), void *ud);
 
 bool          gemu_menu_item_enabled(const GemuMenuItem *it);
 bool          gemu_menu_item_checked(const GemuMenuItem *it);

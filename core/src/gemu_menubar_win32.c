@@ -44,12 +44,101 @@ static UINT add_cmd(GemuMenubarWin32 *mb, const GemuMenuItem *it) {
     return CMD_FIRST + (UINT)mb->n_cmds++;
 }
 
+/* ── Long labels ─────────────────────────────────────────────────────────
+ * A drop-down and the submenus it opens (a long file name's "Change..." and
+ * "Eject") fit in the window: a label longer than the room left loses its
+ * middle to "..." (gemu_menu_ellipsize), as in the SDL and GTK menus.
+ * Measured in the menu font; SystemParametersInfoA and GetTextExtentPoint32W
+ * are both on Windows 95 and NT 4. */
+
+typedef struct {
+    HDC   dc;
+    HFONT font, old;
+    int   chrome;      /* an item's width beside its text: check, arrow, margins */
+    int   win_w;       /* the window's width right of the drop-down's left edge */
+    int   room;        /* this level's room for a label (0: no limit) */
+} Measure;
+
+/* For the drop-down of the bar's title number `top` (-1: not known yet). */
+static void measure_begin(const GemuMenubarWin32 *mb, Measure *ms, int top) {
+    memset(ms, 0, sizeof(*ms));
+    RECT rc, title;
+    if (!GetWindowRect(mb->hwnd, &rc)) return;
+    ms->win_w = rc.right - rc.left;
+    /* it opens under its title, not at the window's left edge */
+    if (top >= 0 && mb->bar && GetMenuItemRect(mb->hwnd, mb->bar, (UINT)top, &title) &&
+        title.left > rc.left)
+        ms->win_w -= title.left - rc.left;
+    ms->dc = GetDC(NULL);
+    if (!ms->dc) return;
+    /* the size before Vista's iPaddedBorderWidth: what every Windows takes */
+    NONCLIENTMETRICSA ncm = { .cbSize = offsetof(NONCLIENTMETRICSA, lfMessageFont) +
+                                        sizeof(LOGFONTA) };
+    if (SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0))
+        ms->font = CreateFontIndirectA(&ncm.lfMenuFont);
+    if (ms->font) ms->old = SelectObject(ms->dc, ms->font);
+    ms->chrome = 2 * GetSystemMetrics(SM_CXMENUCHECK) + 16;
+}
+
+static void measure_end(Measure *ms) {
+    if (ms->old) SelectObject(ms->dc, ms->old);
+    if (ms->font) DeleteObject(ms->font);
+    if (ms->dc) ReleaseDC(NULL, ms->dc);
+}
+
+static int text_px(const Measure *ms, const char *s) {
+    wchar_t w[256];
+    gemu_win32_utf16(s, w, 256);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(ms->dc, w, lstrlenW(w), &sz);
+    return sz.cx;
+}
+
+static bool label_fits(const char *s, void *ud) {
+    const Measure *ms = ud;
+    return text_px(ms, s) <= ms->room;
+}
+
+/* How wide a drop-down of m wants to be. */
+static int menu_px(const Measure *ms, const GemuMenu *m) {
+    int label = 0, shortcut = 0;
+    for (int i = 0; i < m->n; i++) {
+        int lw = text_px(ms, m->items[i].label), sw = text_px(ms, m->items[i].shortcut);
+        if (lw > label) label = lw;
+        if (sw > shortcut) shortcut = sw;
+    }
+    return label + (shortcut ? shortcut + 16 : 0) + ms->chrome;
+}
+
+/* The room for m's labels: the window, less the widest submenu it opens. */
+static int label_room(const Measure *ms, const GemuMenu *m) {
+    if (!ms || !ms->dc || ms->win_w <= 0) return 0;
+    int child = 0, shortcut = 0;
+    for (int i = 0; i < m->n; i++) {
+        int sw = text_px(ms, m->items[i].shortcut);
+        if (sw > shortcut) shortcut = sw;
+        if (m->items[i].type == GEMU_MENU_SUBMENU && m->items[i].submenu) {
+            int w = menu_px(ms, m->items[i].submenu);
+            if (w > child) child = w;
+        }
+    }
+    int own = ms->chrome + (shortcut ? shortcut + 16 : 0);
+    int room = ms->win_w - child - own;
+    int least = text_px(ms, "nnnnnnnn");    /* a narrow window: at least this */
+    return room > least ? room : least;
+}
+
 /* "label<TAB>shortcut", with '&' doubled so Windows shows it rather than
- * taking it for a mnemonic (file names in the Blocks menu can have one). */
-static void item_text(const GemuMenuItem *it, wchar_t *out, int n) {
-    char text[256];
+ * taking it for a mnemonic (file names in the Blocks menu can have one);
+ * the label shortened to the level's room (ms: none for the bar's titles). */
+static void item_text(const GemuMenuItem *it, const Measure *ms, wchar_t *out, int n) {
+    char text[256], shown[sizeof(it->label)];
+    if (ms && ms->room > 0)
+        gemu_menu_ellipsize(it->label, shown, sizeof(shown), label_fits, (void *)ms);
+    else
+        snprintf(shown, sizeof(shown), "%s", it->label);
     size_t o = 0;
-    for (const char *p = it->label; *p && o + 2 < sizeof(text); p++) {
+    for (const char *p = shown; *p && o + 2 < sizeof(text); p++) {
         if (*p == '&') text[o++] = '&';
         text[o++] = *p;
     }
@@ -59,18 +148,20 @@ static void item_text(const GemuMenuItem *it, wchar_t *out, int n) {
     gemu_win32_utf16(text, out, n);
 }
 
-static void populate(GemuMenubarWin32 *mb, HMENU menu, const GemuMenu *m) {
+static void populate(GemuMenubarWin32 *mb, HMENU menu, const GemuMenu *m, Measure *ms) {
+    int room = ms ? label_room(ms, m) : 0;
     for (int i = 0; i < m->n; i++) {
+        if (ms) ms->room = room;     /* a submenu's populate set its own */
         const GemuMenuItem *it = &m->items[i];
         wchar_t text[256];
         if (it->type == GEMU_MENU_SEPARATOR) {
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             continue;
         }
-        item_text(it, text, 256);
+        item_text(it, ms, text, 256);
         if (it->type == GEMU_MENU_SUBMENU) {
             HMENU sub = CreatePopupMenu();
-            if (it->submenu) populate(mb, sub, it->submenu);
+            if (it->submenu) populate(mb, sub, it->submenu, ms);
             AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)sub, text);
             continue;
         }
@@ -113,9 +204,12 @@ static void rebuild_bar(GemuMenubarWin32 *mb, const GemuMenu *model) {
         const GemuMenuItem *it = &model->items[i];
         if (it->type != GEMU_MENU_SUBMENU) continue;
         HMENU popup = CreatePopupMenu();
-        populate(mb, popup, it->submenu);
+        Measure ms;
+        measure_begin(mb, &ms, -1);    /* refilled as it opens, title placed */
+        populate(mb, popup, it->submenu, &ms);
+        measure_end(&ms);
         wchar_t text[256];
-        item_text(it, text, 256);
+        item_text(it, NULL, text, 256);
         AppendMenuW(mb->bar, MF_POPUP | MF_STRING, (UINT_PTR)popup, text);
         mb->tops[mb->n_tops] = popup;
         snprintf(mb->top_labels[mb->n_tops], sizeof(mb->top_labels[0]), "%s", it->label);
@@ -178,7 +272,10 @@ bool gemu_menubar_win32_init_popup(GemuMenubarWin32 *mb, HMENU popup) {
         const GemuMenuItem *it = &model->items[i];
         if (it->type == GEMU_MENU_SUBMENU && it->submenu &&
             strcmp(it->label, mb->top_labels[top]) == 0) {
-            populate(mb, popup, it->submenu);
+            Measure ms;
+            measure_begin(mb, &ms, top);
+            populate(mb, popup, it->submenu, &ms);
+            measure_end(&ms);
             break;
         }
     }

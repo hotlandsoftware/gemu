@@ -256,19 +256,59 @@ static int item_h(const GemuMenubar *mb, const GemuMenuItem *it) {
     return it->type == GEMU_MENU_SEPARATOR ? 6 * mb->scale : (GLYPH_H + 4) * mb->scale;
 }
 
-/* Lay out and draw one drop-down at (x, y). */
-static void draw_level(GemuMenubar *mb, SDL_Renderer *r, Level *lv, int x, int y) {
-    GemuMenu *m = lv->menu;
-    int sc = mb->scale, pad = 8 * sc;
-    int label_w = 0, short_w = 0, h = 2 * sc;
+/* A drop-down's widest label and widest shortcut (">" for a submenu). */
+static void level_text_w(const GemuMenubar *mb, const GemuMenu *m, int *label_w, int *short_w) {
+    *label_w = *short_w = 0;
     for (int i = 0; i < m->n; i++) {
         int lw = text_w(mb, m->items[i].label), sw = text_w(mb, m->items[i].shortcut);
         if (m->items[i].type == GEMU_MENU_SUBMENU) sw = text_w(mb, ">");
-        if (lw > label_w) label_w = lw;
-        if (sw > short_w) short_w = sw;
-        h += item_h(mb, &m->items[i]);
+        if (lw > *label_w) *label_w = lw;
+        if (sw > *short_w) *short_w = sw;
     }
-    int w = pad + 2 * GLYPH_W * sc + label_w + (short_w ? 3 * GLYPH_W * sc + short_w : 0) + pad;
+}
+
+/* A drop-down's width around its labels: padding, check column, shortcuts. */
+static int level_chrome_w(const GemuMenubar *mb, int short_w) {
+    int sc = mb->scale;
+    return 16 * sc + 2 * GLYPH_W * sc + (short_w ? 3 * GLYPH_W * sc + short_w : 0);
+}
+
+/* The widest submenu any item of m opens, as wide as it wants to be. */
+static int widest_child_w(const GemuMenubar *mb, const GemuMenu *m) {
+    int widest = 0;
+    for (int i = 0; i < m->n; i++) {
+        const GemuMenu *sub = m->items[i].submenu;
+        if (m->items[i].type != GEMU_MENU_SUBMENU || !sub) continue;
+        int lw, sw;
+        level_text_w(mb, sub, &lw, &sw);
+        int w = level_chrome_w(mb, sw) + lw;
+        if (w > widest) widest = w;
+    }
+    return widest;
+}
+
+static bool label_fits(const char *s, void *ud) {
+    const int *room = ud;                  /* { pixels, glyph width } */
+    return (int)strlen(s) * room[1] <= room[0];
+}
+
+/* Lay out and draw one drop-down at (x, y).  It's at most as wide as the
+ * window leaves beside the submenus it opens (a long file name's "Change..."
+ * and "Eject"); labels longer than that lose their middle to "...". */
+static void draw_level(GemuMenubar *mb, SDL_Renderer *r, Level *lv, int x, int y) {
+    GemuMenu *m = lv->menu;
+    int sc = mb->scale, pad = 8 * sc;
+    int label_w, short_w, h = 2 * sc;
+    level_text_w(mb, m, &label_w, &short_w);
+    for (int i = 0; i < m->n; i++) h += item_h(mb, &m->items[i]);
+    int chrome = level_chrome_w(mb, short_w), child = widest_child_w(mb, m);
+    int max_w = mb->out_w - (child ? child - 2 * sc : 0);    /* submenus overlap by 2 */
+    if (max_w < chrome + 8 * GLYPH_W * sc) max_w = chrome + 8 * GLYPH_W * sc; /* narrow */
+    int room[2] = { max_w - chrome, GLYPH_W * sc };
+    if (label_w > room[0]) label_w = room[0] / room[1] * room[1];
+    int w = chrome + label_w;
+    if (child && x + w + child - 2 * sc > mb->out_w)   /* leave its submenus room */
+        x = mb->out_w - w - child + 2 * sc;
     if (x + w > mb->out_w) x = mb->out_w - w;
     if (y + h > mb->out_h) y = mb->out_h - h;
     if (x < 0) x = 0;
@@ -291,7 +331,9 @@ static void draw_level(GemuMenubar *mb, SDL_Renderer *r, Level *lv, int x, int y
             int ty = iy + 2 * sc;
             if (gemu_menu_item_checked(it))
                 text(mb, r, x + pad, ty, it->type == GEMU_MENU_RADIO ? "\x07" : "\xFB", fg);
-            text(mb, r, x + pad + 2 * GLYPH_W * sc, ty, it->label, fg);
+            char shown[sizeof(it->label)];
+            gemu_menu_ellipsize(it->label, shown, sizeof(shown), label_fits, room);
+            text(mb, r, x + pad + 2 * GLYPH_W * sc, ty, shown, fg);
             const char *right = it->type == GEMU_MENU_SUBMENU ? "\x10" : it->shortcut;
             if (right[0]) text(mb, r, x + w - pad - text_w(mb, right), ty, right, fg);
         }
