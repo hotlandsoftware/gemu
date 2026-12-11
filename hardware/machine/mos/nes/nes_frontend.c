@@ -758,12 +758,9 @@ static bool nes_port_plug(void *ud, int port, const char *driver, char *err, siz
     if (cfg->n_ports < port + 1) cfg->n_ports = port + 1;
     s->ctrl_state[port] = 0;
     s->zapper_trigger_ttl = 0;
-    if (port == NES_PORT2) {
-        s->mic_noise = false;
-        if (nes_device_is_rob(now) && !nes_device_is_rob(was))
-            rob_init(&s->rob);
-    }
+    if (port == NES_PORT2) s->mic_noise = false;
 #ifdef HAVE_ROB
+    if (nes_device_is_rob(now) && !nes_device_is_rob(was)) rob_init(&s->rob);
     if (nes_device_is_rob(was) && !nes_device_is_rob(now) && g_rob_window) {
         rob_window_destroy(g_rob_window);
         g_rob_window = NULL;
