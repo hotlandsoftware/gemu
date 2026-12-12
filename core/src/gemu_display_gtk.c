@@ -435,6 +435,66 @@ static void gtk_ui_choose_file(GemuDisplay *d, const char *title,
     gtk_widget_destroy(dlg);
 }
 
+/* A list to pick one item from: a modal dialog (the machine waits). */
+static void on_row_activated(GtkTreeView *v, GtkTreePath *p, GtkTreeViewColumn *c, gpointer dlg) {
+    (void)v; (void)p; (void)c;
+    gtk_dialog_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+}
+
+static void gtk_ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
+                               char *const *items, int n, int sel,
+                               void (*done)(void *ud, int index), void *ud) {
+    GtkWidget *dlg = gtk_dialog_new_with_buttons(title, gtk_parent(d), GTK_DIALOG_MODAL,
+                                                 "_Cancel", GTK_RESPONSE_CANCEL,
+                                                 "_Load", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 560, 420);
+    GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(box), 8);
+    gtk_box_set_spacing(GTK_BOX(box), 6);
+    if (prompt && *prompt) {
+        GtkWidget *label = gtk_label_new(prompt);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+        gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    }
+    GtkListStore *store = gtk_list_store_new(1, G_TYPE_STRING);
+    for (int i = 0; i < n; i++) gtk_list_store_insert_with_values(store, NULL, -1, 0, items[i], -1);
+    GtkWidget *view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
+    g_object_unref(store);
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(view), FALSE);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(view),
+        gtk_tree_view_column_new_with_attributes("", gtk_cell_renderer_text_new(), "text", 0, NULL));
+    gtk_tree_view_set_search_column(GTK_TREE_VIEW(view), 0);   /* type to find */
+    g_signal_connect(view, "row-activated", G_CALLBACK(on_row_activated), dlg);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_IN);
+    gtk_container_add(GTK_CONTAINER(scroll), view);
+    gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
+    if (sel >= 0 && sel < n) {
+        GtkTreePath *path = gtk_tree_path_new_from_indices(sel, -1);
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(view), path, NULL, FALSE);
+        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(view), path, NULL, TRUE, 0.5f, 0.0f);
+        gtk_tree_path_free(path);
+    }
+    gtk_widget_show_all(dlg);
+    gtk_widget_grab_focus(view);
+    int picked = -1;
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        GtkTreeModel *model;
+        GtkTreeIter it;
+        GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(view));
+        if (gtk_tree_selection_get_selected(selection, &model, &it)) {
+            GtkTreePath *path = gtk_tree_model_get_path(model, &it);
+            picked = gtk_tree_path_get_indices(path)[0];
+            gtk_tree_path_free(path);
+        }
+    }
+    gtk_widget_destroy(dlg);
+    done(ud, picked);
+}
+
 /* Input > (device): its keys, in a dialog; the machine waits meanwhile */
 static int gtk_ui_input_pages(GemuDisplay *d) {
     GtkBackend *b = d->backend;
@@ -542,6 +602,7 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     d->pointer.x = d->pointer.y = -1;
     d->ui_about       = gtk_ui_about;
     d->ui_choose_file = gtk_ui_choose_file;
+    d->ui_choose_item = gtk_ui_choose_item;
     d->ui_get_scale   = gtk_ui_get_scale;
     d->ui_set_scale   = gtk_ui_set_scale;
     gtk_offer_input_ui(d, b);

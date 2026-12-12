@@ -46,6 +46,9 @@ typedef struct GemuMediaDevice {
     const char *name;
     const char *kind;
     char        file[512];   /* current media path; empty string = no media loaded */
+    /* What its images are called (".nes"): from an archive of several
+     * files, the menus pick one of these first.  NULL: any file. */
+    const char *rom_ext;
     void       *ud;
 
     GemuMediaResult (*change)(void *ud, const char *arg,

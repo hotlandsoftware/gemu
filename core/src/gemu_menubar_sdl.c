@@ -1,6 +1,6 @@
 /*
  * SDL window menu bar (see gemu_menubar_sdl.h): bar, drop-down menus with
- * submenus, an About box and a file browser, in the style of DOSBox-X's
+ * submenus, an About box, a file browser and a list to pick from, in the style of DOSBox-X's
  * built-in menus.  The menu contents come from gemu_display_build_menubar().
  */
 #include "gemu_menubar_sdl.h"
@@ -53,7 +53,7 @@ typedef struct {
     SDL_Rect  rect;                 /* where it was drawn */
 } Level;
 
-typedef enum { DLG_NONE, DLG_ABOUT, DLG_FILE } DialogType;
+typedef enum { DLG_NONE, DLG_ABOUT, DLG_FILE, DLG_LIST } DialogType;
 
 typedef struct { char name[256]; bool dir; } FileEntry;
 
@@ -91,6 +91,10 @@ struct GemuMenubar {
     int           last_click_row;
     void        (*file_done)(void *ud, const char *path);
     void         *file_ud;
+    /* DLG_LIST: the file browser's list, its rows the items given;
+     * list_done gets the one picked, or -1 */
+    void        (*list_done)(void *ud, int index);
+    void         *list_ud;
 };
 
 /* ── Drawing helpers ─────────────────────────────────────────────────────── */
@@ -425,8 +429,13 @@ static void draw_file(GemuMenubar *mb, SDL_Renderer *r) {
     int cw = w - 24 * sc, maxc = cw / (GLYPH_W * sc);
 
     char path[1100];
-    size_t dl = strlen(mb->dir);
-    snprintf(path, sizeof(path), "%s", dl > (size_t)maxc ? mb->dir + dl - (size_t)maxc : mb->dir);
+    if (mb->dialog == DLG_LIST) {                 /* the prompt */
+        snprintf(path, sizeof(path), "%s", mb->dlg_text);
+        if ((int)strlen(path) > maxc) path[maxc] = '\0';
+    } else {
+        size_t dl = strlen(mb->dir);
+        snprintf(path, sizeof(path), "%s", dl > (size_t)maxc ? mb->dir + dl - (size_t)maxc : mb->dir);
+    }
     text(mb, r, x, y, path, C_MENU_FG);
     y += lh + 6 * sc;
 
@@ -447,7 +456,7 @@ static void draw_file(GemuMenubar *mb, SDL_Renderer *r) {
     int bw = 10 * GLYPH_W * sc, bh = (GLYPH_H + 8) * sc, by = mb->dlg_rect.y + h - bh - 12 * sc;
     mb->btn_rect[0] = (SDL_Rect){ mb->dlg_rect.x + w - 2 * bw - 28 * sc, by, bw, bh };
     mb->btn_rect[1] = (SDL_Rect){ mb->dlg_rect.x + w - bw - 14 * sc, by, bw, bh };
-    button(mb, r, mb->btn_rect[0], "Open", true);
+    button(mb, r, mb->btn_rect[0], mb->dialog == DLG_LIST ? "Load" : "Open", true);
     button(mb, r, mb->btn_rect[1], "Cancel", false);
 }
 
@@ -533,8 +542,20 @@ static void load_dir(GemuMenubar *mb) {
     qsort(mb->files, (size_t)mb->n_files, sizeof(*mb->files), cmp_entry);
 }
 
+/* A dialog closed: the list's caller hears which item, or -1. */
+static void dialog_close(GemuMenubar *mb, int picked) {
+    DialogType was = mb->dialog;
+    mb->dialog = DLG_NONE;
+    if (was == DLG_LIST && mb->list_done) {
+        void (*done)(void *, int) = mb->list_done;
+        mb->list_done = NULL;
+        done(mb->list_ud, picked);
+    }
+}
+
 static void file_enter(GemuMenubar *mb) {
     if (mb->file_sel < 0 || mb->file_sel >= mb->n_files) return;
+    if (mb->dialog == DLG_LIST) { dialog_close(mb, mb->file_sel); return; }
     FileEntry *f = &mb->files[mb->file_sel];
     if (f->dir) {
         if (!strcmp(f->name, "..")) {
@@ -557,6 +578,7 @@ static void file_enter(GemuMenubar *mb) {
 void gemu_menubar_choose_file(GemuMenubar *mb, const char *title,
                               void (*done)(void *ud, const char *path), void *ud) {
     if (!mb) return;
+    dialog_close(mb, -1);
     close_menus(mb);
     mb->dialog = DLG_FILE;
     snprintf(mb->dlg_title, sizeof(mb->dlg_title), "%s", title);
@@ -567,8 +589,31 @@ void gemu_menubar_choose_file(GemuMenubar *mb, const char *title,
     load_dir(mb);
 }
 
+void gemu_menubar_choose_item(GemuMenubar *mb, const char *title, const char *prompt,
+                              char *const *items, int n, int sel,
+                              void (*done)(void *ud, int index), void *ud) {
+    if (!mb) { done(ud, -1); return; }
+    if (mb->dialog == DLG_LIST) dialog_close(mb, -1);   /* one at a time */
+    if (!mb->files) mb->files = calloc(MAX_FILES, sizeof(*mb->files));
+    if (!mb->files) { done(ud, -1); return; }
+    close_menus(mb);
+    mb->dialog = DLG_LIST;
+    snprintf(mb->dlg_title, sizeof(mb->dlg_title), "%s", title);
+    snprintf(mb->dlg_text, sizeof(mb->dlg_text), "%s", prompt ? prompt : "");
+    mb->n_files = n < MAX_FILES ? n : MAX_FILES;
+    for (int i = 0; i < mb->n_files; i++) {
+        snprintf(mb->files[i].name, sizeof(mb->files[i].name), "%s", items[i]);
+        mb->files[i].dir = false;
+    }
+    mb->file_sel = sel >= 0 && sel < mb->n_files ? sel : 0;
+    mb->file_top = 0;
+    mb->list_done = done;
+    mb->list_ud = ud;
+}
+
 void gemu_menubar_about(GemuMenubar *mb, const char *body) {
     if (!mb) return;
+    dialog_close(mb, -1);
     close_menus(mb);
     mb->dialog = DLG_ABOUT;
     snprintf(mb->dlg_title, sizeof(mb->dlg_title), "About GEMU");
@@ -709,9 +754,9 @@ static bool dialog_event(GemuMenubar *mb, const SDL_Event *ev, int mx, int my, b
             mb->dialog = DLG_NONE;
         return true;
     }
-    /* file browser */
+    /* file browser, or a list */
     int rows = mb->file_rows > 0 ? mb->file_rows : 10;
-    if (nav == NAV_BACK) { mb->dialog = DLG_NONE; return true; }
+    if (nav == NAV_BACK) { dialog_close(mb, -1); return true; }
     if (nav == NAV_UP && mb->file_sel > 0) mb->file_sel--;
     if (nav == NAV_DOWN && mb->file_sel + 1 < mb->n_files) mb->file_sel++;
     if (nav == NAV_OK) file_enter(mb);
@@ -734,7 +779,7 @@ static bool dialog_event(GemuMenubar *mb, const SDL_Event *ev, int mx, int my, b
         if (mb->file_sel >= mb->n_files) mb->file_sel = mb->n_files - 1;
     }
     if (ev->type == SDL_MOUSEBUTTONDOWN && mouse) {
-        if (in_rect(mb->btn_rect[1], mx, my)) mb->dialog = DLG_NONE;
+        if (in_rect(mb->btn_rect[1], mx, my)) dialog_close(mb, -1);
         else if (in_rect(mb->btn_rect[0], mx, my)) file_enter(mb);
         else if (in_rect(mb->list_rect, mx, my)) {
             int row = mb->file_top + (my - mb->list_rect.y) / ((GLYPH_H + 2) * mb->scale);

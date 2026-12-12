@@ -8,7 +8,7 @@
 
 /* nes_frontend.c */
 void nes_ui_save_persistent(NesState *s);   /* battery or FDS save file, if any */
-void nes_ui_game_name(const char *path, char *out, size_t len);   /* "dir/Game.nes" -> "Game" */
+void nes_ui_game_name(const char *path, char *out, size_t len);   /* "dir/Game.nes", "dir/x.7z#Game.nes" -> "Game" */
 /* A save state back, with the Game Genie codes that are on now (not the
  * snapshot's). */
 bool nes_ui_load_state(NesState *s, const uint8_t *data, size_t len);

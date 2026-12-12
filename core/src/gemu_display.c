@@ -650,6 +650,7 @@ uint32_t gemu_display_poll(GemuDisplay *d) {
     if (d->skipped) draw_skipped(d);
     d->held        = d->do_poll(d) | gemu_display_vnc_poll(d);
     d->last_pressed = d->held & ~d->held_prev;
+    if (d->offer_wait > 0) gemu_display_menu_poll(d);
     return d->held;
 }
 

@@ -1,8 +1,9 @@
 /*
  * NES cartridge boards: discrete-logic and simple ASIC mappers.
  *
- *   11 Color Dreams       16 Bandai FCG/LZ93D50   19 Namco 163
- *   23 Konami VRC2b/VRC4  33 Taito TC0190         64 Tengen RAMBO-1
+ *   11 Color Dreams       16 Bandai FCG/LZ93D50   18 Jaleco SS88006
+ *   19 Namco 163          23 Konami VRC2b/VRC4    33 Taito TC0190
+ *   64 Tengen RAMBO-1
  *   69 Sunsoft FME-7      70 Bandai 74161         71 Camerica
  *   78 Irem/Jaleco 74161  79 AVE NINA-03/06       87 Jaleco/Konami CHR
  *   95 Namco 3425         112 NTDEC/Asder         113 NINA-03/06 multicart
@@ -134,6 +135,88 @@ static float bandai_tick(NesCart *c) {
 
 static const NesMapper bandai = BOARD(16, "Bandai FCG",
     .reset = board_reset, .write = bandai_write, .read = bandai_read, .tick = bandai_tick);
+
+/* ── 18: Jaleco SS88006 ──────────────────────────────────────────────────
+ * Every register takes a nibble; A15-A12, A1 and A0 pick it:
+ *   $8000-$9001  PRG banks at $8000, $A000, $C000: low nibble, then high
+ *                ($E000 is the last bank)
+ *   $9002        PRG-RAM: bit 0 enabled, bit 1 writable
+ *   $A000-$D003  CHR 1 KB banks 0-7: low nibble, then high
+ *   $E000-$E003  the IRQ reload value, nibbles 0-3
+ *   $F000        reload the counter (and acknowledge)
+ *   $F001        bit 0 count; bits 3-1 the counter's width: 4 (bit 3),
+ *                8 (bit 2), 12 (bit 1) or 16 bits (and acknowledge)
+ *   $F002        mirroring: H, V, one-screen A, B
+ *   $F003        the uPD7756 voice chip: not emulated
+ * The counter counts CPU cycles down; only its low `width` bits count,
+ * and the IRQ fires when they reach 0.
+ * regs[0-2] the PRG banks, regs[3] the PRG-RAM control, regs[4] $F001. */
+
+static void ss88006_reset(NesCart *c) {
+    board_reset(c);
+    nc_prg8(c, 2, nc_last_8k(c) - 1u);
+}
+
+static uint8_t nibble(uint8_t old, unsigned hi, uint8_t val) {
+    return hi ? (uint8_t)((old & 0x0Fu) | ((val & 0x0Fu) << 4))
+              : (uint8_t)((old & 0xF0u) | (val & 0x0Fu));
+}
+
+static bool ss88006_write(NesCart *c, uint16_t addr, uint8_t val) {
+    NesBoard *b = &c->m.board;
+    if (addr >= 0x6000 && addr < 0x8000)    /* PRG-RAM: refused while write-protected */
+        return b->prg6_ram && !(b->regs[3] & 2u);
+    if (addr < 0x8000) return false;
+    unsigned a = addr & 3u;
+    switch (addr & 0xF000u) {
+    case 0x8000:                                       /* banks 0 and 1 */
+        b->regs[a >> 1] = nibble(b->regs[a >> 1], a & 1u, val);
+        nc_prg8(c, (int)(a >> 1), b->regs[a >> 1] & 0x3Fu);
+        break;
+    case 0x9000:
+        if (a < 2) {                                   /* bank 2 */
+            b->regs[2] = nibble(b->regs[2], a & 1u, val);
+            nc_prg8(c, 2, b->regs[2] & 0x3Fu);
+        } else if (a == 2) {                           /* PRG-RAM */
+            b->regs[3] = val;
+            b->prg6_ram = val & 1u;
+        }
+        break;
+    case 0xA000: case 0xB000: case 0xC000: case 0xD000: {
+        int i = (int)((addr - 0xA000u) >> 12) * 2 + (int)(a >> 1);
+        b->chr[i] = nibble((uint8_t)b->chr[i], a & 1u, val);
+        nc_chr1(c, i, b->chr[i]);
+        break;
+    }
+    case 0xE000:
+        b->irq_latch = (uint16_t)((b->irq_latch & ~(0xFu << (a * 4))) | ((val & 0xFu) << (a * 4)));
+        break;
+    case 0xF000:
+        switch (a) {
+        case 0: b->irq_counter = b->irq_latch; nc_irq_ack(c); break;
+        case 1: b->regs[4] = val; b->irq_enabled = val & 1u; nc_irq_ack(c); break;
+        case 2: nc_mirror_vhab(c, (val & 2u) ? val : val ^ 1u); break;   /* H V A B */
+        default: break;
+        }
+        break;
+    }
+    return true;
+}
+
+static float ss88006_tick(NesCart *c) {
+    NesBoard *b = &c->m.board;
+    if (!b->irq_enabled) return 0.0f;
+    uint8_t  w = b->regs[4];
+    uint16_t mask = (w & 8u) ? 0x000Fu : (w & 4u) ? 0x00FFu : (w & 2u) ? 0x0FFFu : 0xFFFFu;
+    uint16_t low = (uint16_t)((b->irq_counter - 1u) & mask);
+    b->irq_counter = (uint16_t)((b->irq_counter & ~mask) | low);
+    if (low == 0) nc_irq_raise(c);
+    return 0.0f;
+}
+
+static const NesMapper ss88006 = BOARD(18, "Jaleco SS88006",
+    .reset = ss88006_reset, .write = ss88006_write, .prg_ram = board_prg_ram,
+    .tick = ss88006_tick);
 
 /* ── 19: Namco 163 ───────────────────────────────────────────────────────── */
 
@@ -702,7 +785,7 @@ static const NesMapper cnrom185 = BOARD(185, "CNROM + CHR protect",
 /* ────────────────────────────────────────────────────────────────────────── */
 
 const NesMapper *const nes_boards[] = {
-    &colordreams, &bandai, &n163, &vrc4, &tc0190, &rambo, &fme7, &bandai74,
+    &colordreams, &bandai, &ss88006, &n163, &vrc4, &tc0190, &rambo, &fme7, &bandai74,
     &camerica, &irem78, &nina, &nina_multi, &jaleco87, &namco3425, &namco108,
     &ntdec, &txc, &sachen150, &sachen243, &unrom180, &sunsoft1, &cnrom185,
     NULL,

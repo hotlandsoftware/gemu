@@ -36,3 +36,9 @@ void         gemu_menubar_focus(GemuMenubar *mb);
 void         gemu_menubar_about(GemuMenubar *mb, const char *text);
 void         gemu_menubar_choose_file(GemuMenubar *mb, const char *title,
                                       void (*done)(void *ud, const char *path), void *ud);
+/* A list to pick one of items[n] from, sel highlighted; done(ud, index)
+ * when one is picked (Enter, a double-click, Load), done(ud, -1) on
+ * Cancel or Esc - always once. */
+void         gemu_menubar_choose_item(GemuMenubar *mb, const char *title, const char *prompt,
+                                      char *const *items, int n, int sel,
+                                      void (*done)(void *ud, int index), void *ud);

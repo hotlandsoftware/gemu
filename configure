@@ -43,11 +43,19 @@ import xml.etree.ElementTree as ET
 
 # ── Source file lists per family ───────────────────────────────────────────────
 
+# The 7z decoder from the LZMA SDK (core/third_party/lzma/README.md), for
+# core/src/archive.c
+LZMA_SRC = ['core/third_party/lzma/' + f for f in [
+    '7zAlloc.c', '7zArcIn.c', '7zBuf.c', '7zBuf2.c', '7zCrc.c', '7zCrcOpt.c', '7zDec.c',
+    '7zStream.c', 'Bcj2.c', 'Bra.c', 'Bra86.c', 'BraIA64.c', 'Delta.c', 'Lzma2Dec.c',
+    'LzmaDec.c', 'Ppmd7.c', 'Ppmd7Dec.c']]
+
 CORE_SRC = [
     'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/win32_file.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
     'core/src/monitor_cmds.c', 'core/src/monitor_dev.c', 'core/src/monitor_qmp.c',
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c', 'core/src/monitor_input.c',
     'core/third_party/cjson/cJSON.c',
+    'core/src/archive.c',            # ROMs in .7z (LZMA_SRC) and .zip
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
     'core/src/sha256.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c',
     'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
@@ -55,7 +63,7 @@ CORE_SRC = [
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
-]
+] + LZMA_SRC
 
 CORE_SRC_CACA = ['core/src/gemu_display_caca.c']
 
@@ -65,6 +73,7 @@ CORE_SRC_WIN32 = [
     'core/src/gemu_menubar_win32.c', 'core/src/win32_keys.c',
     'core/src/netplay_dialog_win32.c',
     'core/src/input_dialog_win32.c',
+    'core/src/list_dialog_win32.c',    # pick a ROM out of an archive
     'core/src/win32_delayload.c',   # SDL2.dll loads or not: the fallback, the error
     'core/src/audio_out_win32.c',   # waveOut audio without SDL2.dll
     'core/src/win32_compat.c',      # XP's calls, or Windows 2000's ways
@@ -342,6 +351,8 @@ TESTS = [
          cflags='-Werror'),
     dict(name='m6530', family=None, kind='device', src='tests/m6530.c',
          links=['hardware/device/controller/m6530.c'], cflags='-Werror'),
+    dict(name='archive', family=None, kind='device', src='tests/archive.c',
+         links=['core/src/archive.c'] + LZMA_SRC, cflags='-Werror'),
     dict(name='nes_cart', family='mos', kind='device', src='tests/nes_cart.c',
          links=['hardware/device/cart/nes_cart.c', 'hardware/device/cart/nes_boards.c',
                 'hardware/device/cart/nes_simple.c', 'hardware/device/cart/nes_mmc1.c',

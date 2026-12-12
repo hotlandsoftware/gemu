@@ -782,6 +782,13 @@ static void ui_choose_file(GemuDisplay *d, const char *title,
     gemu_menubar_choose_file(b->menubar, title, done, ud);
 }
 
+static void ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
+                           char *const *items, int n, int sel,
+                           void (*done)(void *ud, int index), void *ud) {
+    SdlBackend *b = d->backend;
+    gemu_menubar_choose_item(b->menubar, title, prompt, items, n, sel, done, ud);
+}
+
 static int ui_input_pages(GemuDisplay *d) {
     SdlBackend *b = d->backend;
     return input_menu_page_count(b->menu);
@@ -976,6 +983,7 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
     }
     if (gemu_display_show_menubar()) {
         b->menubar = gemu_menubar_create(d);
+        if (b->menubar) d->ui_choose_item = ui_choose_item;   /* drawn by the menu bar */
         gemu_video_sdl_set_top_margin(b->video, gemu_menubar_height);
     } else {
         gemu_video_sdl_set_top_margin(b->video, no_menubar_height);

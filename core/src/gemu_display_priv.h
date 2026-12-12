@@ -50,11 +50,21 @@ struct GemuDisplay {
     void (*ui_set_scale)(struct GemuDisplay *, int scale);
     void (*ui_choose_file)(struct GemuDisplay *, const char *title,
                            void (*done)(void *ud, const char *path), void *ud);
+    /* pick one of items[n] (sel highlighted): done(ud, its index, or -1
+     * when cancelled), exactly once - now, or later from the window */
+    void (*ui_choose_item)(struct GemuDisplay *, const char *title, const char *prompt,
+                           char *const *items, int n, int sel,
+                           void (*done)(void *ud, int index), void *ud);
     void (*ui_about)(struct GemuDisplay *);
     /* Input devices (binding pages): count, menu label, open one */
     int  (*ui_input_pages)(struct GemuDisplay *);
     void (*ui_input_page_label)(struct GemuDisplay *, int page, char *buf, size_t len);
     void (*ui_input_config)(struct GemuDisplay *, int page);
+
+    /* gemu_display_offer_archive(): the list to show once the window is
+     * up, after offer_wait more polls (0: none) */
+    int  offer_wait;
+    char offer_media[48], offer_archive[1024], offer_current[512];
 
     /* VNC mirroring/input (gemu_display_vnc.c); NULL without -vnc */
     struct GemuDisplayVnc *vnc;
@@ -209,6 +219,10 @@ void     gemu_pad_bindings_free(GemuPadBindings *pb);
 /* The native window's binding dialog for one page (input_dialog_win32.c):
  * modal over owner (an HWND), every change written to gemu.ini at once. */
 bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *s, int page);
+/* list_dialog_win32.c: pick one of items[n] (sel highlighted); its index,
+ * or -1 when cancelled.  Modal. */
+int  gemu_list_dialog_win32(void *owner_hwnd, const char *title, const char *prompt,
+                            char *const *items, int n, int sel);
 #endif
 #ifdef GEMU_GTK
 /* GTK's (input_dialog_gtk.c), modal over parent (a GtkWindow) */
@@ -228,3 +242,7 @@ static inline void gemu_display_push_raw(struct GemuDisplay *d, uint32_t cp) {
         d->raw_tail = next;
     }
 }
+
+/* gemu_display_menu.c, from gemu_display_poll(): a list offered with
+ * gemu_display_offer_archive(), once it's time. */
+void gemu_display_menu_poll(GemuDisplay *d);

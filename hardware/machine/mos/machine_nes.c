@@ -13,6 +13,7 @@
 #include "storage/fds.h"
 #include "storage/fds_hle.h"
 #include "romdb.h"
+#include "gemu/archive.h"
 #include "apu2a03.h"
 #include "apu2a03_state.h"
 #include "rp2c02_state.h"
@@ -191,12 +192,32 @@ static void nes_cart_wire(NesState *s) {
 /* Load a cartridge into the (empty) slot. */
 static bool nes_cart_insert(NesState *s, const char *path) {
     size_t len;
-    uint8_t *data = romdb_read_file(path, ".nes", &len);   /* a .nes, or one in a .zip */
+    char member[512], archive[1024], shown[sizeof(s->cart_path_buf)];
+    const char *named;
+    /* a .nes, or one in a .zip or .7z (gemu/archive.h) */
+    uint8_t *data = gemu_archive_read(path, ".nes", &len, member, sizeof(member));
     if (!data) return false;
-    bool ok = nes_cart_load_mem(&s->cart, data, len, path);
+    bool guessed = member[0] && !gemu_archive_split(path, archive, sizeof(archive), &named);
+    /* from an archive: "archive#member", the one loaded */
+    if (guessed) snprintf(shown, sizeof(shown), "%s#%s", path, member);
+    else         snprintf(shown, sizeof(shown), "%s", path);
+    bool ok = nes_cart_load_mem(&s->cart, data, len, shown);
     free(data);
+    if (!ok && guessed) {                 /* the best guess won't load: the first file */
+        char **names;
+        int n = gemu_archive_list(path, &names);
+        if (n > 0 && strcmp(names[0], member) != 0) {
+            snprintf(shown, sizeof(shown), "%s#%s", path, names[0]);
+            fprintf(stderr, "nes: trying '%s' instead\n", names[0]);
+            if ((data = gemu_archive_read(shown, ".nes", &len, NULL, 0))) {
+                ok = nes_cart_load_mem(&s->cart, data, len, shown);
+                free(data);
+            }
+        }
+        gemu_archive_names_free(names, n > 0 ? n : 0);
+    }
     if (!ok) return false;
-    snprintf(s->cart_path_buf, sizeof(s->cart_path_buf), "%s", path);
+    snprintf(s->cart_path_buf, sizeof(s->cart_path_buf), "%s", shown);
     return true;
 }
 

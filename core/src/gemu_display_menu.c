@@ -3,6 +3,7 @@
  *
  *   Machine  Pause, Reset, Screenshot, Quit
  *   Blocks   one submenu per monitor media device: Change..., Eject, Flip
+ *            (an archive holding several ROMs: which one, from a list)
  *   Input    Add device, one submenu per input port (plug in or out), one
  *            entry per input device (its bindings), reset bindings
  *   Debug    Hex Editor (machines that have one)
@@ -17,6 +18,8 @@
 #include "gemu/menu.h"
 #include "gemu/gemu.h"
 #include "gemu/args.h"
+#include "gemu/archive.h"
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -235,7 +238,88 @@ static const GemuMediaDevice *media(GemuDisplay *d, int i) {
     return gemu_monitor_media_get(d->monitor, i);
 }
 
-/* Change... picks a file, then runs "change NAME FILE". */
+static const GemuMediaDevice *media_named(GemuDisplay *d, const char *name) {
+    const GemuMediaDevice *dev;
+    for (int i = 0; (dev = media(d, i)); i++)
+        if (strcmp(dev->name, name) == 0) return dev;
+    return NULL;
+}
+
+/* ── Which ROM of an archive ──
+ * An archive holding several files (a GoodTools set: 1942.7z has 17
+ * versions of the game) gives a list to pick from; the pick runs "change
+ * NAME archive#member".  The machine is paused meanwhile (unless it was
+ * already), as SDL's list is drawn in the window while it runs. */
+typedef struct {
+    GemuDisplay *d;
+    char   media[48];
+    char   archive[1024];
+    char   current[512];      /* the member in the slot now; "" none */
+    char **names;
+    int    n;
+    bool   resume;            /* paused for the list: "cont" after */
+} ArchivePick;
+
+static void archive_picked(void *ud, int index) {
+    ArchivePick *p = ud;
+    if (index >= 0 && index < p->n && strcmp(p->names[index], p->current) != 0) {
+        char cmd[1700];
+        snprintf(cmd, sizeof(cmd), "change %s \"%s#%s\"", p->media, p->archive, p->names[index]);
+        gemu_monitor_enqueue_command(p->d->monitor, cmd);
+    }
+    if (p->resume) gemu_monitor_enqueue_command(p->d->monitor, "cont");
+    gemu_archive_names_free(p->names, p->n);
+    free(p);
+}
+
+/* The list for archive, if it holds several files and this window can
+ * show one: true once offered. */
+static bool archive_pick(GemuDisplay *d, const char *media_name, const char *archive,
+                         const char *current) {
+    if (!d->ui_choose_item || !d->monitor || !gemu_archive_is_archive(archive)) return false;
+    char **names;
+    int n = gemu_archive_list(archive, &names);
+    if (n < 2) { gemu_archive_names_free(names, n > 0 ? n : 0); return false; }
+    ArchivePick *p = calloc(1, sizeof(*p));
+    if (!p) { gemu_archive_names_free(names, n); return false; }
+    *p = (ArchivePick){ .d = d, .names = names, .n = n };
+    snprintf(p->media, sizeof(p->media), "%s", media_name);
+    snprintf(p->archive, sizeof(p->archive), "%s", archive);
+    snprintf(p->current, sizeof(p->current), "%s", current ? current : "");
+    int sel = -1;
+    for (int i = 0; i < n && sel < 0 && p->current[0]; i++)
+        if (strcmp(names[i], p->current) == 0) sel = i;
+    if (sel < 0) {
+        const GemuMediaDevice *dev = media_named(d, media_name);
+        sel = gemu_archive_best(names, n, dev ? dev->rom_ext : NULL);
+    }
+    const char *base = archive;
+    for (const char *c = archive; *c; c++)
+        if (*c == '/' || *c == '\\') base = c + 1;
+    char prompt[300];
+    snprintf(prompt, sizeof(prompt), "%s holds %d files. Load which one?", base, n);
+    p->resume = !gemu_monitor_is_paused(d->monitor);
+    if (p->resume) gemu_monitor_enqueue_command(d->monitor, "stop");
+    d->ui_choose_item(d, "Choose a ROM", prompt, names, n, sel < 0 ? 0 : sel, archive_picked, p);
+    return true;
+}
+
+void gemu_display_offer_archive(GemuDisplay *d, const char *media_name, const char *archive,
+                                const char *current) {
+    if (!d || !media_name || !archive || !d->ui_choose_item) return;
+    snprintf(d->offer_media, sizeof(d->offer_media), "%s", media_name);
+    snprintf(d->offer_archive, sizeof(d->offer_archive), "%s", archive);
+    snprintf(d->offer_current, sizeof(d->offer_current), "%s", current ? current : "");
+    d->offer_wait = 10;            /* polls: the window shown and drawn first */
+}
+
+void gemu_display_menu_poll(GemuDisplay *d) {
+    if (d->offer_wait <= 0 || --d->offer_wait > 0) return;
+    archive_pick(d, d->offer_media, d->offer_archive, d->offer_current);
+}
+
+/* Change... picks a file, then runs "change NAME FILE" - or for an
+ * archive of several, the list first. */
 typedef struct { GemuDisplay *d; int index; } ChangeCtx;
 static ChangeCtx change_ctx;
 
@@ -243,6 +327,7 @@ static void change_chosen(void *ud, const char *path) {
     ChangeCtx *c = ud;
     const GemuMediaDevice *dev = media(c->d, c->index);
     if (!dev || !path || !*path) return;
+    if (archive_pick(c->d, dev->name, path, NULL)) return;
     char cmd[700];
     snprintf(cmd, sizeof(cmd), "change %s \"%s\"", dev->name, path);
     gemu_monitor_enqueue_command(c->d->monitor, cmd);

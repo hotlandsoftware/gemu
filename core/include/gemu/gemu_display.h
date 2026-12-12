@@ -232,6 +232,15 @@ void gemu_display_set_frame_skip(bool on);
 bool gemu_display_frame_skip(void);
 void gemu_window_title(char *buf, size_t len, const char *role, bool paused);
 
+/* A cartridge (or other media) loaded from an archive holding several
+ * files (a .7z or .zip of a game's versions): once the window is up, ask
+ * which one, current (the member loaded, "archive#member"'s part after
+ * the '#') selected.  Picking another runs the monitor's "change
+ * MEDIA archive#member"; the machine waits while the list is open.
+ * Nothing in a window that can't show a list (-display none, curses...). */
+void gemu_display_offer_archive(GemuDisplay *d, const char *media, const char *archive,
+                                const char *current);
+
 /*
  * Drain the backend's event queue (non-blocking).  Must be called once per
  * emulated frame.  Returns the bitmask of all currently-held action bits.

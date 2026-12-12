@@ -17,6 +17,7 @@
 #include "crt_tube.h"
 #include "gemu/screendump.h"
 #include "gemu/gemu_display.h"
+#include "gemu/archive.h"
 #include "gemu/gemu.h"
 #include "hex_editor.h"
 #include "cheat_dialog.h"
@@ -207,6 +208,10 @@ static void nes_hex_toggle(void *ud) {
 /* ── Battery-backed SRAM persistence ────────────────────────────────────── */
 
 void nes_ui_game_name(const char *path, char *out, size_t len) {
+    /* "dir/games.7z#Game (U) [!].nes": the member's name */
+    char archive[1024];
+    const char *member;
+    if (gemu_archive_split(path, archive, sizeof(archive), &member)) path = member;
     const char *name = path;
     for (const char *p = path; *p; p++)
         if (*p == '/' || *p == '\\') name = p + 1;
@@ -870,6 +875,7 @@ NesState *nes_create(const MosConfig *cfg) {
         GemuMediaDevice cart_dev = {
             .name   = "cartridge",
             .kind   = "cartridge",
+            .rom_ext = ".nes",
             .ud     = s,
             .change = nes_media_change,
             .eject  = nes_media_eject,
@@ -902,6 +908,13 @@ NesState *nes_create(const MosConfig *cfg) {
             });
         if (!g_display)
             fprintf(stderr, "nes: failed to create display window\n");
+        /* -cartridge game.7z (no "#member"): the best guess is in; ask which */
+        char archive[1024];
+        const char *named;
+        if (g_display && cfg->cart_path && gemu_archive_is_archive(cfg->cart_path) &&
+            !gemu_archive_split(cfg->cart_path, archive, sizeof(archive), &named) &&
+            gemu_archive_split(s->cart_path_buf, archive, sizeof(archive), &named))
+            gemu_display_offer_archive(g_display, "cartridge", archive, named);
         /* Debug > Game Genie (a Game Genie plugs into a home console only) */
         if (g_display && !cfg->is_arcade) {
 #ifdef GEMU_GTK

@@ -87,10 +87,14 @@ static const GemuArgsDef def = {
         "  -rom FILE.zip      Zip file containing ROM files (identified by SHA256)\n"
 #endif
         "  -start ADDR        Override reset vector and start execution at ADDR\n"
-        "  -cartridge FILE    Insert a cartridge\n"
+        "  -cartridge FILE    Insert a cartridge.  NES: a .nes file, or an archive\n"
 #ifdef HAVE_LIBZIP
-        "                     (NES: a .nes, or a .zip holding one)\n"
+        "                     of them (.7z, .zip): FILE.7z#NAME loads that one;\n"
+#else
+        "                     of them (.7z): FILE.7z#NAME loads that one;\n"
 #endif
+        "                     otherwise the best guess loads and the window\n"
+        "                     asks which\n"
         "  -symbols FILE      Load assembler labels for the monitor (DASM -s, VICE)\n"
         "  -fda FILE          Insert a floppy disk image (-floppy is an alias;\n"
         "                     also -drive file=FILE[,if=floppy]): NES -device fds,\n"

@@ -364,6 +364,67 @@ static void test_m34(void) {
     eject(c);
 }
 
+/* 18: Jaleco SS88006, every register a nibble. */
+static void ss_write(NesCart *c, uint16_t addr, uint8_t val) {
+    nes_cart_write(c, addr, val & 0x0Fu);
+    nes_cart_write(c, (uint16_t)(addr + 1u), val >> 4);
+}
+
+static void test_ss88006(void) {
+    NesCart *c = insert(18, 16, 32, 0);      /* 256 KB PRG, 256 KB CHR */
+    CHECK(nes_cart_prg(c, 0xE000) == 31 && nes_cart_prg(c, 0xC000) == 30);
+    ss_write(c, 0x8000, 0x13);
+    ss_write(c, 0x8002, 0x07);
+    nes_cart_write(c, 0x9000, 0x05);
+    CHECK(nes_cart_prg(c, 0x8000) == 0x13 && nes_cart_prg(c, 0xA000) == 7);
+    CHECK(nes_cart_prg(c, 0xC000) == 5 && nes_cart_prg(c, 0xE000) == 31);
+
+    /* CHR: $A000/$A002 banks 0/1 ... $D002 bank 7, 8 bits each */
+    ss_write(c, 0xA000, 0xC3);
+    ss_write(c, 0xD002, 0x2A);
+    CHECK(nes_cart_chr_read(0x0000, c) == 0xC3 && nes_cart_chr_read(0x1C00, c) == 0x2A);
+
+    nes_cart_write(c, 0xF002, 0);  CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0xF002, 1);  CHECK(ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    nes_cart_write(c, 0xF002, 3);  CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+
+    /* PRG-RAM: off, on, then write-protected */
+    CHECK(!nes_cart_prg_ram_mapped(c));
+    nes_cart_write(c, 0x9002, 3);
+    nes_cart_write(c, 0x6000, 0x5A);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x5A);
+    nes_cart_write(c, 0x9002, 1);
+    nes_cart_write(c, 0x6000, 0x11);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x5A);
+
+    /* IRQ: reload $1234; a 4-bit counter counts only its low nibble */
+    CHECK(nes_cart_ticks(c));
+    for (unsigned i = 0; i < 4; i++) nes_cart_write(c, (uint16_t)(0xE000u + i), (uint8_t)(4 - i));
+    nes_cart_write(c, 0xF000, 0);            /* counter = $1234 */
+    nes_cart_write(c, 0xF001, 0x09);         /* count, 4 bits */
+    irq_calls = 0;
+    for (int i = 0; i < 3; i++) nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_tick(c);                        /* $1234 -> $1230 */
+    CHECK(c->irq && c->m.board.irq_counter == 0x1230);
+    nes_cart_tick(c);                        /* wraps within the nibble: $123F */
+    CHECK(c->m.board.irq_counter == 0x123F);
+    nes_cart_write(c, 0xF001, 0x00);         /* stop, acknowledge */
+    CHECK(!c->irq);
+    nes_cart_tick(c);
+    CHECK(c->m.board.irq_counter == 0x123F);
+    /* 16 bits: counts the whole value down */
+    nes_cart_write(c, 0xF000, 0);
+    nes_cart_write(c, 0xF001, 0x01);
+    for (int i = 0; i < 0x1233; i++) nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_tick(c);
+    CHECK(c->irq && c->m.board.irq_counter == 0);
+    nes_cart_write(c, 0xF000, 0);            /* reload acknowledges */
+    CHECK(!c->irq && c->m.board.irq_counter == 0x1234);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -373,6 +434,7 @@ int main(void) {
     test_vrc6();
     test_action53();
     test_m34();
+    test_ss88006();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;
