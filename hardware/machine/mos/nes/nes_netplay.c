@@ -84,6 +84,7 @@ static void nes_np_begin(NesState *s, int player, int players) {
     g_np_active = true;              /* (so the load applies no Game Genie codes) */
     nes_ui_load_state(s, g_poweron, g_poweron_len);
     memset(s->cart.prg_ram, 0, sizeof(s->cart.prg_ram));
+    nes_cart_restore_trainer(&s->cart);
     /* A netplay game has a player 2 even when this NES has one controller
      * (the default): plug one into the empty port for the game. */
     s->port2_controller = players > 1 && s->cfg->ports[1] == NES_DEVICE_NONE;

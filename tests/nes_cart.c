@@ -425,6 +425,378 @@ static void test_ss88006(void) {
     eject(c);
 }
 
+/* An image with a 512-byte trainer filled with `fill`, its first bytes
+ * `head` */
+static NesCart *insert_trainer(unsigned mapper, unsigned prg16, unsigned chr8,
+                               const uint8_t *head, size_t head_len) {
+    size_t len;
+    uint8_t *d = image(mapper, prg16, chr8, 0x04, &len);
+    uint8_t *t = malloc(len + 512);
+    memcpy(t, d, 16);
+    memset(t + 16, 0xEA, 512);
+    memcpy(t + 16, head, head_len);
+    memcpy(t + 16 + 512, d + 16, len - 16);
+    NesCart *c = calloc(1, sizeof(*c));
+    c->ppu = &ppu;
+    c->irq_changed = on_irq;
+    CHECK(nes_cart_load_mem(c, t, len + 512, "trainer"));
+    free(t); free(d);
+    nes_cart_reset(c);
+    return c;
+}
+
+static void test_load_fixups(void) {
+    /* Famicom Wars [!]: the header claims 16 x 8 KB CHR, the file has 8;
+     * the stated PRG ends in vectors, so the CHR count is the wrong one */
+    size_t len;
+    uint8_t *d = image(10, 8, 8, 0, &len);
+    d[5] = 16;
+    memset(d + 16 + 8 * 0x4000 - 6, 0x80, 6);
+    NesCart c = {0};
+    c.ppu = &ppu;
+    CHECK(nes_cart_load_mem(&c, d, len, "short CHR"));
+    CHECK(c.info.prg_banks == 8 && c.info.chr_banks == 8);
+    nes_cart_free(&c);
+    free(d);
+    /* no vectors there: the PRG count is the wrong one (as before) */
+    d = image(2, 4, 1, 0, &len);
+    d[4] = 8;
+    memset(&c, 0, sizeof c);
+    CHECK(nes_cart_load_mem(&c, d, len, "short PRG"));
+    CHECK(c.info.prg_banks == 4 && c.info.chr_banks == 1);
+    nes_cart_free(&c);
+    free(d);
+}
+
+static void test_ffe(void) {
+    /* 6: ..PP PPCC, bank 7 at $C000, 32 KB CHR RAM */
+    NesCart *c = insert(6, 16, 0, 0);
+    CHECK(c->chr_is_ram && c->info.chr_banks == 4);
+    CHECK(nes_cart_prg(c, 0xC000) == 14 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x8000, (5 << 2) | 2);
+    CHECK(nes_cart_prg(c, 0x8000) == 10 && nes_cart_prg(c, 0xA000) == 11);
+    CHECK(nes_cart_prg(c, 0xC000) == 14);
+    nes_cart_chr_write(0x0000, 0xAA, c);
+    nes_cart_write(c, 0x8000, 5 << 2);
+    CHECK(nes_cart_chr_read(0x0000, c) == 0);
+    nes_cart_write(c, 0x8000, (5 << 2) | 2);
+    CHECK(nes_cart_chr_read(0x0000, c) == 0xAA);
+    nes_cart_write(c, 0x42FE, 0x10); CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+    nes_cart_write(c, 0x42FF, 0x10); CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0x42FF, 0x00); CHECK(ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    /* RAM at $5000-$5FFF */
+    nes_cart_write(c, 0x5123, 0x42);
+    uint8_t v;
+    CHECK(nes_cart_read(c, 0x5123, 0) == 0x42 && nes_cart_peek(c, 0x5123, &v) && v == 0x42);
+    /* IRQ: counts CPU cycles up, fires and stops at the wrap */
+    nes_cart_write(c, 0x4502, 0xFE);
+    nes_cart_write(c, 0x4503, 0xFF);
+    nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_tick(c);
+    CHECK(c->irq && !c->m.board.irq_enabled);
+    nes_cart_write(c, 0x4501, 0);
+    CHECK(!c->irq);
+    /* $4500 bit 3: PPU A12 rises instead */
+    nes_cart_write(c, 0x4500, 0x08);
+    nes_cart_write(c, 0x4502, 0xFF);
+    nes_cart_write(c, 0x4503, 0xFF);
+    nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_scanline(c);
+    CHECK(c->irq);
+    eject(c);
+
+    /* 8: ..PP ..CC: 32 KB PRG, 8 KB CHR */
+    c = insert(8, 8, 4, 0);
+    nes_cart_write(c, 0x8000, 0x21);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_chr_read(0x0000, c) == 8);
+    eject(c);
+
+    /* 17: the last 32 KB at power-on; $4504-$4507, $4510-$4517 */
+    c = insert(17, 8, 16, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x4504, 3);
+    nes_cart_write(c, 0x4513, 0x21);
+    CHECK(nes_cart_prg(c, 0x8000) == 3 && nes_cart_chr_read(0x0C00, c) == 0x21);
+    eject(c);
+
+    /* Trainers: at $7000, put back by a reset; where reset starts them */
+    static const uint8_t init[] = { 0xA9, 0x28 };            /* LDA #$28 ... */
+    static const uint8_t table[] = { 0x4C, 0xE2, 0x70, 0x4C, 0x18, 0x70 };
+    c = insert_trainer(6, 16, 0, init, sizeof init);
+    CHECK(c->has_trainer && c->boot_pc == 0x7003);
+    CHECK(c->prg_ram[0x1000] == 0xA9 && c->prg_ram[0x11FF] == 0xEA);
+    memset(c->prg_ram, 0, sizeof c->prg_ram);            /* a battery save */
+    nes_cart_reset(c);
+    CHECK(c->prg_ram[0x1000] == 0xA9 && nes_cart_prg(c, 0xE000) == 15);
+    eject(c);
+    c = insert_trainer(17, 8, 16, init, sizeof init);
+    CHECK(c->boot_pc == 0x7000);
+    eject(c);
+    c = insert_trainer(17, 8, 16, table, sizeof table);
+    CHECK(c->boot_pc == 0x7003);
+    eject(c);
+    c = insert_trainer(2, 8, 0, init, sizeof init);           /* loaded, not run */
+    CHECK(c->has_trainer && c->boot_pc == 0 && c->prg_ram[0x1000] == 0xA9);
+    eject(c);
+}
+
+static void mmc3_reg(NesCart *c, uint8_t sel, uint8_t val) {
+    nes_cart_write(c, 0x8000, sel);
+    nes_cart_write(c, 0x8001, val);
+}
+
+static void test_mmc4_mmc3_variants(void) {
+    /* 10 MMC4: 16 KB at $8000, the last 16 KB fixed, PRG-RAM */
+    NesCart *c = insert(10, 8, 8, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 0 && nes_cart_prg(c, 0xC000) == 14);
+    nes_cart_write(c, 0xA000, 3);
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && nes_cart_prg(c, 0xA000) == 7);
+    CHECK(nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x6000, 0x5A);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x5A);
+    eject(c);
+
+    /* 12: $4100 bit 0 is CHR A18 for PPU $0000-$0FFF, bit 1 for $1000 */
+    c = insert(12, 8, 64, 0);
+    mmc3_reg(c, 0, 2);
+    mmc3_reg(c, 2, 5);
+    nes_cart_write(c, 0x4100, 1);
+    CHECK(c->chr_off[0] == (256u + 2u) * 0x400u && c->chr_off[4] == 5u * 0x400u);
+    nes_cart_write(c, 0x4100, 2);
+    CHECK(c->chr_off[0] == 2u * 0x400u && c->chr_off[4] == (256u + 5u) * 0x400u);
+    mmc3_reg(c, 0x80, 2);                 /* inverted: R2 at $0000 */
+    nes_cart_write(c, 0x4100, 1);
+    CHECK(c->chr_off[0] == (256u + 5u) * 0x400u);
+    /* MMC3A: a counter of 0 reloading 0 raises no IRQ (only the reload
+     * from $C001 does) */
+    nes_cart_write(c, 0xC000, 0);
+    nes_cart_write(c, 0xC001, 0);
+    nes_cart_write(c, 0xE001, 0);
+    nes_cart_scanline(c);
+    CHECK(c->irq);
+    nes_cart_write(c, 0xE000, 0);
+    nes_cart_write(c, 0xE001, 0);
+    nes_cart_scanline(c);
+    CHECK(!c->irq);
+    eject(c);
+    c = insert(4, 8, 8, 0);               /* MMC3B/C: it does */
+    nes_cart_write(c, 0xC000, 0);
+    nes_cart_write(c, 0xC001, 0);
+    nes_cart_write(c, 0xE001, 0);
+    nes_cart_scanline(c);
+    nes_cart_write(c, 0xE000, 0);
+    nes_cart_write(c, 0xE001, 0);
+    nes_cart_scanline(c);
+    CHECK(c->irq);
+    eject(c);
+
+    /* 14: VRC2 registers at power-on, MMC3's with $A131 bit 1 */
+    c = insert(14, 16, 64, 0);
+    CHECK(nes_cart_prg(c, 0xA000) == 1 && nes_cart_prg(c, 0xC000) == 30);
+    nes_cart_write(c, 0x8000, 5);
+    nes_cart_write(c, 0xB000, 3);
+    nes_cart_write(c, 0xB001, 1);
+    nes_cart_write(c, 0xE002, 9);
+    CHECK(nes_cart_prg(c, 0x8000) == 5 && nes_cart_chr_read(0x0000, c) == 0x13);
+    CHECK(nes_cart_chr_read(0x1C00, c) == 9);
+    nes_cart_write(c, 0x9000, 1);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0xA131, 0x0A);      /* MMC3, R0-R1 + 256 */
+    mmc3_reg(c, 6, 4);
+    mmc3_reg(c, 0, 2);
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && c->chr_off[0] == (256u + 2u) * 0x400u);
+    eject(c);
+
+    /* 37: the outer register at $6000 picks the game's block */
+    c = insert(37, 16, 32, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 0 && nes_cart_prg(c, 0xE000) == 7);
+    nes_cart_write(c, 0x6000, 3);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x6000, 4);
+    CHECK(nes_cart_prg(c, 0x8000) == 16 && nes_cart_prg(c, 0xE000) == 31);
+    mmc3_reg(c, 0, 2);
+    CHECK(c->chr_off[0] == (128u + 2u) * 0x400u);
+    nes_cart_write(c, 0x6000, 7);
+    CHECK(nes_cart_prg(c, 0x8000) == 24);
+    eject(c);
+}
+
+static void test_vrc_variants(void) {
+    /* 21: VRC4a (A1 A2) and VRC4c (A6 A7) */
+    NesCart *c = insert(21, 16, 32, 0);
+    nes_cart_write(c, 0x8000, 3);
+    nes_cart_write(c, 0xB000, 5);
+    nes_cart_write(c, 0xB002, 1);         /* A1: high nibble */
+    nes_cart_write(c, 0xB004, 7);         /* A2: bank 1 */
+    CHECK(nes_cart_prg(c, 0x8000) == 3);
+    CHECK(nes_cart_chr_read(0x0000, c) == 0x15 && nes_cart_chr_read(0x0400, c) == 7);
+    nes_cart_write(c, 0xB040, 0);         /* A6: VRC4c's high nibble */
+    CHECK(nes_cart_chr_read(0x0000, c) == 5);
+    nes_cart_write(c, 0x9004, 2);         /* PRG swap */
+    CHECK(nes_cart_prg(c, 0xC000) == 3 && nes_cart_prg(c, 0x8000) == 30);
+    eject(c);
+
+    /* 22: VRC2a (A1 A0), CHR banks shifted right, no IRQ */
+    c = insert(22, 8, 16, 0);
+    nes_cart_write(c, 0xB000, 6);
+    nes_cart_write(c, 0xB001, 8);         /* A0: bank 1 */
+    CHECK(nes_cart_chr_read(0x0000, c) == 3 && nes_cart_chr_read(0x0400, c) == 4);
+    nes_cart_write(c, 0x9000, 1);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL && !nes_cart_ticks(c));
+    eject(c);
+
+    /* 25: VRC4b (A1 A0) and VRC4d (A3 A2) */
+    c = insert(25, 8, 16, 0);
+    nes_cart_write(c, 0xB001, 9);         /* A0: bank 1 */
+    nes_cart_write(c, 0xB000, 2);
+    nes_cart_write(c, 0xB002, 1);         /* A1: high nibble */
+    CHECK(nes_cart_chr_read(0x0400, c) == 9 && nes_cart_chr_read(0x0000, c) == 0x12);
+    nes_cart_write(c, 0xB008, 0);         /* A3: VRC4d's high nibble */
+    nes_cart_write(c, 0xB004, 4);         /* A2: VRC4d's bank 1 */
+    CHECK(nes_cart_chr_read(0x0000, c) == 2 && nes_cart_chr_read(0x0400, c) == 4);
+    eject(c);
+
+    /* 27: VRC4 clone, the IRQ counter clocked by scanlines */
+    c = insert(27, 8, 16, 0);
+    CHECK(nes_cart_wants_scanline(c) && !nes_cart_ticks(c));
+    nes_cart_write(c, 0xF000, 0x0E);
+    nes_cart_write(c, 0xF001, 0x0F);
+    nes_cart_write(c, 0xF002, 2);
+    nes_cart_scanline(c);
+    CHECK(!c->irq);
+    nes_cart_scanline(c);
+    CHECK(c->irq);
+    nes_cart_write(c, 0xF003, 0);
+    CHECK(!c->irq);
+    eject(c);
+}
+
+static void test_discrete_boards(void) {
+    /* 13 CPROM: 16 KB CHR RAM, $1000 switched (bus conflicts) */
+    NesCart *c = insert(13, 2, 0, 0);
+    CHECK(c->info.chr_banks == 2);
+    nes_cart_chr_write(0x0000, 0x11, c);
+    nes_cart_write(c, 0xE000, 1);         /* ROM byte 3: 1 & 3 */
+    nes_cart_chr_write(0x1000, 0x22, c);
+    CHECK(c->chr[0x1000] == 0x22);
+    nes_cart_write(c, 0xE000, 2);
+    CHECK(nes_cart_chr_read(0x1000, c) == 0 && nes_cart_chr_read(0x0000, c) == 0x11);
+    nes_cart_write(c, 0x8000, 1);         /* ROM byte 0: 1 & 0 = page 0 */
+    CHECK(nes_cart_chr_read(0x1000, c) == 0x11);
+    eject(c);
+
+    /* 15: A1-A0 the mode */
+    c = insert(15, 32, 0, 0);
+    nes_cart_write(c, 0x8000, 5);         /* NROM-256 */
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_prg(c, 0xC000) == 10);
+    nes_cart_write(c, 0x8001, 0x42);      /* UNROM, horizontal */
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && nes_cart_prg(c, 0xC000) == 14);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0x8002, 0x83);      /* NROM-64: 8 KB bank 7 */
+    CHECK(nes_cart_prg(c, 0x8000) == 7 && nes_cart_prg(c, 0xE000) == 7);
+    nes_cart_write(c, 0x8003, 6);         /* NROM-128 */
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xC000) == 12);
+    nes_cart_chr_write(0x0000, 0x33, c);
+    CHECK(nes_cart_chr_read(0x0000, c) == 0x33);
+    eject(c);
+
+    /* 29: ...P PPCC, 32 KB CHR RAM, PRG-RAM */
+    c = insert(29, 8, 0, 0);
+    CHECK(c->info.chr_banks == 4);
+    nes_cart_write(c, 0x8000, (3 << 2) | 1);
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && nes_cart_prg(c, 0xC000) == 14);
+    CHECK(c->chr_off[0] == 0x2000);
+    nes_cart_write(c, 0x6000, 0x77);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 0x77);
+    eject(c);
+
+    /* 30: the self-flashing one-screen board (battery + four-screen bit) */
+    c = insert(30, 16, 0, 0x0A);
+    CHECK(c->info.mirror == RP2C02_MIRROR_SINGLE_A && c->info.chr_banks == 4);
+    nes_cart_write(c, 0x8000, 0x03);      /* flash, not the register */
+    CHECK(nes_cart_prg(c, 0x8000) == 0);
+    nes_cart_write(c, 0xC000, 0xC3);
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && nes_cart_prg(c, 0xC000) == 30);
+    CHECK(c->chr_off[0] == 2u * 0x2000u && ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+    eject(c);
+    c = insert(30, 16, 0, 0x01);          /* plain: vertical, bus conflicts */
+    nes_cart_write(c, 0xE000, 0x23);      /* & $1F */
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && c->chr_off[0] == 0);
+    CHECK(ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    eject(c);
+
+    /* 31: 4 KB banks at $5000-$5007; the last 32 KB at power-on */
+    c = insert(31, 8, 1, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xF000) == 15);
+    nes_cart_write(c, 0x5000, 5);
+    nes_cart_write(c, 0x5FFF, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 2 && nes_cart_prg(c, 0xF000) == 0);
+    CHECK(nes_cart_prg(c, 0x9000) == 12);
+    eject(c);
+
+    /* 32: Irem G-101 */
+    c = insert(32, 8, 16, 0);
+    nes_cart_write(c, 0x8000, 4);
+    nes_cart_write(c, 0xA000, 5);
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && nes_cart_prg(c, 0xA000) == 5);
+    CHECK(nes_cart_prg(c, 0xC000) == 14);
+    nes_cart_write(c, 0x9000, 3);
+    CHECK(nes_cart_prg(c, 0x8000) == 14 && nes_cart_prg(c, 0xC000) == 4);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0xB003, 0x21);
+    CHECK(nes_cart_chr_read(0x0C00, c) == 0x21);
+    eject(c);
+
+    /* 36: TXC 01-22000-400 */
+    c = insert(36, 8, 16, 0);
+    nes_cart_write(c, 0x4102, 0x20);      /* PP = 2 */
+    nes_cart_write(c, 0x4100, 0);         /* RR = PP */
+    CHECK(nes_cart_prg(c, 0x8000) == 0);  /* not until $8000 */
+    nes_cart_write(c, 0x8000, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && ((nes_cart_read(c, 0x4100, 0) >> 4) & 3u) == 2);
+    nes_cart_write(c, 0x4101, 0x10);      /* invert */
+    nes_cart_write(c, 0x4100, 0);
+    nes_cart_write(c, 0x8000, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 4);
+    nes_cart_write(c, 0x4103, 0x10);      /* increment */
+    nes_cart_write(c, 0x4100, 0);
+    nes_cart_write(c, 0x8000, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 8);
+    nes_cart_write(c, 0x4200, 5);
+    CHECK(nes_cart_chr_read(0x0000, c) == 40);
+    eject(c);
+
+    /* 38: $7000 ....CCPP */
+    c = insert(38, 8, 4, 0);
+    nes_cart_write(c, 0x7000, 0x06);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_chr_read(0x0000, c) == 8);
+    eject(c);
+
+    /* 39: 32 KB banks */
+    c = insert(39, 8, 0, 0);
+    nes_cart_write(c, 0x8000, 3);
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xE000) == 15);
+    eject(c);
+
+    /* 40: ROM bank 6 at $6000; the IRQ 4096 cycles after it starts */
+    c = insert(40, 4, 1, 0);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 6 && nes_cart_prg(c, 0x8000) == 4);
+    CHECK(nes_cart_prg(c, 0xA000) == 5 && nes_cart_prg(c, 0xC000) == 0);
+    CHECK(nes_cart_prg(c, 0xE000) == 7);
+    nes_cart_write(c, 0xE000, 2);
+    CHECK(nes_cart_prg(c, 0xC000) == 2);
+    nes_cart_write(c, 0xA000, 0);
+    for (int i = 0; i < 4095; i++) nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_tick(c);
+    CHECK(c->irq);
+    nes_cart_write(c, 0x8000, 0);
+    CHECK(!c->irq && c->m.board.irq_counter == 0);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -435,6 +807,11 @@ int main(void) {
     test_action53();
     test_m34();
     test_ss88006();
+    test_load_fixups();
+    test_ffe();
+    test_mmc4_mmc3_variants();
+    test_vrc_variants();
+    test_discrete_boards();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

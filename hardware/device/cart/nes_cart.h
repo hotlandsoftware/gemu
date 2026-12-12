@@ -22,9 +22,14 @@
  * The cartridge's /IRQ is `irq`; irq_changed() is called when it changes.
  *
  * Mappers: 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM,
- * 9 MMC2, 24/26 VRC6, 28 Action 53, 34 BNROM/NINA-001, 66 GxROM,
- * 119 TQROM, 178 Waixing, 228 Action 52, the boards in nes_boards.c, and
- * the VS. System's board (nes_cart_init_vs).
+ * 9 MMC2, 10 MMC4, 12/14/37 MMC3 variants, 24/26 VRC6, 28 Action 53,
+ * 34 BNROM/NINA-001, 66 GxROM, 119 TQROM, 178 Waixing, 228 Action 52,
+ * the boards in nes_boards.c, and the VS. System's board
+ * (nes_cart_init_vs).
+ *
+ * A trainer (512 bytes after the header) is loaded at $7000 in PRG-RAM;
+ * the Front Fareast copier formats (6, 17) also call it at reset
+ * (boot_pc).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -102,6 +107,11 @@ typedef struct {
     uint8_t  n163_addr;
 } NesBoard;
 
+typedef struct {                 /* 6, 8, 17: Front Fareast Magic Card */
+    NesBoard board;              /* first: the board code sees c->m.board */
+    uint8_t  ram[0x1000];        /* $5000-$5FFF */
+} NesFfe;
+
 typedef struct {                 /* MMC1 (SxROM) */
     uint8_t  shift;              /* 5-bit serial shift register */
     uint8_t  shift_count;        /* bits received so far (0-4) */
@@ -119,6 +129,14 @@ typedef struct {                 /* MMC3 (TxROM, TQROM) */
     bool     irq_reload;
     bool     irq_enabled;
 } NesMmc3;
+
+typedef struct {                 /* MMC3 with something beside it: 12, 14, 37 */
+    NesMmc3  mmc3;               /* first: the MMC3 code sees c->m.mmc3 */
+    uint8_t  outer;              /* 12 $4100 CHR A18, 14 $A131 mode, 37 $6000 block */
+    uint8_t  vrc_prg[2];         /* 14 in VRC2 mode: $8000, $A000 */
+    uint8_t  vrc_chr[8];         /*   1 KB CHR banks */
+    uint8_t  vrc_mirror;         /*   $9000 bit 0 */
+} NesMmc3x;
 
 typedef struct {                 /* MMC5 (ExROM) */
     uint8_t  prg_mode;           /* $5100 */
@@ -145,8 +163,8 @@ typedef struct {                 /* MMC5 (ExROM) */
     uint8_t  prg_ram_hi[7][0x2000];
 } NesMmc5;
 
-typedef struct {                 /* MMC2 (PxROM) */
-    uint8_t  prg_reg;            /* $A000: 8 KB at $8000 */
+typedef struct {                 /* MMC2 (PxROM), MMC4 (FxROM) */
+    uint8_t  prg_reg;            /* $A000: 8 KB (MMC4: 16 KB) at $8000 */
     uint8_t  chr_lfd, chr_lfe;   /* $B000/$C000: left 4 KB, latch FD/FE */
     uint8_t  chr_rfd, chr_rfe;   /* $D000/$E000: right 4 KB */
     bool     latch_l, latch_r;   /* false = FD, true = FE */
@@ -207,10 +225,15 @@ typedef struct NesCart {
     uint8_t  chr_wmask;          /* CHR windows that are RAM */
     bool     irq;                /* the cartridge's /IRQ, active */
     uint8_t  prg_ram[0x2000];    /* $6000-$7FFF (battery-backed on some) */
+    bool     has_trainer;
+    uint8_t  trainer[512];       /* put back at $7000 by nes_cart_restore_trainer */
+    uint16_t boot_pc;            /* nonzero: reset starts the trainer here */
     union {
         NesBoard board;
+        NesFfe   ffe;
         NesMmc1  mmc1;
         NesMmc3  mmc3;
+        NesMmc3x mmc3x;
         NesMmc5  mmc5;
         NesMmc2  mmc2;
         NesVrc6  vrc6;
@@ -233,8 +256,12 @@ bool nes_cart_init_chr_ram(NesCart *c);
 void nes_cart_free(NesCart *c);
 bool nes_cart_supported(unsigned mapper);
 
-/* Reset the board's registers (the console's reset line; PRG-RAM kept). */
+/* Reset the board's registers (the console's reset line; PRG-RAM kept,
+ * but for the trainer, which is put back). */
 void nes_cart_reset(NesCart *c);
+/* The trainer back at $7000, after something wrote PRG-RAM over it (a
+ * battery save, netplay's power-on). */
+void nes_cart_restore_trainer(NesCart *c);
 
 /* CPU $4020-$7FFF ($8000+: nes_cart_prg); `bus` is the open-bus value. */
 uint8_t nes_cart_read(NesCart *c, uint16_t addr, uint8_t bus);

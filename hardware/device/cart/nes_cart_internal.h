@@ -81,6 +81,7 @@ extern const NesMapper nes_mapper_nrom, nes_mapper_uxrom, nes_mapper_cnrom,
                        nes_mapper_m228, nes_mapper_vs;
 extern const NesMapper nes_mapper_mmc1, nes_mapper_mmc2, nes_mapper_mmc3,
                        nes_mapper_tqrom, nes_mapper_mmc5, nes_mapper_vrc6a,
-                       nes_mapper_vrc6b;
+                       nes_mapper_vrc6b, nes_mapper_mmc4, nes_mapper_m12,
+                       nes_mapper_m14, nes_mapper_m37;
 /* nes_boards.c: NULL-terminated */
 extern const NesMapper *const nes_boards[];

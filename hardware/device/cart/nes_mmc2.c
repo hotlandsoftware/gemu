@@ -1,9 +1,15 @@
-/* NES mapper 9: Nintendo MMC2 (PxROM). */
+/* NES mappers 9 and 10: Nintendo MMC2 (PxROM) and MMC4 (FxROM).  MMC4 is
+ * MMC2 with a 16 KB PRG bank at $8000 (the last 16 KB fixed) and PRG-RAM. */
 #include "cart/nes_cart_internal.h"
 #include <stdio.h>
 
 /* $8000 switched (no wrap), the last three 8 KB banks fixed above. */
 static void mmc2_update_prg(NesCart *c) {
+    if (c->info.mapper == 10) {
+        nc_prg16(c, 0, c->m.mmc2.prg_reg & 0x0Fu);
+        nc_prg16(c, 1, nc_prg_8k(c) / 2u - 1u);
+        return;
+    }
     uint32_t n = nc_prg_8k(c);
     c->prg_off[0] = (uint32_t)(c->m.mmc2.prg_reg & 0x0Fu) * 0x2000u;
     c->prg_off[1] = (n - 3u) * 0x2000u;
@@ -63,5 +69,12 @@ static void mmc2_dump(const NesCart *c, char *buf, size_t len) {
 
 const NesMapper nes_mapper_mmc2 = {
     9, "MMC2", .reset = mmc2_reset, .write = mmc2_write,
+    .chr_read = mmc2_chr_read, .dump = mmc2_dump,
+};
+
+static bool always(const NesCart *c) { (void)c; return true; }
+
+const NesMapper nes_mapper_mmc4 = {
+    10, "MMC4", .reset = mmc2_reset, .write = mmc2_write, .prg_ram = always,
     .chr_read = mmc2_chr_read, .dump = mmc2_dump,
 };

@@ -1041,6 +1041,15 @@ void nes_reset(NesState *s) {
     nes_update_irq(s);
 
     mos6502_reset(&s->cpu);
+    if (s->cart.boot_pc) {
+        /* A Magic Card trainer: called as by JSR from the reset vector, so
+         * its RTS goes on into the game */
+        uint16_t ret = (uint16_t)(s->cpu.PC - 1u);
+        s->ram[0x100u + s->cpu.SP] = (uint8_t)(ret >> 8);
+        s->ram[0x100u + (uint8_t)(s->cpu.SP - 1u)] = (uint8_t)ret;
+        s->cpu.SP = (uint8_t)(s->cpu.SP - 2u);
+        s->cpu.PC = s->cart.boot_pc;
+    }
     VS_DEBUG(s, "reset pc=%04X nmi=%04X reset=%04X irq=%04X prgfffc=%02X%02X dip=%02X\n",
              s->cpu.PC,
              (uint16_t)(s->cart.prg[0x7FFAu] | ((uint16_t)s->cart.prg[0x7FFBu] << 8)),

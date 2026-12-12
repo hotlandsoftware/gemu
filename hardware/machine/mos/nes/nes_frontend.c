@@ -271,6 +271,7 @@ static void nes_sav_load(NesState *s) {
     FILE *f = fopen(g_sav_path, "rb");
     if (!f) return;
     fread(s->cart.prg_ram, 1, sizeof(s->cart.prg_ram), f);
+    nes_cart_restore_trainer(&s->cart);
     fclose(f);
     printf("nes: loaded save '%s'\n", g_sav_path);
 }

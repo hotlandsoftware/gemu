@@ -123,15 +123,16 @@ static bool chr_load(void *ud, GemuStateReader *r) {
  * so it is never silently lost - add it to board_view. */
 
 #define F(type, member) GEMU_STATE_FIELD(type, member)
-static const GemuStateField board_fields[] = {
-    F(NesBoard, regs), F(NesBoard, cmd), F(NesBoard, chr), F(NesBoard, nt),
-    F(NesBoard, chr_disabled), F(NesBoard, prg6_rom), F(NesBoard, prg6_ram),
-    F(NesBoard, prg6_offset),
-    F(NesBoard, irq_counter), F(NesBoard, irq_latch), F(NesBoard, irq_enabled),
-    F(NesBoard, irq_counting), F(NesBoard, irq_after), F(NesBoard, irq_mode),
-    F(NesBoard, irq_reload), F(NesBoard, irq_prescaler),
-    F(NesBoard, n163_ram), F(NesBoard, n163_addr),
-};
+#define BOARD_FIELDS(T, b) \
+    F(T, b regs), F(T, b cmd), F(T, b chr), F(T, b nt), \
+    F(T, b chr_disabled), F(T, b prg6_rom), F(T, b prg6_ram), \
+    F(T, b prg6_offset), \
+    F(T, b irq_counter), F(T, b irq_latch), F(T, b irq_enabled), \
+    F(T, b irq_counting), F(T, b irq_after), F(T, b irq_mode), \
+    F(T, b irq_reload), F(T, b irq_prescaler), \
+    F(T, b n163_ram), F(T, b n163_addr)
+static const GemuStateField board_fields[] = { BOARD_FIELDS(NesBoard, ) };
+static const GemuStateField ffe_fields[] = { BOARD_FIELDS(NesFfe, board.), F(NesFfe, ram) };
 static const GemuStateField mmc1_fields[] = {
     F(NesMmc1, shift), F(NesMmc1, shift_count), F(NesMmc1, ctrl),
     F(NesMmc1, chr0), F(NesMmc1, chr1), F(NesMmc1, prg),
@@ -139,6 +140,11 @@ static const GemuStateField mmc1_fields[] = {
 static const GemuStateField mmc3_fields[] = {
     F(NesMmc3, bank_sel), F(NesMmc3, regs), F(NesMmc3, irq_latch), F(NesMmc3, irq_counter),
     F(NesMmc3, irq_reload), F(NesMmc3, irq_enabled),
+};
+static const GemuStateField mmc3x_fields[] = {
+    F(NesMmc3x, mmc3.bank_sel), F(NesMmc3x, mmc3.regs), F(NesMmc3x, mmc3.irq_latch),
+    F(NesMmc3x, mmc3.irq_counter), F(NesMmc3x, mmc3.irq_reload), F(NesMmc3x, mmc3.irq_enabled),
+    F(NesMmc3x, outer), F(NesMmc3x, vrc_prg), F(NesMmc3x, vrc_chr), F(NesMmc3x, vrc_mirror),
 };
 static const GemuStateField mmc5_fields[] = {
     F(NesMmc5, prg_mode), F(NesMmc5, chr_mode), F(NesMmc5, exram_mode), F(NesMmc5, nt_map),
@@ -185,10 +191,13 @@ static BoardView board_view(const NesCart *c) {
     if (o == &nes_mapper_mmc1)                               return VIEW(mmc1_fields);
     if (o == &nes_mapper_mmc3 || o == &nes_mapper_tqrom)     return VIEW(mmc3_fields);
     if (o == &nes_mapper_mmc5)                               return VIEW(mmc5_fields);
-    if (o == &nes_mapper_mmc2)                               return VIEW(mmc2_fields);
+    if (o == &nes_mapper_m12 || o == &nes_mapper_m14 || o == &nes_mapper_m37)
+                                                             return VIEW(mmc3x_fields);
+    if (o == &nes_mapper_mmc2 || o == &nes_mapper_mmc4)      return VIEW(mmc2_fields);
     if (o == &nes_mapper_vrc6a || o == &nes_mapper_vrc6b)    return VIEW(vrc6_fields);
     if (o == &nes_mapper_m178)                               return VIEW(m178_fields);
     if (o == &nes_mapper_m28)                                return VIEW(m28_fields);
+    if (o->number == 6 || o->number == 8 || o->number == 17) return VIEW(ffe_fields);
     for (int i = 0; nes_boards[i]; i++)
         if (o == nes_boards[i])                              return VIEW(board_fields);
     if (o == &nes_mapper_nrom || o == &nes_mapper_uxrom || o == &nes_mapper_cnrom ||

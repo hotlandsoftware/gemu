@@ -1,8 +1,12 @@
 /*
  * NES cartridge boards: discrete-logic and simple ASIC mappers.
  *
- *   11 Color Dreams       16 Bandai FCG/LZ93D50   18 Jaleco SS88006
- *   19 Namco 163          23 Konami VRC2b/VRC4    33 Taito TC0190
+ *   6/8/17 FFE Magic Card 11 Color Dreams         13 CPROM
+ *   15 K-1029 multicart   16 Bandai FCG/LZ93D50   18 Jaleco SS88006
+ *   19 Namco 163          21/22/23/25/27 Konami VRC2/VRC4 (and clone)
+ *   29 Sealie Computing   30 UNROM 512            31 NSF-style 4K banks
+ *   32 Irem G-101         33 Taito TC0190         36 TXC 01-22000-400
+ *   38 Bit Corp PCI556    39 Study & Game 32-in-1 40 NTDEC 2722
  *   64 Tengen RAMBO-1
  *   69 Sunsoft FME-7      70 Bandai 74161         71 Camerica
  *   78 Irem/Jaleco 74161  79 AVE NINA-03/06       87 Jaleco/Konami CHR
@@ -281,7 +285,27 @@ static const NesMapper n163 = BOARD(19, "Namco 163",
     .reset = n163_reset, .write = n163_write, .read = n163_read, .prg_ram = board_prg_ram,
     .nt_read = board_nt_read, .nt_write = board_nt_write, .tick = n163_tick);
 
-/* ── 23: VRC2b / VRC4e / VRC4f (and its IRQ, the same counter as VRC6's) ─ */
+/* ── 21, 22, 23, 25, 27: Konami VRC2 / VRC4 ────────────────────────────────
+ * One chip, wired to different CPU address lines for its two register
+ * select inputs.  Where a mapper number covers two wirings (21: VRC4a A1 A2
+ * and VRC4c A6 A7; 23: VRC2b/VRC4f A0 A1 and VRC4e A2 A3; 25: VRC4b A1 A0
+ * and VRC4d A3 A2), OR-ing the lines serves both.  22 (VRC2a) drops the
+ * CHR bank's low bit and has no IRQ or PRG swap; 27 (World Hero, a VRC4
+ * clone) clocks its IRQ counter on scanlines, like MMC3.  The IRQ is
+ * otherwise VRC6's counter. */
+
+static unsigned vrc_reg(const NesCart *c, uint16_t a) {
+    unsigned b0, b1;
+    switch (c->info.mapper) {
+    case 21: b0 = (a >> 1) | (a >> 6); b1 = (a >> 2) | (a >> 7); break;
+    case 22: b0 = a >> 1;              b1 = a;                   break;
+    case 25: b0 = (a >> 1) | (a >> 3); b1 = a | (a >> 2);        break;
+    case 27: b0 = a;                   b1 = a >> 1;              break;
+    default: b0 = a | (a >> 2);        b1 = (a >> 1) | (a >> 3); break;   /* 23 */
+    }
+    return (b0 & 1u) | ((b1 & 1u) << 1);
+}
+
 
 static void vrc_irq_clock(NesCart *c) {
     NesBoard *b = &c->m.board;
@@ -347,12 +371,13 @@ static void vrc4_reset(NesCart *c) {
 static bool vrc4_write(NesCart *c, uint16_t addr, uint8_t val) {
     if (addr < 0x8000) return false;
     NesBoard *b = &c->m.board;
-    /* VRC2b/VRC4f use A0/A1, VRC4e A2/A3; OR-ing them serves both */
-    unsigned reg = (unsigned)(((addr | (addr >> 2)) & 1u) | (((addr >> 1) | (addr >> 3)) & 1u) << 1);
+    unsigned reg = vrc_reg(c, addr);
+    bool vrc2a = c->info.mapper == 22;
     switch (addr & 0xF000u) {
     case 0x8000: b->regs[0] = val & 0x1Fu; vrc4_update_prg(c); break;
     case 0x9000:
-        if (reg < 2) nc_mirror_vhab(c, val);
+        if (vrc2a) nc_mirror_vhab(c, val & 1u);
+        else if (reg < 2) nc_mirror_vhab(c, val);
         else if (reg == 2) { b->regs[2] = val; vrc4_update_prg(c); }
         break;
     case 0xA000: b->regs[1] = val & 0x1Fu; vrc4_update_prg(c); break;
@@ -360,16 +385,29 @@ static bool vrc4_write(NesCart *c, uint16_t addr, uint8_t val) {
         int i = (int)(((addr & 0xF000u) - 0xB000u) >> 11) + (int)(reg >> 1);
         if (reg & 1u) b->chr[i] = (uint16_t)((b->chr[i] & 0x0Fu) | ((val & 0x1Fu) << 4));
         else          b->chr[i] = (uint16_t)((b->chr[i] & 0x1F0u) | (val & 0x0Fu));
-        nc_chr1(c, i, b->chr[i]);
+        nc_chr1(c, i, vrc2a ? b->chr[i] >> 1 : b->chr[i]);
         break;
     }
-    case 0xF000: vrc_irq_write(c, reg, val); break;
+    case 0xF000: if (!vrc2a) vrc_irq_write(c, reg, val); break;
     }
     return true;
 }
 
+static void vrc27_scanline(NesCart *c) {
+    if (c->m.board.irq_enabled) vrc_irq_clock(c);
+}
+
+static const NesMapper vrc4a = BOARD(21, "VRC4a/VRC4c",
+    .reset = vrc4_reset, .write = vrc4_write, .prg_ram = board_prg_ram, .tick = vrc4_tick);
+static const NesMapper vrc2a = BOARD(22, "VRC2a",
+    .reset = vrc4_reset, .write = vrc4_write, .prg_ram = board_prg_ram);
 static const NesMapper vrc4 = BOARD(23, "VRC2b/VRC4",
     .reset = vrc4_reset, .write = vrc4_write, .prg_ram = board_prg_ram, .tick = vrc4_tick);
+static const NesMapper vrc4b = BOARD(25, "VRC4b/VRC4d",
+    .reset = vrc4_reset, .write = vrc4_write, .prg_ram = board_prg_ram, .tick = vrc4_tick);
+static const NesMapper vrc4_27 = BOARD(27, "VRC4 clone (World Hero)",
+    .reset = vrc4_reset, .write = vrc4_write, .prg_ram = board_prg_ram,
+    .scanline = vrc27_scanline);
 
 /* ── 33: Taito TC0190 ────────────────────────────────────────────────────── */
 
@@ -782,11 +820,389 @@ static uint8_t cnrom185_chr_read(NesCart *c, uint16_t addr) {
 static const NesMapper cnrom185 = BOARD(185, "CNROM + CHR protect",
     .reset = board_reset32, .write = cnrom185_write, .chr_read = cnrom185_chr_read);
 
+/* ── 6, 8, 17: Front Fareast Magic Card copier formats ─────────────────────
+ * Games copied from disk to a Magic Card's RAM.  Common registers:
+ *   $42FE  bit 4: one-screen page        $42FF  bit 4: 0 vertical, 1 horizontal
+ *   $4500  bit 3: the IRQ counter counts PPU A12 rises, not CPU cycles
+ *   $4501  stop the IRQ counter, acknowledge
+ *   $4502  counter low, $4503 counter high and start (both acknowledge)
+ * The counter counts up and fires (and stops) when it wraps from $FFFF
+ * to 0.
+ *   6   UN1ROM + CHR switch: $8000-$FFFF ..PP PPCC, 16 KB PRG at $8000 (bank
+ *       7 at $C000), 8 KB of 32 KB CHR RAM
+ *   8   GNROM: ..PP ..CC, 32 KB PRG, 8 KB CHR
+ *   17  8 KB PRG banks at $4504-$4507 (power-on: the last 32 KB), 1 KB CHR
+ *       banks at $4510-$4517
+ * Most carry a trainer that has to run at reset (nes_cart.c, boot_pc);
+ * some put code in the card's RAM at $5000-$5FFF (Megami Tensei II's
+ * trainer leaves a JMP at $503B for the game).  regs[0] the $8000 latch;
+ * regs[1] $4500; the RAM is NesFfe's. */
+
+static void ffe_reset(NesCart *c) {
+    board_reset(c);   /* the RAM is kept, like PRG-RAM */
+    c->m.board.prg6_ram = true;
+    switch (c->info.mapper) {
+    case 6:  nc_prg16(c, 0, 0); nc_prg16(c, 1, 7); break;
+    case 8:  nc_prg32(c, 0); break;
+    default:
+        for (int i = 0; i < 4; i++) nc_prg8(c, i, nc_prg_8k(c) - 4u + (unsigned)i);
+        break;
+    }
+}
+
+static bool ffe_write(NesCart *c, uint16_t addr, uint8_t val) {
+    NesBoard *b = &c->m.board;
+    if (addr >= 0x8000) {
+        b->regs[0] = val;
+        if (c->info.mapper == 6) {
+            nc_prg16(c, 0, (val >> 2) & 0x3Fu);
+            nc_chr8(c, val & 3u);
+        } else if (c->info.mapper == 8) {
+            nc_prg32(c, (val >> 4) & 3u);
+            nc_chr8(c, val & 3u);
+        }
+        return true;
+    }
+    switch (addr) {
+    case 0x42FE:
+        c->ppu->mirror = (val & 0x10u) ? RP2C02_MIRROR_SINGLE_B : RP2C02_MIRROR_SINGLE_A;
+        return true;
+    case 0x42FF: nc_mirror_hv(c, val & 0x10u); return true;
+    case 0x4500: b->regs[1] = val; return true;
+    case 0x4501: b->irq_enabled = false; nc_irq_ack(c); return true;
+    case 0x4502:
+        b->irq_counter = (uint16_t)((b->irq_counter & 0xFF00u) | val);
+        nc_irq_ack(c);
+        return true;
+    case 0x4503:
+        b->irq_counter = (uint16_t)((b->irq_counter & 0x00FFu) | (val << 8));
+        b->irq_enabled = true;
+        nc_irq_ack(c);
+        return true;
+    default: break;
+    }
+    if (c->info.mapper == 17) {
+        if (addr >= 0x4504 && addr <= 0x4507) { nc_prg8(c, addr - 0x4504, val); return true; }
+        if (addr >= 0x4510 && addr <= 0x4517) { nc_chr1(c, addr - 0x4510, val); return true; }
+    }
+    if (addr >= 0x5000 && addr < 0x6000) { c->m.ffe.ram[addr & 0x0FFFu] = val; return true; }
+    return false;
+}
+
+static bool ffe_read(NesCart *c, uint16_t addr, uint8_t *val) {
+    if (addr < 0x5000 || addr >= 0x6000) return false;
+    *val = c->m.ffe.ram[addr & 0x0FFFu];
+    return true;
+}
+
+static bool ffe_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
+    return ffe_read((NesCart *)c, addr, val);
+}
+
+static void ffe_irq_clock(NesCart *c) {
+    NesBoard *b = &c->m.board;
+    if (b->irq_enabled && ++b->irq_counter == 0) {
+        b->irq_enabled = false;
+        nc_irq_raise(c);
+    }
+}
+
+static float ffe_tick(NesCart *c) {
+    if (!(c->m.board.regs[1] & 8u)) ffe_irq_clock(c);
+    return 0.0f;
+}
+
+/* $4500 bit 3: count PPU A12 rises (one a scanline) instead */
+static void ffe_scanline(NesCart *c) {
+    if (c->m.board.regs[1] & 8u) ffe_irq_clock(c);
+}
+
+static const NesMapper ffe6 = BOARD(6, "FFE Magic Card (UN1ROM)",
+    .reset = ffe_reset, .write = ffe_write, .read = ffe_read, .peek = ffe_peek,
+    .prg_ram = board_prg_ram, .tick = ffe_tick, .scanline = ffe_scanline);
+static const NesMapper ffe8 = BOARD(8, "FFE Magic Card (GNROM)",
+    .reset = ffe_reset, .write = ffe_write, .read = ffe_read, .peek = ffe_peek,
+    .prg_ram = board_prg_ram, .tick = ffe_tick, .scanline = ffe_scanline);
+static const NesMapper ffe17 = BOARD(17, "FFE Magic Card (8K/1K banks)",
+    .reset = ffe_reset, .write = ffe_write, .read = ffe_read, .peek = ffe_peek,
+    .prg_ram = board_prg_ram, .tick = ffe_tick, .scanline = ffe_scanline);
+
+/* ── 13: CPROM: 16 KB CHR RAM, 4 KB at $0000 fixed, $1000 switched ──────── */
+
+static void cprom_reset(NesCart *c) {
+    board_reset32(c);
+    nc_chr4(c, 0, 0);
+    nc_chr4(c, 1, 0);
+}
+
+static bool cprom_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    val &= nc_rom_at(c, addr);
+    nc_chr4(c, 1, val & 3u);
+    return true;
+}
+
+static const NesMapper cprom = BOARD(13, "CPROM",
+    .reset = cprom_reset, .write = cprom_write);
+
+/* ── 15: K-1029 (100-in-1 Contra Function 16) ──────────────────────────────
+ * $8000-$FFFF, A1-A0 the mode, data pMBB BBBB: B a 16 KB bank, M
+ * horizontal mirroring, p the 8 KB half in mode 2.
+ *   0  NROM-256: B&~1 at $8000, B|1 at $C000     1  UNROM: B, B|7
+ *   2  NROM-64: 8 KB bank 2B+p everywhere        3  NROM-128: B twice
+ * The wiki has CHR RAM write-protected in modes 0 and 3, but Pokemon Gold
+ * fills it in mode 0 (blank screen otherwise): left writable.
+ * regs[0] data, regs[1] mode. */
+
+static void k1029_update(NesCart *c) {
+    uint8_t  v = c->m.board.regs[0];
+    unsigned bank = v & 0x3Fu;
+    switch (c->m.board.regs[1] & 3u) {
+    case 0: nc_prg16(c, 0, bank & ~1u); nc_prg16(c, 1, bank | 1u); break;
+    case 1: nc_prg16(c, 0, bank);       nc_prg16(c, 1, bank | 7u); break;
+    case 2:
+        for (int i = 0; i < 4; i++) nc_prg8(c, i, bank * 2u + (v >> 7));
+        break;
+    case 3: nc_prg16(c, 0, bank);       nc_prg16(c, 1, bank);      break;
+    }
+    nc_mirror_hv(c, v & 0x40u);
+}
+
+static void k1029_reset(NesCart *c) {
+    board_reset(c);
+    k1029_update(c);
+}
+
+static bool k1029_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    c->m.board.regs[0] = val;
+    c->m.board.regs[1] = addr & 3u;
+    k1029_update(c);
+    return true;
+}
+
+static const NesMapper k1029 = BOARD(15, "K-1029 multicart",
+    .reset = k1029_reset, .write = k1029_write);
+
+/* ── 29: Sealie Computing: ...P PPCC, 16 KB at $8000, 8 KB of 32 KB CHR RAM ─ */
+
+static void sealie_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.prg6_ram = true;
+}
+
+static bool sealie_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    nc_prg16(c, 0, (val >> 2) & 7u);
+    nc_chr8(c, val & 3u);
+    return true;
+}
+
+static const NesMapper sealie = BOARD(29, "Sealie Computing",
+    .reset = sealie_reset, .write = sealie_write, .prg_ram = board_prg_ram);
+
+/* ── 30: UNROM 512: MCCP PPPP ───────────────────────────────────────────────
+ * 16 KB at $8000 (the last at $C000), 8 KB of 32 KB CHR RAM, and on the
+ * one-screen board (nes_cart.c maps the header's choice to SINGLE_A) the
+ * page.  The self-flashing board (battery bit) decodes only $C000-$FFFF
+ * and has no bus conflicts; flash writes are not emulated. */
+
+static bool unrom512_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    if (c->info.has_battery) {
+        if (addr < 0xC000) return true;
+    } else {
+        val &= nc_rom_at(c, addr);
+    }
+    nc_prg16(c, 0, val & 0x1Fu);
+    nc_chr8(c, (val >> 5) & 3u);
+    if (c->info.mirror == RP2C02_MIRROR_SINGLE_A || c->info.mirror == RP2C02_MIRROR_SINGLE_B)
+        c->ppu->mirror = (val & 0x80u) ? RP2C02_MIRROR_SINGLE_B : RP2C02_MIRROR_SINGLE_A;
+    return true;
+}
+
+static const NesMapper unrom512 = BOARD(30, "UNROM 512",
+    .reset = board_reset, .write = unrom512_write);
+
+/* ── 31: NSF-style 4 KB banks: $5000-$5FFF, A2-A0 the window ────────────── */
+
+static void m31_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.prg6_ram = true;
+    for (int i = 0; i < 8; i++) c->m.board.regs[i] = (uint8_t)(0xF8u | (unsigned)i);
+}
+
+static bool m31_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x5000 || addr >= 0x6000) return false;
+    c->m.board.regs[addr & 7u] = val;
+    return true;
+}
+
+static uint8_t m31_prg_read(const NesCart *c, uint16_t addr) {
+    unsigned bank = c->m.board.regs[(addr >> 12) & 7u] % (nc_prg_8k(c) * 2u);
+    return c->prg[bank * 0x1000u + (addr & 0x0FFFu)];
+}
+
+static const NesMapper m31 = BOARD(31, "NSF-style 4K banks",
+    .reset = m31_reset, .write = m31_write, .prg_ram = board_prg_ram,
+    .prg_read = m31_prg_read);
+
+/* ── 32: Irem G-101 ─────────────────────────────────────────────────────────
+ *   $8000-$8FFF  8 KB PRG at $8000 (or $C000)    $A000-$AFFF  8 KB at $A000
+ *   $9000-$9FFF  bit 0 horizontal mirroring, bit 1 swap $8000/$C000
+ *   $B000-$B007  1 KB CHR banks
+ * regs[0] $8000, regs[1] $A000, regs[2] $9000.  (Major League's board
+ * wires one-screen mirroring: NES 2.0 submapper 1, not told apart here.) */
+
+static void g101_update(NesCart *c) {
+    uint8_t *r = c->m.board.regs;
+    bool swap = (r[2] & 2u) != 0;
+    nc_prg8(c, swap ? 2 : 0, r[0]);
+    nc_prg8(c, swap ? 0 : 2, nc_last_8k(c) - 1u);
+    nc_prg8(c, 1, r[1]);
+    nc_prg8(c, 3, nc_last_8k(c));
+}
+
+static void g101_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.regs[1] = 1;
+    c->m.board.prg6_ram = true;
+    g101_update(c);
+}
+
+static bool g101_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    uint8_t *r = c->m.board.regs;
+    switch (addr & 0xF000u) {
+    case 0x8000: r[0] = val & 0x1Fu; g101_update(c); break;
+    case 0x9000: r[2] = val; nc_mirror_hv(c, val & 1u); g101_update(c); break;
+    case 0xA000: r[1] = val & 0x1Fu; g101_update(c); break;
+    case 0xB000: nc_chr1(c, addr & 7u, val); break;
+    default: break;
+    }
+    return true;
+}
+
+static const NesMapper g101 = BOARD(32, "Irem G-101",
+    .reset = g101_reset, .write = g101_write, .prg_ram = board_prg_ram);
+
+/* ── 36: TXC 01-22000-400 (Strike Wolf, Policeman) ─────────────────────────
+ *   $4200 (mask $E200)  .... CCCC  8 KB CHR
+ *   $4100 (mask $E103)  RR = RR + 1 (increment mode) or PP (inverted in
+ *                       invert mode); reads ..RR .... (the rest open bus)
+ *   $4101  bit 4 invert mode     $4102  ..PP .... PP     $4103  bit 4 increment mode
+ *   $8000-$FFFF         RR picks the 32 KB PRG bank
+ * regs[0] RR, regs[1] PP, regs[2] invert, regs[3] increment. */
+
+static bool txc36_write(NesCart *c, uint16_t addr, uint8_t val) {
+    uint8_t *r = c->m.board.regs;
+    if (addr >= 0x8000) { nc_prg32(c, r[0] & 3u); return true; }
+    if (addr >= 0x6000) return false;
+    bool took = false;
+    if ((addr & 0xE200u) == 0x4200u) { nc_chr8(c, val & 0x0Fu); took = true; }
+    if ((addr & 0xE100u) == 0x4100u) {
+        switch (addr & 3u) {
+        case 0: r[0] = r[3] ? (uint8_t)((r[0] + 1u) & 3u) : (uint8_t)((r[2] ? ~r[1] : r[1]) & 3u); break;
+        case 1: r[2] = (val >> 4) & 1u; break;
+        case 2: r[1] = (val >> 4) & 3u; break;
+        case 3: r[3] = (val >> 4) & 1u; break;
+        }
+        took = true;
+    }
+    return took;
+}
+
+static bool txc36_read(NesCart *c, uint16_t addr, uint8_t *val) {
+    if (addr >= 0x6000 || (addr & 0xE100u) != 0x4100u) return false;
+    *val = (uint8_t)(((addr >> 8) & 0xCFu) | ((c->m.board.regs[0] & 3u) << 4));
+    return true;
+}
+
+static bool txc36_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
+    return txc36_read((NesCart *)c, addr, val);
+}
+
+static const NesMapper txc36 = BOARD(36, "TXC 01-22000-400",
+    .reset = board_reset32, .write = txc36_write, .read = txc36_read, .peek = txc36_peek);
+
+/* ── 38: Bit Corp PCI556 (Crime Busters): $7000-$7FFF ....CCPP ────────────── */
+
+static bool pci556_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x7000 || addr >= 0x8000) return false;
+    nc_prg32(c, val & 3u);
+    nc_chr8(c, (val >> 2) & 3u);
+    return true;
+}
+
+static const NesMapper pci556 = BOARD(38, "Bit Corp PCI556",
+    .reset = board_reset32, .write = pci556_write);
+
+/* ── 39: Study & Game 32-in-1: 32 KB PRG bank at $8000-$FFFF ─────────────── */
+
+static bool sg32_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    nc_prg32(c, val);
+    return true;
+}
+
+static const NesMapper sg32 = BOARD(39, "Study & Game 32-in-1",
+    .reset = board_reset32, .write = sg32_write);
+
+/* ── 40: NTDEC 2722 (SMB2J pirate) ──────────────────────────────────────────
+ * 8 KB banks 6 at $6000, 4, 5, (switched), 7.  $8000-$9FFF stops and
+ * clears the IRQ counter (and acknowledges), $A000-$BFFF starts it,
+ * $E000-$FFFF picks the bank at $C000.  The counter fires 4096 CPU cycles
+ * after it starts. */
+
+static void ntdec2722_reset(NesCart *c) {
+    board_reset(c);
+    nc_prg8(c, 0, 4);
+    nc_prg8(c, 1, 5);
+    nc_prg8(c, 2, 0);
+    nc_prg8(c, 3, 7);
+    c->m.board.prg6_offset = (6u % nc_prg_8k(c)) * 0x2000u;
+}
+
+static bool ntdec2722_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x6000) return false;
+    if (addr < 0x8000) return true;   /* ROM */
+    NesBoard *b = &c->m.board;
+    switch (addr & 0xE000u) {
+    case 0x8000: b->irq_enabled = false; b->irq_counter = 0; nc_irq_ack(c); break;
+    case 0xA000: b->irq_enabled = true; break;
+    case 0xE000: nc_prg8(c, 2, val & 7u); break;
+    default: break;
+    }
+    return true;
+}
+
+static bool ntdec2722_read(NesCart *c, uint16_t addr, uint8_t *val) {
+    if (addr < 0x6000) return false;
+    *val = c->prg[c->m.board.prg6_offset + (addr & 0x1FFFu)];
+    return true;
+}
+
+static float ntdec2722_tick(NesCart *c) {
+    NesBoard *b = &c->m.board;
+    if (b->irq_enabled && ++b->irq_counter == 4096) {
+        b->irq_enabled = false;
+        nc_irq_raise(c);
+    }
+    return 0.0f;
+}
+
+static const NesMapper ntdec2722 = BOARD(40, "NTDEC 2722",
+    .reset = ntdec2722_reset, .write = ntdec2722_write, .read = ntdec2722_read,
+    .tick = ntdec2722_tick);
+
 /* ────────────────────────────────────────────────────────────────────────── */
 
 const NesMapper *const nes_boards[] = {
-    &colordreams, &bandai, &ss88006, &n163, &vrc4, &tc0190, &rambo, &fme7, &bandai74,
+    &ffe6, &ffe8, &colordreams, &cprom, &k1029, &bandai, &ffe17, &ss88006, &n163,
+    &vrc4a, &vrc2a, &vrc4, &vrc4b, &vrc4_27, &sealie, &unrom512, &m31, &g101, &tc0190,
+    &txc36, &pci556, &sg32, &ntdec2722, &rambo, &fme7, &bandai74,
     &camerica, &irem78, &nina, &nina_multi, &jaleco87, &namco3425, &namco108,
     &ntdec, &txc, &sachen150, &sachen243, &unrom180, &sunsoft1, &cnrom185,
     NULL,
 };
+
