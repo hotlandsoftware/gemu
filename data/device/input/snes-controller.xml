@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<device name="snes-controller" description="Super NES Controller (through an NES adapter)" status="working">
+    <machine name="nes"/>
+    <machine name="famicom"/>
+</device>

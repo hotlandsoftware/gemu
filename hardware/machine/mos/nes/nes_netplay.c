@@ -114,7 +114,9 @@ bool nes_np_frame(NesState *s) {
     if (g_np && netplay_take_start(g_np, &player, &players)) nes_np_begin(s, player, players);
     if (!g_np_active) return true;
     if (gemu_monitor_is_paused(s->monitor)) return true;   /* paused: everyone waits */
-    uint8_t local[NETPLAY_INPUT_BYTES] = { s->ctrl_state[0], g_np_reset ? NETPLAY_INPUT_RESET : 0 };
+    /* byte 1: the reset flag, and a Super NES pad's A X L R in bits 4-7 */
+    uint8_t local[NETPLAY_INPUT_BYTES] = {
+        s->ctrl_state[0], (uint8_t)((g_np_reset ? NETPLAY_INPUT_RESET : 0) | (s->ctrl_ext[0] << 4)) };
     uint8_t all[NETPLAY_MAX_PLAYERS * NETPLAY_INPUT_BYTES];
     int r = netplay_frame(g_np, local, all, &players);
     if (r < 0) { nes_np_end(s); return true; }
@@ -128,6 +130,8 @@ bool nes_np_frame(NesState *s) {
         }
     s->ctrl_state[0] = all[0];
     s->ctrl_state[1] = players > 1 ? all[NETPLAY_INPUT_BYTES] : 0;
+    s->ctrl_ext[0] = (uint8_t)(all[1] >> 4);
+    s->ctrl_ext[1] = players > 1 ? (uint8_t)(all[NETPLAY_INPUT_BYTES + 1] >> 4) : 0;
     g_np_frame++;
     return true;
 }

@@ -88,6 +88,7 @@ typedef enum {
     NES_DEVICE_ROB_FAMICOM, /* Family Computer Robot */
     NES_DEVICE_FC2_MIC,     /* Famicom Controller 2 with built-in microphone */
     NES_DEVICE_MOUSE,       /* UM6578/PS/2-compatible mouse (24-bit reply via standard $4016 shift register) */
+    NES_DEVICE_SNES_CONTROLLER, /* Super NES controller through an adapter (input/snes_pad.h) */
 } NesDeviceType;
 
 /* Atari 2600 controller ports (-device cx40 / cx10 / cx30). */

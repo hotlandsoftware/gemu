@@ -1614,6 +1614,109 @@ static bool jf11_write(NesCart *c, uint16_t addr, uint8_t val) {
 static const NesMapper jf11 = BOARD(140, "Jaleco JF-11/JF-14",
     .reset = board_reset32, .write = jf11_write);
 
+/* ── 111: GTROM (Cheapocabra) ───────────────────────────────────────────────
+ * $5000-$5FFF and $7000-$7FFF: GRNC PPPP.  32 KB PRG page P of a 512 KB
+ * SST39SF040 flash; C picks the 8 KB of the board's 32 KB RAM at PPU $0000,
+ * N one of its last two 8 KB as the PPU's whole $2000-$3EFF (four screens
+ * and the bonus RAM above $3000); R and G light the LEDs when clear.
+ * The flash's commands come through $8000-$FFFF, $D555 and $AAAA being its
+ * $5555 and $2AAA whatever the page; programs and erases finish at once.
+ * regs[0] the register, regs[1] the command step, regs[2] software ID mode
+ * (regs[3..4] the PRG bytes the ID replaces). */
+
+enum { FL_IDLE, FL_AA, FL_55, FL_PROGRAM, FL_ERASE, FL_ERASE_AA, FL_ERASE_55 };
+
+static void gtrom_update(NesCart *c) {
+    uint8_t r = c->m.board.regs[0];
+    nc_prg32(c, r & 0x0Fu);
+    nc_chr8(c, (r >> 4) & 1u);
+}
+
+static void gtrom_id(NesCart *c, bool on);
+
+static void gtrom_reset(NesCart *c) {
+    gtrom_id(c, false);
+    board_reset(c);
+    gtrom_update(c);
+}
+
+static uint8_t gtrom_nt_read(NesCart *c, uint16_t addr) {
+    return c->chr[0x4000u + ((c->m.board.regs[0] >> 5) & 1u) * 0x2000u + (addr & 0x1FFFu)];
+}
+
+static void gtrom_nt_write(NesCart *c, uint16_t addr, uint8_t val) {
+    c->chr[0x4000u + ((c->m.board.regs[0] >> 5) & 1u) * 0x2000u + (addr & 0x1FFFu)] = val;
+}
+
+/* Software ID: the manufacturer and device bytes at chip addresses 0 and 1
+ * (only page 0's first bytes are read in that mode). */
+static void gtrom_id(NesCart *c, bool on) {
+    uint8_t *r = c->m.board.regs;
+    if (on == (r[2] != 0)) return;
+    if (on) { r[3] = c->prg[0]; r[4] = c->prg[1]; c->prg[0] = 0xBF; c->prg[1] = 0xB7; }
+    else    { c->prg[0] = r[3]; c->prg[1] = r[4]; }
+    r[2] = on;
+}
+
+static bool gtrom_write(NesCart *c, uint16_t addr, uint8_t val) {
+    uint8_t *r = c->m.board.regs;
+    if ((addr & 0xD000u) == 0x5000u) {           /* $5000-$5FFF, $7000-$7FFF */
+        r[0] = val;
+        gtrom_update(c);
+        return true;
+    }
+    if (addr < 0x8000) return false;
+    uint32_t size = nc_prg_size(c);
+    uint32_t chip = ((r[0] & 0x0Fu) * 0x8000u + (addr & 0x7FFFu)) % size;
+    unsigned cmd = addr & 0x7FFFu;
+    switch (r[1]) {
+    case FL_PROGRAM:
+        if (!r[2]) { c->prg[chip] &= val; c->flash_dirty = true; }
+        r[1] = FL_IDLE;
+        return true;
+    case FL_IDLE: case FL_ERASE:
+        if (cmd == 0x5555 && val == 0xAA) { r[1] = r[1] == FL_ERASE ? FL_ERASE_AA : FL_AA; return true; }
+        break;
+    case FL_AA: case FL_ERASE_AA:
+        if (cmd == 0x2AAA && val == 0x55) { r[1] = r[1] == FL_ERASE_AA ? FL_ERASE_55 : FL_55; return true; }
+        break;
+    case FL_55:
+        if (cmd == 0x5555) {
+            if (val == 0xA0) { r[1] = FL_PROGRAM; return true; }
+            if (val == 0x80) { r[1] = FL_ERASE; return true; }
+            if (val == 0x90) { gtrom_id(c, true); r[1] = FL_IDLE; return true; }
+            if (val == 0xF0) { gtrom_id(c, false); r[1] = FL_IDLE; return true; }
+        }
+        break;
+    case FL_ERASE_55:
+        if (val == 0x30) {                       /* a 4 KB sector */
+            memset(c->prg + (chip & ~0xFFFu), 0xFF, 0x1000);
+            c->flash_dirty = true;
+        } else if (val == 0x10 && cmd == 0x5555) {   /* the whole chip */
+            memset(c->prg, 0xFF, size);
+            c->flash_dirty = true;
+        }
+        r[1] = FL_IDLE;
+        return true;
+    default: break;
+    }
+    if (val == 0xF0) gtrom_id(c, false);         /* exit ID mode / reset */
+    r[1] = FL_IDLE;
+    return true;
+}
+
+static void gtrom_dump(const NesCart *c, char *buf, size_t len) {
+    const uint8_t *r = c->m.board.regs;
+    snprintf(buf, len, "reg=%02X prg=%u chr=%u nt=%u led red=%s green=%s flash step=%u%s%s\n",
+             r[0], r[0] & 15u, (r[0] >> 4) & 1u, (r[0] >> 5) & 1u,
+             r[0] & 0x40u ? "off" : "on", r[0] & 0x80u ? "off" : "on", r[1],
+             r[2] ? " id" : "", c->flash_dirty ? " (written)" : "");
+}
+
+static const NesMapper gtrom = { 111, "GTROM (Cheapocabra)",
+    .reset = gtrom_reset, .write = gtrom_write, .nt_read = gtrom_nt_read,
+    .nt_write = gtrom_nt_write, .nt_full = true, .dump = gtrom_dump };
+
 /* ────────────────────────────────────────────────────────────────────────── */
 
 const NesMapper *const nes_boards[] = {
@@ -1624,7 +1727,7 @@ const NesMapper *const nes_boards[] = {
     &ntdec, &txc, &sachen150, &sachen243, &unrom180, &sunsoft1, &cnrom185,
     &sunsoft4, &vrc1, &taito_x1005, &taito_x1017, &namco3433, &nanjing,
     &jf17, &irem77, &sunsoft2_89, &sunsoft2_93, &taito152, &jf11, &namco3446,
-    &bandai159,
+    &bandai159, &gtrom,
     NULL,
 };
 

@@ -20,7 +20,7 @@ static bool extra_chr_ram(unsigned mapper) { return mapper == 119 || mapper == 7
 static unsigned chr_ram_banks(unsigned mapper) {
     switch (mapper) {
     case 13:                     return 2;   /* CPROM: 16 KB */
-    case 6: case 28: case 29: case 30: return 4;   /* 32 KB */
+    case 6: case 28: case 29: case 30: case 111: return 4;   /* 32 KB */
     case 17:                     return 32;  /* Super Magic Card: 256 KB */
     default:                     return 1;
     }
@@ -157,6 +157,8 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
     c->chr = chr;
     c->chr_is_ram = chr_is_ram;
     c->boot_pc = 0;
+    c->prg_flash = info.mapper == 111;   /* GTROM: saves are its own flash */
+    c->flash_dirty = false;
     c->has_trainer = trainer;
     if (trainer) {
         memcpy(c->trainer, data + 16, 512);
@@ -229,6 +231,7 @@ void nes_cart_free(NesCart *c) {
     c->chr_is_ram = false;
     c->chr_wmask = 0;
     c->has_trainer = false;
+    c->prg_flash = c->flash_dirty = false;
     c->boot_pc = 0;
     c->ops = &nes_mapper_nrom;
     memset(&c->m, 0, sizeof(c->m));
@@ -291,12 +294,12 @@ void nes_cart_chr_write(uint16_t addr, uint8_t val, void *ud) {
 
 uint8_t nes_cart_nt_read(uint16_t addr, void *ud) {
     NesCart *c = ud;
-    return c->ops->nt_read(c, addr);
+    return c->ops->nt_read(c, c->ops->nt_full ? addr : (uint16_t)(addr & 0x2FFFu));
 }
 
 void nes_cart_nt_write(uint16_t addr, uint8_t val, void *ud) {
     NesCart *c = ud;
-    c->ops->nt_write(c, addr, val);
+    c->ops->nt_write(c, c->ops->nt_full ? addr : (uint16_t)(addr & 0x2FFFu), val);
 }
 
 void nes_cart_scanline(void *ud) {

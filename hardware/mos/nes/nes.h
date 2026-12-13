@@ -8,6 +8,7 @@
 #include "gemu/monitor.h"
 #include "cart/nes_cart.h"
 #include "nes_pins.h"
+#include "input/snes_pad.h"
 #ifdef HAVE_ROB
 #  include "input/rob.h"
 #endif
@@ -55,6 +56,11 @@ typedef struct NesState {
     uint8_t  ctrl_state[2]; /* live button bits */
     uint8_t  ctrl_shift[2]; /* serial shift register */
     bool     ctrl_strobe;
+    /* A Super NES controller in a port: its first eight buttons are
+     * ctrl_state's (SNES B, Y in NES A, B's places), these its A X L R
+     * (bits 0-3: SNES_PAD_A >> 8 ...); the pads' own registers */
+    uint8_t  ctrl_ext[2];
+    SnesPad  snes_pad[2];
     bool     mic_noise;     /* FC2 microphone active (drives $4016 D2) */
     bool     port2_controller; /* a controller in port 2 though none is configured
                                   (netplay's player 2) */
@@ -96,6 +102,7 @@ typedef struct NesState {
 
     /* Monitor key injection */
     uint8_t  ctrl_inject_mask;        /* button bits to hold */
+    uint8_t  ctrl_inject_ext;         /* and a Super NES pad's A X L R */
     int      ctrl_inject_frames;      /* frames remaining (counts down to 0) */
 
     /* VS. System arcade */

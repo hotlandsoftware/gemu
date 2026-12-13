@@ -344,6 +344,7 @@ static bool attach_device(MosConfig *cfg, bool *want_vt100, const char *name,
         {"famicom-mic",      NES_DEVICE_FC2_MIC},
         {"mouse",            NES_DEVICE_MOUSE},
         {"subor-mouse",      NES_DEVICE_MOUSE},
+        {"snes-controller",  NES_DEVICE_SNES_CONTROLLER},
     };
     /* The Famicom keyboard plugs into the expansion port: the controllers
      * stay as they are */
@@ -535,7 +536,7 @@ int mos_setup(int argc, char *argv[]) {
             static const char *const a2600_ctrls[] = { "cx40", "cx10", "cx30", NULL };
             static const char *const nes_ctrls[] = {
                 "nes-controller", "zapper", "rob", "rob-famicom",
-                "famicom-mic", "mouse", "subor-mouse", NULL };
+                "famicom-mic", "mouse", "subor-mouse", "snes-controller", NULL };
             const char *const *ctrls =
                 cfg.machine == MOS_MACHINE_ATARI2600 ? a2600_ctrls :
                 cfg.machine == MOS_MACHINE_NES || cfg.machine == MOS_MACHINE_UM6578 ? nes_ctrls : NULL;

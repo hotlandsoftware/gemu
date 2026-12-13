@@ -748,6 +748,8 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
     if (addr == 0x4016) {
         if (s->cfg->ports[0] == NES_DEVICE_ZAPPER)   /* a Zapper works in either port */
             return ctrl_open | nes_zapper_bits(s);
+        if (s->cfg->ports[0] == NES_DEVICE_SNES_CONTROLLER)
+            return ctrl_open | (uint8_t)snes_pad_read(&s->snes_pad[0]);
         if (s->cfg->ports[0] != NES_DEVICE_CONTROLLER) return ctrl_open;
         if (s->ctrl_strobe) return ctrl_open | ((s->ctrl_state[0] & NES_BTN_A) ? 1u : 0u);
         uint8_t bit = s->ctrl_shift[0] & 1;
@@ -766,6 +768,8 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
         ctrl_open |= kb;
         if (s->cfg->ports[1] == NES_DEVICE_ZAPPER)
             return ctrl_open | nes_zapper_bits(s);
+        if (s->cfg->ports[1] == NES_DEVICE_SNES_CONTROLLER)
+            return ctrl_open | (uint8_t)snes_pad_read(&s->snes_pad[1]);
         if (s->cfg->ports[1] != NES_DEVICE_CONTROLLER &&
             s->cfg->ports[1] != NES_DEVICE_FC2_MIC &&
             !nes_device_is_rob(s->cfg->ports[1]) && !s->port2_controller) return ctrl_open;
@@ -806,6 +810,12 @@ static void bus_io_w(void *ud, uint64_t off, uint8_t val) {
             s->ctrl_shift[1] = s->ctrl_state[1];
         }
         s->ctrl_strobe = new_strobe;
+        /* a Super NES pad's latch is OUT0 too */
+        for (int i = 0; i < 2; i++) {
+            snes_pad_set_buttons(&s->snes_pad[i],
+                                 (uint16_t)(s->ctrl_state[i] | (s->ctrl_ext[i] << 8)));
+            snes_pad_latch(&s->snes_pad[i], new_strobe);
+        }
         if (s->cfg->famicom_keyboard) {
             /* the Family BASIC keyboard: D0 back to row 0; D1 the column,
              * the next row when it falls; D2 enables it */
@@ -940,9 +950,10 @@ static const GemuHandlers nes_bus_fds_mem = { .r8 = bus_fds_mem_r, .w8 = bus_fds
 
 /* ── The PPU's bus (stage N2) ────────────────────────────────────────────────
  * A 14-bit core space, "ppu": the pattern tables ($0000-$1FFF) through the
- * board's CHR windows, the nametables ($2000-$2FFF, mirrored to $3EFF)
- * through the console's 2 KB CIRAM as the board's mirroring arranges it, or
- * through the board itself when it maps its own (MMC5, four-screen).  The
+ * board's CHR windows, the nametables ($2000-$3EFF; $3000 up is $2000 up
+ * again) through the console's 2 KB CIRAM as the board's mirroring arranges
+ * it, or through the board itself when it maps its own (MMC5, four-screen;
+ * GTROM's RAM behind $3000-$3EFF too).  The
  * palette is inside the PPU.  The PPU reaches it through its chr and nt
  * hooks (nes_ppu_space_*). */
 
@@ -1323,27 +1334,38 @@ static GemuMonCmd nes_cmd_service(GemuMonitor *mon, const char *args, void *ud) 
 
 
 /* sendkey <button>[-<button>...] [frames]: hold the buttons (e.g. "right-b-a")
- * on controller 1 for the given number of frames (default 5). */
+ * on controller 1 for the given number of frames (default 5).  A Super NES
+ * pad's buttons go by their own names (its b and y are an NES pad's a and b). */
 static GemuMonCmd nes_cmd_sendkey(GemuMonitor *mon, const char *args, void *ud) {
     NesState *s = ud;
-    static const struct { const char *name; uint8_t bit; } buttons[] = {
+    typedef struct { const char *name; uint16_t bit; } Button;
+    static const Button nes_buttons[] = {
         { "a", NES_BTN_A }, { "b", NES_BTN_B }, { "select", NES_BTN_SELECT },
         { "start", NES_BTN_START }, { "up", NES_BTN_UP }, { "down", NES_BTN_DOWN },
-        { "left", NES_BTN_LEFT }, { "right", NES_BTN_RIGHT },
+        { "left", NES_BTN_LEFT }, { "right", NES_BTN_RIGHT }, { NULL, 0 },
     };
-    uint8_t mask = 0;
+    static const Button snes_buttons[] = {
+        { "b", SNES_PAD_B }, { "y", SNES_PAD_Y }, { "select", SNES_PAD_SELECT },
+        { "start", SNES_PAD_START }, { "up", SNES_PAD_UP }, { "down", SNES_PAD_DOWN },
+        { "left", SNES_PAD_LEFT }, { "right", SNES_PAD_RIGHT }, { "a", SNES_PAD_A },
+        { "x", SNES_PAD_X }, { "l", SNES_PAD_L }, { "r", SNES_PAD_R }, { NULL, 0 },
+    };
+    bool snes = s->cfg->ports[0] == NES_DEVICE_SNES_CONTROLLER && !s->cfg->is_arcade;
+    const Button *buttons = snes ? snes_buttons : nes_buttons;
+    uint16_t mask = 0;
     const char *p = args;
     while (*p && *p != ' ' && *p != '\t') {
         size_t len = strcspn(p, "-+ \t");
-        uint8_t bit = 0;
-        for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
-            if (strlen(buttons[i].name) == len && strncasecmp(p, buttons[i].name, len) == 0)
-                bit = buttons[i].bit;
+        uint16_t bit = 0;
+        for (const Button *b = buttons; b->name; b++)
+            if (strlen(b->name) == len && strncasecmp(p, b->name, len) == 0)
+                bit = b->bit;
         if (bit == NES_BTN_START && s->cfg->is_arcade) bit = VS_BTN_START;
         if (!bit) {
             gemu_monitor_printf(mon, "sendkey: unknown button '%.*s' "
-                                "(a b start select up down left right, combine with -)\n",
-                                (int)len, p);
+                                "(%s, combine with -)\n", (int)len, p,
+                                snes ? "b y a x l r start select up down left right"
+                                     : "a b start select up down left right");
             return GEMU_MON_NONE;
         }
         mask |= bit;
@@ -1356,9 +1378,11 @@ static GemuMonCmd nes_cmd_sendkey(GemuMonitor *mon, const char *args, void *ud) 
     }
     while (*p == ' ' || *p == '\t') p++;
     int frames = (*p >= '1' && *p <= '9') ? (int)strtol(p, NULL, 10) : 5;
-    s->ctrl_inject_mask   = mask;
+    s->ctrl_inject_mask   = (uint8_t)mask;
+    s->ctrl_inject_ext    = (uint8_t)(mask >> 8);
     s->ctrl_inject_frames = frames;
-    gemu_monitor_printf(mon, "sendkey: holding 0x%02X for %d frame(s)\n", mask, frames);
+    gemu_monitor_printf(mon, "sendkey: holding 0x%0*X for %d frame(s)\n",
+                        snes ? 3 : 2, mask, frames);
     return GEMU_MON_NONE;
 }
 
@@ -1516,8 +1540,8 @@ typedef struct NesCore {
     uint8_t     *prg_ptr[4];
     GemuMapping *chr_map[8], *chr_wmap[8]; /* its CHR windows: reads, RAM writes */
     uint8_t     *chr_ptr[8], *chr_wptr[8];
-    GemuMapping *nt_map[4];              /* CIRAM, as the board mirrors it */
-    uint8_t     *nt_ptr[4];
+    GemuMapping *nt_map[8];              /* CIRAM, as the board mirrors it, */
+    uint8_t     *nt_ptr[8];              /* at $2000-$2FFF and $3000-$3EFF */
     uint8_t     *ppage[2][64];           /* nes_ppu_page(): as page[] for the PPU's bus */
     uint64_t     ppage_gen;
     /* N3: the 2A03's 6502 runs the machine (nes_exec_run()) */
@@ -1673,25 +1697,23 @@ static void nes_maps_sync(NesState *s) {
                    GEMU_MAP_WRITEONLY, (k->chr_wmask >> i) & 1u ? p : NULL, "CHR RAM window");
     }
     bool ciram = !(board && nes_cart_wants_nt(k));
-    for (int i = 0; i < 4; i++)
-        nes_window(c->ppu_bus, &c->nt_map[i], &c->nt_ptr[i], 0x2000u + 0x400u * (unsigned)i, 0x400,
+    for (int i = 0; i < 8; i++)
+        nes_window(c->ppu_bus, &c->nt_map[i], &c->nt_ptr[i], 0x2000u + 0x400u * (unsigned)i,
+                   i == 7 ? 0x300 : 0x400,
                    0, ciram ? s->ppu.vram + rp2c02_ciram_index(&s->ppu, (uint16_t)(0x2000u + 0x400u * (unsigned)i))
                             : NULL, "CIRAM");
 }
 static GemuSpace *nes_space_ppu(const NesState *s) { return s->core->ppu_bus; }
 
 /* The PPU's direct reads (rp2c02.h): its bus's plain-memory pages, as
- * nes_ppu_space_r() reads them ($3000-$3EFF are $2000-$2EFF), refilled
- * when its map has changed since. */
+ * nes_ppu_space_r() reads them, refilled when its map has changed since. */
 static void nes_ppu_pages(NesState *s) {
     NesCore *c = s->core;
     if (!c || !c->ppu_bus) return;
     const uint64_t *gen = gemu_space_generation_ptr(c->ppu_bus);
     if (s->ppu.rd_gen == gen && s->ppu.rd_gen_ok == *gen) return;
     for (unsigned i = 0; i < 63; i++) {
-        uint16_t a = (uint16_t)(i << 8);
-        if (a >= 0x2000u) a &= 0x2FFFu;
-        s->ppu.rd_page[i] = nes_ppu_page(s, a, false);
+        s->ppu.rd_page[i] = nes_ppu_page(s, (uint16_t)(i << 8), false);
     }
     s->ppu.rd_page[63] = NULL;      /* the palette: the PPU's own */
     s->ppu.rd_gen_ok = *gen;
@@ -1745,8 +1767,7 @@ static bool nes_bus_build(NesState *s) {
         gemu_mapping_enable(c->gg, false);
     ok = ok && c->gg &&
          gemu_space_map(c->ppu_bus, 0x0000, 0x2000, &nes_ppu_chr, s, 0, 0) &&
-         gemu_space_map(c->ppu_bus, 0x2000, 0x1000, &nes_ppu_nt, s, 0, 0) &&
-         gemu_space_mirror(c->ppu_bus, 0x2000, 0x2000, 0x2FFF);
+         gemu_space_map(c->ppu_bus, 0x2000, 0x1F00, &nes_ppu_nt, s, 0, 0);
     return ok;
 }
 
@@ -2113,6 +2134,9 @@ static bool nes_board_state(NesState *s, GemuDevice *d) {
     BOARD(vs_service);
     BOARD(cart_irq);
     BOARD(cpu_bus);
+    if (s->cfg->ports[0] == NES_DEVICE_SNES_CONTROLLER ||   /* likewise */
+        s->cfg->ports[1] == NES_DEVICE_SNES_CONTROLLER)
+        BOARD(snes_pad);
     if (s->cfg->famicom_keyboard) {     /* only with it: other states unchanged */
         BOARD(kb_row);
         BOARD(kb_col);

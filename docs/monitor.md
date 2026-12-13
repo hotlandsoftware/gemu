@@ -186,8 +186,8 @@ Machines with sockets for input devices (controller ports, an expansion port) li
 
 | Machine | Ports (bus) | Devices |
 |---------|-------------|---------|
-| NES, Famicom | `port1` | `nes-controller` |
-| | `port2` | `nes-controller`, `zapper`, `famicom-mic`, `rob` (and `rob-famicom` on the Famicom) |
+| NES, Famicom | `port1` | `nes-controller`, `snes-controller`, `zapper` |
+| | `port2` | `nes-controller`, `snes-controller`, `zapper`, `famicom-mic`, `rob` (and `rob-famicom` on the Famicom) |
 | Famicom | `expansion` | `famicom-keyboard` |
 | Atari 2600 | `left`, `right` | `cx40`, `cx10`, `cx30` |
 | UM6578 | `port1` | `nes-controller`, `subor-mouse` |

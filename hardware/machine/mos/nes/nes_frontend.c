@@ -167,6 +167,41 @@ static const GemuActionDef nes_2p_actions[NES_2P_N_ACTIONS] = {
     { "P2 Right",  GEMU_ACTION(15), "" },
 };
 
+/* A Super NES controller (snes-controller) in port 1 or 2: its first eight
+ * buttons in that port's NES bits (SNES B and Y where NES A and B are), its
+ * A X L R in bits 20-23 (port 1) or 24-27 (port 2).  Names of their own, so
+ * they keep their keys apart from an NES pad's in [nes-controller]. */
+#define SNES_EXT_SHIFT(port) ((port) ? 24 : 20)
+static const GemuActionDef snes_pad_actions[2][12] = {
+    {
+        { "SNES B",      GEMU_ACTION(0),  "z"           },
+        { "SNES Y",      GEMU_ACTION(1),  "a"           },
+        { "SNES Select", GEMU_ACTION(2),  "Right Shift" },
+        { "SNES Start",  GEMU_ACTION(3),  "Return"      },
+        { "SNES Up",     GEMU_ACTION(4),  "Up"          },
+        { "SNES Down",   GEMU_ACTION(5),  "Down"        },
+        { "SNES Left",   GEMU_ACTION(6),  "Left"        },
+        { "SNES Right",  GEMU_ACTION(7),  "Right"       },
+        { "SNES A",      GEMU_ACTION(20), "x"           },
+        { "SNES X",      GEMU_ACTION(21), "s"           },
+        { "SNES L",      GEMU_ACTION(22), "q"           },
+        { "SNES R",      GEMU_ACTION(23), "w"           },
+    }, {
+        { "P2 SNES B",      GEMU_ACTION(8),  "" },
+        { "P2 SNES Y",      GEMU_ACTION(9),  "" },
+        { "P2 SNES Select", GEMU_ACTION(10), "" },
+        { "P2 SNES Start",  GEMU_ACTION(11), "" },
+        { "P2 SNES Up",     GEMU_ACTION(12), "" },
+        { "P2 SNES Down",   GEMU_ACTION(13), "" },
+        { "P2 SNES Left",   GEMU_ACTION(14), "" },
+        { "P2 SNES Right",  GEMU_ACTION(15), "" },
+        { "P2 SNES A",      GEMU_ACTION(24), "" },
+        { "P2 SNES X",      GEMU_ACTION(25), "" },
+        { "P2 SNES L",      GEMU_ACTION(26), "" },
+        { "P2 SNES R",      GEMU_ACTION(27), "" },
+    },
+};
+
 /* ── VS. System arcade actions ────────────────────────────────────────────── */
 /* VS wiring: bit 2 is the cabinet Select/Start button, not NES Start (bit 3). */
 #define VS_BTN_START NES_BTN_SELECT
@@ -267,9 +302,24 @@ static bool nes_battery_prompt(void) {
 #endif
 }
 
+/* A self-flashing board's save is its PRG image; anything else's, PRG-RAM. */
 static void nes_sav_load(NesState *s) {
     FILE *f = fopen(g_sav_path, "rb");
     if (!f) return;
+    if (s->cart.prg_flash) {
+        size_t size = nes_cart_prg_size(&s->cart);
+        uint8_t *img = malloc(size + 1);
+        size_t got = img ? fread(img, 1, size + 1, f) : 0;
+        fclose(f);
+        if (got == size) {
+            memcpy(s->cart.prg, img, size);
+            printf("nes: loaded flash '%s'\n", g_sav_path);
+        } else {
+            fprintf(stderr, "nes: '%s' isn't this cartridge's flash; ignored\n", g_sav_path);
+        }
+        free(img);
+        return;
+    }
     fread(s->cart.prg_ram, 1, sizeof(s->cart.prg_ram), f);
     nes_cart_restore_trainer(&s->cart);
     fclose(f);
@@ -278,10 +328,12 @@ static void nes_sav_load(NesState *s) {
 
 static void nes_sav_save(NesState *s) {
     if (!g_battery_autosave || !g_sav_path[0]) return;
+    if (s->cart.prg_flash && !s->cart.flash_dirty) return;
     gemu_ensure_parent_dir(g_sav_path);
     FILE *f = fopen(g_sav_path, "wb");
     if (!f) { fprintf(stderr, "nes: cannot write save '%s'\n", g_sav_path); return; }
-    fwrite(s->cart.prg_ram, 1, sizeof(s->cart.prg_ram), f);
+    if (s->cart.prg_flash) fwrite(s->cart.prg, 1, nes_cart_prg_size(&s->cart), f);
+    else                   fwrite(s->cart.prg_ram, 1, sizeof(s->cart.prg_ram), f);
     fclose(f);
     printf("nes: saved to '%s'\n", g_sav_path);
 }
@@ -310,10 +362,15 @@ void nes_ui_save_persistent(NesState *s) {
 }
 
 static void nes_battery_setup(NesState *s) {
-    if (!s->cart.info.has_battery) return;
+    if (!s->cart.info.has_battery && !s->cart.prg_flash) return;
     char game[256];
     nes_ui_game_name(s->cart_path_buf, game, sizeof(game));
     nes_build_sav_path(game, g_sav_path, sizeof(g_sav_path));
+    if (s->cart.prg_flash) {     /* flash keeps itself: saved once written */
+        g_battery_autosave = true;
+        nes_sav_load(s);
+        return;
+    }
     FILE *existing = fopen(g_sav_path, "rb");
     if (existing) {
         fclose(existing);
@@ -615,17 +672,23 @@ static void nes_handle_keys(NesState *s, uint32_t held) {
     if (!g_display) {
         /* Headless: no input source */
         s->ctrl_state[0] = 0; s->ctrl_state[1] = 0;
+        s->ctrl_ext[0] = 0; s->ctrl_ext[1] = 0;
     } else {
-        /* Action bits 0-7 and 8-15 map directly to NES_BTN_* for ports 1/2. */
-        if (s->cfg->ports[0] == NES_DEVICE_CONTROLLER)
+        /* Action bits 0-7 and 8-15 map directly to NES_BTN_* for ports 1/2
+         * (a Super NES pad's first eight too; its others: snes_pad_actions). */
+        bool snes0 = s->cfg->ports[0] == NES_DEVICE_SNES_CONTROLLER;
+        bool snes1 = s->cfg->ports[1] == NES_DEVICE_SNES_CONTROLLER;
+        if (s->cfg->ports[0] == NES_DEVICE_CONTROLLER || snes0)
             s->ctrl_state[0] = (uint8_t)(held & 0xFFu);
         else
             s->ctrl_state[0] = 0;
-        if (s->cfg->ports[1] == NES_DEVICE_CONTROLLER ||
+        if (s->cfg->ports[1] == NES_DEVICE_CONTROLLER || snes1 ||
             s->cfg->ports[1] == NES_DEVICE_FC2_MIC)
             s->ctrl_state[1] = (uint8_t)((held >> 8) & 0xFFu);
         else if (!nes_device_is_rob(s->cfg->ports[1]))
             s->ctrl_state[1] = 0;
+        s->ctrl_ext[0] = snes0 ? (uint8_t)((held >> SNES_EXT_SHIFT(0)) & 0x0Fu) : 0;
+        s->ctrl_ext[1] = snes1 ? (uint8_t)((held >> SNES_EXT_SHIFT(1)) & 0x0Fu) : 0;
         if (s->cfg->ports[1] == NES_DEVICE_FC2_MIC)
             s->mic_noise = (held & GEMU_ACTION(16)) != 0;
         /* Track host pointer position unconditionally (not just when a real
@@ -649,6 +712,7 @@ static void nes_handle_keys(NesState *s, uint32_t held) {
     /* Monitor key injection */
     if (s->ctrl_inject_frames > 0) {
         s->ctrl_state[0] |= s->ctrl_inject_mask;
+        s->ctrl_ext[0]   |= s->ctrl_inject_ext;
         s->ctrl_inject_frames--;
     }
 }
@@ -672,20 +736,33 @@ static void nes_input_cfg(const MosConfig *cfg, GemuDisplayConfig *in) {
         in->n_pages     = 0;
         return;
     }
-    bool p1 = cfg->n_ports > 0 && cfg->ports[0] == NES_DEVICE_CONTROLLER;
+    static GemuActionDef actions[32];
+    int na = 0;
+    NesDeviceType one = cfg->n_ports > 0 ? cfg->ports[0] : NES_DEVICE_NONE;
     NesDeviceType two = cfg->n_ports > 1 ? cfg->ports[1] : NES_DEVICE_NONE;
-    bool p2 = two == NES_DEVICE_CONTROLLER, mic = two == NES_DEVICE_FC2_MIC;
+    bool p1 = one == NES_DEVICE_CONTROLLER;
     if (cfg->famicom_keyboard) pages[n++] = (GemuInputPage){ "famicom-keyboard", 0 };
-    if (mic) {              /* nes_fc2mic_actions: P1's 8, then the mic pad's 7 */
-        in->actions   = p1 ? nes_fc2mic_actions : nes_fc2mic_actions + 8;
-        in->n_actions = p1 ? NES_FC2MIC_N_ACTIONS : NES_FC2MIC_N_ACTIONS - 8;
-    } else {                /* nes_2p_actions: P1's 8, then P2's 8 */
-        in->actions   = p1 ? nes_2p_actions : p2 ? nes_2p_actions + 8 : NULL;
-        in->n_actions = (p1 ? 8 : 0) + (p2 ? 8 : 0);
+    /* each port's page: its actions appended (nes_2p_actions: P1's 8, then
+     * P2's; nes_fc2mic_actions: P1's 8, then the mic pad's 7) */
+    for (int port = 0; port < 2; port++) {
+        NesDeviceType t = port ? two : one;
+        const GemuActionDef *src = NULL;
+        int count = 0;
+        const char *page = "nes-controller";
+        if (t == NES_DEVICE_CONTROLLER) {
+            src = nes_2p_actions + 8 * port; count = 8;
+        } else if (t == NES_DEVICE_SNES_CONTROLLER) {
+            src = snes_pad_actions[port]; count = 12; page = "snes-controller";
+        } else if (t == NES_DEVICE_FC2_MIC && port == 1) {
+            src = nes_fc2mic_actions + 8; count = NES_FC2MIC_N_ACTIONS - 8; page = "famicom-mic";
+        }
+        if (!count) continue;
+        memcpy(actions + na, src, (size_t)count * sizeof *src);
+        na += count;
+        pages[n++] = (GemuInputPage){ page, count };
     }
-    if (p1)  pages[n++] = (GemuInputPage){ "nes-controller", 8 };
-    if (p2)  pages[n++] = (GemuInputPage){ "nes-controller", 8 };
-    if (mic) pages[n++] = (GemuInputPage){ "famicom-mic", 7 };
+    in->actions   = na ? actions : NULL;
+    in->n_actions = na;
     /* one controller alone has the whole page: no page list, as before */
     bool single = n == 1 && p1;
     in->pages   = single ? NULL : pages;
@@ -708,6 +785,7 @@ static const struct { const char *name; NesDeviceType type; } nes_port_devs[] = 
     { "rob",            NES_DEVICE_ROB },
     { "rob-famicom",    NES_DEVICE_ROB_FAMICOM },
     { "mouse",          NES_DEVICE_MOUSE },
+    { "snes-controller", NES_DEVICE_SNES_CONTROLLER },
 };
 
 static const char *nes_dev_name(NesDeviceType t) {
@@ -722,15 +800,15 @@ static NesDeviceType nes_dev_type(const char *name) {
     return NES_DEVICE_NONE;
 }
 
-static const char *const nes_port1_devs[] = { "nes-controller", "zapper", NULL };
+static const char *const nes_port1_devs[] = { "nes-controller", "snes-controller", "zapper", NULL };
 static const char *const nes_port2_devs[] = {
-    "nes-controller", "zapper", "famicom-mic",
+    "nes-controller", "snes-controller", "zapper", "famicom-mic",
 #ifdef HAVE_ROB
     "rob",
 #endif
     NULL };
 static const char *const fc_port2_devs[] = {
-    "nes-controller", "zapper", "famicom-mic",
+    "nes-controller", "snes-controller", "zapper", "famicom-mic",
 #ifdef HAVE_ROB
     "rob", "rob-famicom",
 #endif
@@ -763,6 +841,7 @@ static bool nes_port_plug(void *ud, int port, const char *driver, char *err, siz
     cfg->ports[port] = now;
     if (cfg->n_ports < port + 1) cfg->n_ports = port + 1;
     s->ctrl_state[port] = 0;
+    s->ctrl_ext[port] = 0;
     s->zapper_trigger_ttl = 0;
     if (port == NES_PORT2) s->mic_noise = false;
 #ifdef HAVE_ROB

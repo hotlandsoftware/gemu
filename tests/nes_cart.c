@@ -1055,6 +1055,61 @@ static void test_last_boards(void) {
     eject(c);
 }
 
+/* 111 GTROM: 32 KB pages, two CHR RAM banks, two pages of nametable RAM
+ * covering $2000-$3EFF, and the self-programmed flash */
+static void flash_cmd(NesCart *c, uint8_t cmd) {
+    nes_cart_write(c, 0xD555, 0xAA);
+    nes_cart_write(c, 0xAAAA, 0x55);
+    nes_cart_write(c, 0xD555, cmd);
+}
+
+static void test_gtrom(void) {
+    NesCart *c = insert(111, 32, 0, 0);
+    CHECK(c->prg_flash && !c->flash_dirty && nes_cart_wants_nt(c));
+    nes_cart_write(c, 0x5000, 0x03);
+    CHECK(nes_cart_prg(c, 0x8000) == 12 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x7FFF, 0x05);          /* the $7000 mirror */
+    CHECK(nes_cart_prg(c, 0x8000) == 20);
+    nes_cart_chr_write(0x0010, 0x11, c);
+    nes_cart_write(c, 0x5000, 0x10);
+    nes_cart_chr_write(0x0010, 0x22, c);
+    CHECK(nes_cart_chr_read(0x0010, c) == 0x22);
+    nes_cart_write(c, 0x5000, 0x00);
+    CHECK(nes_cart_chr_read(0x0010, c) == 0x11);
+    /* four screens and the bonus RAM, in two pages */
+    for (unsigned i = 0; i < 4; i++) nes_cart_nt_write((uint16_t)(0x2000 + i * 0x400), (uint8_t)i, c);
+    nes_cart_nt_write(0x3000, 0x5A, c);
+    CHECK(nes_cart_nt_read(0x2C00, c) == 3 && nes_cart_nt_read(0x2400, c) == 1);
+    CHECK(nes_cart_nt_read(0x3000, c) == 0x5A && nes_cart_nt_read(0x2000, c) == 0);
+    nes_cart_write(c, 0x5000, 0x20);
+    nes_cart_nt_write(0x2000, 0x77, c);
+    CHECK(nes_cart_nt_read(0x3000, c) != 0x5A && nes_cart_nt_read(0x2000, c) == 0x77);
+    nes_cart_write(c, 0x5000, 0x00);
+    CHECK(nes_cart_nt_read(0x2000, c) == 0 && nes_cart_chr_read(0x0010, c) == 0x11);
+    /* flash: program only clears bits; a sector erase; the ID */
+    nes_cart_write(c, 0x5000, 0x02);          /* page 2: chip $10000 */
+    flash_cmd(c, 0xA0);
+    nes_cart_write(c, 0x9234, 0x5A);
+    CHECK(c->prg[0x11234] == (0x08 & 0x5A) && c->flash_dirty);
+    nes_cart_write(c, 0x9234, 0x00);          /* not a command: ignored */
+    CHECK(c->prg[0x11234] == 0x08);
+    flash_cmd(c, 0x80);                       /* sector erase: AA 55 at the */
+    nes_cart_write(c, 0xD555, 0xAA);          /* command addresses, $30 at */
+    nes_cart_write(c, 0xAAAA, 0x55);          /* the sector */
+    nes_cart_write(c, 0x9000, 0x30);
+    CHECK(c->prg[0x11000] == 0xFF && c->prg[0x11FFF] == 0xFF && c->prg[0x10FFF] == 8);
+    CHECK(c->prg[0x12000] == 9);
+    flash_cmd(c, 0xA0);
+    nes_cart_write(c, 0x9000, 0x3C);
+    CHECK(c->prg[0x11000] == 0x3C);
+    uint8_t first = c->prg[0];
+    flash_cmd(c, 0x90);
+    CHECK(c->prg[0] == 0xBF && c->prg[1] == 0xB7);
+    nes_cart_write(c, 0x8000, 0xF0);
+    CHECK(c->prg[0] == first && c->prg[1] == first);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -1072,6 +1127,7 @@ int main(void) {
     test_discrete_boards();
     test_more_boards();
     test_last_boards();
+    test_gtrom();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

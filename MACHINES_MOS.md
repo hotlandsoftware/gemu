@@ -43,6 +43,7 @@
 | nes-controller | `NES/Famicom Standard Controller` | working |  |
 | none | `None (disable all default input devices)` | working |  |
 | rob-famicom | `Family Computer Robot (Famicom R.O.B.)` | working | |
+| snes-controller | `Super NES Controller (through an NES adapter)` | working | for NES games that read its extra A X L R (Spook-o'-tron, Full Quiet); default keys B z, Y a, A x, X s, L q, R w; `sendkey` takes its button names |
 | subor-mouse | `Subor Mouse` | working | |
 | vt100 | `DEC VT100 serial terminal` | working |  |
 | wozmon | `Wozniak 'Woz' Monitor` | working |  |

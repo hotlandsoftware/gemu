@@ -89,8 +89,8 @@ static uint8_t ppu_bus_rd(Rp2c02 *ppu, uint16_t addr) {
         return ppu->chr_read ? ppu->chr_read(addr, ppu->chr_ud) : 0;
     if (addr < 0x3F00u) {
         if (ppu->nt_read)
-            return ppu->nt_read(addr & 0x2FFFu, ppu->nt_ud);
-        return ppu->vram[nt_mirror(ppu, addr & 0x2FFFu)];
+            return ppu->nt_read(addr, ppu->nt_ud);
+        return ppu->vram[nt_mirror(ppu, addr)];
     }
     return palette_rd(ppu, (uint8_t)addr);
 }
@@ -103,9 +103,9 @@ static void ppu_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val) {
         if (ppu->chr_write) ppu->chr_write(addr, val, ppu->chr_ud);
     } else if (addr < 0x3F00u) {
         if (ppu->nt_write)
-            ppu->nt_write(addr & 0x2FFFu, val, ppu->nt_ud);
+            ppu->nt_write(addr, val, ppu->nt_ud);
         else
-            ppu->vram[nt_mirror(ppu, addr & 0x2FFFu)] = val;
+            ppu->vram[nt_mirror(ppu, addr)] = val;
     } else {
         palette_wr(ppu, (uint8_t)addr, val);
     }

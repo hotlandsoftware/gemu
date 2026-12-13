@@ -58,9 +58,11 @@ typedef struct NesMapper {
     uint8_t (*prg_read)(const struct NesCart *c, uint16_t addr);
     /* A pattern-table fetch when it isn't the CHR windows. */
     uint8_t (*chr_read)(struct NesCart *c, uint16_t addr);
-    /* Nametables ($2000-$2FFF) instead of the PPU's own mirroring. */
+    /* Nametables ($2000-$2FFF; $3000-$3EFF folded onto them unless nt_full)
+     * instead of the PPU's own mirroring. */
     uint8_t (*nt_read)(struct NesCart *c, uint16_t addr);
     void    (*nt_write)(struct NesCart *c, uint16_t addr, uint8_t val);
+    bool    nt_full;
     /* The PPU's scanline clock (rp2c02's irq_scanline). */
     void    (*scanline)(struct NesCart *c);
     /* One M2 cycle; returns the expansion audio level. */
@@ -236,6 +238,10 @@ typedef struct NesCart {
     uint8_t  trainer[512];       /* put back at $7000 by nes_cart_restore_trainer */
     uint16_t boot_pc;            /* nonzero: reset starts the trainer here */
     uint8_t  dip;                /* a board's DIP switches (105: the timer's) */
+    /* A board that rewrites its own PRG flash (111): its saves are the PRG
+     * image, written back when flash_dirty. */
+    bool     prg_flash;
+    bool     flash_dirty;
     union {
         NesBoard board;
         NesFfe   ffe;
