@@ -56,6 +56,9 @@ typedef int generic_sock_t;
 #  define GENERIC_INVALID_SOCK (-1)
 #  define generic_sock_close(s) close(s)
 #endif
+#ifndef INADDR_NONE   /* macOS hides it under _POSIX_C_SOURCE */
+#  define INADDR_NONE 0xffffffffu
+#endif
 #ifndef MSG_NOSIGNAL
 #  define MSG_NOSIGNAL 0
 #endif

@@ -38,6 +38,30 @@ TODO
 **Visual Studio**
 TODO
 
+## MacOS
+Install the Xcode Command Line Tools (for the compiler) and [Homebrew](https://brew.sh/), then the required dependencies:
+```
+xcode-select --install
+brew install ninja python pkgconf sdl2 sdl2_ttf openssl
+```
+Optional: `libzip` (`-rom FILE.zip`), `sdl2_image` (window icon), `libslirp` (`-netdev user`), `gtk+3 libepoxy` (`--enable-gtk`, untested on MacOS), `libcaca` (`-display curses` fallback).
+
+Then configure and build:
+```
+python3 configure && ninja
+```
+
+To make a zip that runs on other Macs (MacOS 11 or newer) without Homebrew, as the nightly builds do:
+```
+tools/build-macos.sh                # for this Mac's CPU
+tools/build-macos.sh --arch x86_64  # for Intel Macs
+tools/build-macos.sh --arch arm64   # for Apple Silicon Macs
+```
+This needs only `ninja`, `python` and `pkgconf` from Homebrew: it builds SDL2, SDL2_ttf and OpenSSL itself the first time.
+
+Limitations:
+- ALSA MIDI out is not available on MacOS. MIDI plays through the built-in synth only.
+
 ## SerenityOS
 The SerenityOS port of GEMU has a few limitations:
 - VNC password authentication does not work

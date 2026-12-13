@@ -21,3 +21,5 @@ build-win32/
 bin-win32/
 build-serenity/
 bin-serenity/
+build-macos-*/
+bin-macos-*/

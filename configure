@@ -1597,7 +1597,9 @@ def main():
     lines.append(f'build {img_obj}: cc src/gemu_img.c')
     lines.append(f'  CFLAGS = {unified_cflags}')
     lines.append(f'build {img_binary}: link {img_obj}{res_link}')
-    lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}'.rstrip())
+    # macOS: -arch and the oldest macOS come in --extra-ldflags (tools/build-macos.sh)
+    img_ldflags = args.extra_ldflags if sys.platform == 'darwin' else ''
+    lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}{img_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:

@@ -8,7 +8,8 @@
 (tests create scratch images there), headless, with a timeout.  One line is
 printed per test; a failing test's output follows its line.  Arguments after
 `--` go to every test (useful with a single test, e.g. merced_jit's
-[programs] [seed]).  Exits non-zero if any test fails.
+[programs] [seed]).  A test that can't run on this host exits with 77 and
+counts as skipped.  Exits non-zero if any test fails.
 """
 import argparse
 import concurrent.futures
@@ -21,6 +22,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+EXIT_SKIPPED = 77
 
 
 def headless_env():
@@ -44,8 +46,9 @@ def run_one(exe, work_root, timeout, extra_args, env):
                               env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=timeout)
-        ok, output = proc.returncode == 0, proc.stdout
-        status = "ok" if ok else f"FAILED (exit {proc.returncode})"
+        ok, output = proc.returncode in (0, EXIT_SKIPPED), proc.stdout
+        status = ("skipped" if proc.returncode == EXIT_SKIPPED else
+                  "ok" if ok else f"FAILED (exit {proc.returncode})")
     except subprocess.TimeoutExpired as e:
         ok, output = False, e.stdout or b""
         status = f"FAILED (timed out after {timeout} s)"
@@ -103,6 +106,7 @@ def main():
     env = headless_env()
     width = max(len(Path(e).stem) for e in args.exes)
     failed = []
+    skipped = []
     start = time.monotonic()
     jobs = max(1, min(args.jobs, len(args.exes)))
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -118,12 +122,18 @@ def main():
                 print("\n".join("    | " + l for l in tail), flush=True)
             if not ok:
                 failed.append(name)
+            elif status == "skipped":
+                skipped.append(name)
     total = time.monotonic() - start
     n = len(args.exes)
     if failed:
         print(f"check: {len(failed)} of {n} failed ({', '.join(sorted(failed))}) "
               f"in {total:.1f} s")
         return 1
+    if skipped:
+        print(f"check: {n - len(skipped)} of {n} passed, {len(skipped)} skipped "
+              f"({', '.join(sorted(skipped))}) in {total:.1f} s")
+        return 0
     print(f"check: all {n} passed in {total:.1f} s")
     return 0
 

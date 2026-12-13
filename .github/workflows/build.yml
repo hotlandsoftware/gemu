@@ -324,8 +324,48 @@ jobs:
           path: gemu-windows-i686.zip
           retention-days: 7
 
+  # macOS, on Apple Silicon and on Intel: SDL2, SDL2_ttf and OpenSSL are
+  # built from source and linked in (tools/build-macos.sh, which runs
+  # locally too), so the zips need nothing installed.
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          command -v ninja || brew install ninja
+          command -v pkg-config || brew install pkgconf
+
+      # the libraries, until the script (their versions and flags) changes
+      - uses: actions/cache@v4
+        with:
+          path: build-macos-${{ matrix.arch }}/deps/prefix-*
+          key: macos-deps-${{ matrix.runner }}-${{ hashFiles('tools/build-macos.sh') }}
+
+      - name: Build, unit tests and package
+        env:
+          CONFIGURE_ARGS: --target-list=chip8,mos,rca,ia64,x86,mitsu,other,z80,engine
+        run: tools/build-macos.sh --arch ${{ matrix.arch }} --check
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemu-macos-${{ matrix.arch }}
+          path: bin-macos-${{ matrix.arch }}/gemu-macos-${{ matrix.arch }}.zip
+          retention-days: 7
+
   release:
-    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686]   # (i686 waits for nosse)
+    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686, build-macos]   # (i686 waits for nosse)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -350,6 +390,16 @@ jobs:
           name: gemu-windows-i686
           path: .
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: gemu-macos-arm64
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gemu-macos-x86_64
+          path: .
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: nightly
@@ -361,3 +411,5 @@ jobs:
             gemu-linux-musl-x86_64.tar.gz
             gemu-windows-x86_64.zip
             gemu-windows-i686.zip
+            gemu-macos-arm64.zip
+            gemu-macos-x86_64.zip
