@@ -4,6 +4,7 @@
  */
 #include "gemu_menubar_win32.h"
 #include "gemu/video_win32.h"   /* gemu_win32_utf16 */
+#include "gemu/win32_compat.h"   /* GetMenuItemRect, GetSystemMetrics on NT 3.1 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -49,7 +50,8 @@ static UINT add_cmd(GemuMenubarWin32 *mb, const GemuMenuItem *it) {
  * "Eject") fit in the window: a label longer than the room left loses its
  * middle to "..." (gemu_menu_ellipsize), as in the SDL and GTK menus.
  * Measured in the menu font; SystemParametersInfoA and GetTextExtentPoint32W
- * are both on Windows 95 and NT 4. */
+ * are both on Windows 95 and NT 4.  Before 4.0 there is no menu font to ask
+ * for (SPI_GETNONCLIENTMETRICS came in 4.0): the DC's own font stands in. */
 
 typedef struct {
     HDC   dc;
@@ -74,7 +76,8 @@ static void measure_begin(const GemuMenubarWin32 *mb, Measure *ms, int top) {
     /* the size before Vista's iPaddedBorderWidth: what every Windows takes */
     NONCLIENTMETRICSA ncm = { .cbSize = offsetof(NONCLIENTMETRICSA, lfMessageFont) +
                                         sizeof(LOGFONTA) };
-    if (SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0))
+    if (gemu_win_at_least(4, 0) &&
+        SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0))
         ms->font = CreateFontIndirectA(&ncm.lfMenuFont);
     if (ms->font) ms->old = SelectObject(ms->dc, ms->font);
     ms->chrome = 2 * GetSystemMetrics(SM_CXMENUCHECK) + 16;

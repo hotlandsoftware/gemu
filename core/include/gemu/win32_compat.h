@@ -22,6 +22,7 @@
  *               calls)
  *   NT 3.5:     GetVersionEx (NT 3.1: GetVersion)
  *   4.0:        GetSystemMetrics' newer metrics (before: 0)
+ *   after 3.1:  GetMenuItemRect (NT 3.1: FALSE, as if it failed)
  *
  * Windows 95, 98 and ME (4.0, 4.10, 4.90 - "9x") take the NT 4 ways, and
  * have one more gap: their Unicode ("...W") calls are mostly stubs that
@@ -135,6 +136,9 @@ BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si);
  * - NT 3.1's GetSystemMetrics reads past its table for them and faults */
 int WINAPI gemu_GetSystemMetrics(int index);
 #define GetSystemMetrics     gemu_GetSystemMetrics
+/* FALSE where user32 doesn't have it (NT 3.1) */
+BOOL WINAPI gemu_GetMenuItemRect(HWND hwnd, HMENU menu, UINT item, LPRECT rc);
+#define GetMenuItemRect      gemu_GetMenuItemRect
 #define SetScrollInfo        gemu_SetScrollInfo
 #define GetScrollInfo        gemu_GetScrollInfo
 #define CreateWindowExW      gemu_CreateWindowExW

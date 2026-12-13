@@ -530,6 +530,13 @@ int WINAPI gemu_GetSystemMetrics(int index) {
     return GetSystemMetrics(index);
 }
 
+typedef BOOL (WINAPI *GetMenuItemRectFn)(HWND, HMENU, UINT, LPRECT);
+
+BOOL WINAPI gemu_GetMenuItemRect(HWND hwnd, HMENU menu, UINT item, LPRECT rc) {
+    GetMenuItemRectFn fn = (GetMenuItemRectFn)(void (*)(void))dll_proc("user32.dll", "GetMenuItemRect");
+    return fn ? fn(hwnd, menu, item, rc) : FALSE;
+}
+
 LRESULT WINAPI gemu_DefWindowProcW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return gemu_win_9x() ? DefWindowProcA(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
