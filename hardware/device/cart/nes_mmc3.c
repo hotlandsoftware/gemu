@@ -7,21 +7,24 @@
  *   14  Gouder SL-1632 (Samurai Spirits): $A131 bit 1 picks MMC3 (1) or
  *       VRC2 (0) registers; bits 3, 5, 7 are CHR A18 for R0-R1, R2-R3,
  *       R4-R5 in MMC3 mode
+ *   47  Nintendo's Super Spike V'Ball + World Cup: $6000-$7FFF bit 0 picks
+ *       the 128 KB PRG and CHR block
  *   37  Nintendo's SMB + Tetris + World Cup: $6000-$7FFF picks the game's
  *       block: bit 2 is PRG and CHR A17; with bits 1-0 = 3 PRG A16 is set,
  *       otherwise it is the MMC3's A16 while bit 2 is set */
 #include "cart/nes_cart_internal.h"
 #include <stdio.h>
 
-/* 37: the PRG bank within the block the outer register picks */
+/* 37, 47: the PRG bank within the block the outer register picks */
 static unsigned prg_outer(const NesCart *c, unsigned b) {
+    if (c->info.mapper == 47) return (b & 0x0Fu) | ((c->m.mmc3x.outer & 1u) << 4);
     if (c->info.mapper != 37) return b;
     unsigned o = c->m.mmc3x.outer & 7u, q = o >> 2;
     unsigned a16 = (o & 3u) == 3u ? 1u : ((b >> 3) & q);
     return (b & 7u) | (a16 << 3) | (q << 4);
 }
 
-/* 12, 14, 37: the CHR bank with the outer register's bits; reg is the
+/* 12, 14, 37, 47: the CHR bank with the outer register's bits; reg is the
  * bank's MMC3 register order (0-7), window the PPU's 1 KB window */
 static unsigned chr_outer(const NesCart *c, int reg, int window, unsigned bank) {
     uint8_t o = c->m.mmc3x.outer;
@@ -32,6 +35,7 @@ static unsigned chr_outer(const NesCart *c, int reg, int window, unsigned bank) 
         return bank | (((unsigned)o >> bit[reg] & 1u) << 8);
     }
     case 37: return (bank & 0x7Fu) | ((o & 4u) << 5);
+    case 47: return (bank & 0x7Fu) | ((o & 1u) << 7);
     default: return bank;
     }
 }
@@ -102,7 +106,7 @@ static bool mmc3_write(NesCart *c, uint16_t addr, uint8_t val) {
         mmc3_update(c);
         return true;
     }
-    if (c->info.mapper == 37 && addr >= 0x6000 && addr < 0x8000) {
+    if ((c->info.mapper == 37 || c->info.mapper == 47) && addr >= 0x6000 && addr < 0x8000) {
         x->outer = val;
         mmc3_update(c);
         return true;
@@ -217,5 +221,10 @@ const NesMapper nes_mapper_m37 = {
 const NesMapper nes_mapper_txsrom = {
     118, "TxSROM", .reset = mmc3_reset, .write = mmc3_write, .prg_ram = always,
     .nt_read = txsrom_nt_read, .nt_write = txsrom_nt_write,
+    .scanline = mmc3_scanline, .dump = mmc3_dump,
+};
+
+const NesMapper nes_mapper_m47 = {
+    47, "MMC3 multicart (V'Ball+NWC)", .reset = mmc3_reset, .write = mmc3_write,
     .scanline = mmc3_scanline, .dump = mmc3_dump,
 };

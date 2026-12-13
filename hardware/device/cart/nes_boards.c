@@ -8,8 +8,10 @@
  *   32 Irem G-101         33 Taito TC0190         36 TXC 01-22000-400
  *   38 Bit Corp PCI556    39 Study & Game 32-in-1 40 NTDEC 2722
  *   64 Tengen RAMBO-1     68 Sunsoft-4            75 Konami VRC1
+ *   72 Jaleco JF-17       76 Namco 3446           77 Irem (Napoleon Senki)
  *   80 Taito X1-005       82 Taito X1-017         88 Namco 3433
- *   163 Nanjing FC-001
+ *   89/93 Sunsoft-2       140 Jaleco JF-11/14     152 74161 + one-screen
+ *   159 Bandai + X24C01   163 Nanjing FC-001
  *   69 Sunsoft FME-7      70 Bandai 74161         71 Camerica
  *   78 Irem/Jaleco 74161  79 AVE NINA-03/06       87 Jaleco/Konami CHR
  *   95 Namco 3425         112 NTDEC/Asder         113 NINA-03/06 multicart
@@ -93,7 +95,86 @@ static bool colordreams_write(NesCart *c, uint16_t addr, uint8_t val) {   /* CCC
 static const NesMapper colordreams = BOARD(11, "Color Dreams",
     .reset = board_reset32, .write = colordreams_write);
 
-/* ── 16: Bandai FCG / LZ93D50 ────────────────────────────────────────────── */
+/* ── 16, 159: Bandai FCG / LZ93D50 (159: with an X24C01 EEPROM) ───────── */
+
+/* 159's X24C01: a 128-byte serial EEPROM with no device address.  After
+ * a start (data falling while the clock is high) come 7 address bits and
+ * R/W, then data bytes, all least significant bit first; each byte is
+ * acknowledged (data low through a ninth clock) and the address counts
+ * up.  The master samples while the clock is high, so the chip changes
+ * its output after a falling edge.  Its bytes are the start of the cart's
+ * PRG-RAM, so they go in the battery save.
+ * regs[8] clock, regs[9] data (the last levels written), regs[10] mode,
+ * regs[11] the mode after the acknowledge, regs[12] bits so far (9: the
+ * acknowledge's clock has risen), regs[13] address, regs[14] the byte,
+ * regs[15] data out. */
+enum { EE_IDLE, EE_ADDR, EE_ACK, EE_READ, EE_WAIT_ACK, EE_WRITE };
+
+static void x24c01_put_bit(NesCart *c) {   /* READ: the next bit out */
+    uint8_t *r = c->m.board.regs;
+    r[15] = (r[14] >> r[12]) & 1u;
+    r[12]++;
+}
+
+static void x24c01_write(NesCart *c, unsigned scl, unsigned sda) {
+    uint8_t *r = c->m.board.regs;
+    unsigned pscl = r[8], psda = r[9];
+    r[8] = (uint8_t)scl;
+    r[9] = (uint8_t)sda;
+    if (pscl && scl && psda && !sda) {               /* start */
+        r[10] = EE_ADDR; r[12] = 0; r[15] = 1;
+        return;
+    }
+    if (pscl && scl && !psda && sda) {               /* stop */
+        r[10] = EE_IDLE; r[15] = 1;
+        return;
+    }
+    if (!pscl && scl) {                              /* clock rises: in */
+        switch (r[10]) {
+        case EE_ADDR:
+            if (r[12] < 7) r[13] = (uint8_t)((r[13] & ~(1u << r[12])) | (sda << r[12]));
+            else           r[11] = sda ? EE_READ : EE_WRITE;
+            r[12]++;
+            break;
+        case EE_WRITE:
+            r[14] = (uint8_t)((r[14] & ~(1u << r[12])) | (sda << r[12]));
+            r[12]++;
+            break;
+        case EE_ACK:
+            r[12] = 9;
+            break;
+        case EE_WAIT_ACK:                            /* the master's acknowledge */
+            r[11] = sda ? EE_IDLE : EE_READ;
+            r[12] = 9;
+            break;
+        default: break;
+        }
+    } else if (pscl && !scl) {                       /* clock falls: out */
+        switch (r[10]) {
+        case EE_ADDR:
+            if (r[12] == 8) { r[10] = EE_ACK; r[15] = 0; }
+            break;
+        case EE_WRITE:
+            if (r[12] == 8) {
+                c->prg_ram[r[13] & 0x7Fu] = r[14];
+                r[13] = (r[13] + 1u) & 0x7Fu;
+                r[10] = EE_ACK; r[11] = EE_WRITE; r[15] = 0;
+            }
+            break;
+        case EE_ACK: case EE_WAIT_ACK:
+            if (r[12] != 9) break;
+            r[10] = r[11]; r[12] = 0; r[15] = 1;
+            if (r[10] == EE_READ) { r[14] = c->prg_ram[r[13] & 0x7Fu]; x24c01_put_bit(c); }
+            break;
+        case EE_READ:
+            if (r[12] < 8) { x24c01_put_bit(c); break; }
+            r[13] = (r[13] + 1u) & 0x7Fu;
+            r[10] = EE_WAIT_ACK; r[12] = 8; r[15] = 1;
+            break;
+        default: break;
+        }
+    }
+}
 
 /* $6000 (FCG) or $8000 (LZ93D50): register = A3..A0 */
 static bool bandai_write(NesCart *c, uint16_t addr, uint8_t val) {
@@ -118,15 +199,23 @@ static bool bandai_write(NesCart *c, uint16_t addr, uint8_t val) {
         b->irq_latch   = (uint16_t)((b->irq_latch & 0x00FFu) | (val << 8));
         b->irq_counter = (uint16_t)((b->irq_counter & 0x00FFu) | (val << 8));
         break;
-    default: break;   /* $xD: serial EEPROM, not emulated */
+    case 0xD:   /* 159: the X24C01's clock (bit 5) and data (bit 6) */
+        if (c->info.mapper == 159) x24c01_write(c, (val >> 5) & 1u, (val >> 6) & 1u);
+        break;
+    default: break;
     }
     return true;
 }
 
+/* bit 4: the EEPROM's data out (16: no EEPROM emulated, low) */
+static void bandai_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.regs[15] = 1;   /* the EEPROM's data out idles high */
+}
+
 static bool bandai_read(NesCart *c, uint16_t addr, uint8_t *val) {
-    (void)c;
     if (addr < 0x6000) return false;
-    *val = 0;   /* EEPROM data line low */
+    *val = (uint8_t)(c->info.mapper == 159 && c->m.board.regs[15] ? 0x10u : 0u);
     return true;
 }
 
@@ -141,6 +230,8 @@ static float bandai_tick(NesCart *c) {
 
 static const NesMapper bandai = BOARD(16, "Bandai FCG",
     .reset = board_reset, .write = bandai_write, .read = bandai_read, .tick = bandai_tick);
+static const NesMapper bandai159 = BOARD(159, "Bandai LZ93D50 + X24C01",
+    .reset = bandai_reset, .write = bandai_write, .read = bandai_read, .tick = bandai_tick);
 
 /* ── 18: Jaleco SS88006 ──────────────────────────────────────────────────
  * Every register takes a nibble; A15-A12, A1 and A0 pick it:
@@ -636,7 +727,7 @@ static bool jaleco87_write(NesCart *c, uint16_t addr, uint8_t val) {
 static const NesMapper jaleco87 = BOARD(87, "Jaleco/Konami CHR",
     .reset = board_reset32, .write = jaleco87_write);
 
-/* ── 88, 95, 206: Namco 108 family: $8000 select, $8001 data ────────────── */
+/* ── 76, 88, 95, 206: Namco 108 family: $8000 select, $8001 data ───────── */
 
 static void namco108_update(NesCart *c) {
     uint8_t *r = c->m.board.regs;
@@ -644,9 +735,13 @@ static void namco108_update(NesCart *c) {
     /* 88: CHR A16 is PPU A12 - the 2 KB banks in the first 64 KB, the
      * 1 KB banks in the second */
     uint8_t hi = c->info.mapper == 88 ? 0x40u : 0u;
-    nc_chr2(c, 0, (r[0] & mask) >> 1);
-    nc_chr2(c, 1, (r[1] & mask) >> 1);
-    for (int i = 0; i < 4; i++) nc_chr1(c, 4 + i, (r[2 + i] & mask) | hi);
+    if (c->info.mapper == 76) {         /* 76: R2-R5 are 2 KB banks; R0-R1 unused */
+        for (int i = 0; i < 4; i++) nc_chr2(c, i, r[2 + i] & 0x3Fu);
+    } else {
+        nc_chr2(c, 0, (r[0] & mask) >> 1);
+        nc_chr2(c, 1, (r[1] & mask) >> 1);
+        for (int i = 0; i < 4; i++) nc_chr1(c, 4 + i, (r[2 + i] & mask) | hi);
+    }
     nc_prg8(c, 0, r[6] & 0x0Fu);
     nc_prg8(c, 1, r[7] & 0x0Fu);
     nc_prg8(c, 2, nc_last_8k(c) - 1u);
@@ -680,6 +775,8 @@ static const NesMapper namco3425 = BOARD(95, "Namco 3425",
 static const NesMapper namco108 = BOARD(206, "Namco 108/118",
     .reset = namco108_reset, .write = namco108_write);
 static const NesMapper namco3433 = BOARD(88, "Namco 3433/3443",
+    .reset = namco108_reset, .write = namco108_write);
+static const NesMapper namco3446 = BOARD(76, "Namco 3446",
     .reset = namco108_reset, .write = namco108_write);
 
 /* ── 112: NTDEC / Asder ──────────────────────────────────────────────────── */
@@ -1439,6 +1536,84 @@ static const NesMapper nanjing = BOARD(163, "Nanjing FC-001",
     .peek = nanjing_peek, .prg_ram = board_prg_ram,
     .nt_read = nanjing_nt_read, .nt_write = board_nt_write, .chr_read = nanjing_chr_read);
 
+/* ── 72: Jaleco JF-17: PC.. CCCC (bus conflicts) ────────────────────────────
+ * P set: 16 KB PRG at $8000 from the low bits; C set: 8 KB CHR from them.
+ * The last 16 KB at $C000.  (The uPD7756 voice chip, bits 5-4: not emulated.) */
+
+static bool jf17_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    val &= nc_rom_at(c, addr);
+    if (val & 0x80u) nc_prg16(c, 0, val & 0x0Fu);
+    if (val & 0x40u) nc_chr8(c, val & 0x0Fu);
+    return true;
+}
+
+static const NesMapper jf17 = BOARD(72, "Jaleco JF-17",
+    .reset = board_reset, .write = jf17_write);
+
+/* ── 77: Irem (Napoleon Senki): CCCC PPPP ──────────────────────────────────
+ * 32 KB PRG, 2 KB CHR ROM at PPU $0000; $0800-$1FFF is 6 KB of the board's
+ * 8 KB RAM (kept after the CHR ROM, as TQROM's), its last 2 KB the
+ * four-screen nametables the PPU keeps. */
+
+static void irem77_reset(NesCart *c) {
+    board_reset32(c);
+    if (c->chr_is_ram) return;   /* a dump without its CHR ROM: plain CHR RAM */
+    uint32_t ram = nc_chr_size(c);
+    nc_chr2(c, 0, 0);
+    for (int i = 2; i < 8; i++) c->chr_off[i] = ram + (uint32_t)i * 0x400u;
+    c->chr_wmask = 0xFCu;
+}
+
+static bool irem77_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    val &= nc_rom_at(c, addr);
+    nc_prg32(c, val & 0x0Fu);
+    if (!c->chr_is_ram) nc_chr2(c, 0, val >> 4);
+    return true;
+}
+
+static const NesMapper irem77 = BOARD(77, "Irem 74161/32",
+    .reset = irem77_reset, .write = irem77_write);
+
+/* ── 89, 93, 152: Sunsoft-2 and kin (bus conflicts on 89 and 93) ──────────
+ *   89   CPPP MCCC  16 KB PRG at $8000, 8 KB CHR (C bit 3 is bit 7), one-screen M
+ *   93   .PPP ...E  16 KB PRG at $8000; E (CHR RAM enable) not emulated
+ *   152  MPPP CCCC  16 KB PRG at $8000, 8 KB CHR, one-screen M
+ * The last 16 KB at $C000. */
+
+static bool sunsoft2_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    unsigned m = c->info.mapper;
+    if (m != 152) val &= nc_rom_at(c, addr);
+    nc_prg16(c, 0, (val >> 4) & 7u);
+    if (m == 93) return true;
+    bool page;
+    if (m == 89) { nc_chr8(c, ((val >> 4) & 8u) | (val & 7u)); page = val & 0x08u; }
+    else         { nc_chr8(c, val & 0x0Fu);                    page = val & 0x80u; }
+    c->ppu->mirror = page ? RP2C02_MIRROR_SINGLE_B : RP2C02_MIRROR_SINGLE_A;
+    return true;
+}
+
+static const NesMapper sunsoft2_89 = BOARD(89, "Sunsoft-2 (Sunsoft-3 board)",
+    .reset = board_reset, .write = sunsoft2_write);
+static const NesMapper sunsoft2_93 = BOARD(93, "Sunsoft-2 (Sunsoft-3R board)",
+    .reset = board_reset, .write = sunsoft2_write);
+static const NesMapper taito152 = BOARD(152, "Bandai/Taito 74161 + one-screen",
+    .reset = board_reset, .write = sunsoft2_write);
+
+/* ── 140: Jaleco JF-11/JF-14: $6000-$7FFF ..PP CCCC ───────────────────────── */
+
+static bool jf11_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x6000 || addr >= 0x8000) return false;
+    nc_prg32(c, (val >> 4) & 3u);
+    nc_chr8(c, val & 0x0Fu);
+    return true;
+}
+
+static const NesMapper jf11 = BOARD(140, "Jaleco JF-11/JF-14",
+    .reset = board_reset32, .write = jf11_write);
+
 /* ────────────────────────────────────────────────────────────────────────── */
 
 const NesMapper *const nes_boards[] = {
@@ -1448,6 +1623,8 @@ const NesMapper *const nes_boards[] = {
     &camerica, &irem78, &nina, &nina_multi, &jaleco87, &namco3425, &namco108,
     &ntdec, &txc, &sachen150, &sachen243, &unrom180, &sunsoft1, &cnrom185,
     &sunsoft4, &vrc1, &taito_x1005, &taito_x1017, &namco3433, &nanjing,
+    &jf17, &irem77, &sunsoft2_89, &sunsoft2_93, &taito152, &jf11, &namco3446,
+    &bandai159,
     NULL,
 };
 

@@ -10,8 +10,11 @@ static const NesMapper *const mappers[] = {
     &nes_mapper_vrc6a, &nes_mapper_vrc6b, &nes_mapper_gxrom, &nes_mapper_tqrom,
     &nes_mapper_m28, &nes_mapper_m34, &nes_mapper_m178, &nes_mapper_m228,
     &nes_mapper_mmc4, &nes_mapper_m12, &nes_mapper_m14, &nes_mapper_m37,
-    &nes_mapper_txsrom,
+    &nes_mapper_txsrom, &nes_mapper_m47, &nes_mapper_nwc,
 };
+
+/* The boards with 8 KB of CHR RAM beside CHR ROM */
+static bool extra_chr_ram(unsigned mapper) { return mapper == 119 || mapper == 77; }
 
 /* CHR RAM, in 8 KB banks, of the boards that bank it */
 static unsigned chr_ram_banks(unsigned mapper) {
@@ -63,6 +66,8 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
     if      (four_screen) info.mirror = RP2C02_MIRROR_4SCREEN;
     else if (vertical)    info.mirror = RP2C02_MIRROR_VERTICAL;
     else                  info.mirror = RP2C02_MIRROR_HORIZONTAL;
+    /* 159's EEPROM keeps its saves whatever the header says */
+    if (info.mapper == 159) info.has_battery = true;
     /* UNROM 512: both bits set is four-screen, the four-screen bit alone
      * a one-screen board that switches the page */
     if (info.mapper == 30 && four_screen && !vertical) info.mirror = RP2C02_MIRROR_SINGLE_A;
@@ -127,8 +132,8 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
     bool chr_is_ram;
     if (info.chr_banks > 0) {
         size_t chr_bytes = (size_t)info.chr_banks * 0x2000u;
-        /* TQROM: 8 KB of CHR RAM after the ROM */
-        size_t extra = ops == &nes_mapper_tqrom ? 0x2000u : 0u;
+        /* TQROM, 77: 8 KB of CHR RAM after the ROM */
+        size_t extra = extra_chr_ram(info.mapper) ? 0x2000u : 0u;
         chr = calloc(1, chr_bytes + extra);
         if (!chr || avail < chr_bytes) {
             fprintf(stderr, "nes: failed to read CHR ROM\n");
@@ -301,7 +306,7 @@ void nes_cart_scanline(void *ud) {
 
 uint8_t *nes_cart_chr_ram(const NesCart *c, size_t *len) {
     if (c->chr && c->chr_is_ram) { *len = (size_t)c->info.chr_banks * 0x2000u; return c->chr; }
-    if (c->chr && c->ops == &nes_mapper_tqrom) {
+    if (c->chr && extra_chr_ram(c->info.mapper)) {
         *len = 0x2000u;
         return c->chr + (size_t)c->info.chr_banks * 0x2000u;
     }

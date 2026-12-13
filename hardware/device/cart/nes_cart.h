@@ -22,7 +22,8 @@
  * The cartridge's /IRQ is `irq`; irq_changed() is called when it changes.
  *
  * Mappers: 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM,
- * 9 MMC2, 10 MMC4, 12/14/37/118 MMC3 variants, 24/26 VRC6, 28 Action 53,
+ * 9 MMC2, 10 MMC4, 12/14/37/47/118 MMC3 variants, 24/26 VRC6, 28 Action 53,
+ * 105 NES-EVENT (MMC1 + timer),
  * 34 BNROM/NINA-001, 66 GxROM, 119 TQROM, 178 Waixing, 228 Action 52,
  * the boards in nes_boards.c, and the VS. System's board
  * (nes_cart_init_vs).
@@ -121,6 +122,12 @@ typedef struct {                 /* MMC1 (SxROM) */
     uint8_t  prg;                /* $E000-$FFFF */
 } NesMmc1;
 
+typedef struct {                 /* 105 NES-EVENT: MMC1 and the contest timer */
+    NesMmc1  mmc1;               /* first: the MMC1 code sees c->m.mmc1 */
+    uint8_t  init;               /* 0, 1 after I=0, 2 after I=1: PRG unlocked */
+    uint32_t counter;            /* the timer, CPU cycles */
+} NesMmc1x;
+
 typedef struct {                 /* MMC3 (TxROM, TQROM) */
     uint8_t  bank_sel;           /* bits 2:0 target, 6 PRG mode, 7 CHR invert */
     uint8_t  regs[8];            /* R0-R7 */
@@ -211,7 +218,7 @@ typedef struct NesCart {
     NesCartInfo info;
     const NesMapper *ops;
     uint8_t *prg;                /* PRG ROM (heap) */
-    uint8_t *chr;                /* CHR ROM or RAM (heap); TQROM: ROM + 8 KB RAM */
+    uint8_t *chr;                /* CHR ROM or RAM (heap); TQROM, 77: ROM + 8 KB RAM */
     bool     chr_is_ram;
 
     /* Wiring (kept by nes_cart_rewire) */
@@ -228,10 +235,12 @@ typedef struct NesCart {
     bool     has_trainer;
     uint8_t  trainer[512];       /* put back at $7000 by nes_cart_restore_trainer */
     uint16_t boot_pc;            /* nonzero: reset starts the trainer here */
+    uint8_t  dip;                /* a board's DIP switches (105: the timer's) */
     union {
         NesBoard board;
         NesFfe   ffe;
         NesMmc1  mmc1;
+        NesMmc1x mmc1x;
         NesMmc3  mmc3;
         NesMmc3x mmc3x;
         NesMmc5  mmc5;

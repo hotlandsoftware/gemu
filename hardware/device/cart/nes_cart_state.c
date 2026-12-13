@@ -137,6 +137,11 @@ static const GemuStateField mmc1_fields[] = {
     F(NesMmc1, shift), F(NesMmc1, shift_count), F(NesMmc1, ctrl),
     F(NesMmc1, chr0), F(NesMmc1, chr1), F(NesMmc1, prg),
 };
+static const GemuStateField mmc1x_fields[] = {
+    F(NesMmc1x, mmc1.shift), F(NesMmc1x, mmc1.shift_count), F(NesMmc1x, mmc1.ctrl),
+    F(NesMmc1x, mmc1.chr0), F(NesMmc1x, mmc1.chr1), F(NesMmc1x, mmc1.prg),
+    F(NesMmc1x, init), F(NesMmc1x, counter),
+};
 static const GemuStateField mmc3_fields[] = {
     F(NesMmc3, bank_sel), F(NesMmc3, regs), F(NesMmc3, irq_latch), F(NesMmc3, irq_counter),
     F(NesMmc3, irq_reload), F(NesMmc3, irq_enabled),
@@ -189,10 +194,12 @@ static BoardView board_view(const NesCart *c) {
     const NesMapper *o = c->ops;
     if (!o)                                                  return (BoardView){ NULL, 0 };
     if (o == &nes_mapper_mmc1)                               return VIEW(mmc1_fields);
+    if (o == &nes_mapper_nwc)                                return VIEW(mmc1x_fields);
     if (o == &nes_mapper_mmc3 || o == &nes_mapper_tqrom || o == &nes_mapper_txsrom)
                                                              return VIEW(mmc3_fields);
     if (o == &nes_mapper_mmc5)                               return VIEW(mmc5_fields);
-    if (o == &nes_mapper_m12 || o == &nes_mapper_m14 || o == &nes_mapper_m37)
+    if (o == &nes_mapper_m12 || o == &nes_mapper_m14 || o == &nes_mapper_m37 ||
+        o == &nes_mapper_m47)
                                                              return VIEW(mmc3x_fields);
     if (o == &nes_mapper_mmc2 || o == &nes_mapper_mmc4)      return VIEW(mmc2_fields);
     if (o == &nes_mapper_vrc6a || o == &nes_mapper_vrc6b)    return VIEW(vrc6_fields);

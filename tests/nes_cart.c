@@ -926,6 +926,135 @@ static void test_more_boards(void) {
     eject(c);
 }
 
+/* 159's X24C01, through $800D bits 5 (clock) and 6 (data) and bit 4 of
+ * $6000-$7FFF */
+static void ee_lines(NesCart *c, unsigned scl, unsigned sda) {
+    nes_cart_write(c, 0x800D, (uint8_t)((scl << 5) | (sda << 6)));
+}
+static unsigned ee_out(NesCart *c) { return (nes_cart_read(c, 0x6000, 0) >> 4) & 1u; }
+static void ee_start(NesCart *c) { ee_lines(c, 0, 1); ee_lines(c, 1, 1); ee_lines(c, 1, 0); ee_lines(c, 0, 0); }
+static void ee_stop(NesCart *c)  { ee_lines(c, 0, 0); ee_lines(c, 1, 0); ee_lines(c, 1, 1); }
+static unsigned ee_bit(NesCart *c, unsigned sda) {   /* returns what was sampled */
+    ee_lines(c, 0, sda);
+    ee_lines(c, 1, sda);
+    unsigned b = ee_out(c);
+    ee_lines(c, 0, sda);
+    return b;
+}
+static unsigned ee_byte_out(NesCart *c, uint8_t v) {  /* returns the acknowledge */
+    for (int i = 0; i < 8; i++) ee_bit(c, (v >> i) & 1u);
+    return ee_bit(c, 1);
+}
+
+static void test_last_boards(void) {
+    /* 72 JF-17: latches on bits 7 (PRG) and 6 (CHR); bus conflicts */
+    NesCart *c = insert(72, 8, 16, 0);
+    c->prg[0x1E000] = 0xFF;
+    nes_cart_write(c, 0xE000, 0x83);
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && nes_cart_prg(c, 0xC000) == 14);
+    nes_cart_write(c, 0xE000, 0x45);
+    CHECK(nes_cart_chr_read(0x0000, c) == 40 && nes_cart_prg(c, 0x8000) == 6);
+    eject(c);
+
+    /* 77: 32 KB PRG, 2 KB CHR ROM at $0000, RAM above */
+    c = insert(77, 4, 4, 0);
+    c->prg[0] = 0xFF;
+    nes_cart_write(c, 0x8000, 0x31);
+    CHECK(nes_cart_prg(c, 0x8000) == 4);
+    CHECK(nes_cart_chr_read(0x0000, c) == 6 && nes_cart_chr_read(0x0400, c) == 7);
+    nes_cart_chr_write(0x0800, 0x77, c);
+    nes_cart_chr_write(0x1FFF, 0x66, c);
+    nes_cart_chr_write(0x0000, 0x55, c);  /* ROM */
+    CHECK(nes_cart_chr_read(0x0800, c) == 0x77 && nes_cart_chr_read(0x1FFF, c) == 0x66);
+    CHECK(nes_cart_chr_read(0x0000, c) == 6);
+    eject(c);
+
+    /* 89, 93, 152: Sunsoft-2 latches */
+    c = insert(89, 8, 16, 0);
+    c->prg[0x1E000] = 0xFF;
+    nes_cart_write(c, 0xE000, 0x9D);
+    CHECK(nes_cart_prg(c, 0x8000) == 2 && nes_cart_chr_read(0x0000, c) == 104);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+    eject(c);
+    c = insert(93, 8, 0, 0);
+    c->prg[0x1E000] = 0xFF;
+    nes_cart_write(c, 0xE000, 0x31);
+    CHECK(nes_cart_prg(c, 0x8000) == 6 && nes_cart_prg(c, 0xC000) == 14);
+    eject(c);
+    c = insert(152, 8, 16, 0);
+    nes_cart_write(c, 0x8000, 0xA3);      /* no bus conflicts */
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && nes_cart_chr_read(0x0000, c) == 24);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_B);
+    nes_cart_write(c, 0x8000, 0x00);
+    CHECK(ppu.mirror == RP2C02_MIRROR_SINGLE_A);
+    eject(c);
+
+    /* 140 JF-11: ..PP CCCC at $6000-$7FFF */
+    c = insert(140, 8, 16, 0);
+    nes_cart_write(c, 0x6000, 0x25);
+    CHECK(nes_cart_prg(c, 0x8000) == 8 && nes_cart_chr_read(0x0000, c) == 40);
+    eject(c);
+
+    /* 76: R2-R5 are 2 KB CHR banks */
+    c = insert(76, 8, 16, 0);
+    nes_cart_write(c, 0x8000, 2);
+    nes_cart_write(c, 0x8001, 5);
+    nes_cart_write(c, 0x8000, 5);
+    nes_cart_write(c, 0x8001, 7);
+    CHECK(nes_cart_chr_read(0x0000, c) == 10 && nes_cart_chr_read(0x0400, c) == 11);
+    CHECK(nes_cart_chr_read(0x1800, c) == 14 && nes_cart_chr_read(0x1C00, c) == 15);
+    eject(c);
+
+    /* 47: MMC3 with a 128 KB / 128 KB outer bank at $6000 */
+    c = insert(47, 16, 32, 0);
+    CHECK(nes_cart_prg(c, 0xE000) == 15);
+    mmc3_reg(c, 2, 5);
+    nes_cart_write(c, 0x6000, 1);
+    CHECK(nes_cart_prg(c, 0xE000) == 31 && nes_cart_chr_read(0x1000, c) == 133);
+    eject(c);
+
+    /* 159: write a byte to the EEPROM, read it back */
+    c = insert(159, 8, 16, 0);
+    CHECK(c->info.has_battery && ee_out(c) == 1);
+    ee_start(c);
+    CHECK(ee_byte_out(c, 3 << 0 | 0x00) == 0);        /* address 3, write */
+    CHECK(ee_byte_out(c, 0x5A) == 0);
+    CHECK(ee_byte_out(c, 0xC3) == 0);                 /* address 4 */
+    ee_stop(c);
+    CHECK(c->prg_ram[3] == 0x5A && c->prg_ram[4] == 0xC3);
+    ee_start(c);
+    CHECK(ee_byte_out(c, 3 | 0x80) == 0);             /* address 3, read */
+    uint8_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint8_t)(ee_bit(c, 1) << i);
+    ee_bit(c, 0);                                     /* acknowledge: more */
+    uint8_t w = 0;
+    for (int i = 0; i < 8; i++) w |= (uint8_t)(ee_bit(c, 1) << i);
+    ee_bit(c, 1);
+    ee_stop(c);
+    CHECK(v == 0x5A && w == 0xC3);
+    eject(c);
+
+    /* 105 NWC: 32 KB banks of the first chip until the timer's reset is
+     * toggled, then MMC1 on the second; the timer's IRQ */
+    c = insert(105, 16, 0, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 0 && nes_cart_ticks(c));
+    mmc1_load(c, 0xA000, 0x00);
+    mmc1_load(c, 0xA000, 0x10);
+    CHECK(c->m.mmc1x.init == 2);
+    mmc1_load(c, 0xA000, 0x02);           /* first chip, bank 1; timer runs */
+    CHECK(nes_cart_prg(c, 0x8000) == 4 && nes_cart_prg(c, 0xE000) == 7);
+    c->m.mmc1x.counter = 0x20000000u - 2u;
+    nes_cart_tick(c);
+    CHECK(!c->irq);
+    nes_cart_tick(c);
+    CHECK(c->irq);
+    mmc1_load(c, 0xA000, 0x18);           /* second chip; timer held */
+    CHECK(!c->irq && c->m.mmc1x.counter == 0);
+    mmc1_load(c, 0xE000, 0x03);
+    CHECK(nes_cart_prg(c, 0x8000) == 22 && nes_cart_prg(c, 0xC000) == 30);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -942,6 +1071,7 @@ int main(void) {
     test_vrc_variants();
     test_discrete_boards();
     test_more_boards();
+    test_last_boards();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

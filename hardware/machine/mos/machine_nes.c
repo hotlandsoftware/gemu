@@ -1018,6 +1018,9 @@ static void nes_install_mapper_hooks(NesState *s) {
 
 /* ── Machine lifecycle ───────────────────────────────────────────────────── */
 
+/* The board option nwc_dips, for mapper 105's timer (NesCart's dip) */
+static uint8_t g_nwc_dips = 4;
+
 void nes_reset(NesState *s) {
     rp2c02_reset(&s->ppu);
     if (s->fds_enabled) {
@@ -1035,6 +1038,7 @@ void nes_reset(NesState *s) {
     s->apu_deadline = s->ppu_deadline = 0;
 
     /* The board's banks before mos6502_reset reads the reset vector */
+    s->cart.dip = g_nwc_dips;
     nes_cart_reset(&s->cart);
     nes_maps_sync(s);
     s->cart_irq = s->cart.irq;
@@ -2046,6 +2050,8 @@ static void nes_board_post_load(GemuDevice *d) {
  * whichever of these devices has the option (gemu_opts_route()). */
 static const GemuOptionDef nes_board_opts[] = {
     { "dips", "VS. System DIP switches SW1 1-8, as a byte", GEMU_OPT_INT, "0", 0, 255, NULL },
+    { "nwc_dips", "Nintendo World Championships 1990's timer DIP switches 4-1 "
+      "(5:00 + n x 18.75 s at NTSC speed; the contest's 4 = 6:15)", GEMU_OPT_INT, "4", 0, 15, NULL },
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
 static const GemuOptionDef nes_apu_opts[] = {
@@ -2156,6 +2162,7 @@ static bool nes_core_build(NesState *s) {
         s->apu.frame_irq_enabled = gemu_opt_bool(c->apu, "frame_irq");
         if (!gemu_opt_bool(c->ppu, "odd_frame_skip")) s->ppu.no_odd_skip = true;
         if (s->cfg->is_arcade) s->vs_dip = (uint8_t)gemu_opt_int(c->board, "dips");
+        g_nwc_dips = (uint8_t)gemu_opt_int(c->board, "nwc_dips");
     }
     if (!ok) {   /* before init, which clears the reason (a bad setting, say) */
         fprintf(stderr, "nes: core machine: %s\n", gemu_machine_error(c->machine)[0]
