@@ -1,8 +1,9 @@
 /*
  * A list to pick one item from, for the native Win32 window (-display
- * win32): which ROM of an archive to load.  A plain list box (no common
- * controls, so every Windows has it), Load and Cancel; Enter or a
- * double-click loads, Esc cancels.
+ * win32): which ROM of an archive to load, which device to plug in.  A
+ * plain list box (no common controls, so every Windows has it), the accept
+ * button (Load, Add...) and Cancel; Enter or a double-click accepts, Esc
+ * cancels.
  *
  * Modal, with its own message loop, as input_dialog_win32.c: the machine
  * waits while it's open.
@@ -70,7 +71,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int gemu_list_dialog_win32(void *owner_hwnd, const char *title, const char *prompt,
-                           char *const *items, int n, int sel) {
+                           const char *accept, char *const *items, int n, int sel) {
     HWND owner = owner_hwnd;
     HINSTANCE inst = GetModuleHandleW(NULL);
     static bool registered;
@@ -124,7 +125,9 @@ int gemu_list_dialog_win32(void *owner_hwnd, const char *title, const char *prom
     /* Long names scroll sideways; the bar shows only when one doesn't fit. */
     SendMessageW(d.list, LB_SETHORIZONTALEXTENT, (WPARAM)(widest + 8), 0);
     SendMessageW(d.list, LB_SETCURSEL, (WPARAM)(sel >= 0 && sel < n ? sel : 0), 0);
-    d.b_load   = gemu_win32_control(d.hwnd, 0, L"BUTTON", "&Load", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
+    char accept_label[48];
+    snprintf(accept_label, sizeof(accept_label), "&%s", accept && *accept ? accept : "Load");
+    d.b_load   = gemu_win32_control(d.hwnd, 0, L"BUTTON", accept_label, WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
     d.b_cancel = gemu_win32_control(d.hwnd, 0, L"BUTTON", "Cancel", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL);
     SetWindowLongPtrW(d.hwnd, GWLP_USERDATA, (LONG_PTR)&d);
     layout(&d);

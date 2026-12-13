@@ -9,7 +9,7 @@ VNC clients (`-vnc`) and `screendump` see just the emulated screen.
 |---------|-------|
 | Machine | Pause, Reset, Screenshot (`gemu-YYYYMMDD-HHMMSS.png`), Quit |
 | Blocks  | one submenu per drive (`floppy0: disk.img`): Change..., Eject, Flip disk |
-| Input   | one entry per input device (`nes-controller`, `nes-controller (2)`, ...) to remap its keys and controller; Reset bindings to defaults. Hidden when the machine has no remappable input (SDL) |
+| Input   | Add device... (pick a device from a list, then the port when it fits more than one; what's in that port comes out first); one submenu per port (titled with what's plugged in): Change device... (a list of what that port takes) and Unplug; one entry per input device (`nes-controller`, `nes-controller (2)`, ...) to remap its keys and controller; Reset bindings to defaults. Hidden when the machine has neither ports nor remappable input (SDL) |
 | Debug   | Hex Editor (machines that have one); Game Genie... on the NES/Famicom: a code manager like FCE Ultra's - codes with on/off checkboxes, Name/Code/Address/Value/Compare fields that encode and decode as you type, Add/Update/Delete; codes are saved per game |
 | View    | which monitor the window shows, on machines with several (e.g. an IBM 5150 with CGA + MDA); Ctrl+Alt+1..9. Detach ... to new window gives the current monitor its own window (closing it brings the monitor back) |
 | Netplay | NES/Famicom: Connect... and Lobby... open the netplay window (server, lobby, chat - see docs/netplay.md); Disconnect |

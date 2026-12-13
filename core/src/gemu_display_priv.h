@@ -50,10 +50,11 @@ struct GemuDisplay {
     void (*ui_set_scale)(struct GemuDisplay *, int scale);
     void (*ui_choose_file)(struct GemuDisplay *, const char *title,
                            void (*done)(void *ud, const char *path), void *ud);
-    /* pick one of items[n] (sel highlighted): done(ud, its index, or -1
-     * when cancelled), exactly once - now, or later from the window */
+    /* pick one of items[n] (sel highlighted), the button that takes it
+     * saying accept ("Load", "Add"...): done(ud, its index, or -1 when
+     * cancelled), exactly once - now, or later from the window */
     void (*ui_choose_item)(struct GemuDisplay *, const char *title, const char *prompt,
-                           char *const *items, int n, int sel,
+                           const char *accept, char *const *items, int n, int sel,
                            void (*done)(void *ud, int index), void *ud);
     void (*ui_about)(struct GemuDisplay *);
     /* Input devices (binding pages): count, menu label, open one */
@@ -219,10 +220,10 @@ void     gemu_pad_bindings_free(GemuPadBindings *pb);
 /* The native window's binding dialog for one page (input_dialog_win32.c):
  * modal over owner (an HWND), every change written to gemu.ini at once. */
 bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *s, int page);
-/* list_dialog_win32.c: pick one of items[n] (sel highlighted); its index,
- * or -1 when cancelled.  Modal. */
+/* list_dialog_win32.c: pick one of items[n] (sel highlighted), with the
+ * accept button's label; its index, or -1 when cancelled.  Modal. */
 int  gemu_list_dialog_win32(void *owner_hwnd, const char *title, const char *prompt,
-                            char *const *items, int n, int sel);
+                            const char *accept, char *const *items, int n, int sel);
 #endif
 #ifdef GEMU_GTK
 /* GTK's (input_dialog_gtk.c), modal over parent (a GtkWindow) */

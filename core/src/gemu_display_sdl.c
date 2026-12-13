@@ -783,10 +783,10 @@ static void ui_choose_file(GemuDisplay *d, const char *title,
 }
 
 static void ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
-                           char *const *items, int n, int sel,
+                           const char *accept, char *const *items, int n, int sel,
                            void (*done)(void *ud, int index), void *ud) {
     SdlBackend *b = d->backend;
-    gemu_menubar_choose_item(b->menubar, title, prompt, items, n, sel, done, ud);
+    gemu_menubar_choose_item(b->menubar, title, prompt, accept, items, n, sel, done, ud);
 }
 
 static int ui_input_pages(GemuDisplay *d) {

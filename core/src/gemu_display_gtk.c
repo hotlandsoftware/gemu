@@ -442,11 +442,13 @@ static void on_row_activated(GtkTreeView *v, GtkTreePath *p, GtkTreeViewColumn *
 }
 
 static void gtk_ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
-                               char *const *items, int n, int sel,
+                               const char *accept, char *const *items, int n, int sel,
                                void (*done)(void *ud, int index), void *ud) {
+    char accept_label[48];
+    snprintf(accept_label, sizeof(accept_label), "_%s", accept && *accept ? accept : "Load");
     GtkWidget *dlg = gtk_dialog_new_with_buttons(title, gtk_parent(d), GTK_DIALOG_MODAL,
                                                  "_Cancel", GTK_RESPONSE_CANCEL,
-                                                 "_Load", GTK_RESPONSE_ACCEPT, NULL);
+                                                 accept_label, GTK_RESPONSE_ACCEPT, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 560, 420);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));

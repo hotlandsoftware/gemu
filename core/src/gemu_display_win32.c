@@ -696,12 +696,12 @@ static void w32_ui_choose_file(GemuDisplay *d, const char *title,
 }
 
 static void w32_ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
-                               char *const *items, int n, int sel,
+                               const char *accept, char *const *items, int n, int sel,
                                void (*done)(void *ud, int index), void *ud) {
     W32Backend *b = d->backend;
     release_all_keys(b);
     int picked = gemu_list_dialog_win32(gemu_video_win32_window(b->video), title, prompt,
-                                        items, n, sel);
+                                        accept, items, n, sel);
     release_all_keys(b);
     done(ud, picked);
 }

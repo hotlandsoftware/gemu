@@ -4,8 +4,9 @@
  *   Machine  Pause, Reset, Screenshot, Quit
  *   Blocks   one submenu per monitor media device: Change..., Eject, Flip
  *            (an archive holding several ROMs: which one, from a list)
- *   Input    Add device, one submenu per input port (plug in or out), one
- *            entry per input device (its bindings), reset bindings
+ *   Input    Add device... (from a list), one submenu per input port (what's
+ *            in it; change or unplug it), one entry per input device (its
+ *            bindings), reset bindings
  *   Debug    Hex Editor (machines that have one)
  *   View     which monitor to show (machines with several)
  *   Netplay  Connect..., Lobby..., Disconnect (machines that can play online)
@@ -65,12 +66,10 @@ static void do_quit(void *ud, int arg) {
 static bool never(void *ud, int arg);
 
 /* ── Input ports ─────────────────────────────────────────────────────────
- * Input > Add device: every device the machine's ports take, by its name in
- * the device catalog, into the first free port it fits (device_add).
- * Input > Port N: the same list, the ones that don't fit that port greyed
- * out with where they go, the one plugged in marked; and Unplug
- * (device_del).  As typed at the monitor (the port titles show the
- * monitor's names for the devices). */
+ * The devices go by their names in the device catalog; plugging in and out
+ * is device_add / device_del, as typed at the monitor (the port titles show
+ * the monitor's names for the devices).  Lists rather than submenus of
+ * every device, so a machine with many stays usable. */
 
 static const GemuDevDesc3 catalog[] = {
 #include "generated/devices.inc"
@@ -113,121 +112,153 @@ static bool port_takes(const GemuInputPort *p, const char *driver) {
     return false;
 }
 
-/* the device numbered `dev` in machine_devices(), or NULL */
-static const char *device_at(GemuDisplay *d, int dev) {
+/* ── Plugging in, from lists ──
+ * Input > Add device... lists every device the machine's ports take; one
+ * that fits several ports then asks which (what's in it comes out first).
+ * Input > Port N > Plug in... lists only what that port takes.  The
+ * machine is paused while a list is up (SDL draws it in the window), as for
+ * an archive's ROMs. */
+typedef struct {
+    GemuDisplay *d;
+    int    port;                       /* the port asked for; -1: any */
+    char   driver[48];                 /* step 2: the device picked */
     const char *devs[MAX_INPUT_DEVICES];
-    int n = machine_devices(d->monitor, devs);
-    return dev >= 0 && dev < n ? devs[dev] : NULL;
+    int    ports[128];                 /* step 2: the ports offered */
+    char  *items[MAX_INPUT_DEVICES > 128 ? MAX_INPUT_DEVICES : 128];
+    int    n;
+    bool   resume;                     /* paused for the list: "cont" after */
+} DevicePick;
+
+static void pick_items_free(DevicePick *p) {
+    for (int i = 0; i < p->n; i++) free(p->items[i]);
+    p->n = 0;
 }
 
-/* A free port that takes driver, or -1. */
-static int free_port_for(GemuMonitor *mon, const char *driver) {
-    for (int i = 0; i < gemu_monitor_input_port_count(mon); i++) {
-        const GemuInputPort *p = gemu_monitor_input_port_get(mon, i);
-        if (!p->driver[0] && port_takes(p, driver)) return i;
-    }
-    return -1;
+static void pick_finish(DevicePick *p) {
+    pick_items_free(p);
+    if (p->resume) gemu_monitor_enqueue_command(p->d->monitor, "cont");
+    free(p);
 }
 
-/* Input > Add device: arg = the device's number */
-static void add_device(void *ud, int arg) {
-    GemuDisplay *d = ud;
-    const char *drv = device_at(d, arg);
-    if (!drv) return;
-    char cmd[96];
-    snprintf(cmd, sizeof(cmd), "device_add %s", drv);
-    gemu_monitor_enqueue_command(d->monitor, cmd);
-}
-
-static bool can_add_device(void *ud, int arg) {
-    GemuDisplay *d = ud;
-    const char *drv = device_at(d, arg);
-    return drv && free_port_for(d->monitor, drv) >= 0;
-}
-
-/* Input > Port N: arg = port << 8 | device number + 1 (0: unplug) */
-static const GemuInputPort *port_of(GemuDisplay *d, int arg) {
-    return gemu_monitor_input_port_get(d->monitor, arg >> 8);
-}
-
-static void port_plug(void *ud, int arg) {
-    GemuDisplay *d = ud;
-    const GemuInputPort *p = port_of(d, arg);
-    const char *drv = (arg & 0xFF) ? device_at(d, (arg & 0xFF) - 1) : NULL;
-    if (!p || ((arg & 0xFF) && !drv)) return;
-    if (drv && strcasecmp(p->driver, drv) == 0) return;   /* already in */
+static void plug_into(GemuDisplay *d, int port, const char *driver) {
+    const GemuInputPort *p = gemu_monitor_input_port_get(d->monitor, port);
+    if (!p || strcasecmp(p->driver, driver) == 0) return;   /* already in */
     char cmd[128];
     if (p->driver[0]) {         /* something else is in it: out first */
         snprintf(cmd, sizeof(cmd), "device_del %s", p->id[0] ? p->id : p->name);
         gemu_monitor_enqueue_command(d->monitor, cmd);
     }
-    if (drv) {
-        snprintf(cmd, sizeof(cmd), "device_add %s,bus=%s", drv, p->name);
-        gemu_monitor_enqueue_command(d->monitor, cmd);
-    }
+    snprintf(cmd, sizeof(cmd), "device_add %s,bus=%s", driver, p->name);
+    gemu_monitor_enqueue_command(d->monitor, cmd);
 }
 
-static bool port_has(void *ud, int arg) {
-    const GemuInputPort *p = port_of(ud, arg);
-    const char *drv = device_at(ud, (arg & 0xFF) - 1);
-    return p && drv && strcasecmp(p->driver, drv) == 0;
+static const char *port_label(const GemuInputPort *p) { return p->label ? p->label : p->name; }
+
+static void port_picked(void *ud, int index) {
+    DevicePick *p = ud;
+    if (index >= 0 && index < p->n) plug_into(p->d, p->ports[index], p->driver);
+    pick_finish(p);
+}
+
+static void device_picked(void *ud, int index) {
+    DevicePick *p = ud;
+    GemuDisplay *d = p->d;
+    if (index < 0 || index >= p->n) { pick_finish(p); return; }
+    snprintf(p->driver, sizeof(p->driver), "%s", p->devs[index]);
+    pick_items_free(p);
+    if (p->port >= 0) { plug_into(d, p->port, p->driver); pick_finish(p); return; }
+    /* the ports it fits; one alone: straight in */
+    int sel = -1;
+    for (int i = 0; i < gemu_monitor_input_port_count(d->monitor) && p->n < 128; i++) {
+        const GemuInputPort *port = gemu_monitor_input_port_get(d->monitor, i);
+        if (!port_takes(port, p->driver)) continue;
+        char item[200];
+        snprintf(item, sizeof(item), "%s: %s", port_label(port),
+                 port->driver[0] ? port->driver : "(empty)");
+        if (!port->driver[0] && sel < 0) sel = p->n;
+        p->ports[p->n] = i;
+        p->items[p->n++] = strdup(item);
+    }
+    if (p->n == 1) {
+        plug_into(d, p->ports[0], p->driver);
+        pick_finish(p);
+        return;
+    }
+    if (p->n == 0) { pick_finish(p); return; }
+    char prompt[120];
+    snprintf(prompt, sizeof(prompt), "Plug %s into which port?", p->driver);
+    d->ui_choose_item(d, "Add device", prompt, "Plug in", p->items, p->n,
+                      sel < 0 ? 0 : sel, port_picked, p);
+}
+
+/* arg: the port, or -1 for any */
+static void pick_device(void *ud, int arg) {
+    GemuDisplay *d = ud;
+    if (!d->ui_choose_item) return;
+    DevicePick *p = calloc(1, sizeof(*p));
+    if (!p) return;
+    p->d = d;
+    p->port = arg;
+    const char *all[MAX_INPUT_DEVICES];
+    int n_all = machine_devices(d->monitor, all);
+    const GemuInputPort *only = arg >= 0 ? gemu_monitor_input_port_get(d->monitor, arg) : NULL;
+    int sel = 0;
+    for (int k = 0; k < n_all; k++) {
+        if (only && !port_takes(only, all[k])) continue;
+        char title[96];
+        device_title(all[k], title, sizeof(title));
+        if (only && strcasecmp(only->driver, all[k]) == 0) sel = p->n;
+        p->devs[p->n] = all[k];
+        p->items[p->n++] = strdup(title);
+    }
+    if (p->n == 0) { free(p); return; }
+    char prompt[160];
+    if (only) snprintf(prompt, sizeof(prompt), "Plug which device into %s?", port_label(only));
+    else      snprintf(prompt, sizeof(prompt), "Plug in which device?");
+    p->resume = !gemu_monitor_is_paused(d->monitor);
+    if (p->resume) gemu_monitor_enqueue_command(d->monitor, "stop");
+    d->ui_choose_item(d, "Add device", prompt, only ? "Plug in" : "Add", p->items, p->n, sel,
+                      device_picked, p);
+}
+
+static bool can_pick(void *ud, int arg) {
+    (void)arg;
+    return ((GemuDisplay *)ud)->ui_choose_item != NULL;
+}
+
+/* Input > Port N: arg = the port */
+static void port_unplug(void *ud, int arg) {
+    GemuDisplay *d = ud;
+    const GemuInputPort *p = gemu_monitor_input_port_get(d->monitor, arg);
+    if (!p || !p->driver[0]) return;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "device_del %s", p->id[0] ? p->id : p->name);
+    gemu_monitor_enqueue_command(d->monitor, cmd);
 }
 
 static bool port_not_empty(void *ud, int arg) {
-    const GemuInputPort *p = port_of(ud, arg);
+    const GemuInputPort *p = gemu_monitor_input_port_get(((GemuDisplay *)ud)->monitor, arg);
     return p && p->driver[0];
 }
 
-/* Where a device that doesn't fit port `self` goes: "Port 2 only". */
-static void where_it_goes(GemuMonitor *mon, int self, const char *driver, char *out, size_t len) {
-    int fits = -1, n_fits = 0;
-    for (int i = 0; i < gemu_monitor_input_port_count(mon); i++)
-        if (i != self && port_takes(gemu_monitor_input_port_get(mon, i), driver)) {
-            fits = i;
-            n_fits++;
-        }
-    if (n_fits == 1) {
-        const GemuInputPort *p = gemu_monitor_input_port_get(mon, fits);
-        snprintf(out, len, "%s only", p->label ? p->label : p->name);
-    } else {
-        snprintf(out, len, "other ports");
-    }
-}
-
+/* Input: Add device..., then one submenu per port (its title says what's
+ * in it): Plug in... (or Change device...) and Unplug. */
 static void add_port_menus(GemuDisplay *d, GemuMenu *input) {
-    const char *devs[MAX_INPUT_DEVICES];
-    int n_devs = machine_devices(d->monitor, devs);
-    char title[96];
-
-    GemuMenu *add = gemu_menu_add_submenu(input, "Add device");
-    for (int k = 0; k < n_devs; k++) {
-        device_title(devs[k], title, sizeof(title));
-        GemuMenuItem *it = gemu_menu_add(add, GEMU_MENU_ACTION, title, add_device, d, k);
-        it->enabled = can_add_device;
-        if (free_port_for(d->monitor, devs[k]) < 0)
-            snprintf(it->shortcut, sizeof(it->shortcut), "no free port");
-    }
+    GemuMenuItem *it = gemu_menu_add(input, GEMU_MENU_ACTION, "Add device...", pick_device, d, -1);
+    it->enabled = can_pick;
     gemu_menu_add_separator(input);
 
     int n = gemu_monitor_input_port_count(d->monitor);
     for (int i = 0; i < n && i < 128; i++) {
         const GemuInputPort *p = gemu_monitor_input_port_get(d->monitor, i);
         char label[96];
-        snprintf(label, sizeof(label), "%s: %s", p->label ? p->label : p->name,
+        snprintf(label, sizeof(label), "%s: %s", port_label(p),
                  p->driver[0] ? p->driver : "(empty)");
         GemuMenu *sub = gemu_menu_add_submenu(input, label);
-        for (int k = 0; k < n_devs && k < 254; k++) {
-            device_title(devs[k], title, sizeof(title));
-            GemuMenuItem *it = gemu_menu_add(sub, GEMU_MENU_RADIO, title,
-                                             port_plug, d, i << 8 | (k + 1));
-            it->checked = port_has;
-            if (!port_takes(p, devs[k])) {
-                it->enabled = never;
-                where_it_goes(d->monitor, i, devs[k], it->shortcut, sizeof(it->shortcut));
-            }
-        }
-        gemu_menu_add_separator(sub);
-        GemuMenuItem *it = gemu_menu_add(sub, GEMU_MENU_ACTION, "Unplug", port_plug, d, i << 8);
+        it = gemu_menu_add(sub, GEMU_MENU_ACTION, p->driver[0] ? "Change device..." : "Plug in...",
+                           pick_device, d, i);
+        it->enabled = can_pick;
+        it = gemu_menu_add(sub, GEMU_MENU_ACTION, "Unplug", port_unplug, d, i);
         it->enabled = port_not_empty;
     }
 }
@@ -300,7 +331,7 @@ static bool archive_pick(GemuDisplay *d, const char *media_name, const char *arc
     snprintf(prompt, sizeof(prompt), "%s holds %d files. Load which one?", base, n);
     p->resume = !gemu_monitor_is_paused(d->monitor);
     if (p->resume) gemu_monitor_enqueue_command(d->monitor, "stop");
-    d->ui_choose_item(d, "Choose a ROM", prompt, names, n, sel < 0 ? 0 : sel, archive_picked, p);
+    d->ui_choose_item(d, "Choose a ROM", prompt, "Load", names, n, sel < 0 ? 0 : sel, archive_picked, p);
     return true;
 }
 

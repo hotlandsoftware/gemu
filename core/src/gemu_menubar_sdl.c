@@ -95,6 +95,7 @@ struct GemuMenubar {
      * list_done gets the one picked, or -1 */
     void        (*list_done)(void *ud, int index);
     void         *list_ud;
+    char          list_accept[32];   /* its button: "Load", "Add"... */
 };
 
 /* ── Drawing helpers ─────────────────────────────────────────────────────── */
@@ -456,7 +457,7 @@ static void draw_file(GemuMenubar *mb, SDL_Renderer *r) {
     int bw = 10 * GLYPH_W * sc, bh = (GLYPH_H + 8) * sc, by = mb->dlg_rect.y + h - bh - 12 * sc;
     mb->btn_rect[0] = (SDL_Rect){ mb->dlg_rect.x + w - 2 * bw - 28 * sc, by, bw, bh };
     mb->btn_rect[1] = (SDL_Rect){ mb->dlg_rect.x + w - bw - 14 * sc, by, bw, bh };
-    button(mb, r, mb->btn_rect[0], mb->dialog == DLG_LIST ? "Load" : "Open", true);
+    button(mb, r, mb->btn_rect[0], mb->dialog == DLG_LIST ? mb->list_accept : "Open", true);
     button(mb, r, mb->btn_rect[1], "Cancel", false);
 }
 
@@ -590,7 +591,7 @@ void gemu_menubar_choose_file(GemuMenubar *mb, const char *title,
 }
 
 void gemu_menubar_choose_item(GemuMenubar *mb, const char *title, const char *prompt,
-                              char *const *items, int n, int sel,
+                              const char *accept, char *const *items, int n, int sel,
                               void (*done)(void *ud, int index), void *ud) {
     if (!mb) { done(ud, -1); return; }
     if (mb->dialog == DLG_LIST) dialog_close(mb, -1);   /* one at a time */
@@ -600,6 +601,7 @@ void gemu_menubar_choose_item(GemuMenubar *mb, const char *title, const char *pr
     mb->dialog = DLG_LIST;
     snprintf(mb->dlg_title, sizeof(mb->dlg_title), "%s", title);
     snprintf(mb->dlg_text, sizeof(mb->dlg_text), "%s", prompt ? prompt : "");
+    snprintf(mb->list_accept, sizeof(mb->list_accept), "%s", accept && *accept ? accept : "Load");
     mb->n_files = n < MAX_FILES ? n : MAX_FILES;
     for (int i = 0; i < mb->n_files; i++) {
         snprintf(mb->files[i].name, sizeof(mb->files[i].name), "%s", items[i]);
