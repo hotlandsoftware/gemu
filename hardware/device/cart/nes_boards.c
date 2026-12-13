@@ -7,7 +7,9 @@
  *   29 Sealie Computing   30 UNROM 512            31 NSF-style 4K banks
  *   32 Irem G-101         33 Taito TC0190         36 TXC 01-22000-400
  *   38 Bit Corp PCI556    39 Study & Game 32-in-1 40 NTDEC 2722
- *   64 Tengen RAMBO-1
+ *   64 Tengen RAMBO-1     68 Sunsoft-4            75 Konami VRC1
+ *   80 Taito X1-005       82 Taito X1-017         88 Namco 3433
+ *   163 Nanjing FC-001
  *   69 Sunsoft FME-7      70 Bandai 74161         71 Camerica
  *   78 Irem/Jaleco 74161  79 AVE NINA-03/06       87 Jaleco/Konami CHR
  *   95 Namco 3425         112 NTDEC/Asder         113 NINA-03/06 multicart
@@ -634,14 +636,17 @@ static bool jaleco87_write(NesCart *c, uint16_t addr, uint8_t val) {
 static const NesMapper jaleco87 = BOARD(87, "Jaleco/Konami CHR",
     .reset = board_reset32, .write = jaleco87_write);
 
-/* ── 95, 206: Namco 108 family: $8000 select, $8001 data ─────────────────── */
+/* ── 88, 95, 206: Namco 108 family: $8000 select, $8001 data ────────────── */
 
 static void namco108_update(NesCart *c) {
     uint8_t *r = c->m.board.regs;
     uint8_t mask = c->info.mapper == 95 ? 0x1Fu : 0x3Fu;   /* 95: bit 5 is the nametable */
+    /* 88: CHR A16 is PPU A12 - the 2 KB banks in the first 64 KB, the
+     * 1 KB banks in the second */
+    uint8_t hi = c->info.mapper == 88 ? 0x40u : 0u;
     nc_chr2(c, 0, (r[0] & mask) >> 1);
     nc_chr2(c, 1, (r[1] & mask) >> 1);
-    for (int i = 0; i < 4; i++) nc_chr1(c, 4 + i, r[2 + i] & mask);
+    for (int i = 0; i < 4; i++) nc_chr1(c, 4 + i, (r[2 + i] & mask) | hi);
     nc_prg8(c, 0, r[6] & 0x0Fu);
     nc_prg8(c, 1, r[7] & 0x0Fu);
     nc_prg8(c, 2, nc_last_8k(c) - 1u);
@@ -673,6 +678,8 @@ static const NesMapper namco3425 = BOARD(95, "Namco 3425",
     .reset = namco108_reset, .write = namco108_write,
     .nt_read = board_nt_read, .nt_write = board_nt_write);
 static const NesMapper namco108 = BOARD(206, "Namco 108/118",
+    .reset = namco108_reset, .write = namco108_write);
+static const NesMapper namco3433 = BOARD(88, "Namco 3433/3443",
     .reset = namco108_reset, .write = namco108_write);
 
 /* ── 112: NTDEC / Asder ──────────────────────────────────────────────────── */
@@ -1195,6 +1202,243 @@ static const NesMapper ntdec2722 = BOARD(40, "NTDEC 2722",
     .reset = ntdec2722_reset, .write = ntdec2722_write, .read = ntdec2722_read,
     .tick = ntdec2722_tick);
 
+/* ── 68: Sunsoft-4 ──────────────────────────────────────────────────────────
+ *   $8000/$9000/$A000/$B000  2 KB CHR banks
+ *   $C000/$D000  CHR ROM 1 KB banks used as nametables (bit 7 forced on)
+ *   $E000  .... R.MM: R nametables from CHR ROM; MM V, H, one-screen A, B
+ *   $F000  ...E PPPP: 16 KB PRG at $8000 (the last at $C000), E PRG-RAM
+ * regs[0] $C000, regs[1] $D000, regs[2] $E000.  (Nantettatte!! Baseball's
+ * option ROM cartridge and licensing timer are not emulated.) */
+
+/* The CIRAM page (0/1) a nametable quadrant gets from MM */
+static unsigned sunsoft4_page(const NesCart *c, unsigned q) {
+    switch (c->m.board.regs[2] & 3u) {
+    case 0:  return q & 1u;
+    case 1:  return q >> 1;
+    case 2:  return 0;
+    default: return 1;
+    }
+}
+
+static uint8_t sunsoft4_nt_read(NesCart *c, uint16_t addr) {
+    unsigned p = sunsoft4_page(c, (addr >> 10) & 3u);
+    if (c->m.board.regs[2] & 0x10u) {
+        unsigned bank = (c->m.board.regs[p] | 0x80u) % nc_chr_1k(c);
+        return c->chr[bank * 0x400u + (addr & 0x3FFu)];
+    }
+    return c->ppu->vram[p * 0x400u + (addr & 0x3FFu)];
+}
+
+static void sunsoft4_nt_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (c->m.board.regs[2] & 0x10u) return;   /* ROM */
+    c->ppu->vram[sunsoft4_page(c, (addr >> 10) & 3u) * 0x400u + (addr & 0x3FFu)] = val;
+}
+
+static void sunsoft4_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.regs[2] = c->info.mirror == RP2C02_MIRROR_VERTICAL ? 0 : 1;
+}
+
+static bool sunsoft4_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    NesBoard *b = &c->m.board;
+    switch (addr & 0xF000u) {
+    case 0x8000: case 0x9000: case 0xA000: case 0xB000:
+        nc_chr2(c, (int)((addr - 0x8000u) >> 12), val);
+        break;
+    case 0xC000: b->regs[0] = val; break;
+    case 0xD000: b->regs[1] = val; break;
+    case 0xE000: b->regs[2] = val; break;
+    default:
+        nc_prg16(c, 0, val & 0x0Fu);
+        b->prg6_ram = (val & 0x10u) != 0;
+        break;
+    }
+    return true;
+}
+
+static const NesMapper sunsoft4 = BOARD(68, "Sunsoft-4",
+    .reset = sunsoft4_reset, .write = sunsoft4_write, .prg_ram = board_prg_ram,
+    .nt_read = sunsoft4_nt_read, .nt_write = sunsoft4_nt_write);
+
+/* ── 75: Konami VRC1 ────────────────────────────────────────────────────────
+ *   $8000/$A000/$C000  8 KB PRG banks ($E000 the last)
+ *   $9000  .... .BAM: M horizontal mirroring; A, B bit 4 of the CHR banks
+ *   $E000/$F000  4 KB CHR banks at $0000/$1000, low 4 bits
+ * regs[0] $9000, regs[1] $E000, regs[2] $F000. */
+
+static void vrc1_chr(NesCart *c) {
+    uint8_t *r = c->m.board.regs;
+    nc_chr4(c, 0, (r[1] & 0x0Fu) | ((r[0] & 2u) << 3));
+    nc_chr4(c, 1, (r[2] & 0x0Fu) | ((r[0] & 4u) << 2));
+}
+
+static bool vrc1_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x8000) return false;
+    uint8_t *r = c->m.board.regs;
+    switch (addr & 0xF000u) {
+    case 0x8000: nc_prg8(c, 0, val & 0x0Fu); break;
+    case 0xA000: nc_prg8(c, 1, val & 0x0Fu); break;
+    case 0xC000: nc_prg8(c, 2, val & 0x0Fu); break;
+    case 0x9000: r[0] = val; nc_mirror_hv(c, val & 1u); vrc1_chr(c); break;
+    case 0xE000: r[1] = val; vrc1_chr(c); break;
+    case 0xF000: r[2] = val; vrc1_chr(c); break;
+    default: break;
+    }
+    return true;
+}
+
+static const NesMapper vrc1 = BOARD(75, "Konami VRC1",
+    .reset = board_reset, .write = vrc1_write);
+
+/* ── 80, 82: Taito X1-005 and X1-017 ───────────────────────────────────────
+ * Registers at $7EF0-$7EFF (X1-005 ignores A7: also $7E70-$7E7F):
+ *   $7EF0/$7EF1  2 KB CHR banks (bit 0 ignored)   $7EF2-$7EF5  1 KB CHR banks
+ *   $7EF6  bit 0 mirroring: 0 vertical, 1 horizontal; X1-017 bit 1 swaps
+ *          the 2 KB and 1 KB halves
+ *   80     $7EF8/$7EF9 = $A3 enables 128 bytes of RAM at $7F00 (mirrored
+ *          at $7F80); $7EFA/B, $7EFC/D, $7EFE/F 8 KB PRG at $8000, $A000, $C000
+ *   82     $7EF7 = $CA, $7EF8 = $69, $7EF9 = $84 enable RAM at $6000-$67FF,
+ *          $6800-$6FFF, $7000-$73FF; $7EFA-$7EFC PRG banks in bits 5-2
+ *          (its IRQ, which no game uses, is not emulated)
+ * $E000 is the last bank.  The RAM is the cart's PRG-RAM (battery-backed).
+ * regs[0-5] CHR, regs[6] $7EF6, regs[7-9] the RAM enables. */
+
+static void taito_x1_chr(NesCart *c) {
+    uint8_t *r = c->m.board.regs;
+    int big = (c->info.mapper == 82 && (r[6] & 2u)) ? 1 : 0;   /* 2 KB banks' half */
+    nc_chr2(c, big * 2,     r[0] >> 1);
+    nc_chr2(c, big * 2 + 1, r[1] >> 1);
+    for (int i = 0; i < 4; i++) nc_chr1(c, (1 - big) * 4 + i, r[2 + i]);
+}
+
+static bool taito_x1_ram_ok(const NesCart *c, uint16_t addr) {
+    const uint8_t *r = c->m.board.regs;
+    if (c->info.mapper == 80) return addr >= 0x7F00 && r[8] == 0xA3u;
+    if (addr < 0x6800) return r[7] == 0xCAu;
+    if (addr < 0x7000) return r[8] == 0x69u;
+    if (addr < 0x7400) return r[9] == 0x84u;
+    return false;
+}
+
+static uint8_t *taito_x1_ram(NesCart *c, uint16_t addr) {
+    return &c->prg_ram[c->info.mapper == 80 ? (addr & 0x7Fu) : (addr & 0x1FFFu)];
+}
+
+static bool taito_x1_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr < 0x6000 || addr >= 0x8000) return addr >= 0x8000;
+    uint8_t *r = c->m.board.regs;
+    bool x1005 = c->info.mapper == 80;
+    uint16_t reg = x1005 ? (uint16_t)(addr | 0x80u) : addr;
+    if (reg >= 0x7EF0 && reg <= 0x7EFF) {
+        unsigned n = reg & 0x0Fu;
+        if (n <= 5) { r[n] = val; taito_x1_chr(c); }
+        else if (n == 6) { r[6] = val; nc_mirror_hv(c, val & 1u); taito_x1_chr(c); }
+        else if (x1005) {
+            if (n == 8 || n == 9) r[8] = val;
+            else if (n >= 0xA) nc_prg8(c, (int)((n - 0xA) >> 1), val & 0x3Fu);
+        } else {
+            if (n <= 9) r[n] = val;
+            else if (n <= 0xC) nc_prg8(c, (int)(n - 0xA), (val >> 2) & 0x0Fu);
+        }
+        return true;
+    }
+    if (taito_x1_ram_ok(c, addr)) *taito_x1_ram(c, addr) = val;
+    return true;
+}
+
+static bool taito_x1_read(NesCart *c, uint16_t addr, uint8_t *val) {
+    if (addr < 0x6000 || !taito_x1_ram_ok(c, addr)) return false;
+    *val = *taito_x1_ram(c, addr);
+    return true;
+}
+
+static bool taito_x1_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
+    return taito_x1_read((NesCart *)c, addr, val);
+}
+
+static const NesMapper taito_x1005 = BOARD(80, "Taito X1-005",
+    .reset = board_reset, .write = taito_x1_write, .read = taito_x1_read,
+    .peek = taito_x1_peek);
+static const NesMapper taito_x1017 = BOARD(82, "Taito X1-017",
+    .reset = board_reset, .write = taito_x1_write, .read = taito_x1_read,
+    .peek = taito_x1_peek);
+
+/* ── 163: Nanjing FC-001 ────────────────────────────────────────────────────
+ *   $5000 (mask $FF00)  C... PPPP: PRG A18-A15; C auto-switches the CHR
+ *                       RAM's 4 KB halves: CHR A12 = PPU A9 at the last
+ *                       nametable fetch (top half of the screen from the
+ *                       left table, bottom half from the right)
+ *   $5200               .... ..PP: PRG A20-A19
+ *   $5300               .... .A.B: A clear forces PRG A16-A15 to 11; B swaps
+ *                       data bits 0 and 1 of writes to $5000-$5200
+ *   $5100/$5101 (mask $FF01)  .... .F.E: $5100 latches F, $5101 flips it
+ *                       when E is set; read at $5100 (mask $F300) bit 2 = !F
+ * 32 KB PRG, 8 KB CHR RAM, PRG-RAM, mirroring from the solder pads.
+ * regs[0] $5000, regs[1] $5200, regs[2] $5300, regs[3] F, regs[4] the A9
+ * latch. */
+
+static void nanjing_prg(NesCart *c) {
+    uint8_t *r = c->m.board.regs;
+    unsigned bank = ((unsigned)(r[1] & 3u) << 4) | (r[0] & 0x0Fu);
+    if (!(r[2] & 4u)) bank |= 3u;
+    nc_prg32(c, bank);
+}
+
+static void nanjing_reset(NesCart *c) {
+    board_reset(c);
+    c->m.board.prg6_ram = true;
+    nanjing_prg(c);
+}
+
+static bool nanjing_write(NesCart *c, uint16_t addr, uint8_t val) {
+    if (addr >= 0x6000) return addr >= 0x8000;   /* $8000+: ROM; $6000: PRG-RAM */
+    uint8_t *r = c->m.board.regs;
+    if (addr < 0x5000) return false;
+    unsigned page = addr & 0xFF00u;
+    if (page <= 0x5200 && (r[2] & 1u))
+        val = (uint8_t)((val & 0xFCu) | ((val & 1u) << 1) | ((val >> 1) & 1u));
+    switch (page) {
+    case 0x5000: r[0] = val; nanjing_prg(c); break;
+    case 0x5100:
+        if (!(addr & 1u))   r[3] = (val >> 2) & 1u;
+        else if (val & 1u)  r[3] ^= 1u;
+        break;
+    case 0x5200: r[1] = val; nanjing_prg(c); break;
+    case 0x5300: r[2] = val; nanjing_prg(c); break;
+    default: break;
+    }
+    return true;
+}
+
+static bool nanjing_read(NesCart *c, uint16_t addr, uint8_t *val) {
+    if (addr >= 0x6000 || (addr & 0xF300u) != 0x5100u) return false;
+    *val = (uint8_t)(((addr >> 8) & ~4u) | (c->m.board.regs[3] ? 0u : 4u));
+    return true;
+}
+
+static bool nanjing_peek(const NesCart *c, uint16_t addr, uint8_t *val) {
+    return nanjing_read((NesCart *)c, addr, val);
+}
+
+/* A13 rises at the tile fetch and stays up through the attribute fetch
+ * after it: only the former latches */
+static uint8_t nanjing_nt_read(NesCart *c, uint16_t addr) {
+    if ((addr & 0x3FFu) < 0x3C0u) c->m.board.regs[4] = (addr >> 9) & 1u;
+    return board_nt_read(c, addr);
+}
+
+static uint8_t nanjing_chr_read(NesCart *c, uint16_t addr) {
+    if (c->m.board.regs[0] & 0x80u)
+        addr = (uint16_t)((addr & 0x0FFFu) | (c->m.board.regs[4] << 12));
+    return c->chr[addr & 0x1FFFu];
+}
+
+static const NesMapper nanjing = BOARD(163, "Nanjing FC-001",
+    .reset = nanjing_reset, .write = nanjing_write, .read = nanjing_read,
+    .peek = nanjing_peek, .prg_ram = board_prg_ram,
+    .nt_read = nanjing_nt_read, .nt_write = board_nt_write, .chr_read = nanjing_chr_read);
+
 /* ────────────────────────────────────────────────────────────────────────── */
 
 const NesMapper *const nes_boards[] = {
@@ -1203,6 +1447,7 @@ const NesMapper *const nes_boards[] = {
     &txc36, &pci556, &sg32, &ntdec2722, &rambo, &fme7, &bandai74,
     &camerica, &irem78, &nina, &nina_multi, &jaleco87, &namco3425, &namco108,
     &ntdec, &txc, &sachen150, &sachen243, &unrom180, &sunsoft1, &cnrom185,
+    &sunsoft4, &vrc1, &taito_x1005, &taito_x1017, &namco3433, &nanjing,
     NULL,
 };
 

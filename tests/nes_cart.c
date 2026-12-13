@@ -797,6 +797,135 @@ static void test_discrete_boards(void) {
     eject(c);
 }
 
+static void test_more_boards(void) {
+    /* 68 Sunsoft-4: 2 KB CHR, 16 KB PRG + RAM enable, ROM nametables */
+    NesCart *c = insert(68, 8, 32, 0);
+    nes_cart_write(c, 0x9000, 3);
+    nes_cart_write(c, 0xF000, 0x12);
+    CHECK(nes_cart_chr_read(0x0800, c) == 6 && nes_cart_prg(c, 0x8000) == 4);
+    CHECK(nes_cart_prg(c, 0xC000) == 14 && nes_cart_prg_ram_mapped(c));
+    CHECK(nes_cart_wants_nt(c));
+    nes_cart_write(c, 0xE000, 0x01);      /* CIRAM, horizontal */
+    nes_cart_nt_write(0x2400, 0x5A, c);
+    CHECK(ppu.vram[0x000] == 0x5A && nes_cart_nt_read(0x2000, c) == 0x5A);
+    nes_cart_nt_write(0x2800, 0xA5, c);
+    CHECK(ppu.vram[0x400] == 0xA5);
+    nes_cart_write(c, 0xC000, 0x05);      /* bank $85 */
+    nes_cart_write(c, 0xD000, 0x86);
+    nes_cart_write(c, 0xE000, 0x10);      /* CHR ROM, vertical */
+    CHECK(nes_cart_nt_read(0x2000, c) == 0x85 && nes_cart_nt_read(0x2400, c) == 0x86);
+    CHECK(nes_cart_nt_read(0x2800, c) == 0x85);
+    nes_cart_nt_write(0x2000, 0x11, c);   /* ROM */
+    CHECK(ppu.vram[0x000] == 0x5A);
+    nes_cart_write(c, 0xF000, 0x02);
+    CHECK(!nes_cart_prg_ram_mapped(c));
+    eject(c);
+
+    /* 75 VRC1 */
+    c = insert(75, 8, 16, 0);
+    nes_cart_write(c, 0x8000, 3);
+    nes_cart_write(c, 0xA000, 4);
+    nes_cart_write(c, 0xC000, 5);
+    CHECK(nes_cart_prg(c, 0x8000) == 3 && nes_cart_prg(c, 0xA000) == 4);
+    CHECK(nes_cart_prg(c, 0xC000) == 5 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0xE000, 2);
+    nes_cart_write(c, 0xF000, 1);
+    nes_cart_write(c, 0x9000, 0x05);      /* horizontal, CHR1 bit 4 */
+    CHECK(nes_cart_chr_read(0x0000, c) == 8 && nes_cart_chr_read(0x1000, c) == 68);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    eject(c);
+
+    /* 80 Taito X1-005: registers also at $7E7x; 128 bytes of RAM at $7F00 */
+    c = insert(80, 8, 16, 0);
+    nes_cart_write(c, 0x7EFA, 3);
+    nes_cart_write(c, 0x7E7C, 4);         /* A7 ignored */
+    nes_cart_write(c, 0x7EFF, 5);
+    CHECK(nes_cart_prg(c, 0x8000) == 3 && nes_cart_prg(c, 0xA000) == 4);
+    CHECK(nes_cart_prg(c, 0xC000) == 5 && nes_cart_prg(c, 0xE000) == 15);
+    nes_cart_write(c, 0x7EF0, 0x07);      /* 2 KB: bit 0 ignored */
+    nes_cart_write(c, 0x7EF5, 0x21);
+    CHECK(nes_cart_chr_read(0x0400, c) == 7 && nes_cart_chr_read(0x1C00, c) == 0x21);
+    nes_cart_write(c, 0x7EF6, 1);
+    CHECK(ppu.mirror == RP2C02_MIRROR_HORIZONTAL);
+    nes_cart_write(c, 0x7F05, 0x42);      /* RAM disabled */
+    CHECK(nes_cart_read(c, 0x7F05, 0xEE) == 0xEE);
+    nes_cart_write(c, 0x7EF8, 0xA3);
+    nes_cart_write(c, 0x7F05, 0x42);
+    CHECK(nes_cart_read(c, 0x7F85, 0) == 0x42 && c->prg_ram[5] == 0x42);
+    eject(c);
+
+    /* 82 Taito X1-017: PRG in bits 5-2, CHR halves swap, three RAM areas */
+    c = insert(82, 8, 16, 0);
+    nes_cart_write(c, 0x7EFA, 3 << 2);
+    nes_cart_write(c, 0x7EFC, 5 << 2);
+    CHECK(nes_cart_prg(c, 0x8000) == 3 && nes_cart_prg(c, 0xC000) == 5);
+    nes_cart_write(c, 0x7EF0, 0x08);
+    nes_cart_write(c, 0x7EF2, 0x31);
+    CHECK(nes_cart_chr_read(0x0000, c) == 8 && nes_cart_chr_read(0x1000, c) == 0x31);
+    nes_cart_write(c, 0x7EF6, 2);         /* swap halves, vertical */
+    CHECK(nes_cart_chr_read(0x1000, c) == 8 && nes_cart_chr_read(0x0000, c) == 0x31);
+    CHECK(ppu.mirror == RP2C02_MIRROR_VERTICAL);
+    nes_cart_write(c, 0x7EF8, 0x69);
+    nes_cart_write(c, 0x6000, 1);
+    nes_cart_write(c, 0x6800, 2);
+    CHECK(nes_cart_read(c, 0x6000, 0xEE) == 0xEE && nes_cart_read(c, 0x6800, 0) == 2);
+    nes_cart_write(c, 0x7EF7, 0xCA);
+    nes_cart_write(c, 0x6000, 1);
+    CHECK(nes_cart_read(c, 0x6000, 0) == 1 && nes_cart_read(c, 0x7400, 0xEE) == 0xEE);
+    eject(c);
+
+    /* 88: the 1 KB banks in the second 64 KB of CHR */
+    c = insert(88, 8, 16, 0);
+    nes_cart_write(c, 0x8000, 0);
+    nes_cart_write(c, 0x8001, 0x44);
+    nes_cart_write(c, 0x8000, 2);
+    nes_cart_write(c, 0x8001, 0x05);
+    CHECK(nes_cart_chr_read(0x0000, c) == 4 && nes_cart_chr_read(0x1000, c) == 0x45);
+    eject(c);
+
+    /* 118 TxSROM: CHR bank bit 7 is the nametable's CIRAM page */
+    c = insert(118, 8, 16, 0);
+    CHECK(nes_cart_wants_nt(c));
+    mmc3_reg(c, 0, 0x80);
+    mmc3_reg(c, 1, 0x00);
+    nes_cart_nt_write(0x2400, 0x12, c);
+    nes_cart_nt_write(0x2800, 0x34, c);
+    CHECK(ppu.vram[0x400] == 0x12 && ppu.vram[0x000] == 0x34);
+    mmc3_reg(c, 0x82, 0x80);              /* inverted: R2 for $2000 */
+    CHECK(nes_cart_nt_read(0x2000, c) == 0x12 && nes_cart_nt_read(0x2400, c) == 0x34);
+    eject(c);
+
+    /* 163: PRG bank 3 at power-on; the F latch; auto CHR switching */
+    c = insert(163, 32, 0, 0);
+    CHECK(nes_cart_prg(c, 0x8000) == 12);
+    nes_cart_write(c, 0x5000, 0x04);      /* A clear: |3 */
+    CHECK(nes_cart_prg(c, 0x8000) == 28);
+    nes_cart_write(c, 0x5300, 0x04);
+    CHECK(nes_cart_prg(c, 0x8000) == 16);
+    nes_cart_write(c, 0x5301, 0x05);      /* swap D0/D1 on $5000-$5200 */
+    nes_cart_write(c, 0x5000, 0x01);
+    CHECK(nes_cart_prg(c, 0x8000) == 8);
+    nes_cart_write(c, 0x5300, 0x04);
+    nes_cart_write(c, 0x5200, 0x01);
+    nes_cart_write(c, 0x5000, 0x00);
+    CHECK(nes_cart_prg(c, 0x8000) == 0);  /* 16 x 32 KB wraps in 512 KB */
+    nes_cart_write(c, 0x5100, 0x04);      /* F = 1 */
+    CHECK(!(nes_cart_read(c, 0x5500, 0) & 4u));
+    nes_cart_write(c, 0x5101, 0x01);      /* flip */
+    CHECK(nes_cart_read(c, 0x5100, 0) & 4u);
+    nes_cart_chr_write(0x0010, 0x0A, c);
+    nes_cart_chr_write(0x1010, 0x0B, c);
+    nes_cart_write(c, 0x5000, 0x80);
+    nes_cart_nt_read(0x2000, c);          /* top half: left table */
+    CHECK(nes_cart_chr_read(0x1010, c) == 0x0A);
+    nes_cart_nt_read(0x2200, c);          /* bottom half: right table */
+    nes_cart_nt_read(0x23C0, c);          /* (the attribute fetch doesn't latch) */
+    CHECK(nes_cart_chr_read(0x0010, c) == 0x0B);
+    nes_cart_write(c, 0x5000, 0x00);
+    CHECK(nes_cart_chr_read(0x0010, c) == 0x0A);
+    eject(c);
+}
+
 int main(void) {
     test_load();
     test_uxrom_cnrom();
@@ -812,6 +941,7 @@ int main(void) {
     test_mmc4_mmc3_variants();
     test_vrc_variants();
     test_discrete_boards();
+    test_more_boards();
     test_vs_and_snapshot();
     printf("nes_cart: %u checks passed\n", checks);
     return 0;

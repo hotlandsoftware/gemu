@@ -10,6 +10,7 @@ static const NesMapper *const mappers[] = {
     &nes_mapper_vrc6a, &nes_mapper_vrc6b, &nes_mapper_gxrom, &nes_mapper_tqrom,
     &nes_mapper_m28, &nes_mapper_m34, &nes_mapper_m178, &nes_mapper_m228,
     &nes_mapper_mmc4, &nes_mapper_m12, &nes_mapper_m14, &nes_mapper_m37,
+    &nes_mapper_txsrom,
 };
 
 /* CHR RAM, in 8 KB banks, of the boards that bank it */

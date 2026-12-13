@@ -189,7 +189,8 @@ static BoardView board_view(const NesCart *c) {
     const NesMapper *o = c->ops;
     if (!o)                                                  return (BoardView){ NULL, 0 };
     if (o == &nes_mapper_mmc1)                               return VIEW(mmc1_fields);
-    if (o == &nes_mapper_mmc3 || o == &nes_mapper_tqrom)     return VIEW(mmc3_fields);
+    if (o == &nes_mapper_mmc3 || o == &nes_mapper_tqrom || o == &nes_mapper_txsrom)
+                                                             return VIEW(mmc3_fields);
     if (o == &nes_mapper_mmc5)                               return VIEW(mmc5_fields);
     if (o == &nes_mapper_m12 || o == &nes_mapper_m14 || o == &nes_mapper_m37)
                                                              return VIEW(mmc3x_fields);

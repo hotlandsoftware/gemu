@@ -1,6 +1,7 @@
 /* NES mappers 4 and 119: Nintendo MMC3 (TxROM), and TQROM (MMC3 with 8 KB
- * of CHR RAM beside the CHR ROM).  And boards with an MMC3 (or a clone)
- * and a register beside it (NesMmc3x):
+ * of CHR RAM beside the CHR ROM), 118 TxSROM (CHR bank bit 7 picks the
+ * nametables' CIRAM page).  And boards with an MMC3 (or a clone) and a
+ * register beside it (NesMmc3x):
  *   12  Rex Soft SL-5020B (Dragon Ball Z 5): $4100 (mask $E100) bit 0 is
  *       CHR A18 for PPU $0000-$0FFF, bit 1 for $1000-$1FFF; MMC3A's IRQ
  *   14  Gouder SL-1632 (Samurai Spirits): $A131 bit 1 picks MMC3 (1) or
@@ -161,6 +162,24 @@ static void mmc3_scanline(NesCart *c) {
 
 static bool always(const NesCart *c) { (void)c; return true; }
 
+/* 118 TxSROM: bit 7 of a CHR bank is CIRAM A10 for the nametables it
+ * stands beside - R0 for $2000/$2400 and R1 for $2800/$2C00, or (CHR
+ * inverted) R2-R5 one each.  $A000's mirroring is not wired. */
+static unsigned txsrom_page(const NesCart *c, uint16_t addr) {
+    const NesMmc3 *m = &c->m.mmc3;
+    unsigned q = (addr >> 10) & 3u;
+    uint8_t r = (m->bank_sel & 0x80u) ? m->regs[2 + q] : m->regs[q >> 1];
+    return r >> 7;
+}
+
+static uint8_t txsrom_nt_read(NesCart *c, uint16_t addr) {
+    return c->ppu->vram[txsrom_page(c, addr) * 0x400u + (addr & 0x3FFu)];
+}
+
+static void txsrom_nt_write(NesCart *c, uint16_t addr, uint8_t val) {
+    c->ppu->vram[txsrom_page(c, addr) * 0x400u + (addr & 0x3FFu)] = val;
+}
+
 static void mmc3_dump(const NesCart *c, char *buf, size_t len) {
     const NesMmc3 *m = &c->m.mmc3;
     snprintf(buf, len, "bank_sel=%02X regs=%02X %02X %02X %02X %02X %02X %02X %02X\n"
@@ -192,5 +211,11 @@ const NesMapper nes_mapper_m14 = {
 
 const NesMapper nes_mapper_m37 = {
     37, "MMC3 multicart (SMB+Tetris+NWC)", .reset = mmc3_reset, .write = mmc3_write,
+    .scanline = mmc3_scanline, .dump = mmc3_dump,
+};
+
+const NesMapper nes_mapper_txsrom = {
+    118, "TxSROM", .reset = mmc3_reset, .write = mmc3_write, .prg_ram = always,
+    .nt_read = txsrom_nt_read, .nt_write = txsrom_nt_write,
     .scanline = mmc3_scanline, .dump = mmc3_dump,
 };
