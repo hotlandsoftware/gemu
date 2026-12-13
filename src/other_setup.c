@@ -107,7 +107,7 @@ int other_setup(int argc, char *argv[]) {
     cfg.display_scale = args.display_scale;
     cfg.no_shutdown   = args.no_shutdown;
 
-    bool sdl_up = (cfg.display_type == GEMU_DISPLAY_SDL ||
+    bool sdl_up = (gemu_display_is_sdl(cfg.display_type) ||
                    cfg.display_type == GEMU_DISPLAY_NONE);
     if (sdl_up && SDL_Init(0) < 0) {
         fprintf(stderr, "gemu: SDL_Init failed: %s\n", SDL_GetError());

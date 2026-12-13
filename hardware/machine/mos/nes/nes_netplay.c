@@ -203,7 +203,7 @@ void nes_np_setup(NesState *s, GemuDisplay *display) {
     if (gemu_display_type(display) == GEMU_DISPLAY_WIN32) g_np_dialog = netplay_dialog_win32_create(g_np);
     else
 #endif
-    if (s->cfg->display_type == GEMU_DISPLAY_SDL) g_np_dialog = netplay_dialog_sdl_create(g_np);
+    if (gemu_display_is_sdl(s->cfg->display_type)) g_np_dialog = netplay_dialog_sdl_create(g_np);
     if (!g_np_dialog) return;
     gemu_display_add_netplay_item(display, "Connect...", nes_np_show, nes_np_offline, s);
     gemu_display_add_netplay_item(display, "Lobby...", nes_np_show, nes_np_online, s);

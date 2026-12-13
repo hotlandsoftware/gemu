@@ -1006,7 +1006,7 @@ NesState *nes_create(const MosConfig *cfg) {
                 g_cheat_dialog = cheat_dialog_win32_create(&g_cheats);
             else
 #endif
-            if (cfg->display_type == GEMU_DISPLAY_SDL)
+            if (gemu_display_is_sdl(cfg->display_type))
                 g_cheat_dialog = cheat_dialog_sdl_create(&g_cheats);
             if (g_cheat_dialog)
                 gemu_display_add_debug_item(g_display, "Game Genie...", nes_cheat_dialog_toggle, s);
@@ -1020,7 +1020,7 @@ NesState *nes_create(const MosConfig *cfg) {
                 g_pin_window = nes_pin_window_win32_create(&s->pins);
             else
 #endif
-            if (cfg->display_type == GEMU_DISPLAY_SDL)
+            if (gemu_display_is_sdl(cfg->display_type))
                 g_pin_window = nes_pin_window_sdl_create(&s->pins);
             if (g_pin_window)
                 gemu_display_add_debug_item(g_display, "Cartridge Pins...", nes_pin_window_toggle_cb, s);

@@ -8,6 +8,9 @@
  * include path (same hack that lets rca share it). */
 #include "input_menu.h"
 #include "gemu_menubar_sdl.h"
+#ifdef __APPLE__
+#include "gemu_menubar_mac.h"
+#endif
 
 #define SDL_MAX_BINDINGS GEMU_DISPLAY_MAX_ACTIONS
 #define SDL_CONTROLLER_DEADZONE 16000
@@ -23,6 +26,10 @@ typedef struct {
     GemuVideoSdl *video;
     InputMenu    *menu;      /* key/controller binding screen (Input > Configure) */
     GemuMenubar  *menubar;   /* the window's menu bar */
+    bool          native_bar; /* -display mac: the system's instead, none in the window */
+#ifdef __APPLE__
+    GemuMenubarMac *mac_bar;
+#endif
 
     /* key → action bit mapping, built from action table + INI overrides */
     struct { SDL_Keycode key; uint32_t bit; } bindings[SDL_MAX_BINDINGS];
@@ -699,6 +706,9 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
         }
     }
 
+#ifdef __APPLE__
+    gemu_menubar_mac_poll(b->mac_bar);
+#endif
     redraw_if_idle(b);
     /* A tainted Alt's release, one poll per step so the machine sees each
      * edge: the dummy key goes down with Alt still held, then both go up. */
@@ -747,6 +757,9 @@ static void sdl_do_destroy(GemuDisplay *d) {
     if (!b) return;
     if (b->menu)  input_menu_destroy(b->menu);
     gemu_menubar_destroy(b->menubar);
+#ifdef __APPLE__
+    gemu_menubar_mac_destroy(b->mac_bar);
+#endif
     if (b->controller) SDL_GameControllerClose(b->controller);
     for (int i = 0; i < GEMU_DISPLAY_MAX_HEADS; i++)
         if (b->head_video[i]) gemu_video_sdl_destroy(b->head_video[i]);
@@ -758,11 +771,12 @@ static void sdl_do_destroy(GemuDisplay *d) {
 
 /* ── Menus: overlay drawing and the UI the menu bar can open ──────────────── */
 
-/* The menu bar's height above the picture: none with show-menubar=off. */
+/* The menu bar's height above the picture: none with show-menubar=off or
+ * the native bar. */
 static int no_menubar_height(int out_h) { (void)out_h; return 0; }
 
-static int menubar_height(int out_h) {
-    return gemu_display_show_menubar() ? gemu_menubar_height(out_h) : 0;
+static int menubar_height(const SdlBackend *b, int out_h) {
+    return gemu_display_show_menubar() && !b->native_bar ? gemu_menubar_height(out_h) : 0;
 }
 
 static void menu_overlay_cb(void *ud, SDL_Renderer *r, int pixel_scale) {
@@ -788,6 +802,24 @@ static void ui_choose_item(GemuDisplay *d, const char *title, const char *prompt
     SdlBackend *b = d->backend;
     gemu_menubar_choose_item(b->menubar, title, prompt, accept, items, n, sel, done, ud);
 }
+
+#ifdef __APPLE__
+/* -display mac's: native, the machine waiting while one is open */
+static void mac_ui_about(GemuDisplay *d) { (void)d; gemu_mac_about(); }
+
+static void mac_ui_choose_file(GemuDisplay *d, const char *title,
+                               void (*done)(void *ud, const char *path), void *ud) {
+    (void)d;
+    gemu_mac_choose_file(title, done, ud);
+}
+
+static void mac_ui_choose_item(GemuDisplay *d, const char *title, const char *prompt,
+                               const char *accept, char *const *items, int n, int sel,
+                               void (*done)(void *ud, int index), void *ud) {
+    (void)d;
+    done(ud, gemu_mac_choose_item(title, prompt, accept, items, n, sel));
+}
+#endif
 
 static int ui_input_pages(GemuDisplay *d) {
     SdlBackend *b = d->backend;
@@ -821,7 +853,7 @@ static void ui_set_scale(GemuDisplay *d, int scale) {
     if (!win || scale < 1) return;
     int w = gemu_video_sdl_width(b->video) * scale;
     int h = gemu_video_sdl_shown_height(b->video, w);
-    SDL_SetWindowSize(win, w, h + menubar_height(h));
+    SDL_SetWindowSize(win, w, h + menubar_height(b, h));
 }
 
 /* The InputMenu: every window has one (at minimum: Reset / Close Menu /
@@ -887,7 +919,7 @@ static void sdl_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
 
 /* ── Create ──────────────────────────────────────────────────────────────── */
 
-GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
+static GemuDisplay *sdl_create(const GemuDisplayConfig *cfg, bool native_bar) {
     char initial_title[200];
     gemu_window_title(initial_title, sizeof(initial_title), NULL, false);
     SdlBackend *b = calloc(1, sizeof(*b));
@@ -897,6 +929,7 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
     b->n_actions   = cfg->n_actions;
     b->ini_section = cfg->ini_section;
     b->capture_pointer = cfg->capture_pointer;
+    b->native_bar = native_bar;
 
     /* Closing the main window quits (the SDL_WINDOWEVENT_CLOSE handling in
      * sdl_do_poll); closing any other window of ours (a detached monitor,
@@ -912,7 +945,7 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
     int wh = cfg->window_height ? cfg->window_height : h * (cfg->scale ? cfg->scale : 1);
     if (!cfg->window_height && cfg->aspect_w > 0 && cfg->aspect_h > 0)
         wh = ww * cfg->aspect_h / cfg->aspect_w;    /* e.g. 720x350 -> 720x540 at 4:3 */
-    wh += menubar_height(wh);                       /* the menu bar sits above the picture */
+    wh += menubar_height(b, wh);                      /* the menu bar sits above the picture */
     b->want_w = ww;
     b->want_h = wh;
 
@@ -928,6 +961,9 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
         .log_prefix    = "gemu",
     });
     if (!b->video) { free(b); return NULL; }
+#ifdef __APPLE__
+    if (gemu_menubar_mac_available()) gemu_mac_set_icon();
+#endif
 
     /* Printable keys are deliberately sourced from SDL_TEXTINPUT rather
      * than KEYDOWN so host layout/Shift handling stays correct.  Linux
@@ -981,7 +1017,15 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
         d->ui_input_page_label = ui_input_page_label;
         d->ui_input_config     = ui_input_config;
     }
-    if (gemu_display_show_menubar()) {
+    if (b->native_bar) {
+#ifdef __APPLE__
+        d->ui_about       = mac_ui_about;
+        d->ui_choose_file = mac_ui_choose_file;
+        d->ui_choose_item = mac_ui_choose_item;
+        if (gemu_display_show_menubar()) b->mac_bar = gemu_menubar_mac_create(d);
+#endif
+        gemu_video_sdl_set_top_margin(b->video, no_menubar_height);
+    } else if (gemu_display_show_menubar()) {
         b->menubar = gemu_menubar_create(d);
         if (b->menubar) d->ui_choose_item = ui_choose_item;   /* drawn by the menu bar */
         gemu_video_sdl_set_top_margin(b->video, gemu_menubar_height);
@@ -993,3 +1037,18 @@ GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
 
     return d;
 }
+
+GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
+    return sdl_create(cfg, false);
+}
+
+#ifdef __APPLE__
+GemuDisplay *gemu_display_mac_create(const GemuDisplayConfig *cfg) {
+    /* SDL picks its video driver first: with one that isn't Cocoa
+     * (SDL_VIDEODRIVER=dummy) the bar is drawn in the window as usual */
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) return NULL;
+    GemuDisplay *d = sdl_create(cfg, gemu_menubar_mac_available());
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);     /* the window has its own hold on it */
+    return d;
+}
+#endif

@@ -745,7 +745,7 @@ void mon_qmp_stdio_loop(GemuMonitor *mon, FILE *out) {
     QmpConn c = { .mon = mon, .out = out };
     qmp_send_greeting(&c);
     char chunk[4096];
-    while (mon->running && fgets(chunk, sizeof(chunk), stdin))
+    while (mon->running && mon_stdin_gets(chunk, sizeof(chunk)))
         qmp_feed(&c, chunk, strlen(chunk));
     free(c.buf);
 }

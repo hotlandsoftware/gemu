@@ -102,6 +102,8 @@ static void print_usage(const char *prog) {
     fprintf(f, "Display options:\n");
 #ifdef _WIN32
     OPT("-display <type>",    "Display backend: win32 | sdl | gtk | curses | none (use -display ? to list)");
+#elif defined(__APPLE__)
+    OPT("-display <type>",    "Display backend: mac | sdl | gtk | curses | none (use -display ? to list)");
 #else
     OPT("-display <type>",    "Display backend: sdl | gtk | curses | none (use -display ? to list)");
 #endif

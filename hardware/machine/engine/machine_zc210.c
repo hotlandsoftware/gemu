@@ -559,7 +559,7 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
         if (gemu_display_type(s->display) == GEMU_DISPLAY_WIN32) g_np_dialog = netplay_dialog_win32_create(g_np);
         else
 #endif
-        if (s->display && cfg->display_type == GEMU_DISPLAY_SDL) g_np_dialog = netplay_dialog_sdl_create(g_np);
+        if (s->display && gemu_display_is_sdl(cfg->display_type)) g_np_dialog = netplay_dialog_sdl_create(g_np);
         if (g_np_dialog) {
             gemu_display_add_netplay_item(s->display, "Connect...", np_show, np_offline, s);
             gemu_display_add_netplay_item(s->display, "Lobby...", np_show, np_online, s);

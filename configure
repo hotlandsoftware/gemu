@@ -79,6 +79,9 @@ CORE_SRC_WIN32 = [
     'core/src/win32_compat.c',      # XP's calls, or Windows 2000's ways
 ]
 
+# macOS: -display mac's native menu bar, Objective-C (the window is SDL's)
+CORE_SRC_MAC = ['core/src/gemu_menubar_mac.m']
+
 CORE_SRC_GTK = [
     'core/src/gemu_display_gtk.c',
     'core/src/gtk_menu.c', 'core/src/video_gtk.c', 'core/src/netplay_dialog_gtk.c',
@@ -1004,6 +1007,7 @@ def main():
             die(f'unknown family {t!r}. Valid: {", ".join(FAMILY_SRC)}')
 
     on_windows = sys.platform == 'win32'
+    on_mac = sys.platform == 'darwin' and not args.cross
     cross_windows = False
     if args.cross:
         global PKG_CONFIG
@@ -1339,6 +1343,9 @@ def main():
             ld_parts += assimp_libs + gl_libs + ['-lepoxy', '-lm']
         if have_lua:
             ld_parts += lua_libs
+    if on_mac:
+        # gemu.png goes in the program, for the Dock (gemu_mac_set_icon())
+        ld_parts += ['-framework Cocoa', '-Wl,-sectcreate,__TEXT,__gemu_icon,gemu.png']
     if on_windows:
         ld_parts += ['-lws2_32', '-mconsole', win_version_ldflags]
         # --nosse-runtime's winpthreads for gemu.exe as well, linked in: the
@@ -1401,6 +1408,9 @@ def main():
             add(src)
     if on_windows:
         for src in CORE_SRC_WIN32:
+            add(src)
+    if on_mac:
+        for src in CORE_SRC_MAC:
             add(src)
     if want_gtk:
         for src in CORE_SRC_GTK:
@@ -1467,7 +1477,8 @@ def main():
     for src in srcs:
         obj = f'{build_dir}/{src[:-2]}.o'
         lines.append(f'build {obj}: cc {src}')
-        lines.append(f'  CFLAGS = {unified_cflags}')
+        arc = ' -fobjc-arc' if src.endswith('.m') else ''
+        lines.append(f'  CFLAGS = {unified_cflags}{arc}')
         all_objs.append(obj)
     # the device type registry: the types whose sources are linked
     dev_types = device_types(DEVICE_TYPE_XML)

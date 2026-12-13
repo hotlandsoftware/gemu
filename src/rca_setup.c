@@ -338,7 +338,7 @@ int rca_setup(int argc, char *argv[]) {
         return 1;
     }
 
-    bool sdl_up = (cfg.display_type == GEMU_DISPLAY_SDL ||
+    bool sdl_up = (gemu_display_is_sdl(cfg.display_type) ||
 #ifndef GEMU_NO_CURSES
                    cfg.display_type == GEMU_DISPLAY_CURSES ||
 #endif

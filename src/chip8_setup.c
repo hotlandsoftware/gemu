@@ -126,7 +126,7 @@ int chip8_setup(int argc, char *argv[]) {
         return 1;
     }
 
-    bool sdl_up = (cfg.display_type == GEMU_DISPLAY_SDL);
+    bool sdl_up = (gemu_display_is_sdl(cfg.display_type));
     if (sdl_up && SDL_Init(0) < 0) {
         fprintf(stderr, "gemu: SDL_Init failed: %s\n", SDL_GetError());
         return 1;

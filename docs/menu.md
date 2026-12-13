@@ -2,7 +2,10 @@
 
 Every GEMU window has a menu bar along the top, for every machine. With
 `-display sdl` GEMU draws it itself, in the style of DOSBox-X. With
-`-display gtk` it is a normal GTK menu bar. It is part of the window only:
+`-display gtk` it is a normal GTK menu bar. On macOS the default is
+`-display mac`: the same window as `sdl`, with its menus in the menu bar at the
+top of the screen and macOS's own file and list dialogs. The menus are never
+part of the emulated picture:
 VNC clients (`-vnc`) and `screendump` see just the emulated screen.
 
 | Menu    | Items |
@@ -22,6 +25,9 @@ The menus run the matching monitor commands (`stop`/`cont`, `system_reset`,
 devices as `info block`.
 
 ## Keyboard and controller
+
+These are for the menu bar drawn in the window (`-display sdl`). With
+`-display mac`, use macOS's own shortcut, Ctrl+F2.
 
 - **Ctrl+Shift+Tab** opens the first menu. It works on every machine.
 - **Tab** (or the controller's Menu button) also works on machines without a

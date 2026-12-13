@@ -116,6 +116,10 @@ struct GemuDisplay {
 /* ── Backend constructors (implemented in each gemu_display_*.c) ─────────── */
 #ifndef GEMU_NO_SDL
 GemuDisplay *gemu_display_sdl_create (const GemuDisplayConfig *cfg);
+#ifdef __APPLE__
+/* the same window with macOS's menu bar (gemu_menubar_mac.m) */
+GemuDisplay *gemu_display_mac_create (const GemuDisplayConfig *cfg);
+#endif
 #endif
 #ifdef _WIN32
 GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg);

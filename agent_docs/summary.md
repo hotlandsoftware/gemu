@@ -58,7 +58,7 @@ Run `./bin/gemu -M ?` for the full sorted list. Key entries:
 - `-tape [ADDR:]FILE` - load cassette tape (KIM-1, COSMAC VIP)
 - `-fda FILE` / `-drive file=FILE` - floppy image (5150 diskette, Famicom Disk System, Atari 810)
 - `-m SIZE` - RAM size (e.g. `32K`, `1M`)
-- `-display TYPE` - sdl | gtk | curses | none
+- `-display TYPE` - sdl | gtk | curses | none (also win32 on Windows, mac on macOS: the defaults there)
 - `-scale N` - window scale factor
 
 ---
@@ -148,7 +148,9 @@ core/       Shared infrastructure: args, monitor, VNC, display backends, TCG
   `gemu_display_build_menubar()` (`core/src/gemu_display_menu.c`, types in
   `gemu/menu.h`). SDL draws it inside the window above the picture
   (`gemu_menubar_sdl.c`, never on VNC); GTK turns it into a GtkMenuBar
-  (`gtk_menu.c`). Actions go through the monitor, so machines get it for free
+  (`gtk_menu.c`); `-display mac` is the SDL backend with a native NSMenu bar
+  and dialogs (`gemu_menubar_mac.m`; test for either with
+  `gemu_display_is_sdl()`). Actions go through the monitor, so machines get it for free
   by passing `.monitor = s->monitor` in `GemuDisplayConfig`. Keyboard focus:
   Ctrl+Shift+Tab everywhere, plain Tab / controller "Menu" on machines without
   a keyboard (`no_menu`, XML `menu="disabled"`, makes Tab the guest's).

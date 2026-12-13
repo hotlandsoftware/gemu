@@ -28,14 +28,20 @@ static const DispEntry display_table[] = {
 #ifdef _WIN32
     { GEMU_DISPLAY_WIN32,  "win32",  "Native Win32 window with menu bar (the default)" },
 #endif
+#ifdef __APPLE__
+    { GEMU_DISPLAY_MAC,    "mac",    "SDL2 window with macOS integrations (the default)" },
+#endif
 };
 #define N_DISPLAYS (int)(sizeof(display_table) / sizeof(display_table[0]))
 
-/* The displays a machine takes: on Windows the native window goes wherever
- * the SDL one does. */
+/* The displays a machine takes: on Windows and macOS the native one goes
+ * wherever the SDL one does. */
 static unsigned display_mask(unsigned mask) {
 #ifdef _WIN32
     if (mask & GEMU_DISP_F(GEMU_DISPLAY_SDL)) mask |= GEMU_DISP_F(GEMU_DISPLAY_WIN32);
+#endif
+#ifdef __APPLE__
+    if (mask & GEMU_DISP_F(GEMU_DISPLAY_SDL)) mask |= GEMU_DISP_F(GEMU_DISPLAY_MAC);
 #endif
     return mask;
 }
@@ -43,6 +49,8 @@ static unsigned display_mask(unsigned mask) {
 GemuDisplayType gemu_display_default_window(void) {
 #if defined(_WIN32) && !defined(GEMU_PIXP)
     return GEMU_DISPLAY_WIN32;   /* (PiXP has no SDL: its "sdl" is this window) */
+#elif defined(__APPLE__)
+    return GEMU_DISPLAY_MAC;
 #else
     return GEMU_DISPLAY_SDL;
 #endif
@@ -630,7 +638,7 @@ bool gemu_args_parse(int argc, char **argv,
                 const char *opt = opts + 1;
                 opts = strchr(opt, ',');
                 size_t len = opts ? (size_t)(opts - opt) : strlen(opt);
-                bool menubar_display = out->display_type == GEMU_DISPLAY_SDL ||
+                bool menubar_display = gemu_display_is_sdl(out->display_type) ||
                                        out->display_type == GEMU_DISPLAY_GTK ||
                                        out->display_type == GEMU_DISPLAY_WIN32;
                 if (menubar_display && len == 16 && strncmp(opt, "show-menubar=off", 16) == 0) {

@@ -323,6 +323,10 @@ static GemuDisplay *create_backend(GemuDisplayType type,
 #ifndef GEMU_NO_SDL
     case GEMU_DISPLAY_SDL:
         return gemu_display_sdl_create(cfg);
+#ifdef __APPLE__
+    case GEMU_DISPLAY_MAC:
+        return gemu_display_mac_create(cfg);
+#endif
 #endif
 #ifdef _WIN32
     case GEMU_DISPLAY_WIN32:

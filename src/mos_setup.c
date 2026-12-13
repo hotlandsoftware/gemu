@@ -740,7 +740,7 @@ int mos_setup(int argc, char *argv[]) {
 
     if ((cfg.machine == MOS_MACHINE_NES || cfg.machine == MOS_MACHINE_ATARI2600) &&
         !cfg.sound_explicit && cfg.sound != MOS_SOUND_NONE) {
-        bool has_output = (cfg.display_type == GEMU_DISPLAY_SDL ||
+        bool has_output = (gemu_display_is_sdl(cfg.display_type) ||
                            cfg.display_type == GEMU_DISPLAY_GTK ||
                            cfg.display_type == GEMU_DISPLAY_WIN32);
         if (!has_output)

@@ -175,6 +175,9 @@ MonRunResult mon_run_fn(GemuMonitor *mon, MonEntryFn fn, void *ud,
 /* Listening-socket helpers shared by the telnet and GMP transports.
  * mon_accept_client waits up to a second and sets mon->client_fd. */
 bool mon_accept_client(GemuMonitor *mon);
+/* A line from standard input as fgets() reads one, but one gemu_monitor_stop()
+ * can interrupt (monitor.c). */
+bool mon_stdin_gets(char *line, size_t len);
 int  mon_recv_client(GemuMonitor *mon, void *buf, size_t len);
 void mon_close_client(GemuMonitor *mon);
 bool mon_sendall(sock_t fd, const void *buf, size_t n);

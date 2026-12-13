@@ -18,6 +18,7 @@
 #include <ctype.h>
 #include <time.h>
 #include <signal.h>
+#include <errno.h>
 #ifdef _WIN32
 #  include <io.h>
 #  include <ws2tcpip.h>
@@ -393,6 +394,37 @@ static void trim_line(char *line) {
         line[--len] = '\0';
 }
 
+/* Standard input, a character at a time (EOF at its end).  Read straight
+ * from the descriptor: gemu_monitor_stop() cancels the reader, and macOS's
+ * stdio can't be cancelled - with fgets() closing the window left gemu
+ * waiting for Enter at the prompt. */
+static int stdin_getc(void) {
+#ifdef _WIN32
+    return getchar();
+#else
+    unsigned char ch;
+    ssize_t r;
+    do r = read(STDIN_FILENO, &ch, 1); while (r < 0 && errno == EINTR);
+    return r == 1 ? ch : EOF;
+#endif
+}
+
+bool mon_stdin_gets(char *line, size_t len) {
+#ifdef _WIN32
+    return fgets(line, (int)len, stdin) != NULL;
+#else
+    size_t n = 0;
+    while (n + 1 < len) {
+        int ch = stdin_getc();
+        if (ch == EOF) break;
+        line[n++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    line[n] = '\0';
+    return n > 0;
+#endif
+}
+
 static bool read_password_stdio(char *out, size_t out_len) {
     size_t n = 0;
 #ifndef _WIN32
@@ -406,7 +438,7 @@ static bool read_password_stdio(char *out, size_t out_len) {
 #endif
 
     int ch;
-    while ((ch = getchar()) != EOF) {
+    while ((ch = stdin_getc()) != EOF) {
         if (ch == '\n' || ch == '\r') break;
         if (ch == 8 || ch == 127) {
             if (n > 0) {
@@ -529,7 +561,7 @@ static void monitor_stdio_loop(GemuMonitor *mon) {
     char line[MON_LINE_MAX];
     while (mon->running) {
         mon_printf(mon, "(gemu) ");
-        if (!fgets(line, sizeof(line), stdin)) break;
+        if (!mon_stdin_gets(line, sizeof(line))) break;
         if (!console_handle_line(mon, line)) break;
     }
 }
