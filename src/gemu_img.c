@@ -184,7 +184,20 @@ static bool write_zeros(int fd, uint64_t len) {
 #endif
 
 static bool set_length(int fd, uint64_t len) {
-#ifdef _WIN32
+#if defined(GEMU_CRTDLL)
+    /* crtdll.dll (gemu-img-crtdll.exe) has only _chsize, which takes a long:
+     * 2 GB at most.  Windows' own calls take 64 bits, from NT 3.1 on. */
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    LONG hi = (LONG)(len >> 32);
+    if ((SetFilePointer(h, (LONG)(DWORD)len, &hi, FILE_BEGIN) == INVALID_SET_FILE_POINTER &&
+         GetLastError() != NO_ERROR) || !SetEndOfFile(h)) {
+        DWORD e = GetLastError();
+        errno = e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL ? ENOSPC
+              : e == ERROR_ACCESS_DENIED ? EACCES : EINVAL;
+        return false;
+    }
+    return true;
+#elif defined(_WIN32)
     return _chsize_s(fd, (__int64)len) == 0;
 #else
     return ftruncate(fd, (off_t)len) == 0;

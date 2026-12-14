@@ -1612,6 +1612,17 @@ def main():
     img_ldflags = args.extra_ldflags if sys.platform == 'darwin' else ''
     lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}{img_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
+    # gemu-img-crtdll.exe (--enable-crtdll): gemu-img as gemu-nosse-crtdll.exe
+    # is built - no SSE, crtdll.dll for its C runtime, a header saying NT 3.1
+    img_crtdll_binary = None
+    if crtdll_binary:
+        img_crtdll_obj = f'{build_dir}/crtdll/src/gemu_img.o'
+        lines.append(f'build {img_crtdll_obj}: cc src/gemu_img.c')
+        lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
+        img_crtdll_binary = f'{bin_dir}/gemu-img-crtdll.exe'
+        lines.append(f'build {img_crtdll_binary}: link {img_crtdll_obj}{res_link}')
+        lines.append(f'  LDFLAGS = -static -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {nosse_flags} {nt31}')
+        lines.append(f'build gemu-img-crtdll: phony {img_crtdll_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:
         sst_obj = f'{build_dir}/tests/x86_sst.o'
@@ -1690,7 +1701,8 @@ def main():
     lines.append(f'build check: run_tests {" ".join(test_exes)}')
     lines.append('')
     lines.append(f'default {binary} {img_binary}' + (f' {nosse_binary}' if nosse_binary else '')
-                 + (f' {crtdll_binary}' if crtdll_binary else ''))
+                 + (f' {crtdll_binary}' if crtdll_binary else '')
+                 + (f' {img_crtdll_binary}' if img_crtdll_binary else ''))
     lines.append('')
 
     os.makedirs(bin_dir, exist_ok=True)
@@ -1713,7 +1725,8 @@ def main():
 
     print('Configuration:')
     print(f'  binary    : {binary}, {img_binary}' + (f', {nosse_binary}' if nosse_binary else '')
-          + (f', {crtdll_binary}' if crtdll_binary else ''))
+          + (f', {crtdll_binary}' if crtdll_binary else '')
+          + (f', {img_crtdll_binary}' if img_crtdll_binary else ''))
     print(f'  families  : {", ".join(targets)}')
     print(f'  SDL2      : {"yes" if args.sdl else "no"}')
     print(f'  Window icon: {"yes (gemu.exe resource)" if win_res else "yes (SDL2_image)" if have_sdl_image else "no"}')

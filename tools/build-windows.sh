@@ -15,7 +15,8 @@
 # gemu-nosse.exe beside gemu.exe: the same without SSE, for older CPUs and
 # for 95 and NT 4, which don't let programs use SSE - and
 # gemu-nosse-crtdll.exe, that again with crtdll.dll for its C runtime (every
-# 95 and NT has it; msvcrt.dll came to 95 only with IE 4 and programs).  It leaves out the
+# 95 and NT has it; msvcrt.dll came to 95 only with IE 4 and programs), and
+# gemu-img-crtdll.exe, gemu-img.exe built the same way.  It leaves out the
 # ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
 # everything else is the same.
 #
@@ -53,7 +54,7 @@ if [ "$1" = --32 ]; then
     BIN=bin-win32
     # gemu-nosse.exe too: no SSE, for 95 / NT 4 / old CPUs; and
     # gemu-nosse-crtdll.exe, the same on crtdll.dll (any 95 has it; not
-    # every 95 has msvcrt.dll)
+    # every 95 has msvcrt.dll), and gemu-img-crtdll.exe, gemu-img that way
     EXTRA="--enable-nosse --enable-crtdll"
 fi
 LLVM_MINGW=${LLVM_MINGW:-$(ls -d "$HOME"/toolchains/llvm-mingw-*-msvcrt-* 2>/dev/null | head -n 1)}
@@ -182,7 +183,7 @@ build() {
     # the R.O.B. window's model (it looks in mdl/rob, then beside gemu.exe)
     mkdir -p $BIN/mdl/rob
     cp mdl/rob/ROB.gltf mdl/rob/ROB.bin $BIN/mdl/rob/
-    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")$([ -f $BIN/gemu-nosse-crtdll.exe ] && echo " and $BIN/gemu-nosse-crtdll.exe")"
+    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")$([ -f $BIN/gemu-nosse-crtdll.exe ] && echo " and $BIN/gemu-nosse-crtdll.exe")$([ -f $BIN/gemu-img-crtdll.exe ] && echo " and $BIN/gemu-img-crtdll.exe")"
     if $HOST-objdump -p $BIN/gemu.exe $BIN/libwinpthread-1.dll 2>/dev/null |
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \
