@@ -29,6 +29,7 @@ typedef struct {
     GtkWidget    *dialog, *view, *status, *b_set;
     GtkListStore *store;
     int           capturing;          /* the row whose key comes next, or -1 */
+    guint         down;               /* the last key pressed, until it's released (its keycode) */
     GemuGamepad  *pad;                /* read while capturing; NULL: none to read */
     guint         pad_timer;
 } InputDialog;
@@ -129,11 +130,22 @@ static void bind_pad(InputDialog *d, int row, const char *name) {
 static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
     (void)w;
     InputDialog *d = ud;
+    /* GTK doesn't say which presses are a held key repeating */
+    bool repeat = ev->hardware_keycode == d->down;
+    d->down = ev->hardware_keycode;
     if (d->capturing < 0) return FALSE;
+    if (repeat) return TRUE;                  /* the Enter that picked the button, still held */
     char name[64];
     gemu_gtk_key_name(ev->keyval, name, sizeof(name));
     if (name[0]) bind(d, d->capturing, name);
     return TRUE;
+}
+
+static gboolean on_key_release(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
+    (void)w;
+    InputDialog *d = ud;
+    if (ev->hardware_keycode == d->down) d->down = 0;
+    return FALSE;
 }
 
 static void on_row_activated(GtkTreeView *v, GtkTreePath *p, GtkTreeViewColumn *c, gpointer ud) {
@@ -215,6 +227,7 @@ bool gemu_input_dialog_gtk(void *parent_window, const GemuInputSet *set, int pag
         gtk_widget_set_sensitive(b_default, FALSE);
     }
     g_signal_connect(d.dialog, "key-press-event", G_CALLBACK(on_key), &d);
+    g_signal_connect(d.dialog, "key-release-event", G_CALLBACK(on_key_release), &d);
     g_signal_connect(d.view, "row-activated", G_CALLBACK(on_row_activated), &d);
     g_signal_connect(gtk_tree_view_get_selection(GTK_TREE_VIEW(d.view)), "changed",
                      G_CALLBACK(on_selection), &d);

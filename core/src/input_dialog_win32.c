@@ -265,8 +265,10 @@ bool gemu_input_dialog_win32(void *owner_hwnd, const GemuInputSet *set, int page
         bool ours = msg.hwnd == d.hwnd || IsChild(d.hwnd, msg.hwnd);
         if (ours && d.capturing >= 0 &&
             (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            /* (not the Enter that picked the button, still held: it repeats) */
+            bool repeat = (HIWORD(msg.lParam) & KF_REPEAT) != 0;
             const char *name = gemu_win32_key_name(gemu_win32_key_from_vk(msg.wParam, msg.lParam));
-            if (name && *name) bind(&d, d.capturing, name);
+            if (!repeat && name && *name) bind(&d, d.capturing, name);
             continue;                         /* nothing else sees it */
         }
         if (ours && (msg.message == WM_SYSCHAR || msg.message == WM_CHAR) && d.capturing >= 0)

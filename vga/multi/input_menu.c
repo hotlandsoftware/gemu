@@ -989,7 +989,8 @@ bool input_menu_handle_event(InputMenu *m, const SDL_Event *ev) {
             return true;
         }
 
-        if (ev->type != SDL_KEYDOWN) return true;
+        /* (not the Enter that picked the button, still held: it repeats) */
+        if (ev->type != SDL_KEYDOWN || ev->key.repeat) return true;
         SDL_Keycode sym = ev->key.keysym.sym;
         if (sym == SDLK_BACKSPACE) {
             if (m->capture_backspace_armed) {
