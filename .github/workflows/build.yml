@@ -148,8 +148,9 @@ jobs:
           retention-days: 7
 
   # gemu-nosse.exe: the i686 build without SSE (Pentium Pro / II, Athlon,
-  # Windows 95 and NT 4), and gemu-nosse-crtdll.exe, the same on crtdll.dll
-  # (for a 95 without msvcrt.dll, and NT 3.1), with gemu-img-crtdll.exe.  Cross-compiled with llvm-mingw, as tools/build-windows.sh
+  # Windows 95 and NT 4), and gemu-nosse-crtdll.exe, the same for the 486
+  # on crtdll.dll (for a 95 without msvcrt.dll, and NT 3.1), with
+  # gemu-img-crtdll.exe.  Cross-compiled with llvm-mingw, as tools/build-windows.sh
   # does locally - it also builds the mingw-w64 runtime and winpthreads
   # without SSE, as the toolchain's are SSE2 throughout - with the i686
   # job's machines; that job puts it in its zip.
@@ -190,6 +191,19 @@ jobs:
             $objdump -d bin-win32/$exe.exe | awk '
               /^[0-9a-f]+ <.*>:$/ { fn = $2 }
               /xmm|mxcsr|%mm[0-7]/ && fn !~ /^<(___mingw_has_sse|___mingw_setfp_sse|_sse_mxcsr_reset)>:$/ { print fn, $0; bad = 1 }
+              END { exit bad }'
+          done
+
+      # the crtdll exes are the 486 ones (the zip says i486): none of the
+      # Pentium Pro's CMOV, FCMOV or FCOMI, nor the Pentium's CMPXCHG8B or
+      # RDTSC
+      - name: 486 instructions only in the crtdll exes
+        run: |
+          objdump=$(ls -d ~/toolchains/llvm-mingw-*/bin)/i686-w64-mingw32-objdump
+          for exe in gemu-nosse-crtdll gemu-img-crtdll; do
+            $objdump -d bin-win32/$exe.exe | awk '
+              /^[0-9a-f]+ <.*>:$/ { fn = $2 }
+              /\t(cmov|fcmov|fu?comip?|cmpxchg8b|rdtsc)/ { print fn, $0; bad = 1 }
               END { exit bad }'
           done
 
@@ -318,13 +332,13 @@ jobs:
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path bin\* -DestinationPath gemu-windows-i686.zip
+        run: Compress-Archive -Path bin\* -DestinationPath gemu-windows-i486.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gemu-windows-i686
-          path: gemu-windows-i686.zip
+          name: gemu-windows-i486
+          path: gemu-windows-i486.zip
           retention-days: 7
 
   # macOS, on Apple Silicon and on Intel: SDL2, SDL2_ttf and OpenSSL are
@@ -390,7 +404,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: gemu-windows-i686
+          name: gemu-windows-i486
           path: .
 
       - uses: actions/download-artifact@v4
@@ -413,6 +427,6 @@ jobs:
             gemu-linux-x86_64.tar.gz
             gemu-linux-musl-x86_64.tar.gz
             gemu-windows-x86_64.zip
-            gemu-windows-i686.zip
+            gemu-windows-i486.zip
             gemu-macos-arm64.zip
             gemu-macos-x86_64.zip

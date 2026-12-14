@@ -1567,14 +1567,15 @@ def main():
         lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}{res_link}')
         lines.append(f'  LDFLAGS = {rt} {ldflags} {nosse_flags}')
         lines.append(f'build gemu-nosse: phony {nosse_binary}')
-    # gemu-nosse-crtdll.exe (--enable-crtdll): gemu-nosse.exe linked against
-    # crtdll.dll, the C runtime in every Windows 95 and NT, not msvcrt.dll
-    # (which 95 has only with IE 4 or a program that brings it).
+    # gemu-nosse-crtdll.exe (--enable-crtdll): gemu-nosse.exe for the oldest
+    # PCs and Windows - every object again for the 486 (no CMOV or FCOMI,
+    # the Pentium Pro's; the Pentium added nothing compilers use), linked
+    # against crtdll.dll, the C runtime in every Windows 95 and NT, not
+    # msvcrt.dll (which 95 has only with IE 4 or a program that brings it).
     # mingw-w64's libcrtdll.a stands in for libmsvcrt.a (DIR/crtdll, from
     # tools/build-windows.sh), with what crtdll.dll lacks (stat, _getmainargs
-    # ...) made from what it has.  The objects are gemu-nosse.exe's, but for
-    # win32_compat.c (crtdll.dll has no _wfopen) and win32_file.c (nor
-    # 64-bit file positions).
+    # ...) made from what it has.  GEMU_CRTDLL: win32_compat.c (crtdll.dll
+    # has no _wfopen) and win32_file.c (nor 64-bit file positions).
     crtdll_binary = None
     if args.crtdll:
         if not (args.nosse and args.nosse_runtime):
@@ -1582,14 +1583,15 @@ def main():
         crtdll_dir = os.path.abspath(os.path.join(args.nosse_runtime, 'crtdll'))
         if not os.path.isfile(os.path.join(crtdll_dir, 'libmsvcrt.a')):
             die(f'--enable-crtdll: no libmsvcrt.a (crtdll.dll\'s) in {crtdll_dir}')
-        swap = {}
-        for src in ('core/src/win32_compat.c', 'core/src/win32_file.c'):
-            obj = f'{build_dir}/crtdll/{src[:-2]}.o'
-            lines.append(f'build {obj}: cc {src}')
-            lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
-            swap[f'{build_dir}/nosse/{src[:-2]}.o'] = obj
-        assert all(o in nosse_objs for o in swap)
-        crtdll_objs = [swap.get(o, o) for o in nosse_objs]
+        i486_flags = '-march=i486 -mno-sse -mfpmath=387'
+        crtdll_objs = []
+        for obj in all_objs:
+            src = (types_src if obj == f'{build_dir}/generated/device_types.o'
+                   else obj[len(build_dir) + 1:-2] + '.c')
+            cobj = f'{build_dir}/crtdll/{obj[len(build_dir) + 1:]}'
+            lines.append(f'build {cobj}: cc {src}')
+            lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
+            crtdll_objs.append(cobj)
         crtdll_binary = f'{bin_dir}/gemu-nosse-crtdll.exe'
         lines.append(f'build {crtdll_binary}: link {" ".join(crtdll_objs)}{res_link}')
         # and its header says NT 3.1, the first NT, which has crtdll.dll
@@ -1598,7 +1600,7 @@ def main():
         # 3.50: like any program made for before 4.0.
         nt31 = ('-Wl,--major-os-version,3 -Wl,--minor-os-version,10 '
                 '-Wl,--major-subsystem-version,3 -Wl,--minor-subsystem-version,10')
-        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {nosse_flags} {nt31}')
+        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {i486_flags} {nt31}')
         lines.append(f'build gemu-nosse-crtdll: phony {crtdll_binary}')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's
@@ -1613,15 +1615,15 @@ def main():
     lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}{img_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
     # gemu-img-crtdll.exe (--enable-crtdll): gemu-img as gemu-nosse-crtdll.exe
-    # is built - no SSE, crtdll.dll for its C runtime, a header saying NT 3.1
+    # is built - for the 486, crtdll.dll for its C runtime, a header saying NT 3.1
     img_crtdll_binary = None
     if crtdll_binary:
         img_crtdll_obj = f'{build_dir}/crtdll/src/gemu_img.o'
         lines.append(f'build {img_crtdll_obj}: cc src/gemu_img.c')
-        lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
+        lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
         img_crtdll_binary = f'{bin_dir}/gemu-img-crtdll.exe'
         lines.append(f'build {img_crtdll_binary}: link {img_crtdll_obj}{res_link}')
-        lines.append(f'  LDFLAGS = -static -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {nosse_flags} {nt31}')
+        lines.append(f'  LDFLAGS = -static -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {i486_flags} {nt31}')
         lines.append(f'build gemu-img-crtdll: phony {img_crtdll_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:

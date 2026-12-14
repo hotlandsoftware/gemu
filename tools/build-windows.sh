@@ -66,7 +66,11 @@ TTF_VER=2.22.0
 # gemu-nosse.exe's runtime: mingw-w64 at the commit llvm-mingw 20261202 is
 # built from (its build-mingw-w64.sh), so it matches the compiler's headers
 MINGW_W64_COMMIT=${MINGW_W64_COMMIT:-44440eafbd82db5accf0d0adb7ae07caf405a816}
-NOSSE_FLAGS="-O2 -march=pentiumpro -mno-sse -mfpmath=387"
+# for the 486, which gemu-nosse-crtdll.exe runs on: printf, the maths and
+# the threads lose little on later CPUs, and gemu-nosse.exe's own code
+# stays the Pentium Pro's (configure)
+NOSSE_CPU=i486
+NOSSE_FLAGS="-O2 -march=$NOSSE_CPU -mno-sse -mfpmath=387"
 DEPS=build-win/deps
 SYSROOT=$OUT/deps/$HOST
 # Outside the source tree: a Wine prefix's z: drive links to /, which file
@@ -90,7 +94,7 @@ fetch() {   # fetch NAME URL: unpack a MinGW devel package into the sysroot
 # with SSE2 in printf, pow, sin and the rest.  Once, into $OUT/nosse-rt.
 nosse_runtime() {
     rt=$(pwd)/$OUT/nosse-rt
-    stamp="$rt/.built-$MINGW_W64_COMMIT"
+    stamp="$rt/.built-$MINGW_W64_COMMIT-$NOSSE_CPU"
     [ -f "$stamp" ] && { winpthreads_9x; return; }
     src=$(pwd)/$DEPS/mingw-w64-$MINGW_W64_COMMIT
     if [ ! -d "$src" ]; then
