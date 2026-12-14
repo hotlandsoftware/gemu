@@ -79,8 +79,7 @@ static void studio2_dma_out(uint8_t *data, void *ud) {
     RcaStudio2State *s = ud;
     Cdp1861 *vdc = s->vdc;
 
-    int row = vdc->line_counter - CDP1861_FIRST_LINE;
-    if (row < 0 || row >= CDP1861_DISPLAY_H) return;
+    int row = vdc->display_addr / CDP1861_BYTES_PER_LINE;
 
     int logical_row = row / 4;
     int byte_col = vdc->display_addr % STUDIO2_BYTES_PER_LINE;

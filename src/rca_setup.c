@@ -91,7 +91,9 @@ static const GemuArgsDef def = {
         "\nExample commands:\n"
         "  ./bin/gemu -M vip -device vip-keypad -rom roms/fpb_color.bin -rom roms/vip.32.rom\n"
         "  ./bin/gemu -M vip -rom 0x0000:roms/fpb_color.bin -rom 0x8000:roms/vip.32.rom\n"
-        "  ./bin/gemu -M vip -start 0x1000 -rom 0x0000:roms/fpb_color.bin\n",
+        "  ./bin/gemu -M vip -start 0x1000 -rom 0x0000:roms/fpb_color.bin\n"
+        "  ./bin/gemu -M vip -device vip-keypad -rom 0x8000:MONITOR.ROM -rom 0x0000:CHIP8.BIN\n"
+        "                   -rom 0x0200:GAME.CH8   (with nothing at 0x0000: the monitor)\n",
 };
 
 /* ── ROM load helper ─────────────────────────────────────────────────────── */

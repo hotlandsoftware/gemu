@@ -13,7 +13,7 @@ void gemu_cdp1861_set_dma(GemuDevice *d, void (*cb)(uint8_t *byte, void *ud), vo
     x->dma_out_ud = ud;
 }
 
-/* Cdp1861, in order; not dma_out_cb and dma_out_ud (the wiring). */
+/* Cdp1861, in order; not int_with_display, dma_out_cb and dma_out_ud (the wiring). */
 static bool vdc_init(GemuDevice *d) {
     Cdp1861 *x = d->priv;
     cdp1861_init(x, NULL, NULL);

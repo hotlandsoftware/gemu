@@ -67,6 +67,71 @@ static void capture(void *ud, const float *s, size_t n) {
     cap_n += n;
 }
 
+/* A monitor at 8000h (vip_monitor_rom()): the reset, OUT 4, the keypad on
+ * OUT 2 and EF3, no interrupt before the display is on.  Written out here:
+ * it starts as RCA's does, then copies 0000h to 0500h and has 0501h say
+ * whether key 7 is held and 0502h whether EF4 is low. */
+static const uint8_t monitor_rom[] = {
+    0xF8, 0x80, 0xB2, 0xF8, 0x08, 0xA2, 0xE2, 0xD2,     /* on at 8008 with R2 */
+    0x64, 0x00,                                         /* OUT 4: the RAM at 0000h */
+    0xF8, 0x00, 0xB4, 0xA4, 0xF8, 0x05, 0xB6, 0xF8, 0x00, 0xA6,
+    0x04, 0x56, 0x16,                                   /* 0500 = (0000) */
+    0x62, 0x07,                                         /* OUT 2: key 7 */
+    0xF8, 0x00, 0x3E, 0x1F, 0xF8, 0x01, 0x56, 0x16,     /* 19: 0501 = EF3 low */
+    0xF8, 0x00, 0x3F, 0x27, 0xF8, 0x01, 0x56, 0x26,     /* 21: 0502 = EF4 low */
+    0x30, 0x19,
+};
+
+static void monitor_checks(void) {
+    static const uint8_t ram[] = { 0x5A };
+    write_file("ram.bin", ram, sizeof ram);
+    write_file("mon.rom", monitor_rom, sizeof monitor_rom);
+    RcaConfig c = rca_cfg(RCA_MACHINE_COSMAC_VIP, RCA_VGA_CDP1861, "ram.bin", 0);
+    c.keyboard = RCA_KEYBOARD_BOTH;
+    c.roms[1].path = "mon.rom";
+    c.roms[1].addr = 0x8000;
+    c.n_roms = 2;
+    RcaVipState *s = rca_vip_create(&c), *t = rca_vip_create(&c);
+    CHECK(s && t && s->real_wiring && s->boot);
+    uint8_t *a;
+    size_t na;
+    CHECK(gemu_machine_save_state(t->core->machine, &a, &na));     /* as the reset left it */
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 4; i++) vip_frame(s);
+        CHECK(!s->boot && s->cpu->P == 2 && s->cpu->IE && s->mem[0x500] == 0x5A);
+        CHECK(s->key_latch == 7 && s->mem[0x501] == 0 && s->mem[0x502] == 0);
+        s->keys[7] = 1;
+        vip_frame(s);
+        CHECK(s->mem[0x501] == 1 && s->mem[0x502] == 0);
+        s->keys[7] = 0;
+        s->keys[3] = 1;                                     /* not the one it asks for */
+        s->ascii_key = 'A';                                 /* the VP-601: EF4 */
+        vip_frame(s);
+        CHECK(s->mem[0x501] == 0 && s->mem[0x502] == 1);
+        s->keys[3] = 0;
+        if (round == 0) {
+            rca_vip_reset(s, &c);
+            CHECK(s->boot);
+        } else if (round == 1) {
+            CHECK(gemu_machine_load_state(s->core->machine, a, na));
+            CHECK(s->boot && s->cpu->mem_read == vip_boot_read);
+        }
+    }
+    free(a);
+    rca_vip_destroy(s);
+    rca_vip_destroy(t);
+    /* told to start somewhere else: as without a monitor */
+    c.has_start_addr = true;
+    c.start_addr = 0;
+    s = rca_vip_create(&c);
+    CHECK(s && !s->real_wiring && !s->boot && s->cpu->R[0] == 0 && !s->cpu->mem_read);
+    rca_vip_destroy(s);
+    c.start_addr = 0x8000;                                  /* the monitor: the reset goes there */
+    s = rca_vip_create(&c);
+    CHECK(s && s->real_wiring);
+    rca_vip_destroy(s);
+}
+
 /* The core machine's own checks (stage R2). */
 void vip_core_checks(void) {
     RcaConfig c = rca_cfg(RCA_MACHINE_COSMAC_VIP, RCA_VGA_CDP1861, "vip.rom", 0);
@@ -88,6 +153,20 @@ void vip_core_checks(void) {
         same &= b->pix[(i / CDP1861_DISPLAY_W) * b->stride + i % CDP1861_DISPLAY_W] ==
                 (s->vram[i] ? 0xFFFFFFFFu : 0xFF100080u);
     CHECK(same);
+    /* every byte is where it is in memory, as it was before or after the frame
+     * (the stand-in draws meanwhile): the picture doesn't drift */
+    for (int f = 0; f < 20; f++) {
+        uint8_t before[1024];
+        memcpy(before, &s->mem[0x100], sizeof before);
+        vip_frame(s);
+        unsigned wrong = 0;
+        for (int i = 0; i < 1024; i++) {
+            uint8_t shown = 0;
+            for (int bit = 0; bit < 8; bit++) shown = (uint8_t)(shown << 1 | s->vram[i * 8 + bit]);
+            wrong += shown != before[i] && shown != s->mem[0x100 + i];
+        }
+        CHECK(wrong == 0);
+    }
     /* a pause stops a running frame at an instruction's fetch */
     gemu_monitor_pause(s->monitor);
     vip_frame(s);
@@ -120,5 +199,6 @@ void vip_core_checks(void) {
     rca_vip_destroy(u);
     rca_vip_destroy(t);
     rca_vip_destroy(s);
+    monitor_checks();
 }
 #endif

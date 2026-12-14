@@ -5,6 +5,7 @@
 #include <string.h>
 #include <ctype.h>
 #include "gemu/util.h"
+#include "../../core/src/gemu_display_priv.h"   /* gemu_ini_write */
 
 /* ── 6×8 bitmap font (ASCII 32–122, 91 glyphs, 6 bytes each) ─────────── */
 /* Each byte is one column, LSB top.  0 = background, 1 = foreground. */
@@ -470,17 +471,6 @@ static void load_menu_binding(InputMenu *m) {
     fclose(f);
 }
 
-static void write_ini_section(FILE *fw, const InputMenu *m) {
-    fprintf(fw, "[%s]\n", m->section);
-    for (int i = 0; i < m->n_buttons; i++) {
-        fprintf(fw, "%s = %s\n", m->button_names[i],
-                m->key_bindings[i].name);
-        fprintf(fw, "%s.controller = %s\n", m->button_names[i],
-                m->controller_bindings[i].name);
-    }
-    fprintf(fw, "\n");
-}
-
 static void write_menu_ini_section(FILE *fw, const InputMenu *m) {
     fprintf(fw, "[input]\n");
     for (int i = 0; i < MENU_CTL_COUNT; i++) {
@@ -566,8 +556,15 @@ static void save_section(const InputMenu *m, const char *section,
     fclose(fw);
 }
 
+/* Key by key: the section can hold bindings of devices that aren't plugged
+ * in now, and those stay. */
 static void save_ini(const InputMenu *m) {
-    save_section(m, m->section, write_ini_section);
+    char key[96];
+    for (int i = 0; i < m->n_buttons; i++) {
+        gemu_ini_write(m->section, m->button_names[i], m->key_bindings[i].name);
+        snprintf(key, sizeof(key), "%s.controller", m->button_names[i]);
+        gemu_ini_write(m->section, key, m->controller_bindings[i].name);
+    }
 }
 
 static void save_menu_binding(const InputMenu *m) {

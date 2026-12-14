@@ -9,6 +9,7 @@ typedef struct Cdp1861 {
     uint8_t  mcycle;         /* machine-cycle counter within scan line (0-13) */
     bool     display_on;     /* set via IN 1 (enable) / OUT 1 (disable) */
     bool     int_fired;      /* true after interrupt fired this frame; gates DMA */
+    bool     int_with_display; /* wiring: no interrupt while the display is off */
     uint16_t display_addr;   /* byte position within the framebuffer (0..1023) */
 
     void   (*dma_out_cb)(uint8_t *byte, void *ud);

@@ -32,13 +32,14 @@ void cdp1861_sync(Cdp1861 *vdc, Cdp1802 *cpu) {
     }
 
     /*
-     * Interrupt fires at machine cycle 2 of line 62 unconditionally -
-     * the real CDP1861 always asserts INT at this point regardless of the
-     * DISP (display_on) state.  Gating it on display_on causes a deadlock
+     * Interrupt fires at machine cycle 2 of line 62 regardless of the DISP
+     * (display_on) state.  Gating it on display_on causes a deadlock
      * on machines (e.g. Pecom 32) where the ISR is the only code that
-     * calls INP to assert DISP.
+     * calls INP to assert DISP.  The real chip does hold it back while the
+     * display is off, and the VIP's monitor ROM counts on that: it points R1
+     * at its interrupt routine just before it turns the display on.
      */
-    if (lc == 62 && mc == 2) {
+    if (lc == 62 && mc == 2 && (vdc->display_on || !vdc->int_with_display)) {
         cdp1802_request_irq(cpu);
         vdc->int_fired = true;
     }
@@ -48,10 +49,18 @@ void cdp1861_sync(Cdp1861 *vdc, Cdp1802 *cpu) {
      * frame interrupt has fired and display is enabled.  This mirrors
      * Emma02's vidInt_ gate - without it the first DMA fires with an
      * uninitialised R[0].
+     *
+     * The line's place in the frame is fixed here: the CPU finishes its
+     * instruction first, so the last bytes can arrive when line_counter has
+     * moved on.  (Taken from line_counter as they arrived, a byte after the
+     * last line was dropped and the picture moved 8 dots to the left, every
+     * other frame.)
      */
     if (vdc->display_on && vdc->int_fired &&
-        lc >= CDP1861_FIRST_LINE && lc <= CDP1861_LAST_LINE && mc == 4)
+        lc >= CDP1861_FIRST_LINE && lc <= CDP1861_LAST_LINE && mc == 4) {
+        vdc->display_addr = (uint16_t)((lc - CDP1861_FIRST_LINE) * CDP1861_BYTES_PER_LINE);
         cdp1802_request_dma_out(cpu, 8, vdc->dma_out_cb, vdc->dma_out_ud);
+    }
 
     if (++vdc->mcycle == CDP1861_MCYCLES_PER_LINE) {
         vdc->mcycle = 0;

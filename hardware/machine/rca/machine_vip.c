@@ -149,8 +149,7 @@ static void vip_dma_out(uint8_t *data, void *ud) {
     RcaVipState *s = ud;
     Cdp1861     *vdc = s->vdc;
 
-    int row = vdc->line_counter - CDP1861_FIRST_LINE;
-    if (row < 0 || row >= CDP1861_DISPLAY_H) return;
+    int row = vdc->display_addr / CDP1861_BYTES_PER_LINE;
 
     int byte_col = vdc->display_addr % CDP1861_BYTES_PER_LINE;
     uint8_t b = *data;
@@ -244,9 +243,15 @@ static uint8_t vip_io_in(uint8_t port, void *ud) {
     return 0xFF;
 }
 
+static void vip_map(RcaVipState *s);
+
 static void vip_io_out(uint8_t port, uint8_t val, void *ud) {
     RcaVipState *s = ud;
-    (void)val;
+    if (s->real_wiring && port == 2) s->key_latch = val & 0x0Fu;
+    if (s->boot && port == 4) {
+        s->boot = false;
+        vip_map(s);
+    }
     if (port == 1) {
         /* OUT 1 on the COSMAC VIP disables the CDP1861 display. */
         if (s->cfg->vga == RCA_VGA_CDP1861)
@@ -261,6 +266,25 @@ static void vip_io_out(uint8_t port, uint8_t val, void *ud) {
 static bool vip_fpb_basic_loaded(const RcaVipState *s) {
     static const uint8_t marker[] = "BASIC-REL V2.2";
     return memcmp(&s->mem[0x1025], marker, sizeof(marker) - 1) == 0;
+}
+
+/* The VIP's monitor: a program for the ROM at 8000h that starts by loading
+ * its page into a register's high byte (LDI 80h, PHI Rn), to leave the
+ * addresses the reset put it at, and soon gives those back to the RAM
+ * (OUT 4).  With it the board works as the real one:
+ *   - after a reset the ROM is read at 0000h too, until OUT 4, and the CPU
+ *     starts there.  With nothing but the monitor's C key held it goes on
+ *     to the program in RAM at 0000h; with none there, C is held for it;
+ *   - OUT 2 picks a key of the hex keypad, EF3 says whether it's held; EF2
+ *     is the tape, EF4 the VP-601 alone;
+ *   - the CDP1861 doesn't interrupt while the display is off.
+ * Not when something says where to start instead: -start, or floating-point
+ * BASIC. */
+static bool vip_monitor_rom(const RcaVipState *s, const RcaConfig *cfg) {
+    const uint8_t *rom = &s->mem[0x8000];
+    return rom[0] == 0xF8 && rom[1] == 0x80 && (rom[2] & 0xF0) == 0xB0 &&
+           memchr(rom, 0x64, 16) && !vip_fpb_basic_loaded(s) &&
+           (!cfg->has_start_addr || cfg->start_addr == 0x8000);
 }
 
 static bool vip_start_addr(const RcaVipState *s, const RcaConfig *cfg,
@@ -280,6 +304,12 @@ static bool vip_start_addr(const RcaVipState *s, const RcaConfig *cfg,
 
 static void vip_apply_start_addr(RcaVipState *s, const RcaConfig *cfg) {
     uint16_t addr;
+    if (s->real_wiring) {       /* the CPU's own reset: R0 = 0000h */
+        s->boot = true;
+        s->key_latch = 0;
+        vip_map(s);
+        return;
+    }
     if (!vip_start_addr(s, cfg, &addr))
         return;
 
@@ -293,9 +323,19 @@ static void vip_apply_start_addr(RcaVipState *s, const RcaConfig *cfg) {
 }
 
 /* One machine cycle: the EF inputs (EF2 the front panel, EF3 the tape or
- * the VP-601's data-ready, EF4 a key), then the CPU's cycle. */
+ * the VP-601's data-ready, EF4 a key; the real ones are vip_monitor_rom()'s),
+ * then the CPU's cycle. */
 static void vip_cycle(RcaVipState *s) {
     Cdp1802 *cpu = s->cpu;
+    if (s->real_wiring) {
+        bool tape = s->tape.playing ? (bool)vip_tape_ef3(&s->tape, cpu->cycle_count) : true;
+        cpu->EF[1] = tape && !s->ef2_down;
+        cpu->EF[2] = !(s->hold_c && s->key_latch == 0xC) &&
+                     (!rca_vip_has_keypad(s->cfg) || !s->keys[s->key_latch]);
+        cpu->EF[3] = !vip_ascii_pending(s);
+        cdp1802_step(cpu);
+        return;
+    }
     cpu->EF[1] = !s->ef2_down;
     if (s->tape.playing)
         cpu->EF[2] = (bool)vip_tape_ef3(&s->tape, cpu->cycle_count);
@@ -365,6 +405,7 @@ static void vip_media_status_tape(void *ud, char *buf, size_t buf_len) {
  * Default key layout matches CHIP-8 convention.
  */
 static const GemuActionDef vip_actions[] = {
+    { "EF2", GEMU_ACTION(16), "Tab" },
     { "0",   GEMU_ACTION(0),  "x"   }, { "1",   GEMU_ACTION(1),  "1"   },
     { "2",   GEMU_ACTION(2),  "2"   }, { "3",   GEMU_ACTION(3),  "3"   },
     { "4",   GEMU_ACTION(4),  "q"   }, { "5",   GEMU_ACTION(5),  "w"   },
@@ -373,9 +414,22 @@ static const GemuActionDef vip_actions[] = {
     { "A",   GEMU_ACTION(10), "z"   }, { "B",   GEMU_ACTION(11), "c"   },
     { "C",   GEMU_ACTION(12), "4"   }, { "D",   GEMU_ACTION(13), "r"   },
     { "E",   GEMU_ACTION(14), "f"   }, { "F",   GEMU_ACTION(15), "v"   },
-    { "EF2", GEMU_ACTION(16), "Tab" },
 };
 #define VIP_N_ACTIONS ((int)(sizeof(vip_actions)/sizeof(vip_actions[0])))
+
+/* The window's actions for what's plugged in, all in [rca-vip]: the front
+ * panel's EF2, then the keypad's on a page named as its device (Input > Hex
+ * keypad > Controls...).  Sets in's actions, n_actions, ini_section, pages
+ * and n_pages. */
+static void vip_input_cfg(const RcaConfig *cfg, GemuDisplayConfig *in) {
+    static const GemuInputPage pages[] = { { "front-panel", 1 }, { "vip-keypad", 16 } };
+    bool keypad = rca_vip_has_keypad(cfg);
+    in->actions     = vip_actions;
+    in->n_actions   = keypad ? VIP_N_ACTIONS : 1;
+    in->ini_section = "rca-vip";
+    in->pages       = pages;
+    in->n_pages     = keypad ? 2 : 1;
+}
 
 static void vip_poll_display(RcaVipState *s, const RcaConfig *cfg,
                              GemuDisplay *display, bool *quit) {
@@ -454,6 +508,21 @@ static uint8_t vip_bus_read(uint16_t addr, void *ud) {
 static void vip_bus_write(uint16_t addr, uint8_t val, void *ud) {
     gemu_space_cache_write8(&((RcaVipState *)ud)->core->cache, addr, val);
 }
+/* After a reset, until OUT 4: the ROM everywhere. */
+static uint8_t vip_boot_read(uint16_t addr, void *ud) {
+    return ((RcaVipState *)ud)->mem[0x8000u | (addr & 0x1FFu)];
+}
+static void vip_boot_write(uint16_t addr, uint8_t val, void *ud) {
+    (void)addr; (void)val; (void)ud;
+}
+
+/* What the CPU reads and writes: the VIS's RAM is on the bus; without one
+ * it's all plain memory. */
+static void vip_map(RcaVipState *s) {
+    s->cpu->mem_read  = s->boot ? vip_boot_read  : s->vis ? vip_bus_read  : NULL;
+    s->cpu->mem_write = s->boot ? vip_boot_write : s->vis ? vip_bus_write : NULL;
+}
+
 static uint8_t vis_char_r(void *ud, uint64_t off) {
     return cdp1869_char_read(((RcaVipState *)ud)->vis, (uint16_t)off);
 }
@@ -471,15 +540,20 @@ static const GemuHandlers vis_page_handlers = { .r8 = vis_page_r, .w8 = vis_page
 
 static void vip_board_describe(GemuDevice *d, char *buf, size_t len) {
     const RcaVipState *s = *(RcaVipState **)d->priv;
-    snprintf(buf, len, "%s, keyboard %s; key %d, ASCII key %d%s; tape %s",
-             s->vis ? "VP-590 colour (CDP1869)" : "CDP1861", rca_vip_keyboard_name(s->cfg->keyboard),
+    snprintf(buf, len, "%s%s, keyboard %s; key %d, ASCII key %d%s; tape %s",
+             s->vis ? "VP-590 colour (CDP1869)" : "CDP1861",
+             s->real_wiring ? (s->boot ? ", monitor ROM (reset)" : ", monitor ROM") : "",
+             rca_vip_keyboard_name(s->cfg->keyboard),
              s->key_down, s->ascii_key, s->ef2_down ? ", EF2 held" : "",
              s->tape.n_bits ? (s->tape.playing ? "playing" : "stopped") : "none");
 }
 
+static void vip_board_post_load(GemuDevice *d) { vip_map(*(RcaVipState **)d->priv); }
+
 static const GemuDeviceType vip_board_type = {
     .name = "vip-board", .desc = "COSMAC VIP board (memory, keypad, tape)",
     .size = sizeof(RcaVipState *), .describe = vip_board_describe,
+    .post_load = vip_board_post_load,
 };
 
 #define B(field) ok &= GEMU_STATE_MEMBER(d, "", s, field)
@@ -489,6 +563,7 @@ static const GemuDeviceType vip_board_type = {
 static bool vip_board_state(RcaVipState *s, GemuDevice *d) {
     bool ok = true;
     B(mem); B(vram); B(ascii_key);
+    if (s->real_wiring) { B(boot); B(key_latch); }
     ok &= GEMU_STATE_MEMBER(d, "tape.", &s->tape, bit_pos) &&
           GEMU_STATE_MEMBER(d, "tape.", &s->tape, phase) &&
           GEMU_STATE_MEMBER(d, "tape.", &s->tape, ef3) &&
@@ -558,10 +633,8 @@ static bool vip_core_build(RcaVipState *s) {
         cpu->q_out   = vip_q_out;
         cpu->io_in   = vip_io_in;
         cpu->io_out  = vip_io_out;
-        if (vis) {                 /* the VIS's RAM is on the bus; else plain memory */
-            cpu->mem_read  = vip_bus_read;
-            cpu->mem_write = vip_bus_write;
-        }
+        vip_map(s);
+        if (s->vdc) s->vdc->int_with_display = s->real_wiring;
         cpu->io_ud   = s;
         cpu->panic   = vip_cpu_panic;
         cpu->panic_ud = s;
@@ -621,6 +694,7 @@ static void vip_frame(RcaVipState *s) {
     if (rca_vip_has_keypad(cfg))
         for (int k = 0; k < 16; k++) if (s->keys[k]) { s->key_down = k; break; }
     s->cpu->EF[3] = !vip_ascii_pending(s) && (!rca_vip_has_keypad(cfg) || s->key_down < 0);
+    s->hold_c = s->boot && !s->mem[0];
     uint64_t n = cfg->vga == RCA_VGA_CDP1869 ? CDP1869_MCYCLES_PER_FRAME : CDP1861_MCYCLES_PER_FRAME;
     gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) + gemu_clocks(VIP_MCYCLE_HZ, n));
     gemu_mixer_run(c->machine);
@@ -651,6 +725,23 @@ RcaVipState *rca_vip_create(const RcaConfig *cfg) {
             snprintf(tape_dev.file, sizeof(tape_dev.file), "%s", s->tape.path);
         gemu_monitor_register_media(s->monitor, &tape_dev);
     }
+    GemuMemory tmp = {.data = s->mem, .size = VIP_MEM_SIZE};
+    for (int i = 0; i < cfg->n_roms; i++) {
+        size_t len = 0;
+        if (!gemu_mem_load_file(&tmp, cfg->roms[i].addr, cfg->roms[i].path, &len)) {
+            fprintf(stderr, "gemu-rca: failed to load '%s'\n", cfg->roms[i].path);
+            rca_vip_destroy(s);
+            return NULL;
+        }
+        printf("gemu-rca: %zu bytes @ 0x%04X  ← %s\n",
+               len, cfg->roms[i].addr, cfg->roms[i].path);
+        gemu_monitor_register_rom(s->monitor, cfg->roms[i].addr, (uint32_t)len,
+                                  cfg->roms[i].path);
+    }
+    s->real_wiring = vip_monitor_rom(s, cfg);      /* decides what the core machine has */
+    if (s->real_wiring)
+        printf("gemu-rca: monitor ROM at 0x8000: reset, keypad and tape wired as on the VIP\n");
+
     if (!vip_core_build(s)) {
         rca_vip_destroy(s);
         return NULL;
@@ -663,19 +754,6 @@ RcaVipState *rca_vip_create(const RcaConfig *cfg) {
     if (cfg->tape_path)
         vip_tape_load(&s->tape, cfg->tape_path, cfg->tape_addr, 0);
 
-    GemuMemory tmp = {.data = s->mem, .size = VIP_MEM_SIZE};
-    for (int i = 0; i < cfg->n_roms; i++) {
-        size_t len = 0;
-        if (!gemu_mem_load_file(&tmp, cfg->roms[i].addr, cfg->roms[i].path, &len)) {
-            fprintf(stderr, "gemu-rca: failed to load '%s'\n", cfg->roms[i].path);
-            free(s);
-            return NULL;
-        }
-        printf("gemu-rca: %zu bytes @ 0x%04X  ← %s\n",
-               len, cfg->roms[i].addr, cfg->roms[i].path);
-        gemu_monitor_register_rom(s->monitor, cfg->roms[i].addr, (uint32_t)len,
-                                  cfg->roms[i].path);
-    }
     vip_apply_start_addr(s, cfg);
     return s;
 }
@@ -750,6 +828,11 @@ static bool vip_socket_plug(void *ud, int socket, const char *driver, char *err,
     memset(s->keys, 0, sizeof s->keys);    /* nothing held on what came out */
     s->key_down = -1;
     s->ascii_key = -1;
+    if (s->display) {
+        GemuDisplayConfig in = { 0 };
+        vip_input_cfg(cfg, &in);
+        gemu_display_set_input(s->display, &in);
+    }
     return true;
 }
 
@@ -778,15 +861,19 @@ void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
 
     GemuDisplay *display = NULL;
     if (cfg->vga != RCA_VGA_NONE && gemu_display_wanted(cfg->display_type)) {
+        GemuDisplayConfig in = { 0 };
+        vip_input_cfg(cfg, &in);
         display = gemu_display_create(cfg->display_type,
             &(GemuDisplayConfig){
                 .fb_width    = fw,
                 .fb_height   = fh,
                 .scale       = cfg->display_scale,
                 .renderer    = GEMU_RENDERER_AUTO,
-                .actions     = vip_actions,
-                .n_actions   = VIP_N_ACTIONS,
-                .ini_section = "rca-vip",
+                .actions     = in.actions,
+                .n_actions   = in.n_actions,
+                .ini_section = in.ini_section,
+                .pages       = in.pages,
+                .n_pages     = in.n_pages,
                 .gtk         = &(GemuDisplayGtkExtras){ .monitor = s->monitor },
             });
         if (!display) {
@@ -797,6 +884,7 @@ void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
                                         gemu_display_reset_input_bindings_ud,
                                         display);
     }
+    s->display = display;
     vip_sockets_register(s);
     gemu_monitor_start(s->monitor);
 
@@ -842,5 +930,6 @@ void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
     gemu_monitor_stop(s->monitor);
+    s->display = NULL;
     gemu_display_destroy(display);
 }
