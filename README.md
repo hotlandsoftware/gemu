@@ -38,5 +38,10 @@ see https://gemu.miraheze.org/
 ## Building
 See [BUILDING.md](BUILDING.md)
 
+# Variants
+- [GEMU16](https://github.com/hotlandsoftware/gemu16) - GEMU for 16-bit operating systems
+- [PiNTGEMU](https://github.com/hotlandsoftware/pintgemu) - GEMU for PiNT (ARM32 XP port)
+- [WiiGEMU](https://github.com/hotlandsoftware/wiigemu) - GEMU for Nintendo GameCube/Wii
+
 # Disclosure
 This program is made pretty much entirely with AI (though I have enough programming experience to make it not completely unusable/horrible.) The emulator is mainly an experiment to see how many different machines AI agents can make an emulator with little reference (simply feeding it datasheets, manuals, expected behavior, etc.) If you are against AI developed software, you'll want to close the page now!
