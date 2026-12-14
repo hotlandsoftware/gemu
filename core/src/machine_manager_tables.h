@@ -1,0 +1,397 @@
+#pragma once
+/*
+ * What the Machine Managers (GTK: machine_manager_gtk.c, macOS:
+ * machine_manager_mac.m) know about the machines GEMU has: the tables
+ * configure generates, what each family's setup takes, the drives a machine
+ * type can have - and the questions asked of them.  Plain C, no toolkit; icon
+ * names are freedesktop.org's, which the macOS one maps to its own.
+ *
+ * Definitions, not declarations: for the one file each manager is.
+ */
+#include "gemu/dev/device.h"
+#include "gemu/dev/option.h"
+#include "gemu/args.h"
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── Built-in tables ─────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *name, *family, *desc, *status, *alias, *long_desc, *devices;
+    const char *cpu, *ram, *ram_min, *ram_max, *soundhw, *chipset, *media;
+} MachineType;
+
+static const MachineType types[] = {
+#include "generated/manager_machines.inc"
+};
+#define N_TYPES ((int)(sizeof types / sizeof *types))
+
+static const GemuDevDesc3 devices[] = {
+#include "generated/devices.inc"
+    { NULL, NULL, NULL }
+};
+#define N_DEVICES ((int)(sizeof devices / sizeof *devices) - 1)
+
+typedef struct { const char *name, *category; } DeviceCategory;
+static const DeviceCategory device_categories[] = {
+#include "generated/manager_devices.inc"
+    { NULL, NULL }
+};
+
+static const GemuDevDesc3 soundhws[] = {
+#include "generated/soundhw.inc"
+    { NULL, NULL, NULL }
+};
+#define N_SOUNDHW ((int)(sizeof soundhws / sizeof *soundhws) - 1)
+
+/* A machine's -M NAME=VALUE settings (stage H1): the options of the parts
+ * its XML marks settings="yes", as their types (in the device registry)
+ * describe them.  A VM keeps the ones changed from their defaults. */
+#define MAX_SETTINGS 32
+static int machine_settings(const char *machine, const GemuOptionDef **out) {
+    int n = 0;
+    size_t np;
+    const GemuMachinePart *p = gemu_machine_parts(machine, &np);
+    for (size_t i = 0; i < np; i++) {
+        if (!(p[i].flags & GEMU_PART_SETTINGS)) continue;
+        const GemuDeviceType *dt = gemu_device_type_find(p[i].type);
+        for (const GemuOptionDef *o = dt ? dt->options : NULL; o && o->name && n < MAX_SETTINGS; o++)
+            out[n++] = o;
+    }
+    return n;
+}
+
+/* An option's default as the text a VM would store. */
+static const char *setting_default(const GemuOptionDef *o) {
+    if (o->def) return o->def;
+    switch (o->kind) {
+    case GEMU_OPT_BOOL:   return "off";
+    case GEMU_OPT_CHOICE: return o->choices && o->choices[0] ? o->choices[0] : "";
+    case GEMU_OPT_INT:
+    case GEMU_OPT_SIZE:   return "0";
+    default:              return "";
+    }
+}
+
+/* Same rows as hardware/romdb.c's table: the ROMs each machine knows by SHA-256. */
+typedef struct {
+    const char *sha256;
+    uint32_t addr;
+    const char *region, *machine, *label;
+    uint32_t crc32, size;
+} KnownRom;
+static const KnownRom roms[] = {
+#include "generated/romdb.inc"
+};
+#define N_ROMS ((int)(sizeof roms / sizeof *roms))
+#define ROM_MAX_SIZE (64u << 20)                 /* romdb.c skips bigger files too */
+#define MAX_MACHINE_ROMS 64
+
+/* What each family's setup (src/<family>_setup.c) takes: the -cpu names,
+ * whether it has -soundhw and -accel jit, and the unit of a bare -m number. */
+typedef struct {
+    const char *family, *label;
+    bool soundhw, jit;
+    uint64_t ram_unit;
+} FamilyInfo;
+
+static const FamilyInfo families[] = {
+    { "mos",   "MOS 65xx",      true,  false, 1u << 10 },
+    { "ia64",  "Intel Itanium", true,  true,  1u << 20 },
+    { "x86",   "Intel x86",     false, false, 1u << 10 },
+    { "z80",   "Zilog Z80",     false, false, 1u << 10 },
+    { "rca",   "RCA COSMAC",    true,  false, 1u << 10 },
+    { "chip8", "CHIP-8",        false, false, 1u << 10 },
+    { "mitsu", "Mitsubishi",    false, false, 1u << 10 },
+    { "other", "Other",         false, false, 1u << 10 },
+    { "engine", "Game engines", false, false, 1u << 10 },
+};
+#define N_FAMILIES ((int)(sizeof families / sizeof *families))
+
+/* The -cpu lists of the setups. */
+static const struct { const char *family, *id, *desc; } cpus[] = {
+    { "mos",   "6501",    "MOS Technology 6501" },
+    { "mos",   "6502",    "MOS Technology 6502" },
+    { "mos",   "6507",    "MOS Technology 6507" },
+    { "mos",   "2a03",    "Ricoh 2A03 (NTSC NES)" },
+    { "mos",   "2a07",    "Ricoh 2A07 (PAL NES)" },
+    { "ia64",  "merced",  "Intel Itanium (Merced)" },
+    { "x86",   "8086",    "Intel 8086" },
+    { "x86",   "8088",    "Intel 8088" },
+    { "z80",   "z80",     "Zilog Z80" },
+    { "rca",   "cdp1802", "RCA CDP1802 COSMAC" },
+    { "chip8", "chip8",   "CHIP-8 interpreter" },
+    { "other", "ssem",    "Manchester SSEM (Baby)" },
+};
+#define N_CPUS ((int)(sizeof cpus / sizeof *cpus))
+#define MAX_CPU_COUNT 4                          /* the i2000 is a 4-way board */
+
+/* The drives a machine type's media="slot[:device],..." can name. */
+typedef struct {
+    const char *key, *opt;                       /* opt "" = the positional argument */
+    const char *label, *controller, *where, *icon, *what, *patterns;
+    bool disk;                                   /* a hard disk: can create one */
+} SlotInfo;
+
+static const SlotInfo slot_info[] = {
+    { "cartridge", "-cartridge", "Cartridge", "Cartridge Slot", "", "media-flash,drive-removable-media",
+      "Cartridge images", "*.nes;*.unf;*.bin;*.a26;*.rom;*.car;*.st2;*.zip", false },
+    { "tape", "-tape", "Cassette", "Cassette Recorder", "", "media-tape,media-flash",
+      "Tape images", "*.wav;*.kim;*.pap;*.bin;*.hex;*.cas", false },
+    { "fda", "-fda", "Floppy Drive A:", "Floppy Controller", "Drive 0", "media-floppy,drive-removable-media",
+      "Disk images", "*.img;*.ima;*.dsk;*.fds;*.atr;*.xfd;*.vfd", false },
+    { "fdb", "-fdb", "Floppy Drive B:", "Floppy Controller", "Drive 1", "media-floppy,drive-removable-media",
+      "Disk images", "*.img;*.ima;*.dsk;*.vfd", false },
+    { "hda", "-hda", "Hard Disk 1", "IDE Controller", "Primary Master", "drive-harddisk",
+      "Hard disk images (raw)", "*.img;*.raw;*.hdd;*.dsk", true },
+    { "hdb", "-hdb", "Hard Disk 2", "IDE Controller", "Primary Slave", "drive-harddisk",
+      "Hard disk images (raw)", "*.img;*.raw;*.hdd;*.dsk", true },
+    { "cdrom", "-cdrom", "CD/DVD Drive", "IDE Controller", "Secondary Master", "media-optical,drive-optical",
+      "CD/DVD images", "*.iso;*.img", false },
+    { "rom", "-rom", "ROM Image", "ROM Socket", "", "media-flash,drive-removable-media",
+      "ROM images", "*.bin;*.rom;*.hex;*.qst", false },
+    { "cpm", "-cpm", "CP/M Program", "CP/M", "", "application-x-executable",
+      "CP/M programs", "*.com", false },
+    { "program", "", "Program", "Program Memory", "", "application-x-executable",
+      "Programs (CHIP-8, Baby snapshots)", "*.ch8;*.c8;*.snp;*.rom;*.bin", false },
+};
+#define N_SLOT_INFO ((int)(sizeof slot_info / sizeof *slot_info))
+#define MAX_SLOTS 8
+
+typedef struct { const SlotInfo *info; char need[48]; } Slot;   /* need: -device it takes */
+
+/* Disks a controller only takes in set sizes: Create offers these. */
+static const struct { const char *device, *label; uint64_t bytes; } disk_presets[] = {
+    /* the 5000059 ROM's drive table (17 sectors of 512 bytes a track) */
+    { "ibm-fixed-disk", "Type 0: 5 MB (153 cylinders, 4 heads)",  5326848 },
+    { "ibm-fixed-disk", "Type 3: 10 MB (306 cylinders, 4 heads)", 10653696 },
+    { "ibm-fixed-disk", "Type 2: 15 MB (306 cylinders, 6 heads)", 15980544 },
+    { "ibm-fixed-disk", "Type 1: 26 MB (375 cylinders, 8 heads)", 26112000 },
+};
+#define N_DISK_PRESETS ((int)(sizeof disk_presets / sizeof *disk_presets))
+
+static const FamilyInfo *family_info(const char *family) {
+    for (int i = 0; i < N_FAMILIES; i++)
+        if (strcmp(families[i].family, family) == 0) return &families[i];
+    return NULL;
+}
+
+static int find_type(const char *name) {
+    for (int i = 0; i < N_TYPES; i++)
+        if (strcmp(types[i].name, name) == 0) return i;
+    return -1;
+}
+
+static int type_roms(const MachineType *t, int *idx, int max) {
+    int n = 0;
+    for (int i = 0; i < N_ROMS && n < max; i++)
+        if (strcmp(roms[i].machine, t->name) == 0) idx[n++] = i;
+    return n;
+}
+
+static bool has_known_roms(const MachineType *t) {
+    int idx[1];
+    return type_roms(t, idx, 1) > 0;
+}
+
+static int type_slots(const MachineType *t, Slot *out) {
+    int n = 0;
+    for (const char *p = t->media; *p && n < MAX_SLOTS; ) {
+        size_t len = strcspn(p, ",");
+        char item[96];
+        snprintf(item, sizeof item, "%.*s", (int)len, p);
+        p += len + (p[len] == ',');
+        char *key = item + strspn(item, " ");
+        for (size_t l = strlen(key); l && key[l - 1] == ' '; ) key[--l] = '\0';
+        char *colon = strchr(key, ':');
+        if (colon) *colon++ = '\0';
+        for (int k = 0; k < N_SLOT_INFO; k++)
+            if (strcmp(slot_info[k].key, key) == 0) {
+                out[n].info = &slot_info[k];
+                snprintf(out[n].need, sizeof out[n].need, "%s", colon ? colon : "");
+                n++;
+                break;
+            }
+    }
+    return n;
+}
+
+/* "a, b, c" or "a,b,c" contains name as a whole item */
+static bool list_has(const char *list, const char *name) {
+    size_t n = strlen(name);
+    for (const char *p = list; *p; ) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *e = p;
+        while (*e && *e != ',') e++;
+        const char *t = e;
+        while (t > p && t[-1] == ' ') t--;
+        if ((size_t)(t - p) == n && strncmp(p, name, n) == 0) return true;
+        p = e;
+    }
+    return false;
+}
+
+static bool fits(const char *machines, const MachineType *t) {
+    return list_has(machines, t->name) || (t->alias[0] && list_has(machines, t->alias));
+}
+
+static const GemuDevDesc3 *find_device(const char *name) {
+    for (int i = 0; i < N_DEVICES; i++)
+        if (strcmp(devices[i].name, name) == 0) return &devices[i];
+    return NULL;
+}
+
+static const char *device_category(const char *name) {
+    for (int i = 0; device_categories[i].name; i++)
+        if (strcmp(device_categories[i].name, name) == 0) return device_categories[i].category;
+    return "other";
+}
+
+/* hay contains needle (lower case), whatever hay's case */
+static bool ci_has(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && tolower((unsigned char)hay[i]) == needle[i]) i++;
+        if (i == n) return true;
+    }
+    return n == 0;
+}
+
+/* Icon names (first one the theme has wins) for a device: by its category,
+ * and for input devices by what it is. */
+static const char *device_icon(const char *name) {
+    const char *cat = device_category(name);
+    const GemuDevDesc3 *d = find_device(name);
+    const char *desc = d ? d->desc : "";
+    if (strcmp(cat, "input") == 0) {
+        if (ci_has(name, "mouse") || ci_has(desc, "mouse"))        return "input-mouse";
+        if (ci_has(name, "mic") || ci_has(desc, "microphone"))     return "audio-input-microphone,input-gaming";
+        if (ci_has(name, "key") || ci_has(desc, "keyboard") || ci_has(desc, "keypad"))
+            return "input-keyboard";
+        return "input-gaming";
+    }
+    if (strcmp(cat, "display") == 0) return "video-display";
+    if (strcmp(cat, "network") == 0) return "network-wired,network-card";
+    if (strcmp(cat, "data") == 0) {
+        if (ci_has(desc, "fixed disk") || ci_has(desc, "hard"))    return "drive-harddisk";
+        if (ci_has(desc, "cassette") || ci_has(desc, "tape"))      return "media-tape,drive-removable-media";
+        if (ci_has(desc, "disk") || ci_has(desc, "810"))           return "media-floppy,drive-removable-media";
+        return "drive-removable-media";
+    }
+    if (ci_has(desc, "terminal")) return "utilities-terminal";
+    if (ci_has(desc, "memory") || ci_has(desc, "ram"))             return "media-flash,application-x-addon";
+    return "application-x-addon,applications-other";
+}
+
+static const char *category_title(const char *cat) {
+    if (strcmp(cat, "input") == 0)   return "Input devices";
+    if (strcmp(cat, "display") == 0) return "Displays";
+    if (strcmp(cat, "data") == 0)    return "Storage and data";
+    if (strcmp(cat, "network") == 0) return "Network";
+    return "Other devices";
+}
+
+/* The network adapter models (network devices) that fit a type. */
+static int type_nics(const MachineType *t, const GemuDevDesc3 **out, int max) {
+    int n = 0;
+    for (int i = 0; i < N_DEVICES && n < max; i++)
+        if (strcmp(device_category(devices[i].name), "network") == 0 && fits(devices[i].machines, t))
+            out[n++] = &devices[i];
+    return n;
+}
+
+/* The sound hardware a type can be given (not "none"). */
+static int type_sound(const MachineType *t, const GemuDevDesc3 **out, int max) {
+    int n = 0;
+    const FamilyInfo *fi = family_info(t->family);
+    if (!fi || !fi->soundhw) return 0;
+    for (int i = 0; i < N_SOUNDHW && n < max; i++)
+        if (strcmp(soundhws[i].name, "none") != 0 && fits(soundhws[i].machines, t))
+            out[n++] = &soundhws[i];
+    return n;
+}
+
+static bool type_has_audio(const MachineType *t) {
+    const FamilyInfo *fi = family_info(t->family);
+    const GemuDevDesc3 *s[1];
+    return fi && fi->soundhw &&
+           ((t->soundhw[0] && strcmp(t->soundhw, "none") != 0) || type_sound(t, s, 1) > 0);
+}
+
+static const char *cpu_desc(const char *id) {
+    for (int i = 0; i < N_CPUS; i++)
+        if (strcmp(cpus[i].id, id) == 0) return cpus[i].desc;
+    return id;
+}
+
+/* ── Sizes ───────────────────────────────────────────────────────────────── */
+
+/* "64K", "512M", "2G"; a bare number is in unit bytes.  0 if unreadable. */
+static uint64_t size_parse(const char *s, uint64_t unit) {
+    if (!s || !s[0]) return 0;
+    char *end;
+    uint64_t v = strtoull(s, &end, 10);
+    if (end == s) return 0;
+    switch (toupper((unsigned char)*end)) {
+    case '\0': return v * unit;
+    case 'K':  return v << 10;
+    case 'M':  return v << 20;
+    case 'G':  return v << 30;
+    }
+    return 0;
+}
+
+static uint64_t type_ram_unit(const MachineType *t) {
+    const FamilyInfo *fi = family_info(t->family);
+    return fi ? fi->ram_unit : 1024;
+}
+
+static bool type_ram_settable(const MachineType *t) {
+    return t->ram_max[0] && size_parse(t->ram_max, type_ram_unit(t)) > 0;
+}
+
+/* Whether the family's setup takes -device none (no default devices), so
+ * a default device can be taken off. */
+static bool family_device_none(const char *family) {
+    return strcmp(family, "mos") == 0 || strcmp(family, "rca") == 0 ||
+           strcmp(family, "ia64") == 0;
+}
+
+static bool is_default_device(const MachineType *t, const char *dev) {
+    return list_has(t->devices, dev);
+}
+
+static bool valid_mac(const char *s) {
+    unsigned v[6];
+    char tail;
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%c", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &tail) != 6)
+        return false;
+    return strlen(s) == 17 && !(v[0] & 1);                 /* unicast */
+}
+
+/* Consoles and arcade boards get a gamepad, everything else a computer. */
+static const char *type_icon(const MachineType *t) {
+    if (list_has(t->devices, "cx40") || list_has(t->devices, "nes-controller") ||
+        strstr(t->desc, "Game") || strstr(t->desc, "Famiclone") || strstr(t->desc, "Poker") ||
+        strstr(t->desc, "arcade") || strstr(t->media, "cartridge"))
+        return "input-gaming";
+    return "computer";
+}
+
+static int cat_rank(const char *name) {
+    static const char *order[] = { "input", "display", "data", "other" };
+    const char *c = device_category(name);
+    for (int i = 0; i < 4; i++) if (strcmp(order[i], c) == 0) return i;
+    return 4;
+}
+
+static bool port_ok(const char *s) {
+    char *end;
+    long v = strtol(s, &end, 10);
+    return s[0] && !*end && v > 0 && v < 65536;
+}

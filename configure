@@ -79,8 +79,9 @@ CORE_SRC_WIN32 = [
     'core/src/win32_compat.c',      # XP's calls, or Windows 2000's ways
 ]
 
-# macOS: -display mac's native menu bar, Objective-C (the window is SDL's)
-CORE_SRC_MAC = ['core/src/gemu_menubar_mac.m']
+# macOS, Objective-C: -display mac's native menu bar (the window is SDL's) and
+# the Machine Manager
+CORE_SRC_MAC = ['core/src/gemu_menubar_mac.m', 'core/src/machine_manager_mac.m']
 
 CORE_SRC_GTK = [
     'core/src/gemu_display_gtk.c',

@@ -156,3 +156,7 @@ core/       Shared infrastructure: args, monitor, VNC, display backends, TCG
   a keyboard (`no_menu`, XML `menu="disabled"`, makes Tab the guest's).
   User docs: `docs/menu.md`.
   `-vga NAME,opts` passes card options when `GemuArgsDef.vga_options` is set.
+- `gemu` with no arguments opens the Machine Manager (`gemu/machine_manager.h`):
+  `machine_manager_gtk.c`, or natively `machine_manager_mac.m` on macOS. Both
+  keep machines in `~/.gemu/machines/*.ini` (GLib key files) and share what they
+  know about machine types in `machine_manager_tables.h`; change features in both.

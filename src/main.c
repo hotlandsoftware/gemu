@@ -1,7 +1,7 @@
 #include "gemu/gemu.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"
-#ifdef GEMU_GTK
+#if defined(GEMU_GTK) || defined(__APPLE__)
 #include "gemu/machine_manager.h"
 #endif
 #include <stdbool.h>
@@ -224,8 +224,9 @@ int main(int argc, char *argv[]) {
 
     /* No arguments at all: in a graphical session, open the Machine Manager
      * (it starts machines as their own gemu processes); otherwise, or in
-     * builds without GTK, the usage text below says how to write one. */
-#ifdef GEMU_GTK
+     * builds without one (GTK's, or macOS's own), the usage text below says
+     * how to write a command line. */
+#if defined(GEMU_GTK) || defined(__APPLE__)
     if (argc == 1 && gemu_machine_manager_run(prog))
         return 0;
 #endif
