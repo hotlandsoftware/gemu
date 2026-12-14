@@ -71,18 +71,19 @@ typedef struct {
 
 /* ── tokenizer ───────────────────────────────────────────────────────────── */
 
-static char **tokenize(const char *src, int *out_n)
+static char **tokenize(OAsm *a, const char *src, int *out_n)
 {
     char **toks = malloc(MAX_TOKS * sizeof(char *));
     if (!toks) return NULL;
     int n = 0;
     const char *p = src;
-    while (*p && n < MAX_TOKS) {
+    while (*p) {
         /* skip whitespace */
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
         /* comment */
         if (*p == '#') { while (*p && *p != '\n') p++; continue; }
+        if (n >= MAX_TOKS) { ERR(a, "program too long (%d words at most)", MAX_TOKS); break; }
         /* self-delimiting single chars */
         if (*p == '{' || *p == '}') {
             char *t = malloc(2); t[0] = *p++; t[1] = '\0';
@@ -809,7 +810,7 @@ int octo_compile(const char *source, uint8_t *out, int out_max,
     }
 
     int ntoks = 0;
-    a->toks = tokenize(source, &ntoks);
+    a->toks = tokenize(a, source, &ntoks);
     a->ntoks = ntoks;
     if (!a->toks) { snprintf(errbuf, (size_t)errbuf_size, "OOM"); free(a); return -1; }
 

@@ -176,9 +176,33 @@ static void octo_checks(void) {
                out, err) == 6);
     CHECK(out[0] == 0x61 && out[1] == 7 && out[2] == 0x62 && out[3] == 7);
     CHECK(octo(":macro none { } none v0 := 1", out, err) == 2);
+    static char big[32769 * 2 + 1];
+    for (int i = 0; i < 32769; i++) memcpy(big + 2 * i, "1 ", 2);
+    CHECK(octo(big, out, err) == -1 && strstr(err, "too long"));
     CHECK(octo(":macro m { m } m", out, err) == -1 && strstr(err, "recursion"));
     CHECK(octo(":macro m { v0 := 1 m } m", out, err) == -1);
     CHECK(octo(":macro m { m v0 := 1 } m", out, err) == -1 && strstr(err, "recursion"));
+}
+
+/* Programs that would reach outside the stack and memory wrap around. */
+static void wrap_checks(const Chip8Config *c) {
+    Chip8Machine *s = chip8_machine_create(c);
+    CHECK(s);
+    Chip8State *p = s->cpu;
+    static const uint8_t code[] = { 0x22, 0x00,  0x00, 0xEE,  0xF1, 0x33 };
+    memcpy(p->mem + 0x200, code, sizeof code);      /* 200: call 200; 202: return; 204: BCD V1 */
+    for (int i = 0; i < CHIP8_STACK_DEPTH; i++) CHECK(chip8_exec_one(p));
+    CHECK(p->SP == CHIP8_STACK_DEPTH && p->stack[0] == 0x202 && p->stack[15] == 0x202);
+    for (int i = 0; i < 1000; i++) CHECK(chip8_exec_one(p) && p->SP < 2 * CHIP8_STACK_DEPTH);
+    p->SP = 0;
+    p->PC = 0x202;
+    p->stack[15] = 0x204;
+    CHECK(chip8_exec_one(p) && p->SP == 15 && p->PC == 0x204);
+    p->I = 0xFFE;
+    p->V[1] = 234;
+    CHECK(chip8_exec_one(p));
+    CHECK(p->mem[0xFFE] == 2 && p->mem[0xFFF] == 3 && p->mem[0] == 4);
+    chip8_machine_destroy(s);
 }
 
 /* A program that jumps to the last byte of memory: frames still end. */
@@ -238,6 +262,7 @@ void chip8_core_checks(Chip8Config *c) {
     chip8_machine_destroy(s);
     quirk_checks();
     octo_checks();
+    wrap_checks(c);
     stray_pc_checks(c);
 }
 #endif

@@ -95,7 +95,9 @@ GemuTb *chip8_translate_block(Chip8State *s, uint16_t pc) {
     memcpy(insns, buf, n * sizeof(*insns));
 
     s->tb_misses++;
-    return gemu_tb_insert(&s->tb_cache, pc, n * 2, n, insns);
+    GemuTb *tb = gemu_tb_insert(&s->tb_cache, pc, n * 2, n, insns);
+    if (!tb) free(insns);
+    return tb;
 }
 
 /* ── Executor ─────────────────────────────────────────────────────────────── */
@@ -112,13 +114,16 @@ static inline void exec_insn(Chip8State *s, const Chip8Insn *ins) {  /* used by 
         s->PC += 2;
         break;
     case C8_RET:
-        s->PC = s->stack[--s->SP];
+        /* unbalanced calls and returns wrap around the stack */
+        s->SP = (uint8_t)((s->SP - 1) & (CHIP8_STACK_DEPTH - 1));
+        s->PC = s->stack[s->SP];
         break;
     case C8_JP_NNN:
         s->PC = ins->nnn;
         break;
     case C8_CALL_NNN:
-        s->stack[s->SP++] = s->PC + 2;
+        s->stack[s->SP & (CHIP8_STACK_DEPTH - 1)] = s->PC + 2;
+        s->SP = (uint8_t)((s->SP + 1) & (2 * CHIP8_STACK_DEPTH - 1));   /* 16: full */
         s->PC = ins->nnn;
         break;
     case C8_JP_V0_NNN:
@@ -226,9 +231,9 @@ static inline void exec_insn(Chip8State *s, const Chip8Insn *ins) {  /* used by 
         break;
     case C8_LD_B_VX: {
         uint8_t v = V[ins->x];
-        s->mem[s->I]     = v / 100;
-        s->mem[s->I + 1] = (v / 10) % 10;
-        s->mem[s->I + 2] = v % 10;
+        s->mem[s->I & 0xFFF]       = v / 100;
+        s->mem[(s->I + 1) & 0xFFF] = (v / 10) % 10;
+        s->mem[(s->I + 2) & 0xFFF] = v % 10;
         s->PC += 2;
         break;
     }
