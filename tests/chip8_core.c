@@ -161,6 +161,36 @@ static void quirk_checks(void) {
     CHECK(q.PC == 0x00F);
 }
 
+static int octo(const char *src, uint8_t *out, char *err) {
+    err[0] = 0;
+    return octo_compile(src, out, CHIP8_MEM_SIZE - CHIP8_ROM_BASE, err, 256);
+}
+
+/* Octo macros: a body's last word used after the body is done with, also as
+ * an argument of a macro called there; one that ends by calling itself;
+ * an empty one */
+static void octo_checks(void) {
+    static uint8_t out[CHIP8_MEM_SIZE];
+    char err[256];
+    CHECK(octo(":macro set R V { R := V } :macro both V { set v1 V set v2 V } both 7 : main exit",
+               out, err) == 6);
+    CHECK(out[0] == 0x61 && out[1] == 7 && out[2] == 0x62 && out[3] == 7);
+    CHECK(octo(":macro none { } none v0 := 1", out, err) == 2);
+    CHECK(octo(":macro m { m } m", out, err) == -1 && strstr(err, "recursion"));
+    CHECK(octo(":macro m { v0 := 1 m } m", out, err) == -1);
+    CHECK(octo(":macro m { m v0 := 1 } m", out, err) == -1 && strstr(err, "recursion"));
+}
+
+/* A program that jumps to the last byte of memory: frames still end. */
+static void stray_pc_checks(const Chip8Config *c) {
+    Chip8Machine *s = chip8_machine_create(c);
+    CHECK(s);
+    s->cpu->PC = 0xFFF;
+    for (int i = 0; i < 3; i++) chip8_frame(s, 0);
+    CHECK(s->cpu->PC == 0xFFF && s->cpu->insn_count == 0);
+    chip8_machine_destroy(s);
+}
+
 /* The core machine's own checks (stage K1). */
 void chip8_core_checks(Chip8Config *c) {
     Chip8Machine *s = chip8_machine_create(c), *t = chip8_machine_create(c);
@@ -207,5 +237,7 @@ void chip8_core_checks(Chip8Config *c) {
     chip8_machine_destroy(t);
     chip8_machine_destroy(s);
     quirk_checks();
+    octo_checks();
+    stray_pc_checks(c);
 }
 #endif

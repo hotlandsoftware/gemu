@@ -86,6 +86,10 @@ GemuTb *chip8_translate_block(Chip8State *s, uint16_t pc) {
         addr += 2;
     }
 
+    /* PC past the end of memory: an empty block would run for ever without
+     * spending any of the budget */
+    if (!n) return NULL;
+
     Chip8Insn *insns = malloc(n * sizeof(*insns));
     if (!insns) return NULL;
     memcpy(insns, buf, n * sizeof(*insns));

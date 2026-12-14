@@ -5,8 +5,8 @@
  *   Blocks   one submenu per monitor media device: Change..., Eject, Flip
  *            (an archive holding several ROMs: which one, from a list)
  *   Input    Add device... (from a list), one submenu per input port (what's
- *            in it; change or unplug it), one entry per input device (its
- *            bindings), reset bindings
+ *            in it; change it, its bindings, unplug it), one entry per input
+ *            device not in a port (its bindings), reset bindings
  *   Debug    Hex Editor (machines that have one)
  *   View     which monitor to show (machines with several)
  *   Netplay  Connect..., Lobby..., Disconnect (machines that can play online)
@@ -241,13 +241,37 @@ static bool port_not_empty(void *ud, int arg) {
     return p && p->driver[0];
 }
 
+/* The bindings page of what's in port i: the page named as its driver, the
+ * same count in (a second nes-controller's is "nes-controller (2)", as the
+ * page labels number them); -1 when it has none (the Zapper). */
+static int port_page(GemuDisplay *d, int port) {
+    const GemuInputPort *p = gemu_monitor_input_port_get(d->monitor, port);
+    if (!p || !p->driver[0] || !d->ui_input_pages || !d->ui_input_page_label) return -1;
+    int nth = 1;
+    for (int j = 0; j < port; j++) {
+        const GemuInputPort *q = gemu_monitor_input_port_get(d->monitor, j);
+        if (q && strcasecmp(q->driver, p->driver) == 0) nth++;
+    }
+    char want[96], label[96];
+    if (nth > 1) snprintf(want, sizeof(want), "%s (%d)", p->driver, nth);
+    else         snprintf(want, sizeof(want), "%s", p->driver);
+    int n = d->ui_input_pages(d);
+    for (int i = 0; i < n; i++) {
+        d->ui_input_page_label(d, i, label, sizeof(label));
+        if (strcmp(label, want) == 0) return i;
+    }
+    return -1;
+}
+
+static void input_config(void *ud, int page);
+
 /* Input: Add device..., then one submenu per port (its title says what's
- * in it): Plug in... (or Change device...) and Unplug. */
-static void add_port_menus(GemuDisplay *d, GemuMenu *input) {
+ * in it): Plug in... (or Change device...), Controls... (its bindings, when
+ * it has some) and Unplug.  page_of_port[i]: the page Controls... opens. */
+static void add_port_menus(GemuDisplay *d, GemuMenu *input, const int *page_of_port) {
     GemuMenuItem *it = gemu_menu_add(input, GEMU_MENU_ACTION, "Add device...", pick_device, d, -1);
     it->enabled = can_pick;
     gemu_menu_add_separator(input);
-
     int n = gemu_monitor_input_port_count(d->monitor);
     for (int i = 0; i < n && i < 128; i++) {
         const GemuInputPort *p = gemu_monitor_input_port_get(d->monitor, i);
@@ -258,6 +282,8 @@ static void add_port_menus(GemuDisplay *d, GemuMenu *input) {
         it = gemu_menu_add(sub, GEMU_MENU_ACTION, p->driver[0] ? "Change device..." : "Plug in...",
                            pick_device, d, i);
         it->enabled = can_pick;
+        if (page_of_port[i] >= 0)
+            gemu_menu_add(sub, GEMU_MENU_ACTION, "Controls...", input_config, d, page_of_port[i]);
         it = gemu_menu_add(sub, GEMU_MENU_ACTION, "Unplug", port_unplug, d, i);
         it->enabled = port_not_empty;
     }
@@ -533,17 +559,30 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
         }
     }
 
-    /* Input: one entry per input device (its key/controller bindings);
-     * no tab at all when the machine has no remappable input. */
+    /* Input: the ports, then one entry per input device not in one (its
+     * key/controller bindings); no tab at all when the machine has no
+     * remappable input. */
     int n_inputs = d->ui_input_pages ? d->ui_input_pages(d) : 0;
     int n_ports = gemu_monitor_input_port_count(d->monitor);
     if (n_inputs > 0 || n_ports > 0) {
         GemuMenu *input = gemu_menu_add_submenu(bar, "Input");
+        /* a port's page goes in its submenu (Controls...); the rest, such
+         * as the 2600's console switches, stay here */
+        int page_of_port[128];
+        bool in_port[128] = { false };
+        for (int i = 0; i < n_ports && i < 128; i++) {
+            page_of_port[i] = port_page(d, i);
+            if (page_of_port[i] >= 0 && page_of_port[i] < 128) in_port[page_of_port[i]] = true;
+        }
+        int n_rest = 0;
+        for (int i = 0; i < n_inputs; i++)
+            if (i >= 128 || !in_port[i]) n_rest++;
         if (n_ports > 0) {
-            add_port_menus(d, input);
-            if (n_inputs > 0) gemu_menu_add_separator(input);
+            add_port_menus(d, input, page_of_port);
+            if (n_rest > 0) gemu_menu_add_separator(input);
         }
         for (int i = 0; i < n_inputs; i++) {
+            if (i < 128 && in_port[i]) continue;
             char label[96];
             d->ui_input_page_label(d, i, label, sizeof(label));
             gemu_menu_add(input, GEMU_MENU_ACTION, label, input_config, d, i);

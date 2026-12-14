@@ -17,6 +17,7 @@
 #define MAX_MACROS      64
 #define STACK_SZ        64
 #define MACRO_DEPTH     8
+#define MAX_EXPANSIONS  20000
 
 /* ── symbol tables ───────────────────────────────────────────────────────── */
 typedef struct { char name[64]; int addr; } OLabel;
@@ -42,6 +43,9 @@ typedef struct {
     int     ti;
     OTokSave saves[MACRO_DEPTH];
     int      ndepth;
+    int      nexpanded;             /* macro calls so far */
+    OTokSave spent[MACRO_DEPTH];    /* bodies read to the end (free_spent) */
+    int      nspent;
 
     uint8_t *rom;
     int      pc;
@@ -113,6 +117,16 @@ static const char *peek(OAsm *a)
     return a->toks[a->ti];
 }
 
+/* Between statements: free the macro bodies consume() finished in the last
+ * one, which may have used their words until its end. */
+static void free_spent(OAsm *a)
+{
+    while (a->nspent > 0) {
+        a->nspent--;
+        free_toks(a->spent[a->nspent].toks, a->spent[a->nspent].ntoks);
+    }
+}
+
 static const char *consume(OAsm *a)
 {
     if (a->ti >= a->ntoks) return NULL;
@@ -121,10 +135,13 @@ static const char *consume(OAsm *a)
     while (a->ti >= a->ntoks && a->ndepth > 0) {
         a->ndepth--;
         OTokSave *s = &a->saves[a->ndepth];
-        /* free the expanded body - caller's responsibility by convention,
-           so just restore the saved stream; expanded body was heap-allocated
-           by expand_macro and must be freed after use. */
-        free_toks(a->toks, a->ntoks);
+        /* restore the saved stream; the expanded body (heap-allocated by
+           expand_macro) is freed after this statement: t is its last word.
+           A statement finishes each open body at most once, so spent[] holds
+           them all. */
+        a->spent[a->nspent].toks  = a->toks;
+        a->spent[a->nspent].ntoks = a->ntoks;
+        a->nspent++;
         a->toks  = s->toks;
         a->ntoks = s->ntoks;
         a->ti    = s->ti;
@@ -325,7 +342,11 @@ static void emit_skip_true(OAsm *a, OCond c)
 
 static void expand_macro(OAsm *a, OMacro *m, char **args)
 {
+    /* a macro that ends by calling itself never gets deeper: consume() has
+     * finished its body by then */
+    if (++a->nexpanded > MAX_EXPANSIONS) { ERR(a, "macro recursion limit"); return; }
     if (a->ndepth >= MACRO_DEPTH) { ERR(a, "macro recursion limit"); return; }
+    if (!m->nbody) return;      /* nothing to read: the main loop would stop */
     /* build substituted body */
     char **exp = malloc((size_t)m->nbody * sizeof(char *));
     if (!exp) { ERR(a, "OOM"); return; }
@@ -792,8 +813,10 @@ int octo_compile(const char *source, uint8_t *out, int out_max,
     a->ntoks = ntoks;
     if (!a->toks) { snprintf(errbuf, (size_t)errbuf_size, "OOM"); free(a); return -1; }
 
-    while (!a->error && a->ti < a->ntoks)
+    while (!a->error && a->ti < a->ntoks) {
         parse_stmt(a);
+        free_spent(a);
+    }
 
     if (!a->error) {
         if (a->if_sp > 0)   { snprintf(a->errmsg, 256, "unclosed 'begin'"); a->error = true; }
@@ -810,6 +833,10 @@ int octo_compile(const char *source, uint8_t *out, int out_max,
     }
 
     /* cleanup */
+    while (a->ndepth > 0) {     /* stopped by an error inside a macro */
+        a->ndepth--;
+        free_toks(a->saves[a->ndepth].toks, a->saves[a->ndepth].ntoks);
+    }
     free_toks(a->toks, a->ntoks);
     for (int i = 0; i < a->nmacros; i++) {
         free_toks(a->macros[i].body, a->macros[i].nbody);
