@@ -70,6 +70,18 @@ typedef struct RcaPecom32State {
     bool     caps_locked;
     bool     caps_key_prev; /* Caps Lock held last poll (edge detect) */
 
+    /* A character typed on the host, typed as the Pecom types it: its key,
+     * with the SHIFT and CAPS lines it needs, down for a few frames and for
+     * as long as the host key that typed it is held, then up for a frame or
+     * two.  The rest wait their turn.  (Input, like keys[]: not saved.) */
+    uint8_t  typed_queue[16];
+    uint8_t  typed_n;
+    uint8_t  typed_char;    /* the one being typed; 0: none */
+    uint8_t  typed_frames;  /* frames it has been down */
+    uint8_t  typed_gap;     /* frames left with it up, after */
+    bool     typing;        /* SHIFT and CAPS are typed_char's (EF2, EF3) */
+    bool     typed_caps;
+
     GemuMonitor  *monitor;
 } RcaPecom32State;
 

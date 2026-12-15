@@ -301,7 +301,7 @@ static void pecom_video_timing(RcaPecom32State *s, unsigned frame_cycle) {
 
     /* EF3 = CAPS LOCK (pol=rev): 1 = not locked, 0 = locked.
      * BN3 fires when EF3=1 (caps not active), routing to lowercase path. */
-    s->cpu->EF[2] = !s->caps_locked;
+    s->cpu->EF[2] = !(s->typing ? s->typed_caps : s->caps_locked);
 
     /* EF4 = ESC key, active-low. */
     s->cpu->EF[3] = !s->key_esc;
@@ -589,6 +589,8 @@ static void rca_pecom32_reset(RcaPecom32State *s, const RcaConfig *cfg) {
     s->key_esc     = false;
     s->caps_locked = false;
     s->caps_key_prev = false;
+    s->typed_n = s->typed_char = s->typed_frames = s->typed_gap = 0;
+    s->typing = s->typed_caps = false;
 
     memset(s->keys,       0, sizeof(s->keys));
 
@@ -621,41 +623,114 @@ static void pecom_press(uint8_t keys[64], const char *name) {
     }
 }
 
+/* How the Pecom types a character.  The ROM reads EF3 and EF2 with the
+ * key: EF3 high, letters come out lower case and SHIFT is ignored; EF3 low,
+ * letters are upper case, and with SHIFT lower case, and SHIFT takes 0x10
+ * from the digits, ":", ";" and "=" and adds it to ",", "." and "/". */
+#define PECOM_TYPE_FRAMES 3   /* frames a typed character is down, at least */
+#define PECOM_TYPE_GAP    2   /* and then up */
+enum { PECOM_TYPE_LOWER, PECOM_TYPE_UPPER, PECOM_TYPE_SHIFT };
+
+/* c's Pecom key and lines (false: the Pecom has none), and the host key
+ * that types it (a US keyboard's). */
+static bool pecom_typed(uint32_t c, const char **key, int *mode, const char **host) {
+    static const char shifted[]      = "!\"#$%&'()*+<->?";   /* the Pecom's... */
+    static const char unshifted[]    = "123456789:;,=./";    /* ...with SHIFT */
+    static const char us_shifted[]   = "!@#$%^&*()_+:\"<>?";
+    static const char us_unshifted[] = "1234567890-=;',./";
+    static const char keys[]         = "0123456789:;,=./abcdefghijklmnopqrstuvwxyz";
+    static char names[128][2];       /* a key's name: its character */
+    const char *p;
+    uint32_t k = c, hk = c;          /* the Pecom's key; the host's */
+    *mode = PECOM_TYPE_LOWER;
+    if (c == '\r') { *key = "Return"; *host = "Return";    return true; }
+    if (c == '\b') { *key = "End";    *host = "Backspace"; return true; }
+    if (c == ' ')  { *key = "Space";  *host = "Space";     return true; }
+    if (c <= ' ' || c >= 0x7f) return false;
+    if (c >= 'A' && c <= 'Z') {
+        k = hk = c | 0x20u;
+        *mode = PECOM_TYPE_UPPER;
+    } else if ((p = strchr(shifted, (int)c)) != NULL) {
+        k = (uint8_t)unshifted[p - shifted];
+        *mode = PECOM_TYPE_SHIFT;
+    }
+    if ((p = strchr(us_shifted, (int)c)) != NULL) hk = (uint8_t)us_unshifted[p - us_shifted];
+    if (!strchr(keys, (int)k)) return false;
+    names[k][0]  = (char)k;
+    names[hk][0] = (char)hk;
+    *key  = names[k];
+    *host = names[hk];
+    return true;
+}
+
+/* name: the host key of a character typed or waiting. */
+static bool pecom_typing_key(const RcaPecom32State *s, const char *name) {
+    const char *key, *host;
+    int mode;
+    for (int i = -1; i < (int)s->typed_n; i++) {
+        uint32_t c = i < 0 ? s->typed_char : s->typed_queue[i];
+        if (c && pecom_typed(c, &key, &mode, &host) && strcmp(host, name) == 0) return true;
+    }
+    return false;
+}
+
 static void pecom_poll_keys(RcaPecom32State *s, GemuDisplay *display) {
     if (!display) return;
 
+    /* Characters typed: those the Pecom can type wait their turn.  A
+     * character the host repeats while its key is held is left out: the
+     * ROM repeats a held key itself. */
+    uint32_t c;
+    while ((c = gemu_display_pop_raw_key(display)) != 0) {
+        const char *key, *host;
+        int mode;
+        if (!pecom_typed(c, &key, &mode, &host)) continue;
+        if (c == s->typed_char && s->typed_frames >= PECOM_TYPE_FRAMES &&
+            gemu_display_is_key_held(display, host)) continue;
+        if (s->typed_n < sizeof(s->typed_queue)) s->typed_queue[s->typed_n++] = (uint8_t)c;
+    }
+
+    /* Held keys, but not the host keys of characters typed or waiting (the
+     * Pecom's key for "*" is ":", not the "8" held to type it). */
     memset(s->keys, 0, sizeof(s->keys));
     for (size_t i = 0; i < PECOM_N_KEYS; i++) {
-        if (gemu_display_is_key_held(display, pecom_keymap[i].name))
+        if (gemu_display_is_key_held(display, pecom_keymap[i].name) &&
+            !pecom_typing_key(s, pecom_keymap[i].name))
             s->keys[pecom_keymap[i].row] |= (uint8_t)(1u << pecom_keymap[i].bit);
     }
     /* Backspace is the Pecom's BS/DEL key (the "End" matrix position). */
-    if (gemu_display_is_key_held(display, "Backspace"))
+    if (gemu_display_is_key_held(display, "Backspace") && !pecom_typing_key(s, "Backspace"))
         pecom_press(s->keys, "End");
 
-    /* A key pressed and released within one frame (fast typists, VNC
-     * clients, paste) is no longer held when we poll, so also press each
-     * character typed this frame for one frame - long enough for the ROM's
-     * matrix scan to see it.  Only characters that are their own physical
-     * key; shifted symbols are left to the held state plus Shift. */
-    static const char us_shifted[] = "!@#$%^&*()_+{}|:\"~<>?";
-    uint32_t c;
-    while ((c = gemu_display_pop_raw_key(display)) != 0) {
-        char single[2] = {0, 0};
-        const char *name = NULL;
-        if      (c == '\r') name = "Return";
-        else if (c == '\b') name = "End";
-        else if (c == ' ')  name = "Space";
-        else if (c > 0x20 && c < 0x7f && !strchr(us_shifted, (int)c)) {
-            single[0] = (char)((c >= 'A' && c <= 'Z') ? (c | 0x20u) : c);
-            name = single;
+    /* The character being typed. */
+    bool shift = gemu_display_is_key_held(display, "Left Shift")
+              || gemu_display_is_key_held(display, "Right Shift");
+    s->typing = false;
+    if (s->typed_gap) {
+        s->typed_gap--;
+    } else if (!s->typed_char && s->typed_n) {
+        s->typed_char = s->typed_queue[0];
+        s->typed_frames = 0;
+        memmove(s->typed_queue, s->typed_queue + 1, --s->typed_n);
+    }
+    if (s->typed_char) {
+        const char *key, *host;
+        int mode;
+        pecom_typed(s->typed_char, &key, &mode, &host);
+        if (s->typed_frames < PECOM_TYPE_FRAMES || gemu_display_is_key_held(display, host)) {
+            if (s->typed_frames < 255) s->typed_frames++;
+            pecom_press(s->keys, key);
+            s->typing = true;
+            s->typed_caps = mode != PECOM_TYPE_LOWER;
+            shift = mode == PECOM_TYPE_SHIFT;
+        } else {
+            s->typed_char = 0;
+            s->typed_gap = PECOM_TYPE_GAP;
         }
-        if (name) pecom_press(s->keys, name);
     }
 
     s->key_esc   = gemu_display_is_key_held(display, "Escape");
-    s->key_shift = gemu_display_is_key_held(display, "Left Shift")
-                || gemu_display_is_key_held(display, "Right Shift");
+    s->key_shift = shift;
     s->key_ctrl  = gemu_display_is_key_held(display, "Left Ctrl")
                 || gemu_display_is_key_held(display, "Right Ctrl");
 
