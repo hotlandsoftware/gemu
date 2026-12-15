@@ -1653,6 +1653,15 @@ def main():
     obj_of = {src: f'{build_dir}/{src[:-2]}.o' for src in srcs}
     features = {'sdl': args.sdl}
     test_exes = []
+    # Windows: the tests that link the whole machine (with -flto, code is
+    # generated at the link: a GB or more each) two at a time - GitHub's
+    # Windows runner ran out of memory with six at once, and gcc died
+    # ("fatal error: atexit failed")
+    big_link_pool = on_windows
+    if big_link_pool:
+        lines.append('')
+        lines.append('pool big_link')
+        lines.append('  depth = 2')
     lines.append('')
     lines.append('# Run unit tests (tools/run_tests.py), output straight to the terminal.')
     lines.append('rule run_tests')
@@ -1697,6 +1706,8 @@ def main():
             objs = [test_obj] + [o for o in all_objs if o not in drop]
         lines.append(f'build {exe}: link {" ".join(objs)}')
         lines.append(f'  LDFLAGS = {ldflags}')
+        if big_link_pool and t['kind'] != 'device':
+            lines.append('  pool = big_link')
         lines.append(f'build test-{name}: phony {exe}')
         lines.append(f'build check-{name}: run_tests {exe}')
         test_exes.append(exe)
