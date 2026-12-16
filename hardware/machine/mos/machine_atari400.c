@@ -257,6 +257,21 @@ static void a400_write(uint16_t addr, uint8_t val, void *ud) {
     else                    gemu_space_write8(a400_space(s), addr, val);
 }
 
+/* The CPU's own reads and writes: the monitor's watchpoints see these, not
+ * ANTIC's DMA or the SIO handler's (a400_read()/a400_write()).  A hit
+ * pauses the monitor; the run stops after the instruction. */
+static uint8_t a400_cpu_read(uint16_t addr, void *ud) {
+    Atari400State *s = ud;
+    gemu_monitor_check_read(s->monitor, addr);
+    return a400_read(addr, ud);
+}
+
+static void a400_cpu_write(uint16_t addr, uint8_t val, void *ud) {
+    Atari400State *s = ud;
+    gemu_monitor_check_write(s->monitor, addr);
+    a400_write(addr, val, ud);
+}
+
 /* ── Reset / screendump / monitor commands ──────────────────────────────── */
 
 static void a400_reset(Atari400State *s) {
@@ -764,14 +779,14 @@ static inline A400Slot *a400_slot(Atari400State *s, uint16_t addr, bool write) {
 /* The CPU's and ANTIC's reads without a call (Mos6502.fast_rd,
  * Antic.fast_rd): the pages a400_read() serves from plain memory (RAM, the
  * OS ROM, the cartridge, Axlon's window), which a read does nothing else
- * to.  None while watchpoints are set or mem_read isn't a400_read().
+ * to.  None while watchpoints are set or mem_read isn't a400_cpu_read().
  * Worked out again whenever the windows move (a400_maps_sync()) and at the
  * start of a run (a400_exec_run()) and of the monitor's steps. */
 static void a400_fast_refresh(Atari400State *s) {
     A400Core *c = s->core;
     s->cpu.fast_until = 0;
     s->antic.fast_rd = NULL;
-    if (!c || !c->bus || s->cpu.mem_read != a400_read ||
+    if (!c || !c->bus || s->cpu.mem_read != a400_cpu_read ||
         gemu_monitor_has_mem_breakpoints(s->monitor))
         return;
     for (unsigned p = 0; p < 256; p++) {
@@ -1267,8 +1282,8 @@ Atari400State *atari400_create(const MosConfig *cfg) {
     pia6821_init(&s->pia);
 
     mos6502_init(&s->cpu);
-    s->cpu.mem_read  = a400_read;
-    s->cpu.mem_write = a400_write;
+    s->cpu.mem_read  = a400_cpu_read;
+    s->cpu.mem_write = a400_cpu_write;
     s->cpu.mem_ud    = s;
     mos_cpu_apply(&s->cpu, cfg->cpu);
 

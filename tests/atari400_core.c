@@ -158,6 +158,29 @@ int main(void) {
     CHECK(f->core->stopped && f->frame == fr1 && f->line > 0);
     while (g->cpu.insn_count < f->cpu.insn_count) a400_insn(g);
     CHECK(g->line == f->line && g->frame_start == f->frame_start && same_machine(f, g));
+    /* a watchpoint stops the run after the CPU's access, mid-frame: the
+     * stand-in OS's VBI counts frames at $80 (and its main loop reads it) */
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "watch 80"));
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "cont"));
+    while (gemu_monitor_poll(f->monitor) != GEMU_MON_NONE) {}
+    CHECK(!gemu_monitor_is_paused(f->monitor));
+    fr1 = f->frame;
+    a400_run_frame(f);
+    CHECK(f->core->stopped && gemu_monitor_is_paused(f->monitor) && f->frame == fr1);
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "delete"));
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "wwatch 80"));
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "cont"));
+    while (gemu_monitor_poll(f->monitor) != GEMU_MON_NONE) {}
+    uint8_t vbi0 = f->ram[0x80];
+    a400_run_frame(f);
+    CHECK(f->core->stopped && gemu_monitor_is_paused(f->monitor));
+    CHECK(f->ram[0x80] == (uint8_t)(vbi0 + 1) && f->line == ANTIC_VBI_LINE);
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "delete"));
+    CHECK(gemu_monitor_enqueue_command(f->monitor, "cont"));
+    while (gemu_monitor_poll(f->monitor) != GEMU_MON_NONE) {}
+    fr1 = f->frame;
+    a400_run_frame(f);
+    CHECK(!f->core->stopped && f->frame == fr1 + 1);
     atari400_destroy(g);
     atari400_destroy(f);
 
