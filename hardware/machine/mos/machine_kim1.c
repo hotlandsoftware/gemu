@@ -408,6 +408,11 @@ static void tape_fail(Kim1State *s, const char *msg) {
  *   Long  burst : 6 cycles,  195 µs half-period  → ~2564 Hz
  *   Bit 0 = SSL  |  Bit 1 = SLL  (LSB-first)
  *   Sync leader : 100 × 0x16  then start marker 0x2A
+ * On tape a bit is two runs, not three bursts: its short tone (two thirds
+ * of the bit for a 0, one third for a 1), then its long tone, the next
+ * bit's short tone after.  So the decoder reads a bit as a short run and
+ * a long run and compares their lengths, and syncs as the ROM does: bit
+ * by bit to a SYN ($16), then characters to the '*' ($2A).
  */
 
 /* ---- encode helpers ---- */
@@ -518,6 +523,8 @@ typedef struct {
     float    hp_x, hp_y;    /* IIR DC-removal state */
     int      zx_sign;
     int      zx_n;
+    int      pend_n, pend_t; /* half-cycles that began the next run */
+    long     pend_len;
 } KWavDec;
 
 static bool kwav_open(KWavDec *d, FILE *fp)
@@ -545,7 +552,9 @@ static bool kwav_open(KWavDec *d, FILE *fp)
             d->sr  = (uint32_t)fb[4] | ((uint32_t)fb[5]<<8) |
                      ((uint32_t)fb[6]<<16) | ((uint32_t)fb[7]<<24);
             d->bps = fb[14] | (fb[15]<<8);
-            d->thresh = (float)(160.0 * (double)d->sr * 1e-6);
+            /* between the tones' half-cycles, 138 and 207 us (and the
+             * encoder's, 136 and 204) */
+            d->thresh = (float)(172.0 * (double)d->sr * 1e-6);
             got_fmt = true;
             fseek(fp, cend, SEEK_SET);
         } else if (memcmp(tag,"data",4)==0) {
@@ -576,48 +585,75 @@ static bool kwav_sample(KWavDec *d, float *out)
     return true;
 }
 
-/* Length of next half-cycle in samples, or -1 for EOF */
+/* Length of next half-cycle in samples, or -1 for EOF.  A little
+ * hysteresis: noise about zero isn't a crossing.  (The sample that crosses
+ * begins the next half-cycle.) */
 static int kwav_half(KWavDec *d)
 {
     float s;
     for (;;) {
         if (!kwav_sample(d, &s)) return -1;
-        int sign = (s >= 0.0f) ? 1 : -1;
-        d->zx_n++;
-        if (!d->zx_sign) { d->zx_sign = sign; continue; }
+        int sign = s > 0.02f ? 1 : s < -0.02f ? -1 : d->zx_sign;
+        if (!sign) continue;
+        if (!d->zx_sign) d->zx_sign = sign;
         if (sign != d->zx_sign) {
             int len = d->zx_n;
             d->zx_n = 1; d->zx_sign = sign;
             return len;
         }
+        d->zx_n++;
     }
 }
 
-/* Returns 'S', 'L', or 0 for EOF.
- * Burst ends when 3+ consecutive half-cycles of the opposite type appear. */
-static int kwav_next_burst(KWavDec *d)
+/* The next run of half-cycles of one kind: 'S' (short, ~3700 Hz) or 'L'
+ * (long, ~2400 Hz), its length in samples in *len; 0 at EOF.  One or two
+ * half-cycles of the other kind are noise, counted in the run; a third
+ * ends it, and they begin the next. */
+static int kwav_run(KWavDec *d, long *len)
 {
-    int cur = 0, noise = 0;
+    int cur = d->pend_n ? d->pend_t : 0, odd = 0;
+    long n = d->pend_len, odd_len = 0;
+    d->pend_n = 0;
+    d->pend_len = 0;
     for (;;) {
         int hlen = kwav_half(d);
-        if (hlen < 0) return cur ? cur : 0;
+        if (hlen < 0) { *len = n + odd_len; return cur; }
         int t = ((float)hlen < d->thresh) ? 'S' : 'L';
-        if (!cur) { cur = t; noise = 0; }
-        else if (t == cur) { noise = 0; }
-        else if (++noise >= 3) return cur;
+        if (!cur) { cur = t; n = hlen; }
+        else if (t == cur) { n += odd_len + hlen; odd = 0; odd_len = 0; }
+        else {
+            odd_len += hlen;
+            if (++odd >= 3) {
+                d->pend_n = odd; d->pend_t = t; d->pend_len = odd_len;
+                *len = n;
+                return cur;
+            }
+        }
     }
 }
 
-/* Decode one byte from the burst stream. Returns 0–255 or -1 for EOF. */
+/* One bit: a short run, then a long one; 1 if the short is the shorter.
+ * -1 at EOF. */
+static int kwav_read_bit(KWavDec *d)
+{
+    long ls, ll;
+    int t;
+    do {
+        t = kwav_run(d, &ls);
+        if (!t) return -1;
+    } while (t != 'S');
+    if (!kwav_run(d, &ll)) return -1;
+    return ls < ll;
+}
+
+/* Decode one byte (LSB first). Returns 0-255 or -1 for EOF. */
 static int kwav_read_byte(KWavDec *d)
 {
-    uint8_t val = 0;
+    int val = 0;
     for (int b = 0; b < 8; b++) {
-        int b1 = kwav_next_burst(d); if (b1 != 'S') return -1;
-        int b2 = kwav_next_burst(d); if (!b2)        return -1;
-        int b3 = kwav_next_burst(d); if (!b3)        return -1;
-        (void)b3;
-        if (b2 == 'L') val |= (uint8_t)(1u << b);
+        int bit = kwav_read_bit(d);
+        if (bit < 0) return -1;
+        val |= bit << b;
     }
     return val;
 }
@@ -629,10 +665,19 @@ static bool kim1_tape_load_wav(Kim1State *s, FILE *fp)
         tape_fail(s, "WAV: not PCM or unsupported format");
         return false;
     }
-    /* Scan for start marker 0x2A (discard sync/preamble) */
-    for (int tries = 0; ; tries++) {
-        if (tries > 20000) { tape_fail(s, "WAV: start marker not found"); return false; }
-        int b = kwav_read_byte(&d);
+    /* Sync as the ROM does: bits until the last eight are a SYN ($16),
+     * then characters: SYNs, the start marker '*' ($2A); anything else,
+     * sync again. */
+    for (;;) {
+        unsigned sr = 0;
+        int nbits = 0, b;
+        for (;;) {
+            int bit = kwav_read_bit(&d);
+            if (bit < 0) { tape_fail(s, "WAV: start marker not found"); return false; }
+            sr = (sr >> 1) | ((unsigned)bit << 7);
+            if (++nbits >= 8 && sr == 0x16) break;
+        }
+        do b = kwav_read_byte(&d); while (b == 0x16);
         if (b < 0) { tape_fail(s, "WAV: start marker not found"); return false; }
         if (b == 0x2A) break;
     }
