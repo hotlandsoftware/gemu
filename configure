@@ -77,6 +77,7 @@ CORE_SRC_WIN32 = [
     'core/src/win32_delayload.c',   # SDL2.dll loads or not: the fallback, the error
     'core/src/audio_out_win32.c',   # waveOut audio without SDL2.dll
     'core/src/win32_compat.c',      # XP's calls, or Windows 2000's ways
+    'core/src/win32s_pthread.c',    # Win32s: pthread single-threaded (crtdll exe's --wrap)
 ]
 
 # macOS, Objective-C: -display mac's native menu bar (the window is SDL's) and
@@ -1601,7 +1602,17 @@ def main():
         # 3.50: like any program made for before 4.0.
         nt31 = ('-Wl,--major-os-version,3 -Wl,--minor-os-version,10 '
                 '-Wl,--major-subsystem-version,3 -Wl,--minor-subsystem-version,10')
-        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {i486_flags} {nt31}')
+        # Win32s (Windows 3.1), which runs this build alone (it has
+        # crtdll.dll, not msvcrt.dll), has no threads, events or
+        # semaphores: the pthread calls go through core/src/win32s_pthread.c,
+        # single-threaded there and winpthreads' own elsewhere.
+        win32s_wrap = ' '.join(f'-Wl,--wrap={f}' for f in (
+            'pthread_create', 'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock',
+            'pthread_mutex_trylock', 'pthread_mutex_unlock', 'pthread_cond_init',
+            'pthread_cond_destroy', 'pthread_cond_signal', 'pthread_cond_broadcast',
+            'pthread_cond_wait', 'pthread_cond_timedwait32', 'pthread_cond_timedwait64'))
+        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {i486_flags} {nt31} '
+                     f'{win32s_wrap}')
         lines.append(f'build gemu-nosse-crtdll: phony {crtdll_binary}')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's

@@ -7,6 +7,7 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  include "gemu/win32_compat.h"   /* Win32s: its clock and waits */
 #else
 #  include <time.h>
 #endif
@@ -590,6 +591,12 @@ unsigned gemu_sleeps(void) { return host_sleeps; }
 void gemu_sleep_ns(uint64_t ns) {
     host_sleeps++;
 #ifdef _WIN32
+#  ifndef _WIN64
+    if (gemu_win_32s()) {        /* Sleep() returns at once there */
+        gemu_win32s_wait_ms((DWORD)(ns / 1000000u));
+        return;
+    }
+#  endif
     Sleep((DWORD)(ns / 1000000u));
 #else
     struct timespec ts = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) };

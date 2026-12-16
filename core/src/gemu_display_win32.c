@@ -46,6 +46,7 @@
 #include <string.h>
 #include <commdlg.h>
 #include <mmsystem.h>
+#include "gemu/win32_compat.h"   /* Win32s: its performance counter */
 
 #define W32_MAX_BINDINGS GEMU_DISPLAY_MAX_ACTIONS
 #define W32_MAX_HELD     32

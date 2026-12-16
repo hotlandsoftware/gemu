@@ -21,7 +21,7 @@ struct GemuVideoWin32 {
     uint8_t  *scaled;
     size_t    scaled_cap;
     int       sc_x, sc_y, sc_w, sc_h;  /* the picture rect it was scaled for */
-    int       sc_bpp, sc_stride;       /* 16 or 32; stride in pixels */
+    int       sc_bpp, sc_stride;       /* 16 or 32 (8 on Win32s); stride in pixels */
     int       sc_k;                    /* picture width / framebuffer width if whole, else 0 */
     bool      sc_gdi;                  /* GDI stretches the frame itself (gdi_stretch()) */
     uint32_t *src32;                   /* for that, an indexed frame in ARGB */
@@ -41,6 +41,17 @@ struct GemuVideoWin32 {
     unsigned  imask;
     uint32_t  ipal[256];
     uint16_t  ipal565[256];
+    /* Win32s: GDI draws 8-bit bottom-up DIBs only.  The frame goes to it
+     * as palette indices into hpal - the frame's own palette (indexed) or
+     * a 6x6x6 cube that q8 maps RGB555 to - stretched by StretchDIBits, or
+     * (should that fail: w32s_nostretch) scaled here into 8-bit strips. */
+    bool      w32s, w32s_nostretch;
+    HPALETTE  hpal;
+    uint32_t  pal_rgb[256];
+    int       pal_n;
+    uint8_t  *src8;                    /* rows of the frame as indices, bottom-up */
+    size_t    src8_cap;
+    uint8_t  *q8;                      /* RGB555 -> cube index */
     /* framebuffer area taken in but not drawn yet (x1 < 0: none) */
     int       pend_x0, pend_y0, pend_x1, pend_y1;
     bool    (*on_message)(void *ud, HWND, UINT, WPARAM, LPARAM, LRESULT *);
@@ -111,11 +122,119 @@ static int dest_of(int s, int dn, int sn) {
     return (int)(((long long)s * dn + sn - 1) / sn);
 }
 
+/* ── Win32s: 8-bit, through a palette ───────────────────────────────────── */
+
+#define CUBE 6                         /* levels a channel: 216 colours */
+
+static const uint32_t *cube_colours(void) {
+    static uint32_t c[CUBE * CUBE * CUBE];
+    if (!c[CUBE * CUBE * CUBE - 1])
+        for (int r = 0; r < CUBE; r++)
+            for (int g = 0; g < CUBE; g++)
+                for (int b = 0; b < CUBE; b++)
+                    c[(r * CUBE + g) * CUBE + b] = (uint32_t)(r * 51) << 16 | (uint32_t)(g * 51) << 8 | (uint32_t)(b * 51);
+    return c;
+}
+
+/* RGB555 -> the nearest cube colour, made once */
+static bool make_q8(GemuVideoWin32 *v) {
+    if (v->q8) return true;
+    if (!(v->q8 = malloc(32768))) return false;
+    for (int i = 0; i < 32768; i++) {
+        int r = ((i >> 10) * 5 + 15) / 31, g = (((i >> 5) & 31) * 5 + 15) / 31, b = ((i & 31) * 5 + 15) / 31;
+        v->q8[i] = (uint8_t)((r * CUBE + g) * CUBE + b);
+    }
+    return true;
+}
+
+/* A framebuffer pixel as its palette index */
+static inline uint8_t index8(const GemuVideoWin32 *v, int sx, int sy) {
+    if (v->indexed) return (uint8_t)(v->ifb[(size_t)sy * v->fb_w + sx] & v->imask);
+    uint32_t c = v->fb[(size_t)sy * v->fb_w + sx];
+    return v->q8[((c >> 9) & 0x7C00) | ((c >> 6) & 0x03E0) | ((c >> 3) & 0x001F)];
+}
+
+/* The palette the frame wants, selected into dc and realized (a new one
+ * made when the frame's colours changed).  False without one. */
+static bool select_palette(GemuVideoWin32 *v, HDC dc) {
+    const uint32_t *cols = v->indexed ? v->ipal : cube_colours();
+    int n = v->indexed ? (int)v->imask + 1 : CUBE * CUBE * CUBE;
+    if (!v->indexed && !make_q8(v)) return false;
+    if (!v->hpal || n != v->pal_n || memcmp(cols, v->pal_rgb, (size_t)n * sizeof *cols)) {
+        struct { WORD ver, n; PALETTEENTRY e[256]; } lp = { 0x300, (WORD)n, { { 0 } } };
+        for (int i = 0; i < n; i++)
+            lp.e[i] = (PALETTEENTRY){ (BYTE)(cols[i] >> 16), (BYTE)(cols[i] >> 8), (BYTE)cols[i], 0 };
+        HPALETTE p = CreatePalette((LOGPALETTE *)&lp);
+        if (!p) return false;
+        if (v->hpal) DeleteObject(v->hpal);   /* in no DC: each draw's own DC selects it */
+        v->hpal = p;
+        memcpy(v->pal_rgb, cols, (size_t)n * sizeof *cols);
+        v->pal_n = n;
+    }
+    SelectPalette(dc, v->hpal, FALSE);
+    RealizePalette(dc);
+    return true;
+}
+
+/* An 8-bit DIB header, rows high, its colour table indices into the
+ * palette selected (DIB_PAL_COLORS) */
+typedef struct { BITMAPINFOHEADER h; WORD idx[256]; } Bmi8;
+
+static void bmi8(const GemuVideoWin32 *v, Bmi8 *b, int width, int rows) {
+    b->h = (BITMAPINFOHEADER){
+        .biSize = sizeof(BITMAPINFOHEADER), .biWidth = width,
+        .biHeight = rows,                 /* bottom-up: Win32s draws no other kind */
+        .biPlanes = 1, .biBitCount = 8, .biCompression = BI_RGB, .biClrUsed = (DWORD)v->pal_n,
+    };
+    for (int i = 0; i < 256; i++) b->idx[i] = (WORD)(i < v->pal_n ? i : 0);
+}
+
+/* Framebuffer rows [sy0,sy1) stretched by GDI to the picture rows they
+ * cover.  False if StretchDIBits failed (then it is scaled here). */
+static bool stretch_rows8(GemuVideoWin32 *v, HDC dc, int sy0, int sy1) {
+    int rows = sy1 - sy0;
+    int dy0 = dest_of(sy0, v->sc_h, v->fb_h), dy1 = dest_of(sy1, v->sc_h, v->fb_h);
+    if (rows <= 0 || dy1 <= dy0) return true;
+    int stride = (v->fb_w + 3) & ~3;
+    size_t need = (size_t)stride * rows;
+    if (need > v->src8_cap) {
+        uint8_t *p = realloc(v->src8, need);
+        if (!p) return true;
+        v->src8 = p;
+        v->src8_cap = need;
+    }
+    LONGLONG t0 = qpc();
+    for (int j = 0; j < rows; j++) {
+        uint8_t *o = v->src8 + (size_t)(rows - 1 - j) * stride;   /* bottom-up */
+        for (int sx = 0; sx < v->fb_w; sx++) o[sx] = index8(v, sx, sy0 + j);
+    }
+    Bmi8 b;
+    bmi8(v, &b, v->fb_w, rows);
+    LONGLONG t1 = qpc();
+    st_scale += t1 - t0;
+    SetStretchBltMode(dc, COLORONCOLOR);
+    int r = StretchDIBits(dc, v->sc_x, v->sc_y + dy0, v->sc_w, dy1 - dy0, 0, 0, v->fb_w, rows,
+                          v->src8, (BITMAPINFO *)&b, DIB_PAL_COLORS, SRCCOPY);
+    st_gdi += qpc() - t1;
+    st_calls++;
+    return r != 0 && r != (int)GDI_ERROR;
+}
+
 /* Draw picture rows [y0,y1), columns [dx0,dx1), from the strip (its row 0
  * is picture row y0). */
 static void blit_strip(GemuVideoWin32 *v, HDC dc, int y0, int y1, int dx0, int dx1) {
     int rows = y1 - y0, cols = dx1 - dx0;
     if (rows <= 0 || cols <= 0) return;
+    if (v->sc_bpp == 8) {                /* Win32s: bottom-up, palette indices */
+        Bmi8 b;
+        bmi8(v, &b, v->sc_stride, rows);
+        LONGLONG t0 = qpc();
+        SetDIBitsToDevice(dc, v->sc_x + dx0, v->sc_y + y0, cols, rows,
+                          dx0, 0, 0, rows, v->scaled, (BITMAPINFO *)&b, DIB_PAL_COLORS);
+        st_gdi += qpc() - t0;
+        st_calls++;
+        return;
+    }
     struct { BITMAPINFOHEADER h; DWORD masks[3]; } bmi = { .h = {
         .biSize = sizeof(BITMAPINFOHEADER),
         .biWidth = v->sc_stride,
@@ -202,6 +321,13 @@ static void stretch_rows(GemuVideoWin32 *v, HDC dc, int sy0, int sy1) {
 
 /* Scale framebuffer area [sx0,sx1) x [sy0,sy1) and draw it. */
 static void draw_area(GemuVideoWin32 *v, HDC dc, int sx0, int sy0, int sx1, int sy1) {
+    if (v->sc_gdi && v->sc_bpp == 8) {
+        if (stretch_rows8(v, dc, sy0, sy1)) return;
+        v->w32s_nostretch = true;        /* scaled here from now on: the whole picture */
+        v->sc_valid = false;
+        InvalidateRect(v->hwnd, NULL, FALSE);
+        return;
+    }
     if (v->sc_gdi) {
         stretch_rows(v, dc, sy0, sy1);
         return;
@@ -217,6 +343,23 @@ static void draw_area(GemuVideoWin32 *v, HDC dc, int sx0, int sy0, int sx1, int 
         int y1 = y0 + STRIP_ROWS < dy1 ? y0 + STRIP_ROWS : dy1;
         int last_sy = -1;
         LONGLONG t0 = qpc();
+        if (v->sc_bpp == 8) {           /* Win32s: indices, the strip's rows bottom-up */
+            uint8_t *line = (uint8_t *)v->row;
+            for (int dy = y0; dy < y1; dy++) {
+                int sy = (int)((long long)dy * v->fb_h / h);
+                uint8_t *out = v->scaled + (size_t)(y1 - 1 - dy) * row + dx0;
+                if (sy == last_sy) {
+                    memcpy(out, out + row, (size_t)(dx1 - dx0));
+                    continue;
+                }
+                last_sy = sy;
+                for (int sx = sxa; sx <= sxb; sx++) line[sx] = index8(v, sx, sy);
+                for (int dx = dx0; dx < dx1; dx++) *out++ = line[xmap[dx]];
+            }
+            st_scale += qpc() - t0;
+            blit_strip(v, dc, y0, y1, dx0, dx1);
+            continue;
+        }
         for (int dy = y0; dy < y1; dy++) {
             int sy = (int)((long long)dy * v->fb_h / h);
             uint8_t *out = v->scaled + (size_t)(dy - y0) * row + dx0 * px;
@@ -274,6 +417,11 @@ static bool picture_ready(GemuVideoWin32 *v, HDC dc, bool *remade) {
         return false;
     int bpp = GetDeviceCaps(dc, BITSPIXEL) * GetDeviceCaps(dc, PLANES) == 16 ? 16 : 32;
     bool gdi = gdi_stretch(v, bpp, w, h);
+    if (v->w32s) {                       /* 8-bit DIBs only; GDI stretches them fast there */
+        bpp = 8;
+        gdi = !v->w32s_nostretch;
+        if (!v->indexed && !make_q8(v)) return false;
+    }
     if (v->sc_valid && x == v->sc_x && y == v->sc_y && w == v->sc_w && h == v->sc_h &&
         bpp == v->sc_bpp && gdi == v->sc_gdi)
         return true;
@@ -282,8 +430,8 @@ static bool picture_ready(GemuVideoWin32 *v, HDC dc, bool *remade) {
         if (!p) gdi = false;
         else { v->src32 = p; v->src32_cap = v->fb_w * v->fb_h; }
     }
-    int stride = bpp == 16 ? (w + 1) & ~1 : w;   /* DIB rows are whole DWORDs */
-    size_t need = (size_t)stride * STRIP_ROWS * (bpp / 8);
+    int stride = bpp == 8 ? (w + 3) & ~3 : bpp == 16 ? (w + 1) & ~1 : w;   /* DIB rows are whole DWORDs */
+    size_t need = (size_t)stride * STRIP_ROWS * (bpp / 8);   /* 8-bit: its row needs fb_w bytes of row */
     if (need > v->scaled_cap) {
         uint8_t *p = realloc(v->scaled, need);
         if (!p) { v->sc_valid = false; return false; }
@@ -306,7 +454,7 @@ static bool picture_ready(GemuVideoWin32 *v, HDC dc, bool *remade) {
     v->sc_x = x; v->sc_y = y; v->sc_w = w; v->sc_h = h;
     v->sc_bpp = bpp;
     v->sc_stride = stride;
-    v->sc_k = w % v->fb_w == 0 ? w / v->fb_w : 0;
+    v->sc_k = bpp != 8 && w % v->fb_w == 0 ? w / v->fb_w : 0;   /* (no 2x shortcut in 8 bits) */
     v->sc_gdi = gdi;
     v->sc_valid = true;
     *remade = true;
@@ -327,6 +475,7 @@ static void draw_picture(GemuVideoWin32 *v, HDC dc) {
 
 /* The whole client area: the picture and black bars around it. */
 static void paint(GemuVideoWin32 *v, HDC dc) {
+    if (v->w32s && (v->indexed ? (void *)v->ifb : (void *)v->fb)) select_palette(v, dc);
     RECT c;
     int x, y, w, h;
     GetClientRect(v->hwnd, &c);
@@ -445,6 +594,10 @@ void gemu_video_win32_draw(GemuVideoWin32 *v) {
     if (!v || !(v->indexed ? (void *)v->ifb : (void *)v->fb)) return;
     HDC dc = GetDC(v->hwnd);
     bool remade;
+    if (v->w32s && !select_palette(v, dc)) {
+        ReleaseDC(v->hwnd, dc);
+        return;
+    }
     if (picture_ready(v, dc, &remade)) {
         if (remade)
             draw_area(v, dc, 0, 0, v->fb_w, v->fb_h);
@@ -482,6 +635,18 @@ static LRESULT CALLBACK video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_SIZE:
         InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_QUERYNEWPALETTE:             /* Win32s: our colours back when we're active */
+    case WM_PALETTECHANGED:              /* or another program's palette took them */
+        if (!v->hpal || (msg == WM_PALETTECHANGED && (HWND)wp == hwnd)) break;
+        {
+            HDC dc = GetDC(hwnd);
+            SelectPalette(dc, v->hpal, FALSE);
+            UINT changed = RealizePalette(dc);
+            ReleaseDC(hwnd, dc);
+            if (changed || msg == WM_PALETTECHANGED) InvalidateRect(hwnd, NULL, FALSE);
+            if (msg == WM_QUERYNEWPALETTE) return changed != 0;
+        }
         return 0;
     }
     LRESULT result = 0;
@@ -539,6 +704,7 @@ GemuVideoWin32 *gemu_video_win32_create(const GemuVideoWin32Spec *spec) {
     GemuVideoWin32 *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
     v->pend_x1 = -1;
+    v->w32s = gemu_win_32s();
     v->width = spec->width;
     v->height = spec->height;
     v->aspect_w = spec->aspect_w;
@@ -582,6 +748,9 @@ void gemu_video_win32_destroy(GemuVideoWin32 *v) {
     free(v->scaled);
     free(v->xmap);
     free(v->row);
+    free(v->src8);
+    free(v->q8);
+    if (v->hpal) DeleteObject(v->hpal);
     free(v);
 }
 

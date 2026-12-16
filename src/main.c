@@ -192,6 +192,9 @@ static void nosse_alert(void) {
 
 int main(int argc, char *argv[]) {
     const char *prog = argv[0];
+#ifdef _WIN32
+    gemu_win32s_init();               /* Win32s: no box for each missing DLL (SDL2, ws2_32) */
+#endif
 
     /* --disable-warnings: taken out here, so no machine sees it */
     bool warnings = true;

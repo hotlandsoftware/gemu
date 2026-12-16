@@ -89,10 +89,11 @@ static void chip8_mon_cpu_state(void *ud, char *buf, size_t len) {
                       r == CHIP8_NUM_REGS - 1 ? "" : " ");
 }
 
+/* any case: on FAT and DOS drives (Windows 3.1's) the name is DEMO.8O */
 static bool path_ends_8o(const char *p)
 {
     size_t n = strlen(p);
-    return n >= 3 && strcmp(p + n - 3, ".8o") == 0;
+    return n >= 3 && p[n - 3] == '.' && p[n - 2] == '8' && (p[n - 1] == 'o' || p[n - 1] == 'O');
 }
 
 /* Returns bytes loaded, or 0 on error (fills errbuf). */

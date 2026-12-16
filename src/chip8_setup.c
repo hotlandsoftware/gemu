@@ -114,7 +114,8 @@ int chip8_setup(int argc, char *argv[]) {
 
     {
         size_t rlen = cfg.rom_path ? strlen(cfg.rom_path) : 0;
-        bool is_8o  = rlen >= 3 && strcmp(cfg.rom_path + rlen - 3, ".8o") == 0;
+        bool is_8o  = rlen >= 3 && cfg.rom_path[rlen - 3] == '.' && cfg.rom_path[rlen - 2] == '8' &&
+                      (cfg.rom_path[rlen - 1] == 'o' || cfg.rom_path[rlen - 1] == 'O');   /* DEMO.8O on FAT */
         if (cfg.cpu_hz <= 0)
             cfg.cpu_hz = is_8o ? CHIP8_DEFAULT_CPF_8O : CHIP8_DEFAULT_CPF;
         if (!cfg.fg_argb)

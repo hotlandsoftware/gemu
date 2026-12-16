@@ -12,6 +12,16 @@
  * callback), so the ring drains a little at a time, as SDL's callback
  * drains it, and run loops that pace themselves to gemu_waveout_queued()
  * keep only a few frames queued.
+ *
+ * Win32s (Windows 3.1) has no threads or events, and its driver may take
+ * only 8-bit mono at 11 or 22 kHz (the Sound Blaster 1.5/2.0's).  There
+ * (gemu_win_32s()) the device is opened in the first format it takes -
+ * the rate halved or quartered, or 44.1/22.05/11.025 kHz, 16 or 8 bits,
+ * the channels or mono - and fed resampled to it; with no callback, its
+ * buffers are looked at whenever the emulator queues samples or asks how
+ * many are queued (service()).  While Windows' start-up sound still has
+ * the device (MMSYSERR_ALLOCATED) the open is tried again, and the
+ * samples are dropped meanwhile.
  */
 #include "gemu/audio_out.h"
 #include "gemu/audio_out_win32.h"
@@ -61,6 +71,9 @@ void pixp_audio_stats(bool *open, double *queued_ms, long *dry, double *max_gap_
 #else
 #define DEF_BUFS 6         /* ~70 ms */
 #endif
+#define W32S_BUFS 12       /* Win32s: ~140 ms - refilled only once a frame or so */
+#define W32S_RETRY_MS 250  /* opening again while the start-up sound plays */
+#define W32S_RETRY_FOR 15000
 
 struct GemuWaveOut {
     HWAVEOUT          wo;
@@ -72,7 +85,7 @@ struct GemuWaveOut {
     bool              busy[MAX_BUFS];  /* with the device */
     WAVEHDR           hdr[MAX_BUFS];
     int16_t           pcm[MAX_BUFS][FRAMES * 2];
-    float             mixbuf[FRAMES * 2];
+    float             mixbuf[(FRAMES + 4) * 2];
     float             ring[RING];
     atomic_uint       r, w;            /* free-running: w - r samples are waiting */
     atomic_uint       underruns;
@@ -83,6 +96,15 @@ struct GemuWaveOut {
     float             gain;            /* the stream's share of the mix: 0 after an underrun, ramping to 1 */
     float             fade, ramp;      /* per-sample decay and ramp step */
     bool              starved;
+    /* Win32s (w32s): the device's own format, resampled to; no thread */
+    bool              w32s;
+    int               rate;            /* the emulator's */
+    int               dev_rate;
+    unsigned          dev_channels, dev_bits;
+    unsigned          out_frames;      /* device frames per buffer */
+    uint32_t          step, phase;     /* source frames per device frame, 16.16; carried */
+    DWORD             retry_at, give_up_at;   /* opening again while the device is busy */
+    DWORD             last_done;       /* refill()'s, when there's no thread */
 };
 
 static atomic_uint all_underruns;     /* every device's (gemu_waveout_underruns_all) */
@@ -124,6 +146,53 @@ static void mix(GemuWaveOut *a, float *out, int n) {
     atomic_store_explicit(&a->r, r, memory_order_release);
 }
 
+#ifndef _WIN64
+/* Win32s: out_frames device frames into buffer i, from the source frames
+ * they span (averaged: the rates go down), mono if the device is, in its
+ * bits. */
+static void submit_converted(GemuWaveOut *a, int i) {
+    const unsigned ch = a->channels, dch = a->dev_channels;
+    uint32_t end = a->phase + a->out_frames * a->step;
+    unsigned need = end >> 16;                   /* source frames this buffer spans */
+    if (need > FRAMES + 4) need = FRAMES + 4;
+    EnterCriticalSection(&a->lock);
+    mix(a, a->mixbuf, (int)(need * ch));
+    LeaveCriticalSection(&a->lock);
+    uint8_t *out8 = (uint8_t *)a->pcm[i];
+    int16_t *out16 = a->pcm[i];
+    uint32_t pos = a->phase;
+    for (unsigned k = 0; k < a->out_frames; k++) {
+        unsigned f0 = pos >> 16, f1 = (pos + a->step) >> 16;
+        if (f1 <= f0) f1 = f0 + 1;
+        if (f1 > need) f1 = need;
+        if (f0 >= f1) f0 = f1 ? f1 - 1 : 0;
+        float sum[2] = { 0, 0 };
+        for (unsigned f = f0; f < f1; f++)
+            for (unsigned c = 0; c < ch; c++) sum[c] += a->mixbuf[f * ch + c];
+        float inv = 1.0f / (float)(f1 - f0);
+        float v[2] = { sum[0] * inv, sum[1] * inv };
+        if (dch == 1 && ch == 2) v[0] = (v[0] + v[1]) * 0.5f;
+        else if (dch == 2 && ch == 1) v[1] = v[0];
+        for (unsigned c = 0; c < dch; c++) {
+            float s = v[c];
+            if (s > 1.0f) s = 1.0f;
+            if (s < -1.0f) s = -1.0f;
+            if (a->dev_bits == 16) *out16++ = (int16_t)(s * 32767.0f);
+            else *out8++ = (uint8_t)(int)(128.0f + s * 127.0f);
+        }
+        pos += a->step;
+    }
+    a->phase = end - (need << 16);
+    if (a->dump) fwrite(a->pcm[i], 1, a->hdr[i].dwBufferLength, a->dump);
+    a->hdr[i].dwFlags &= ~WHDR_DONE;
+    a->busy[i] = true;
+    if (waveOutWrite(a->wo, &a->hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+        a->hdr[i].dwFlags |= WHDR_DONE;
+        a->busy[i] = false;
+    }
+}
+#endif
+
 /* Mix into buffer i and hand it to waveOut. */
 static void submit(GemuWaveOut *a, int i) {
     int n = FRAMES * (int)a->channels;
@@ -131,6 +200,12 @@ static void submit(GemuWaveOut *a, int i) {
     InterlockedExchangeAdd(&st_level_sum, (LONG)(waiting / a->channels));
     InterlockedIncrement(&st_wakes);
     InterlockedExchangeAdd(&st_frames, FRAMES);
+#ifndef _WIN64
+    if (a->w32s) {
+        submit_converted(a, i);
+        return;
+    }
+#endif
     EnterCriticalSection(&a->lock);
     mix(a, a->mixbuf, n);
     LeaveCriticalSection(&a->lock);
@@ -146,42 +221,138 @@ static void submit(GemuWaveOut *a, int i) {
     waveOutWrite(a->wo, &a->hdr[i], sizeof(WAVEHDR));
 }
 
+/* Buffers back from the device refilled.  The Pi's driver hands buffers
+ * back in bursts (up to ~70 ms apart).  Refilled all at once they would
+ * empty the ring - the gaps played as silence - and the emulator, paced to
+ * the ring, would wait while it is full in between.  So a buffer goes back
+ * only with a whole buffer's worth in the ring, unless the device is
+ * nearly out. */
+static void refill(GemuWaveOut *a, DWORD *last) {
+    const unsigned whole = FRAMES * a->channels;
+    int finished = 0, queued = 0;
+    for (int i = 0; i < a->nbufs; i++) {
+        if (!a->busy[i]) continue;
+        if (a->hdr[i].dwFlags & WHDR_DONE) { a->busy[i] = false; finished++; }
+        else queued++;
+    }
+    if (finished) {
+        DWORD now = GetTickCount();
+        if ((LONG)(now - *last) > st_max_gap_ms) st_max_gap_ms = (LONG)(now - *last);
+        *last = now;
+        if (!queued) InterlockedIncrement(&st_dry);   /* the device had nothing left */
+    }
+    for (int i = 0; i < a->nbufs && !a->quit; i++) {
+        if (a->busy[i]) continue;
+        unsigned waiting = atomic_load(&a->w) - atomic_load(&a->r);
+        if (waiting < whole && queued >= MIN_AHEAD) break;
+        submit(a, i);
+        queued++;
+    }
+}
+
 static DWORD WINAPI playback(void *ud) {
     GemuWaveOut *a = ud;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (int i = 0; i < a->nbufs; i++) submit(a, i);
     DWORD last = GetTickCount();
-    const unsigned whole = FRAMES * a->channels;
     while (!a->quit) {
-        /* The Pi's driver hands buffers back in bursts (up to ~70 ms
-         * apart).  Refilled all at once they would empty the ring - the
-         * gaps played as silence - and the emulator, paced to the ring,
-         * would wait while it is full in between.  So a buffer goes back
-         * only with a whole buffer's worth in the ring, unless the device
-         * is nearly out; and the ring is looked at every few ms. */
-        WaitForSingleObject(a->wake, 4);
-        int finished = 0, queued = 0;
-        for (int i = 0; i < a->nbufs; i++) {
-            if (!a->busy[i]) continue;
-            if (a->hdr[i].dwFlags & WHDR_DONE) { a->busy[i] = false; finished++; }
-            else queued++;
-        }
-        if (finished) {
-            DWORD now = GetTickCount();
-            if ((LONG)(now - last) > st_max_gap_ms) st_max_gap_ms = (LONG)(now - last);
-            last = now;
-            if (!queued) InterlockedIncrement(&st_dry);   /* the device had nothing left */
-        }
-        for (int i = 0; i < a->nbufs && !a->quit; i++) {
-            if (a->busy[i]) continue;
-            unsigned waiting = atomic_load(&a->w) - atomic_load(&a->r);
-            if (waiting < whole && queued >= MIN_AHEAD) break;
-            submit(a, i);
-            queued++;
-        }
+        WaitForSingleObject(a->wake, 4);   /* the ring is looked at every few ms */
+        refill(a, &last);
     }
     return 0;
 }
+
+#ifndef _WIN64
+/* ── Win32s: no thread, the device's own format ──────────────────────────── */
+
+static MMRESULT w32s_open_as(GemuWaveOut *a, int r, unsigned ch, unsigned bits, DWORD flags) {
+    WAVEFORMATEX f = {
+        .wFormatTag = WAVE_FORMAT_PCM, .nChannels = (WORD)ch, .nSamplesPerSec = (DWORD)r,
+        .wBitsPerSample = (WORD)bits, .nBlockAlign = (WORD)(ch * bits / 8),
+    };
+    f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign;
+    return waveOutOpen(flags & WAVE_FORMAT_QUERY ? NULL : &a->wo, WAVE_MAPPER, &f, 0, 0, flags);
+}
+
+/* The first format the device takes: the emulator's rate, half, a quarter,
+ * then the usual three; 16 bits then 8; its channels then mono.  (Asking
+ * works while another program has the device.) */
+static bool w32s_choose(GemuWaveOut *a) {
+    const int rates[] = { a->rate, a->rate / 2, a->rate / 4, 44100, 22050, 11025 };
+    const unsigned bitses[] = { 16, 8 }, chans[] = { a->channels, 1 };
+    for (unsigned r = 0; r < sizeof rates / sizeof rates[0]; r++) {
+        if (rates[r] < 4000) continue;
+        unsigned out_frames = (unsigned)((uint64_t)FRAMES * (unsigned)rates[r] / (unsigned)a->rate);
+        if (!out_frames) continue;
+        for (unsigned b = 0; b < 2; b++)
+            for (unsigned c = 0; c < 2; c++) {
+                if (c && chans[c] == chans[0]) continue;
+                size_t bytes = (size_t)out_frames * chans[c] * bitses[b] / 8;
+                if (bytes > sizeof a->pcm[0]) continue;
+                if (w32s_open_as(a, rates[r], chans[c], bitses[b], WAVE_FORMAT_QUERY)) continue;
+                a->dev_rate = rates[r];
+                a->dev_channels = chans[c];
+                a->dev_bits = bitses[b];
+                a->out_frames = out_frames;
+                a->step = (uint32_t)(((uint64_t)(unsigned)a->rate << 16) / (unsigned)rates[r]);
+                for (int i = 0; i < a->nbufs; i++) {
+                    a->hdr[i].lpData = (LPSTR)a->pcm[i];
+                    a->hdr[i].dwBufferLength = (DWORD)bytes;
+                }
+                return true;
+            }
+    }
+    return false;
+}
+
+/* Open in the format chosen; the buffers prepared and the first ones sent.
+ * MMSYSERR_ALLOCATED: someone else has it (Windows' start-up sound) - try
+ * again later. */
+static MMRESULT w32s_try_open(GemuWaveOut *a) {
+    MMRESULT mr = w32s_open_as(a, a->dev_rate, a->dev_channels, a->dev_bits, CALLBACK_NULL);
+    if (mr != MMSYSERR_NOERROR) {
+        a->wo = NULL;
+        return mr;
+    }
+    for (int i = 0; i < a->nbufs; i++) {
+        waveOutPrepareHeader(a->wo, &a->hdr[i], sizeof(WAVEHDR));
+        a->hdr[i].dwFlags |= WHDR_DONE;          /* free */
+    }
+    a->last_done = GetTickCount();
+    for (int i = 0; i < a->nbufs; i++) submit(a, i);   /* the device starts with silence */
+    st_open = 1;
+    return mr;
+}
+
+/* What the playback thread does elsewhere, done when the emulator comes by:
+ * buffers back from the device refilled, or the open tried again. */
+static void service(GemuWaveOut *a) {
+    if (a->wo) {
+        refill(a, &a->last_done);
+        return;
+    }
+    DWORD now = GetTickCount();
+    if ((LONG)(now - a->retry_at) < 0 || (LONG)(now - a->give_up_at) >= 0) return;
+    a->retry_at = now + W32S_RETRY_MS;
+    if (w32s_try_open(a) == MMSYSERR_NOERROR) a->starved = true;
+}
+
+static bool w32s_open(GemuWaveOut *a, const char *who) {
+    if (!w32s_choose(a)) {
+        fprintf(stderr, "%s: no audio output (the device takes no 8- or 16-bit PCM format)\n", who);
+        return false;
+    }
+    MMRESULT mr = w32s_try_open(a);
+    if (mr == MMSYSERR_ALLOCATED) {          /* the start-up sound: once it's done */
+        a->retry_at = GetTickCount() + W32S_RETRY_MS;
+        a->give_up_at = GetTickCount() + W32S_RETRY_FOR;
+    } else if (mr != MMSYSERR_NOERROR) {
+        fprintf(stderr, "%s: no audio output (waveOutOpen failed: %u)\n", who, (unsigned)mr);
+        return false;
+    }
+    return true;
+}
+#endif
 
 /* What CALLBACK_EVENT does, for a winmm without it (NT 3.1): the event set
  * on open, on each buffer done and on close.  SetEvent is one of the few
@@ -207,6 +378,22 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
     a->ramp = 1.0f / (0.002f * (float)rate);
     a->starved = true;   /* the start isn't an underrun; it ramps in like one */
     InitializeCriticalSection(&a->lock);
+#ifndef _WIN64
+    if (gemu_win_32s()) {                    /* no thread, no event: service() */
+        a->w32s = true;
+        a->rate = rate;
+        if (!(nb && atoi(nb) >= 2)) a->nbufs = W32S_BUFS;
+        if (!w32s_open(a, who)) {
+            DeleteCriticalSection(&a->lock);
+            if (a->dump) fclose(a->dump);
+            free(a);
+            return NULL;
+        }
+        st_rate = rate;
+        st_bufs = a->nbufs;
+        return a;
+    }
+#endif
     a->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     WAVEFORMATEX fmt = {
@@ -249,6 +436,18 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
 
 void gemu_waveout_close(GemuWaveOut *a) {
     if (!a) return;
+    if (a->w32s) {
+        if (a->wo) {
+            waveOutReset(a->wo);
+            for (int i = 0; i < a->nbufs; i++)
+                waveOutUnprepareHeader(a->wo, &a->hdr[i], sizeof(WAVEHDR));
+            waveOutClose(a->wo);
+        }
+        DeleteCriticalSection(&a->lock);
+        if (a->dump) fclose(a->dump);
+        free(a);
+        return;
+    }
     a->quit = 1;
     if (a->thread) {
         SetEvent(a->wake);
@@ -277,6 +476,12 @@ void gemu_waveout_flush(GemuWaveOut *a) {
 
 void gemu_waveout_queue(GemuWaveOut *a, const float *samples, size_t n) {
     if (!a) return;
+#ifndef _WIN64
+    if (a->w32s) {
+        service(a);
+        if (!a->wo) return;       /* not open (yet): nothing would play them */
+    }
+#endif
     unsigned w = atomic_load_explicit(&a->w, memory_order_relaxed);
     unsigned r = atomic_load_explicit(&a->r, memory_order_acquire);
     size_t room = RING - (w - r);
@@ -288,6 +493,9 @@ void gemu_waveout_queue(GemuWaveOut *a, const float *samples, size_t n) {
 
 uint32_t gemu_waveout_queued(const GemuWaveOut *a) {
     if (!a) return 0;
+#ifndef _WIN64
+    if (a->w32s) service((GemuWaveOut *)a);   /* the emulator waits on this: keep it draining */
+#endif
     unsigned w = atomic_load_explicit(&((GemuWaveOut *)a)->w, memory_order_relaxed);
     unsigned r = atomic_load_explicit(&((GemuWaveOut *)a)->r, memory_order_acquire);
     return (uint32_t)((w - r) * sizeof(float));

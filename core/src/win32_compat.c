@@ -66,6 +66,9 @@
 #undef SetScrollInfo
 #undef GetScrollInfo
 #undef GetSystemMetrics
+#undef MessageBoxW
+#undef GetTextExtentPoint32W
+#undef TextOutW
 #endif
 
 #ifndef AI_NUMERICSERV
@@ -88,7 +91,13 @@ static LONG win_version(void) {
         GetVersionExAFn ex = (GetVersionExAFn)(void (*)(void))
             GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetVersionExA");
         LONG v;
-        if (ex && ex(&vi)) {
+        BOOL got = ex && ex(&vi);
+        if (got && vi.dwPlatformId == VER_PLATFORM_WIN32s) {
+            /* Win32s gives its own version (1.30) here: Windows' is
+             * GetVersion()'s, 3.10.  Not NT, so the 9x (ANSI) ways. */
+            DWORD g = GetVersion();
+            v = (LONG)((g & 0xFF) << 8 | (g >> 8 & 0xFF)) | 0x10000 | 0x20000;
+        } else if (got) {
             v = (LONG)(vi.dwMajorVersion << 8 | (vi.dwMinorVersion & 0xFF));
             if (vi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) v |= 0x10000;
         } else {
@@ -108,6 +117,71 @@ bool gemu_win_at_least(unsigned major, unsigned minor) {
 bool gemu_win_9x(void) {
     return (win_version() & 0x10000) != 0;
 }
+
+bool gemu_win_32s(void) {
+    return (win_version() & 0x20000) != 0;
+}
+
+void gemu_win32s_init(void) {
+    if (!gemu_win_32s()) return;
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    /* No console there for a console program: what gemu says (stderr, and
+     * stdout with it) goes to GEMU.LOG beside gemu.exe instead of nowhere */
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    char *slash = n && n < MAX_PATH ? strrchr(path, '\\') : NULL;
+    if (!slash || (size_t)(slash - path) + sizeof "GEMU.LOG" >= MAX_PATH) return;
+    strcpy(slash + 1, "GEMU.LOG");
+    /* freopen won't do: crtdll's closes the stream's handle first, and
+     * fails (EBADF) on one Win32s never gave; nor does _dup2 onto fds 1
+     * and 2 (writes there still fail).  The opened stream is copied over
+     * stderr and stdout instead, all three unbuffered on the one fd. */
+    FILE *log = fopen(path, "w");
+    if (!log) return;
+    setvbuf(log, NULL, _IONBF, 0);
+    *stderr = *log;
+    *stdout = *log;
+    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+}
+
+#ifndef _WIN64
+#undef QueryPerformanceCounter
+#undef QueryPerformanceFrequency
+
+/* timeGetTime: 1 ms steps there, and wraps after 49.7 days - carried into
+ * the high part here (asked often enough: every frame). */
+static LONGLONG win32s_ms(void) {
+    static DWORD last;
+    static LONGLONG high;
+    DWORD now = timeGetTime();
+    if (now < last) high += 0x100000000LL;
+    last = now;
+    return high + now;
+}
+
+BOOL WINAPI gemu_QueryPerformanceCounter(LARGE_INTEGER *c) {
+    if (!gemu_win_32s()) return QueryPerformanceCounter(c);
+    c->QuadPart = win32s_ms();
+    return TRUE;
+}
+
+BOOL WINAPI gemu_QueryPerformanceFrequency(LARGE_INTEGER *f) {
+    if (!gemu_win_32s()) return QueryPerformanceFrequency(f);
+    f->QuadPart = 1000;
+    return TRUE;
+}
+
+/* PeekMessage without PM_NOYIELD lets the other programs have their turn
+ * (Windows 3.1 multitasks only when a program asks for a message); the
+ * messages stay for the window's own loop. */
+void gemu_win32s_wait_ms(DWORD ms) {
+    DWORD start = timeGetTime();
+    MSG m;
+    do PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE);
+    while (timeGetTime() - start < ms);
+}
+#endif
 
 /* A function of a DLL the process has loaded (user32, gdi32, comctl32) */
 static FARPROC dll_proc(const char *dll, const char *name) {
@@ -652,7 +726,12 @@ static BOOL insert_menu_item_351(HMENU menu, UINT item, BOOL by_pos, LPCMENUITEM
         if (mi->fState & MFS_CHECKED) flags |= MF_CHECKED;
         if (mi->fState & MFS_DISABLED) flags |= MF_GRAYED;   /* MFS_GRAYED is the same bits */
     }
-    return InsertMenuW(menu, item, flags, id, text);
+    if (!gemu_win_9x()) return InsertMenuW(menu, item, flags, id, text);
+    /* Win32s (this path's only 9x - 95 has InsertMenuItem): ANSI */
+    char *a = (flags & MF_SEPARATOR) ? NULL : ansi(text);
+    BOOL r = InsertMenuA(menu, item, flags, id, a);
+    if (!(flags & MF_SEPARATOR)) ansi_free(text, a);
+    return r;
 }
 
 typedef BOOL (WINAPI *InsertMenuItemWFn)(HMENU, UINT, BOOL, LPCMENUITEMINFOW);
@@ -771,6 +850,32 @@ BOOL WINAPI gemu_GetTextMetricsW(HDC dc, TEXTMETRICW *tm) {
 
 /* msvcrt's _wfopen opens with CreateFileW, a stub on 9x; crtdll.dll
  * (gemu-nosse-crtdll.exe, GEMU_CRTDLL) has no _wfopen at all */
+/* Win32s: its GDI and USER have no Unicode calls (95's have these
+ * three).  The ANSI ones there - GetTextExtentPoint, Win32s' own, for
+ * GetTextExtentPoint32, which fails there. */
+BOOL WINAPI gemu_TextOutW(HDC dc, int x, int y, LPCWSTR text, int n) {
+    if (!gemu_win_32s()) return TextOutW(dc, x, y, text, n);
+    char buf[256];
+    int len = n > 0 ? WideCharToMultiByte(CP_ACP, 0, text, n, buf, sizeof buf, NULL, NULL) : 0;
+    return TextOutA(dc, x, y, buf, len);
+}
+
+BOOL WINAPI gemu_GetTextExtentPoint32W(HDC dc, LPCWSTR text, int n, LPSIZE sz) {
+    if (!gemu_win_32s()) return GetTextExtentPoint32W(dc, text, n, sz);
+    char buf[256];
+    int len = n > 0 ? WideCharToMultiByte(CP_ACP, 0, text, n, buf, sizeof buf, NULL, NULL) : 0;
+    return GetTextExtentPointA(dc, buf, len, sz);
+}
+
+int WINAPI gemu_MessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type) {
+    if (!gemu_win_32s()) return MessageBoxW(owner, text, caption, type);
+    char *t = ansi(text), *c = ansi(caption);
+    int r = MessageBoxA(owner, t, c, type);
+    ansi_free(text, t);
+    ansi_free(caption, c);
+    return r;
+}
+
 FILE *gemu__wfopen(const wchar_t *path, const wchar_t *mode) {
 #ifndef GEMU_CRTDLL
     if (!gemu_win_9x()) return _wfopen(path, mode);

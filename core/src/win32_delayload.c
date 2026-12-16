@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "gemu/sdl_dll.h"
+#include "gemu/win32_compat.h"   /* Win32s: its clock and waits */
 
 static void report(const char *msg, const char *detail, UINT icon) {
     fprintf(stderr, "gemu: %s%s\n", msg, detail);
@@ -90,7 +91,12 @@ static SDL_bool    sdl_set_hint(const char *name, const char *value) {
     (void)name; (void)value; return SDL_FALSE;
 }
 
-static void   sdl_delay(Uint32 ms) { Sleep(ms); }
+static void sdl_delay(Uint32 ms) {
+#ifndef _WIN64
+    if (gemu_win_32s()) { gemu_win32s_wait_ms(ms); return; }   /* Sleep() returns at once there */
+#endif
+    Sleep(ms);
+}
 static Uint64 sdl_get_ticks64(void) {   /* ms since the first call (GetTickCount64 needs Vista) */
     static LARGE_INTEGER start, freq;
     LARGE_INTEGER now;

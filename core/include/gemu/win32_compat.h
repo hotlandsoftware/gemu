@@ -32,6 +32,18 @@
  * (windows there are ANSI windows; the common controls' own W messages,
  * LVM_INSERTITEMW and the rest, work on 9x as they are).
  *
+ * Win32s (1.30c, on Windows 3.1 and 3.11) runs the 32-bit builds too.  It
+ * counts as Windows 3.10 - the version GetVersion() gives there - and as
+ * "9x": not NT, so the ANSI calls.  It has more gaps, filled only there
+ * (gemu_win_32s()): no threads, events or semaphores (CreateThread and
+ * CreateEvent fail: winpthreads' locks with them, so win32s_pthread.c
+ * makes them single-threaded); Sleep() returns at once and the performance
+ * counter can step backwards (gemu_win32s_wait_ms, and timeGetTime for the
+ * counter); only 8-bit bottom-up DIBs draw (video_win32.c); waveOut has
+ * no CALLBACK_EVENT and is fed from the emulator's own thread
+ * (audio_out_win32.c); LoadLibrary of a missing DLL shows a box unless
+ * told not to (gemu_win32s_init).
+ *
  * The call sites keep the usual names: the macros below redirect them.
  * Include this after <windows.h> and <commctrl.h> (and, for the socket
  * calls, gemu/win32_net.h after <ws2tcpip.h>).
@@ -43,11 +55,33 @@
 #include <stdio.h>
 
 /* True when Windows is major.minor or later (4.0 95 and NT 4, 4.10 98,
- * 5.0 2000, 5.1 XP, 6.0 Vista). */
+ * 5.0 2000, 5.1 XP, 6.0 Vista; 3.10 on Win32s). */
 bool gemu_win_at_least(unsigned major, unsigned minor);
 
-/* True on Windows 95, 98 and ME (not NT). */
+/* True on Windows 95, 98 and ME (not NT) - and on Win32s. */
 bool gemu_win_9x(void);
+
+/* True on Win32s (Windows 3.1 with Win32s 1.30). */
+bool gemu_win_32s(void);
+
+/* At start-up, before anything loads a DLL: on Win32s, missing DLLs (SDL2,
+ * ws2_32) fail quietly instead of each showing a "Cannot find" box, and -
+ * a console program has no console there - stderr and stdout go to
+ * GEMU.LOG beside gemu.exe.  Does nothing elsewhere. */
+void gemu_win32s_init(void);
+
+#ifndef _WIN64
+/* Win32s: wait ms milliseconds by timeGetTime - Sleep() returns at once
+ * there - letting the other Windows 3.1 programs run meanwhile. */
+void gemu_win32s_wait_ms(DWORD ms);
+
+/* The performance counter: on Win32s timeGetTime's milliseconds (its own
+ * counter can step backwards there); elsewhere Windows' own. */
+BOOL WINAPI gemu_QueryPerformanceCounter(LARGE_INTEGER *c);
+BOOL WINAPI gemu_QueryPerformanceFrequency(LARGE_INTEGER *f);
+#define QueryPerformanceCounter   gemu_QueryPerformanceCounter
+#define QueryPerformanceFrequency gemu_QueryPerformanceFrequency
+#endif
 
 /* Edit-control subclassing: comctl32 exports these by name from XP on;
  * Windows 2000's comctl32 5.81 has them by ordinal only (410, 413). */
@@ -136,6 +170,13 @@ BOOL WINAPI gemu_GetScrollInfo(HWND hwnd, int bar, LPSCROLLINFO si);
  * - NT 3.1's GetSystemMetrics reads past its table for them and faults */
 int WINAPI gemu_GetSystemMetrics(int index);
 #define GetSystemMetrics     gemu_GetSystemMetrics
+/* Win32s: the ANSI calls (its GDI and USER have no Unicode ones) */
+BOOL WINAPI gemu_TextOutW(HDC dc, int x, int y, LPCWSTR text, int n);
+BOOL WINAPI gemu_GetTextExtentPoint32W(HDC dc, LPCWSTR text, int n, LPSIZE sz);
+int WINAPI gemu_MessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
+#define TextOutW             gemu_TextOutW
+#define GetTextExtentPoint32W gemu_GetTextExtentPoint32W
+#define MessageBoxW          gemu_MessageBoxW
 /* FALSE where user32 doesn't have it (NT 3.1) */
 BOOL WINAPI gemu_GetMenuItemRect(HWND hwnd, HMENU menu, UINT item, LPRECT rc);
 #define GetMenuItemRect      gemu_GetMenuItemRect
