@@ -2663,7 +2663,7 @@ static GtkTreeStore *type_store(void) {
         bool have = false;
         for (int i = 0; i < N_TYPES; i++) {
             const MachineType *t = &types[i];
-            if (strcmp(t->family, families[f].family) != 0) continue;
+            if (strcmp(t->family, families[f].family) != 0 || !type_installed(t)) continue;
             if (!have) {
                 gtk_tree_store_insert_with_values(store, &fam, NULL, -1,
                     COL_NAME, families[f].label, COL_DESC, "", COL_STATUS, "",
@@ -2977,9 +2977,20 @@ static void start(Manager *mg) {
     char *err = NULL;
     if (!vm || vm->running || !build_argv(mg, vm, mg->argv, &err)) { g_free(err); return; }
 
-    /* run it with this executable, not whatever argv[0] would find */
+    /* run it in its family's core (gemu-core-FAMILY), found as gemu finds it */
+    const char *core = family_core(types[vm->type].family);
+    if (!core) {
+        char name[64];
+        char *title = g_strdup_printf("Could not start %s", vm->name);
+        char *why = g_strdup_printf("Its core, %s, isn't installed.",
+                                    gemu_core_name(types[vm->type].family, name, sizeof name));
+        message(mg, NULL, GTK_MESSAGE_ERROR, title, why);
+        g_free(why);
+        g_free(title);
+        return;
+    }
     char **argv = g_new0(char *, mg->argv->len + 1);
-    argv[0] = self_exe(mg->prog);
+    argv[0] = g_strdup(core);
     for (guint i = 1; i < mg->argv->len; i++) argv[i] = g_ptr_array_index(mg->argv, i);
 
     GPid pid;

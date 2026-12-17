@@ -11,6 +11,7 @@
 #include "gemu/dev/device.h"
 #include "gemu/dev/option.h"
 #include "gemu/args.h"
+#include "gemu/cores.h"
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,21 +49,141 @@ static const GemuDevDesc3 soundhws[] = {
 };
 #define N_SOUNDHW ((int)(sizeof soundhws / sizeof *soundhws) - 1)
 
+/* ── Cores ───────────────────────────────────────────────────────────────── */
+
+/* A family's core (gemu-core-FAMILY: gemu/cores.h), looked for once: the
+ * manager offers and starts only the machines of the cores installed. */
+static const char *family_core(const char *family) {
+    static struct { const char *family; char *path; } seen[32];
+    static int n_seen;
+    for (int i = 0; i < n_seen; i++)
+        if (strcmp(seen[i].family, family) == 0) return seen[i].path;
+    char *path = gemu_core_path(family);
+    if (n_seen < (int)(sizeof seen / sizeof *seen)) {
+        seen[n_seen].family = family;
+        seen[n_seen++].path = path;
+    }
+    return path;
+}
+
+static bool type_installed(const MachineType *t) {
+    return family_core(t->family) != NULL;
+}
+
 /* A machine's -M NAME=VALUE settings (stage H1): the options of the parts
  * its XML marks settings="yes", as their types (in the device registry)
- * describe them.  A VM keeps the ones changed from their defaults. */
+ * describe them.  A VM keeps the ones changed from their defaults.  The
+ * types are in the cores, not here: the core is asked (gemu-core-FAMILY
+ * --machine-settings NAME, src/main.c), once per machine. */
 #define MAX_SETTINGS 32
+
+typedef struct {
+    char *machine;
+    int n;
+    GemuOptionDef opts[MAX_SETTINGS];
+} CoreSettings;
+
+/* one tab-separated field of line at *p (moved past it), malloc'd */
+static char *settings_field(char **p) {
+    char *s = *p, *e = strchr(s, '\t');
+    size_t len = e ? (size_t)(e - s) : strlen(s);
+    char *f = malloc(len + 1);
+    if (f) { memcpy(f, s, len); f[len] = '\0'; }
+    *p = e ? e + 1 : s + len;
+    return f;
+}
+
+static void core_settings_line(CoreSettings *cs, char *line) {
+    line[strcspn(line, "\r\n")] = '\0';
+    if (!*line || cs->n >= MAX_SETTINGS) return;
+    char *p = line;
+    char *name = settings_field(&p), *kind = settings_field(&p), *def = settings_field(&p);
+    char *min = settings_field(&p), *max = settings_field(&p), *choices = settings_field(&p);
+    char *desc = settings_field(&p);
+    if (name && kind && def && min && max && choices && desc && *name) {
+        GemuOptionDef *o = &cs->opts[cs->n++];
+        o->name = name;
+        o->desc = desc;
+        o->kind = (GemuOptKind)atoi(kind);
+        o->def = def[0] == '=' ? strdup(def + 1) : NULL;
+        o->min = strtoll(min, NULL, 10);
+        o->max = strtoll(max, NULL, 10);
+        o->choices = NULL;
+        if (*choices) {
+            int nc = 1;
+            for (char *c = choices; *c; c++) nc += *c == '\x1f';
+            const char **list = calloc((size_t)nc + 1, sizeof *list);
+            char *c = choices;
+            for (int k = 0; list && k < nc; k++) {
+                char *e = strchr(c, '\x1f');
+                if (e) *e = '\0';
+                list[k] = strdup(c);
+                c = e ? e + 1 : c + strlen(c);
+            }
+            o->choices = (const char *const *)list;
+        }
+        name = desc = NULL;          /* kept */
+    }
+    free(name); free(kind); free(def); free(min); free(max); free(choices); free(desc);
+}
+
+static void core_settings_read(CoreSettings *cs, const char *core, const char *machine) {
+    if (!core || strpbrk(machine, "\"'`$\\ ")) return;
+    size_t len = strlen(core) + strlen(machine) + 64;
+    char *cmd = malloc(len);
+    if (!cmd) return;
+#ifdef _WIN32
+    snprintf(cmd, len, "\"\"%s\" --machine-settings %s\"", core, machine);
+    FILE *f = _popen(cmd, "r");
+#else
+    if (strchr(core, '\'')) { free(cmd); return; }
+    snprintf(cmd, len, "'%s' --machine-settings %s 2>/dev/null", core, machine);
+    FILE *f = popen(cmd, "r");
+#endif
+    free(cmd);
+    if (!f) return;
+    char line[2048];
+    bool ok = fgets(line, sizeof line, f) && strncmp(line, "gemu-settings 1", 15) == 0;
+    while (ok && fgets(line, sizeof line, f))
+        core_settings_line(cs, line);
+#ifdef _WIN32
+    _pclose(f);
+#else
+    pclose(f);
+#endif
+}
+
 static int machine_settings(const char *machine, const GemuOptionDef **out) {
-    int n = 0;
+    /* only machines with settings parts ask their core */
     size_t np;
     const GemuMachinePart *p = gemu_machine_parts(machine, &np);
-    for (size_t i = 0; i < np; i++) {
-        if (!(p[i].flags & GEMU_PART_SETTINGS)) continue;
-        const GemuDeviceType *dt = gemu_device_type_find(p[i].type);
-        for (const GemuOptionDef *o = dt ? dt->options : NULL; o && o->name && n < MAX_SETTINGS; o++)
-            out[n++] = o;
+    bool any = false;
+    for (size_t i = 0; i < np && !any; i++) any = (p[i].flags & GEMU_PART_SETTINGS) != 0;
+    if (!any) return 0;
+
+    static CoreSettings *cache;
+    static int n_cache, cap_cache;
+    CoreSettings *cs = NULL;
+    for (int i = 0; i < n_cache && !cs; i++)
+        if (strcmp(cache[i].machine, machine) == 0) cs = &cache[i];
+    if (!cs) {
+        if (n_cache == cap_cache) {
+            int cap = cap_cache ? cap_cache * 2 : 8;
+            CoreSettings *c = realloc(cache, (size_t)cap * sizeof *c);
+            if (!c) return 0;
+            cache = c;
+            cap_cache = cap;
+        }
+        cs = &cache[n_cache++];
+        memset(cs, 0, sizeof *cs);
+        cs->machine = strdup(machine);
+        const char *family = NULL;
+        for (int i = 0; i < N_TYPES && !family; i++)
+            if (strcmp(types[i].name, machine) == 0) family = types[i].family;
+        if (family && cs->machine) core_settings_read(cs, family_core(family), machine);
     }
-    return n;
+    for (int i = 0; i < cs->n; i++) out[i] = &cs->opts[i];
+    return cs->n;
 }
 
 /* An option's default as the text a VM would store. */

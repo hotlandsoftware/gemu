@@ -1,24 +1,25 @@
 #!/bin/sh
-# Cross-compile gemu.exe for Windows from Linux, and optionally run it
-# under Wine.
+# Cross-compile gemu for Windows from Linux - gemu.exe, the launcher, and a
+# gemu-core-FAMILY.exe per family - zip it, and optionally run it under Wine.
 #
-#   tools/build-windows.sh                  # build bin-win/gemu.exe (64-bit)
-#   tools/build-windows.sh --32             # build bin-win32/gemu.exe (32-bit)
+#   tools/build-windows.sh                  # bin-win/ (64-bit): gemu-windows-x86_64.zip
+#   tools/build-windows.sh --32             # bin-win32/ (32-bit): gemu-windows-i686.zip,
+#                                           # and bin-win32/crtdll/: gemu-windows-i486-crtdll.zip
 #   tools/build-windows.sh run -M nes -cartridge roms/smb.nes
 #
 # Needs the MinGW-w64 cross compiler (Arch: pacman -S mingw-w64-gcc;
 # Debian/Ubuntu: apt install gcc-mingw-w64-x86-64, or -i686 for --32) and,
 # for "run", Wine.
 #
-# The 32-bit build (i686) is for 32-bit Windows, 95 and NT 4 on (what
-# newer Windows brought goes through core/src/win32_compat.c), and makes
-# gemu-nosse.exe beside gemu.exe: the same without SSE, for older CPUs and
-# for 95 and NT 4, which don't let programs use SSE - and
-# gemu-nosse-crtdll.exe, that again with crtdll.dll for its C runtime (every
-# 95 and NT has it; msvcrt.dll came to 95 only with IE 4 and programs), and
-# gemu-img-crtdll.exe, gemu-img.exe built the same way.  It leaves out the
-# ia64 machine (its CPU needs __int128, which only 64-bit compilers have);
-# everything else is the same.
+# The 32-bit build (i686) is for 32-bit Windows on a CPU with SSE2, 98 and
+# 2000 on (what newer Windows brought goes through core/src/win32_compat.c;
+# 95 and NT 4 don't let programs use SSE).  With it comes the crtdll build, in
+# bin-win32/crtdll: the same for the 486 without SSE and on crtdll.dll for
+# its C runtime (every 95 and NT has it, and Win32s on Windows 3.1;
+# msvcrt.dll came to 95 only with IE 4 and programs), with 8.3 names -
+# gemu.exe, gcmos.exe, gcx86.exe ..., gemu-img.exe - for Windows 3.1 and
+# NT 3.1 on FAT.  Both leave out the ia64 core (its CPU needs __int128,
+# which only 64-bit compilers have).
 #
 # Which Windows it runs on depends on the compiler's C runtime.  Built
 # against msvcrt.dll (Debian/Ubuntu's MinGW-w64, llvm-mingw's msvcrt
@@ -52,10 +53,10 @@ if [ "$1" = --32 ]; then
     HOST=i686-w64-mingw32
     OUT=build-win32
     BIN=bin-win32
-    # gemu-nosse.exe too: no SSE, for 95 / NT 4 / old CPUs; and
-    # gemu-nosse-crtdll.exe, the same on crtdll.dll (any 95 has it; not
-    # every 95 has msvcrt.dll), and gemu-img-crtdll.exe, gemu-img that way
-    EXTRA="--enable-nosse --enable-crtdll"
+    # the crtdll build too (bin-win32/crtdll): the launcher, the cores and
+    # gemu-img for the 486 without SSE, on crtdll.dll (any 95 and NT has
+    # it, and Win32s; not every 95 has msvcrt.dll), with 8.3 names
+    EXTRA="--enable-crtdll"
 fi
 LLVM_MINGW=${LLVM_MINGW:-$(ls -d "$HOME"/toolchains/llvm-mingw-*-msvcrt-* 2>/dev/null | head -n 1)}
 if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
@@ -63,12 +64,10 @@ if [ -n "$LLVM_MINGW" ] && [ -x "$LLVM_MINGW/bin/$HOST-gcc" ]; then
 fi
 SDL_VER=2.30.9
 TTF_VER=2.22.0
-# gemu-nosse.exe's runtime: mingw-w64 at the commit llvm-mingw 20261202 is
+# the crtdll build's runtime: mingw-w64 at the commit llvm-mingw 20261202 is
 # built from (its build-mingw-w64.sh), so it matches the compiler's headers
 MINGW_W64_COMMIT=${MINGW_W64_COMMIT:-44440eafbd82db5accf0d0adb7ae07caf405a816}
-# for the 486, which gemu-nosse-crtdll.exe runs on: printf, the maths and
-# the threads lose little on later CPUs, and gemu-nosse.exe's own code
-# stays the Pentium Pro's (configure)
+# for the 486, which the crtdll build runs on
 NOSSE_CPU=i486
 NOSSE_FLAGS="-O2 -march=$NOSSE_CPU -mno-sse -mfpmath=387"
 DEPS=build-win/deps
@@ -89,7 +88,7 @@ fetch() {   # fetch NAME URL: unpack a MinGW devel package into the sysroot
     touch "$SYSROOT/.$1"
 }
 
-# gemu-nosse.exe's C runtime and winpthreads, built without SSE: the
+# The crtdll build's C runtime and winpthreads, built without SSE: the
 # compiler's are built for its default CPU (llvm-mingw's: the Pentium 4),
 # with SSE2 in printf, pow, sin and the rest.  Once, into $OUT/nosse-rt.
 nosse_runtime() {
@@ -124,8 +123,8 @@ nosse_runtime() {
 
 # winpthreads makes its locks with CreateEventW and CreateMutexW, stubs that
 # fail on 95/98/ME; always unnamed, so the ANSI calls are the same thing
-# everywhere: its imports renamed to those.  Into nosse-rt/lib (for
-# gemu-nosse.exe) and nosse-rt/pthread, winpthreads alone (for gemu.exe).
+# everywhere: its imports renamed to those.  Into nosse-rt/lib (for the
+# crtdll build) and nosse-rt/pthread, winpthreads alone (for the i686 one).
 winpthreads_9x() {
     rt=$(pwd)/$OUT/nosse-rt
     [ -f "$rt/.9x" ] && return
@@ -140,7 +139,7 @@ winpthreads_9x() {
     touch "$rt/.9x"
 }
 
-# gemu-nosse-crtdll.exe's C runtime: crtdll.dll's import library (with
+# The crtdll build's C runtime: crtdll.dll's import library (with
 # mingw-w64's additions) where the compiler driver looks for msvcrt's
 crtdll_runtime() {
     rt=$(pwd)/$OUT/nosse-rt
@@ -172,22 +171,32 @@ build() {
     [ -f $OUT/build.ninja.native ] && mv $OUT/build.ninja.native build.ninja
     ninja -f $OUT/build.ninja
 
+    # the old one-exe build's, gone: gemu-nosse.exe and friends
+    rm -f $BIN/gemu-nosse.exe $BIN/gemu-nosse-crtdll.exe $BIN/gemu-img-crtdll.exe
     # the DLLs afresh: one left from an earlier build may be for another
     # C runtime (a UCRT libwinpthread-1.dll beside an msvcrt gemu.exe)
     rm -f $BIN/*.dll
-    # the DLLs gemu.exe imports that aren't part of Windows, beside it -
-    # and those it loads on first use (configure's delay_load()), which
-    # objdump doesn't list as imports
-    copy_dlls $BIN/gemu.exe
-    copy_dlls $BIN/gemu-img.exe
-    [ -f $BIN/gemu-nosse.exe ] && copy_dlls $BIN/gemu-nosse.exe
-    [ -f $BIN/gemu-nosse-crtdll.exe ] && copy_dlls $BIN/gemu-nosse-crtdll.exe
-    copy_dll SDL2.dll
-    copy_dll SDL2_ttf.dll
+    # the DLLs the launcher and the cores import that aren't part of
+    # Windows, beside them - and those they load on first use (configure's
+    # delay_load()), which objdump doesn't list as imports
+    for exe in $BIN/*.exe; do copy_dlls $BIN "$exe"; done
+    copy_dll $BIN SDL2.dll
+    copy_dll $BIN SDL2_ttf.dll
     # the R.O.B. window's model (it looks in mdl/rob, then beside gemu.exe)
     mkdir -p $BIN/mdl/rob
     cp mdl/rob/ROB.gltf mdl/rob/ROB.bin $BIN/mdl/rob/
-    echo "built $BIN/gemu.exe and $BIN/gemu-img.exe$([ -f $BIN/gemu-nosse.exe ] && echo " and $BIN/gemu-nosse.exe")$([ -f $BIN/gemu-nosse-crtdll.exe ] && echo " and $BIN/gemu-nosse-crtdll.exe")$([ -f $BIN/gemu-img-crtdll.exe ] && echo " and $BIN/gemu-img-crtdll.exe")"
+    package $BIN gemu-windows-$([ $HOST = i686-w64-mingw32 ] && echo i686 || echo x86_64).zip
+    echo "built $BIN: gemu.exe (the launcher), $(cd $BIN && ls gemu-core-*.exe | tr '\n' ' ')gemu-img.exe"
+    if [ -d $BIN/crtdll ]; then
+        # the crtdll build needs nothing but Windows' own DLLs (SDL2.dll,
+        # which XP and later could load, isn't for the PCs it's for)
+        rm -f $BIN/crtdll/*.dll
+        for exe in $BIN/crtdll/*.exe; do copy_dlls $BIN/crtdll "$exe"; done
+        mkdir -p $BIN/crtdll/mdl/rob
+        cp mdl/rob/ROB.gltf mdl/rob/ROB.bin $BIN/crtdll/mdl/rob/
+        package $BIN/crtdll gemu-windows-i486-crtdll.zip
+        echo "built $BIN/crtdll: $(cd $BIN/crtdll && ls *.exe | tr '\n' ' ')"
+    fi
     if $HOST-objdump -p $BIN/gemu.exe $BIN/libwinpthread-1.dll 2>/dev/null |
        grep -qi 'DLL Name: api-ms-win-crt'; then
         echo "note: built against the Universal C Runtime - it needs Windows 10, or Vista" \
@@ -196,26 +205,45 @@ build() {
     fi
 }
 
-copy_dlls() {   # follow import tables through the SDL sysroot and MinGW runtime
-    for dll in $($HOST-objdump -p "$1" | awk '/DLL Name:/ {print $3}'); do
-        copy_dll "$dll"
+copy_dlls() {   # copy_dlls DIR EXE: follow import tables through the SDL sysroot and MinGW runtime
+    for dll in $($HOST-objdump -p "$2" | awk '/DLL Name:/ {print $3}'); do
+        copy_dll "$1" "$dll"
     done
 }
 
-copy_dll() {    # one DLL (if it isn't Windows') and what it imports
-    [ -f "$BIN/$1" ] && return
+copy_dll() {    # copy_dll DIR DLL: one DLL (if it isn't Windows') and what it imports, into DIR
+    [ -f "$1/$2" ] && return
     # the compiler's own runtime DLLs (libwinpthread-1.dll) first
     cc_dlls=$(dirname "$(command -v $HOST-gcc)")/../$HOST/bin
     for dir in "$SYSROOT/bin" "$cc_dlls" /usr/$HOST/bin /usr/$HOST/lib; do
-        if [ -f "$dir/$1" ]; then
-            cp "$dir/$1" $BIN/
+        if [ -f "$dir/$2" ]; then
+            cp "$dir/$2" "$1/"
             # without the debug info libsdl.org's DLLs carry (SDL2_ttf.dll:
             # 65 of its 67 MB); the code is the same
-            $HOST-strip --strip-debug "$BIN/$1"
-            copy_dlls "$BIN/$1"
+            $HOST-strip --strip-debug "$1/$2"
+            copy_dlls "$1" "$1/$2"
             return
         fi
     done
+}
+
+package() {     # package DIR ZIP: DIR's files (not its subfolders but mdl) into DIR/ZIP
+    rm -f "$1/$2"
+    python3 - "$1" "$2" <<'PY'
+import os, sys, zipfile
+d, name = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(os.path.join(d, name), 'w', zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk(d):
+        rel = os.path.relpath(root, d)
+        if rel != '.' and rel.split(os.sep)[0] != 'mdl':
+            continue
+        for f in sorted(files):
+            if f.endswith('.zip'):
+                continue
+            path = os.path.join(root, f)
+            z.write(path, os.path.normpath(os.path.join(rel, f)))
+PY
+    echo "packaged $1/$2"
 }
 
 case "$1" in

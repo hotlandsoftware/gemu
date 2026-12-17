@@ -752,3 +752,61 @@ bool gemu_args_parse(int argc, char **argv,
 
     return true;
 }
+
+/* ── Usage ────────────────────────────────────────────────────────────────── */
+
+/* The general usage text: gemu (the launcher) and every core print it. */
+void gemu_print_usage(const char *prog) {
+    FILE *f = stderr;
+    fprintf(f, "GEMU v" GEMU_VERSION_STR " - Generic EMUlator\n"
+               "Usage: %s -M <machine> [options] [rom]\n\n", prog);
+
+#define OPT(name, desc) fprintf(f, "  %-26s %s\n", name, desc)
+
+    fprintf(f, "Standard options:\n");
+    OPT("-M <machine>",       "Select emulated machine (use -M ? to list all)");
+    OPT("-cpu <type>",        "CPU model, if selectable (use -cpu ? to list)");
+    OPT("-accel <type>",      "Execution engine: jit (IA-64 default) | interpreter");
+    OPT("-vga <type>",        "Video chip, if selectable (use -vga ? to list)");
+    OPT("-h, -help",          "Show this help");
+    OPT("--disable-warnings", "Don't show start-up warnings (the 486 build's SSE alert, an old comctl32.dll)");
+    fprintf(f, "\n");
+
+    fprintf(f, "Display options:\n");
+#ifdef _WIN32
+    OPT("-display <type>",    "Display backend: win32 | sdl | gtk | curses | none (use -display ? to list)");
+#elif defined(__APPLE__)
+    OPT("-display <type>",    "Display backend: mac | sdl | gtk | curses | none (use -display ? to list)");
+#else
+    OPT("-display <type>",    "Display backend: sdl | gtk | curses | none (use -display ? to list)");
+#endif
+    OPT("-scale N",           "Window scale factor");
+    OPT("-vnc <addr>",        "Start VNC server on <addr> (use -vnc ? for address format)");
+    fprintf(f, "\n");
+
+    fprintf(f, "Media options:\n");
+    OPT("-rom [ADDR:]FILE",   "Load ROM image at ADDR (auto-detected if omitted)");
+    OPT("-rom DIR",           "Scan directory and load known ROMs by SHA-256");
+    OPT("-cartridge FILE",    "Insert cartridge (NES .nes, Studio II)");
+    OPT("-floppy FILE",       "Insert floppy/disk image");
+    OPT("-tape [ADDR:]FILE",  "Insert cassette tape (KIM-1, COSMAC VIP)");
+    OPT("-start ADDR",        "Override reset vector / force start address");
+    fprintf(f, "\n");
+
+    fprintf(f, "Machine options:\n");
+    OPT("-m SIZE",            "RAM size - plain number = KB, or suffix K/M (e.g. 32K, 1M)");
+    OPT("-cg NAME",           "Character generator, if selectable (use -cg ? to list)");
+    OPT("-device NAME",       "Attach a device (use -device ? to list all)");
+    OPT("-soundhw NAME",      "Sound hardware (use -soundhw ? to list all)");
+    OPT("-renderer MODE",     "SDL renderer: auto | software | accelerated");
+    fprintf(f, "\n");
+
+    fprintf(f, "Debug options:\n");
+    OPT("-monitor <spec>",    "Monitor: stdio | none | telnet:HOST:PORT,server,nowait");
+    fprintf(f, "\n");
+
+#undef OPT
+
+    fprintf(f, "Use '-M ?' to list all available machines.\n"
+               "Use '-M <machine> -h' for machine-specific options and examples.\n");
+}

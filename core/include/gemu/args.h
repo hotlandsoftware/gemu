@@ -32,6 +32,8 @@ typedef struct {
  */
 void gemu_print_table (const char *heading, const GemuDevDesc  *devs, int n);
 void gemu_print_table3(const char *heading, const GemuDevDesc3 *devs, int n);
+/* the general usage text (stderr), for "Usage: PROG -M <machine> ..." */
+void gemu_print_usage(const char *prog);
 
 /* Bitmask helper: GEMU_DISP_F(GEMU_DISPLAY_SDL) | GEMU_DISP_F(...) */
 #define GEMU_DISP_F(t) (1u << (unsigned)(t))

@@ -14,7 +14,7 @@
 # by hand.  The first run builds Serenity's SDL2 port (Ports/SDL2) into
 # that root.
 #
-# SDL2 is linked in statically, so the zip is gemu, gemu-img and
+# SDL2 is linked in statically, so the zip is gemu, the cores, gemu-img and
 # libiconv.so.2 (SDL2's, found beside gemu through its $ORIGIN runpath):
 # nothing to install.  SDL2 itself is built on Serenity's LibGUI, LibCore
 # and LibGfx, which have no stable ABI, so a build runs on Serenity from
@@ -89,12 +89,15 @@ PKG_CONFIG_LIBDIR=$(pwd)/$OUT/pkgconfig \
 mv build.ninja $OUT/build.ninja
 [ -f $OUT/build.ninja.native ] && mv $OUT/build.ninja.native build.ninja
 ninja -f $OUT/build.ninja
+# gemu (the launcher), the cores (gemu-core-FAMILY) and gemu-img
+EXES="gemu gemu-img $(cd $BIN && ls gemu-core-* | tr '\n' ' ')"
 
 # what gemu needs beyond Serenity's own libraries: libiconv, and anything
 # else the ports put in /usr/local/lib.  Serenity's are in its root's
 # /usr/lib, or (libgcc_s) the toolchain's, which the image copies to /usr/lib.
 rm -f $BIN/*.so*
-for lib in $($HOST-readelf -d $BIN/gemu | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+for lib in $(for exe in $EXES; do $HOST-readelf -d $BIN/$exe; done |
+             sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u); do
     if [ -e "$ROOT/usr/local/lib/$lib" ]; then
         cp -L "$ROOT/usr/local/lib/$lib" $BIN/
     elif [ ! -e "$ROOT/usr/lib/$lib" ] &&
@@ -117,7 +120,8 @@ Unzip anywhere and run it from a Terminal:
     cd gemu
     ./gemu -M nes -cartridge game.nes
 
-libiconv.so.2 must stay beside gemu.  Serenity's libraries have no stable
+gemu starts the machine's core (gemu-core-mos for the NES ...), which
+stays beside it.  libiconv.so.2 must stay beside them.  Serenity's libraries have no stable
 ABI: this build needs a SerenityOS from about the commit above.
 
 Not in this build: VNC passwords (no OpenSSL), the GTK window, ALSA MIDI.
@@ -127,10 +131,10 @@ EOF
 
 # the zip: Unix modes kept (Serenity's unzip restores them)
 rm -f $ZIP
-python3 -I - "$ZIP" "$BIN" <<'EOF'
+python3 -I - "$ZIP" "$BIN" $EXES <<'EOF'
 import os, sys, zipfile
-zip_path, bin_dir = sys.argv[1], sys.argv[2]
-names = ['gemu', 'gemu-img', 'README-serenity.txt'] + sorted(
+zip_path, bin_dir, exes = sys.argv[1], sys.argv[2], sys.argv[3:]
+names = exes + ['README-serenity.txt'] + sorted(
     n for n in os.listdir(bin_dir) if '.so' in n)
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
     for n in names:
@@ -147,7 +151,8 @@ EOF
 if [ -n "$INSTALL" ]; then
     dest=$ROOT/home/anon/gemu
     mkdir -p "$dest"
-    cp $BIN/gemu $BIN/gemu-img $BIN/README-serenity.txt $BIN/*.so* "$dest"/
+    for exe in $EXES; do cp $BIN/$exe "$dest"/; done
+    cp $BIN/README-serenity.txt $BIN/*.so* "$dest"/
     echo "installed into $dest (~/gemu in the guest after the next image build)"
 fi
 

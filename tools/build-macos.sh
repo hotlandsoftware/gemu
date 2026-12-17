@@ -159,8 +159,11 @@ restore
 ninja -f $OUT/build.ninja
 [ -z "$CHECK" ] || ninja -f $OUT/build.ninja check
 
+# gemu (the launcher), the cores (gemu-core-FAMILY) and gemu-img
+EXES="gemu gemu-img $(cd $BIN && ls gemu-core-* | tr '\n' ' ')"
+
 # nothing but macOS's own libraries, or it won't start on another Mac
-for exe in gemu gemu-img; do
+for exe in $EXES; do
     others=$(otool -L "$BIN/$exe" | sed 1d | awk '{print $1}' |
              grep -vE '^(/usr/lib/|/System/Library/)' || true)
     [ -z "$others" ] || { echo "build-macos: $exe needs $others" >&2; exit 1; }
@@ -168,13 +171,11 @@ done
 
 STAGE=$OUT/package
 mkdir -p $STAGE/licenses
-cp $BIN/gemu $BIN/gemu-img LICENSE $STAGE/
-for link in $BIN/gemu-*; do      # gemu-mos and the rest, links to gemu
-    [ ! -L "$link" ] || ln -sfh gemu "$STAGE/$(basename "$link")"
-done
+rm -f $STAGE/gemu-*             # a core left from an earlier build
+for exe in $EXES; do cp $BIN/$exe $STAGE/; done
+cp LICENSE $STAGE/
 cp "$PREFIX"/licenses/*.txt $STAGE/licenses/
-strip -x $STAGE/gemu $STAGE/gemu-img
-codesign --force --sign - $STAGE/gemu $STAGE/gemu-img
+(cd $STAGE && strip -x $EXES && codesign --force --sign - $EXES)
 
 gemu_commit=$(git log -1 --format='%h (%cs)' 2>/dev/null || echo unknown)
 cat > $STAGE/README-macos.txt <<EOF
@@ -190,6 +191,9 @@ included.  To allow it, in a Terminal, in the folder this was unpacked to:
 and then, for example:
 
     ./gemu -M nes -cartridge game.nes
+
+gemu starts the machine's core (gemu-core-mos for the NES ...), which
+stays beside it: a core left out takes its family's machines with it.
 
 Not in this build: the GTK window, MIDI out (the built-in synth plays).
 licenses/ has the licences of the libraries built in.

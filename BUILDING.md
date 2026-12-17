@@ -20,6 +20,11 @@ python configure && ninja -j$(nproc)
 python configure --enable-gtk && ninja -j$(nproc) # for GTK support
 ```
 
+## The launcher and the cores
+Every machine family is its own program, a *core*: `gemu-core-mos` (NES, Atari, KIM-1 ...), `gemu-core-x86`, `gemu-core-rca`, `gemu-core-chip8`, `gemu-core-z80`, `gemu-core-ia64`, `gemu-core-mitsu`, `gemu-core-other` and `gemu-core-engine`. `gemu` is the launcher: `gemu -M nes ...` runs `gemu-core-mos -M nes ...`, and `gemu -M ?` lists the machines of the cores it finds - beside itself, then on `PATH`. A core can be left out, or installed later, on its own; its machines come and go with it. A core also runs by itself, with the same command line.
+
+`./configure --target-list=mos,x86` builds just those cores (all of them by default); `ninja gemu-core-mos` builds one.
+
 ## Windows
 
 **MSYS2**
@@ -30,7 +35,14 @@ python configure && ninja
 ```
 `mingw-w64-x86_64-SDL2_ttf`, `mingw-w64-x86_64-SDL2_image`, `mingw-w64-x86_64-libzip`, `mingw-w64-x86_64-gtk3` and `mingw-w64-x86_64-libepoxy` are optional, for VT100/window-icon/`-rom FILE.zip`/GTK support.
 
-The 64-bit executable requires Windows XP Professional x64 Edition RTM or higher. 32-bit requires Windows NT 3.1 RTM or higher.
+The 64-bit executable requires Windows XP Professional x64 Edition RTM or higher.
+
+From Linux, `tools/build-windows.sh` cross-compiles with MinGW-w64 and makes the zips the nightly builds have:
+- `gemu-windows-x86_64.zip` (`tools/build-windows.sh`): 64-bit Windows, XP x64 Edition or higher.
+- `gemu-windows-i686.zip` (`tools/build-windows.sh --32`): 32-bit Windows on a CPU with SSE2, 98 or 2000 and higher.
+- `gemu-windows-i486-crtdll.zip` (also `--32`): any 486 or newer without SSE, on Windows NT 3.1, 95 and higher, and Windows 3.1 with Win32s 1.30c. Its files have 8.3 names: `GEMU.EXE`, the cores as `GCMOS.EXE`, `GCX86.EXE`, `GCCHIP8.EXE` ..., and `GEMU-IMG.EXE`. On Windows 3.1, run the core itself (`GCMOS.EXE -M nes -cartridge GAME.NES`): Win32s can't start one program from another. GEMU writes its messages to `GEMU.LOG` beside it there.
+
+The 32-bit builds have no IA-64 core (its CPU needs `__int128`, which only 64-bit compilers have).
 
 **Cygwin**
 TODO
@@ -76,7 +88,7 @@ Build SerenityOS normally via its [its build instructions](https://github.com/Se
 ```
 SERENITY_DIR=~/serenity tools/build-serenity.sh
 ```
-This will build Serenity's SDL2 port and creates a zip file containing `gemu`, `gemu-img` and `libiconv.so.2`. To copy them into the SerenityOS root:
+This will build Serenity's SDL2 port and creates a zip file containing `gemu`, the cores, `gemu-img` and `libiconv.so.2`. To copy them into the SerenityOS root:
 ```
 SERENITY_DIR=~/serenity tools/build-serenity.sh --install
 ```

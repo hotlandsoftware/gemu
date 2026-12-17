@@ -1,9 +1,14 @@
+/*
+ * main.c - a core: gemu-core-FAMILY, the emulator of one family's machines
+ * (configure builds it once per family, HAVE_FAMILY its one define).  gemu,
+ * the launcher (launcher.c), runs it for -M NAME; it runs on its own as
+ * well, with the same command line.
+ */
 #include "gemu/gemu.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"
-#if defined(GEMU_GTK) || defined(__APPLE__)
-#include "gemu/machine_manager.h"
-#endif
+#include "gemu/dev/device.h"
+#include "gemu/dev/option.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,61 +88,6 @@ static void print_machines(void) {
     gemu_print_table("Available machines (-M <machine>)", tmp, N_MACHINES);
 }
 
-static void print_usage(const char *prog) {
-    FILE *f = stderr;
-    fprintf(f, "GEMU v" GEMU_VERSION_STR " - Generic EMUlator\n"
-               "Usage: %s -M <machine> [options] [rom]\n\n", prog);
-
-#define OPT(name, desc) fprintf(f, "  %-26s %s\n", name, desc)
-
-    fprintf(f, "Standard options:\n");
-    OPT("-M <machine>",       "Select emulated machine (use -M ? to list all)");
-    OPT("-cpu <type>",        "CPU model, if selectable (use -cpu ? to list)");
-    OPT("-accel <type>",      "Execution engine: jit (IA-64 default) | interpreter");
-    OPT("-vga <type>",        "Video chip, if selectable (use -vga ? to list)");
-    OPT("-h, -help",          "Show this help");
-    OPT("--disable-warnings", "Don't show start-up warnings (gemu-nosse.exe's SSE alert, an old comctl32.dll)");
-    fprintf(f, "\n");
-
-    fprintf(f, "Display options:\n");
-#ifdef _WIN32
-    OPT("-display <type>",    "Display backend: win32 | sdl | gtk | curses | none (use -display ? to list)");
-#elif defined(__APPLE__)
-    OPT("-display <type>",    "Display backend: mac | sdl | gtk | curses | none (use -display ? to list)");
-#else
-    OPT("-display <type>",    "Display backend: sdl | gtk | curses | none (use -display ? to list)");
-#endif
-    OPT("-scale N",           "Window scale factor");
-    OPT("-vnc <addr>",        "Start VNC server on <addr> (use -vnc ? for address format)");
-    fprintf(f, "\n");
-
-    fprintf(f, "Media options:\n");
-    OPT("-rom [ADDR:]FILE",   "Load ROM image at ADDR (auto-detected if omitted)");
-    OPT("-rom DIR",           "Scan directory and load known ROMs by SHA-256");
-    OPT("-cartridge FILE",    "Insert cartridge (NES .nes, Studio II)");
-    OPT("-floppy FILE",       "Insert floppy/disk image");
-    OPT("-tape [ADDR:]FILE",  "Insert cassette tape (KIM-1, COSMAC VIP)");
-    OPT("-start ADDR",        "Override reset vector / force start address");
-    fprintf(f, "\n");
-
-    fprintf(f, "Machine options:\n");
-    OPT("-m SIZE",            "RAM size - plain number = KB, or suffix K/M (e.g. 32K, 1M)");
-    OPT("-cg NAME",           "Character generator, if selectable (use -cg ? to list)");
-    OPT("-device NAME",       "Attach a device (use -device ? to list all)");
-    OPT("-soundhw NAME",      "Sound hardware (use -soundhw ? to list all)");
-    OPT("-renderer MODE",     "SDL renderer: auto | software | accelerated");
-    fprintf(f, "\n");
-
-    fprintf(f, "Debug options:\n");
-    OPT("-monitor <spec>",    "Monitor: stdio | none | telnet:HOST:PORT,server,nowait");
-    fprintf(f, "\n");
-
-#undef OPT
-
-    fprintf(f, "Use '-M ?' to list all available machines.\n"
-               "Use '-M <machine> -h' for machine-specific options and examples.\n");
-}
-
 static void machine_spec_name(const char *spec, char *out, size_t out_sz) {
     const char *comma = strchr(spec, ',');
     size_t len = comma ? (size_t)(comma - spec) : strlen(spec);
@@ -147,13 +97,47 @@ static void machine_spec_name(const char *spec, char *out, size_t out_sz) {
     out[len] = '\0';
 }
 
+/* --machine-settings NAME (for the Machine Manager, which has none of the
+ * families' code): the -M NAME=VALUE settings of machine NAME - the options
+ * of the parts its XML marks settings="yes" - one per line after a
+ * "gemu-settings 1" line:
+ *   name TAB kind TAB =default (or -) TAB min TAB max TAB choices TAB desc
+ * kind a GemuOptKind number, choices separated by \x1f. */
+static void put_field(const char *t) {
+    for (; t && *t; t++) putchar(*t == '\t' || *t == '\n' || *t == '\r' ? ' ' : *t);
+}
+
+static int machine_settings(const char *machine) {
+    size_t np;
+    const GemuMachinePart *p = gemu_machine_parts(machine, &np);
+    printf("gemu-settings 1\n");
+    for (size_t i = 0; i < np; i++) {
+        if (!(p[i].flags & GEMU_PART_SETTINGS)) continue;
+        const GemuDeviceType *dt = gemu_device_type_find(p[i].type);
+        for (const GemuOptionDef *o = dt ? dt->options : NULL; o && o->name; o++) {
+            put_field(o->name);
+            printf("\t%d\t", (int)o->kind);
+            if (o->def) { putchar('='); put_field(o->def); } else putchar('-');
+            printf("\t%lld\t%lld\t", (long long)o->min, (long long)o->max);
+            for (int k = 0; o->choices && o->choices[k]; k++) {
+                if (k) putchar('\x1f');
+                put_field(o->choices[k]);
+            }
+            putchar('\t');
+            put_field(o->desc);
+            putchar('\n');
+        }
+    }
+    return fflush(stdout) == 0 ? 0 : 1;
+}
+
 /* ── Entry point ─────────────────────────────────────────────────────────── */
 
 #if defined(_WIN32) && defined(GEMU_NOSSE)
-/* gemu-nosse.exe (configure --enable-nosse): built for CPUs - or Windows,
- * NT 4 and older - without SSE.  On a machine that can run the stock
- * gemu.exe (SSE2 in the CPU, SSE turned on by Windows), say it's the
- * slow one; then carry on. */
+/* The crtdll build (configure --enable-crtdll, gemu-windows-i486-crtdll.zip):
+ * built for CPUs - or Windows, NT 4 and older - without SSE.  On a machine
+ * that can run the i686 build (SSE2 in the CPU, SSE turned on by Windows),
+ * say it's the slow one; then carry on. */
 /* mingw-w64's runtime: CPUID says SSE, and an SSE instruction runs */
 int __mingw_has_sse(void);
 
@@ -182,7 +166,7 @@ static void nosse_alert(void) {
     static const char msg[] =
         "Your machine supports SSE instructions.\n"
         "You should only use this binary on older hardware. It is *highly* recommended "
-        "to use the stock gemu.exe for speed.\n"
+        "to use the i686 build (gemu-windows-i686.zip) for speed.\n"
         "Use --disable-warnings to suppress this error";
     fprintf(stderr, "gemu: %s\n", msg);
     fflush(stderr);
@@ -225,14 +209,8 @@ int main(int argc, char *argv[]) {
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
 #endif
 
-    /* No arguments at all: in a graphical session, open the Machine Manager
-     * (it starts machines as their own gemu processes); otherwise, or in
-     * builds without one (GTK's, or macOS's own), the usage text below says
-     * how to write a command line. */
-#if defined(GEMU_GTK) || defined(__APPLE__)
-    if (argc == 1 && gemu_machine_manager_run(prog))
-        return 0;
-#endif
+    if (argc == 3 && strcmp(argv[1], "--machine-settings") == 0)
+        return machine_settings(argv[2]);
 
     /* Global -device ? and -soundhw ? - list across all families without -M */
     for (int i = 1; i < argc - 1; i++) {
@@ -274,37 +252,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Legacy argv[0] dispatch for backward compat with symlinks */
-    const char *base = strrchr(prog, '/');
-    base = base ? base + 1 : prog;
-#ifdef HAVE_CHIP8
-    if (strcmp(base, "gemu-chip8") == 0) return chip8_setup(argc, argv);
-#endif
-#ifdef HAVE_ENGINE
-    if (strcmp(base, "gemu-engine") == 0) return engine_setup(argc, argv);
-#endif
-#ifdef HAVE_IA64
-    if (strcmp(base, "gemu-ia64") == 0)  return ia64_setup(argc, argv);
-#endif
-#ifdef HAVE_MITSU
-    if (strcmp(base, "gemu-mitsu") == 0) return mitsu_setup(argc, argv);
-#endif
-#ifdef HAVE_MOS
-    if (strcmp(base, "gemu-mos") == 0)   return mos_setup(argc, argv);
-#endif
-#ifdef HAVE_OTHER
-    if (strcmp(base, "gemu-other") == 0) return other_setup(argc, argv);
-#endif
-#ifdef HAVE_RCA
-    if (strcmp(base, "gemu-rca") == 0)   return rca_setup(argc, argv);
-#endif
-#ifdef HAVE_X86
-    if (strcmp(base, "gemu-x86") == 0)   return x86_setup(argc, argv);
-#endif
-#ifdef HAVE_Z80
-    if (strcmp(base, "gemu-z80") == 0)   return z80_setup(argc, argv);
-#endif
-
-    print_usage(prog);
+    gemu_print_usage(prog);
     return 1;
 }

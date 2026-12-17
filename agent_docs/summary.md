@@ -1,6 +1,9 @@
 # GEMU - Generic EMUlator
 
-Single unified binary (`bin/gemu`) dispatching on `-M <machine>`. CPU
+`bin/gemu` is the launcher (`src/launcher.c`): `-M <machine>` runs that
+machine's core, `bin/gemu-core-<family>` (`src/main.c` built once per family:
+the shared objects, the family's, and the sources that read generated tables
+compiled again against the family's own).  CPU
 families: CHIP-8, MOS 6502 (NES/KIM-1/Atari 400), RCA CDP1802 (COSMAC VIP /
 Studio II), Mitsubishi M58815P (Color TV-Game 6), IA-64 (HP i2000, skeleton).
 Modeled after QEMU in CLI style.
@@ -14,8 +17,9 @@ Modeled after QEMU in CLI style.
 ninja
 ```
 
-`bin/gemu-chip8`, `bin/gemu-mos`, `bin/gemu-rca` are symlinks to `bin/gemu`
-for backward compatibility.
+One core per configured family (`bin/gemu-core-chip8`, `bin/gemu-core-mos`,
+`bin/gemu-core-rca` here); the launcher finds them beside itself, then on PATH
+(`core/src/gemu_cores.c`).
 
 `ninja check` builds and runs the unit tests (listed in `TESTS` in
 `configure`, run by `tools/run_tests.py`); `ninja check-NAME` runs one.  Run
@@ -96,8 +100,9 @@ core/       Shared infrastructure: args, monitor, VNC, display backends, TCG
 
 ## Compile-time guards
 
-`HAVE_CHIP8`, `HAVE_IA64`, `HAVE_MITSU`, `HAVE_MOS`, `HAVE_RCA` - set by configure based on
-`--target-list`. Used in `src/main.c` and anywhere code is family-specific.
+`HAVE_CHIP8`, `HAVE_IA64`, `HAVE_MITSU`, `HAVE_MOS`, `HAVE_RCA` ... - each core's
+`src/main.c` gets its own family's alone (the shared objects get all of
+`--target-list`'s). Used only in `src/main.c`.
 
 ---
 

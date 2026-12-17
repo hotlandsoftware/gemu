@@ -16,15 +16,14 @@ Options:
                        gemu.exe won't start without them (default: they're
                        loaded on first use)
   --disable-crypto     skip OpenSSL
-  --enable-nosse       32-bit Windows: also build gemu-nosse.exe, for CPUs
-                       without SSE and Windows NT 4 (x87 floating point)
-  --nosse-runtime=DIR  link gemu-nosse.exe against the mingw-w64 runtime and
-                       winpthreads (static) built without SSE in DIR, not the
-                       compiler's, and gemu.exe against its winpthreads
-                       (DIR/pthread) (tools/build-windows.sh --32 makes one)
-  --enable-crtdll      with --enable-nosse: also gemu-nosse-crtdll.exe, the
-                       same on crtdll.dll (in every Windows 95) rather than
-                       msvcrt.dll (needs DIR/crtdll from --nosse-runtime)
+  --nosse-runtime=DIR  the mingw-w64 runtime and winpthreads (static) built
+                       without SSE in DIR, for --enable-crtdll, and the
+                       i686 build's winpthreads (DIR/pthread)
+                       (tools/build-windows.sh --32 makes one)
+  --enable-crtdll      32-bit Windows: also the launcher and cores for the
+                       486 without SSE, on crtdll.dll (every Windows 95 and
+                       NT, and Win32s) rather than msvcrt.dll, with 8.3
+                       names, in BINDIR/crtdll (needs --nosse-runtime)
   --cc=CC              C compiler (default: gcc)
   --extra-cflags=F     append extra compiler flags
   --extra-ldflags=F    append extra linker flags
@@ -63,6 +62,7 @@ CORE_SRC = [
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
+    'core/src/gemu_cores.c',    # where gemu-core-FAMILY is (the launcher, the Machine Managers)
 ] + LZMA_SRC
 
 CORE_SRC_CACA = ['core/src/gemu_display_caca.c']
@@ -776,6 +776,17 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
     with open(os.path.join(gen_dir, 'machines.inc'), 'w', encoding='utf-8') as f:
         f.writelines(lines)
 
+    # launcher_machines.inc - the launcher's (src/launcher.c): each machine
+    # and the family whose core (gemu-core-FAMILY) runs it
+    lines = ['// Auto-generated from data/machine/*.xml - do not edit\n']
+    for m in machines:
+        if m['family'] not in active:
+            continue
+        desc = _with_status(m['desc'], m['status'])
+        lines.append(f'    {{ "{m["name"]}", "{m["family"]}", "{desc}" }},\n')
+    with open(os.path.join(gen_dir, 'launcher_machines.inc'), 'w', encoding='utf-8') as f:
+        f.writelines(lines)
+
     # manager_machines.inc - what the GTK Machine Manager shows and offers per
     # machine: name, family, description, status, alias, the long
     # <description> text, default devices, cpu, ram (default, min, max: a
@@ -986,7 +997,6 @@ def main():
     p.add_argument('--enable-crypto', dest='crypto', action='store_true',  default=True)
     p.add_argument('--disable-crypto',dest='crypto', action='store_false')
     p.add_argument('--static',        action='store_true', default=False)
-    p.add_argument('--enable-nosse',  dest='nosse', action='store_true', default=False)
     p.add_argument('--nosse-runtime', default='')
     p.add_argument('--enable-crtdll', dest='crtdll', action='store_true', default=False)
     p.add_argument('--debug',         action='store_true', default=False)
@@ -1260,13 +1270,13 @@ def main():
     # to start).  What newer Windows brought goes through
     # core/src/win32_compat.c.
     win_version_ldflags = ''
-    if args.nosse and not on_windows:
-        die('--enable-nosse is for 32-bit Windows builds (--cross=i686-w64-mingw32)')
+    if args.crtdll and not on_windows:
+        die('--enable-crtdll is for 32-bit Windows builds (--cross=i686-w64-mingw32)')
     if on_windows:
         machine = run([args.cc, '-dumpmachine']) or ''
         ver = '5.2' if machine.startswith(('x86_64', 'aarch64')) else '4.0'
-        if args.nosse and not re.match(r'i[3-6]86-', machine):
-            die(f'--enable-nosse is for 32-bit x86 Windows builds (the compiler targets {machine})')
+        if args.crtdll and not re.match(r'i[3-6]86-', machine):
+            die(f'--enable-crtdll is for 32-bit x86 Windows builds (the compiler targets {machine})')
         major, minor = ver.split('.')
         win_version_ldflags = (f'-Wl,--major-os-version,{major} -Wl,--minor-os-version,{minor} '
                                f'-Wl,--major-subsystem-version,{major} '
@@ -1395,52 +1405,58 @@ def main():
 
     # ── Collect source files ──────────────────────────────────────────────────
 
-    srcs = []
-    seen = set()
+    # What a binary of the families fams compiles: the shared sources, then
+    # each family's.  srcs_for(targets) is every object (the tests link
+    # them); srcs_for([F]) is core F's (gemu-core-F).
+    def srcs_for(fams):
+        srcs = []
+        seen = set()
 
-    def add(src):
-        if src not in seen:
-            seen.add(src)
-            srcs.append(src)
+        def add(src):
+            if src not in seen:
+                seen.add(src)
+                srcs.append(src)
 
-    for src in CORE_SRC:
-        add(src)
-    if have_caca:
-        for src in CORE_SRC_CACA:
+        for src in CORE_SRC:
             add(src)
-    if on_windows:
-        for src in CORE_SRC_WIN32:
-            add(src)
-    if on_mac:
-        for src in CORE_SRC_MAC:
-            add(src)
-    if want_gtk:
-        for src in CORE_SRC_GTK:
-            add(src)
-
-    for tname in targets:
-        for src in FAMILY_SRC[tname]:
-            add(src)
+        if have_caca:
+            for src in CORE_SRC_CACA:
+                add(src)
+        if on_windows:
+            for src in CORE_SRC_WIN32:
+                add(src)
+        if on_mac:
+            for src in CORE_SRC_MAC:
+                add(src)
         if want_gtk:
-            for src in FAMILY_SRC_GTK.get(tname, []):
-                add(src)
-        if have_alsa:
-            for src in FAMILY_SRC_ALSA.get(tname, []):
-                add(src)
-        if have_winmidi:
-            for src in FAMILY_SRC_WINMIDI.get(tname, []):
-                add(src)
-        if not have_alsa and not have_winmidi:
-            for src in FAMILY_SRC_NOMIDI.get(tname, []):
-                add(src)
-        if have_rob:
-            for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB).get(tname, []):
-                add(src)
-        if have_lua:
-            for src in FAMILY_SRC_LUA.get(tname, []):
+            for src in CORE_SRC_GTK:
                 add(src)
 
-    add('src/main.c')
+        for tname in fams:
+            for src in FAMILY_SRC[tname]:
+                add(src)
+            if want_gtk:
+                for src in FAMILY_SRC_GTK.get(tname, []):
+                    add(src)
+            if have_alsa:
+                for src in FAMILY_SRC_ALSA.get(tname, []):
+                    add(src)
+            if have_winmidi:
+                for src in FAMILY_SRC_WINMIDI.get(tname, []):
+                    add(src)
+            if not have_alsa and not have_winmidi:
+                for src in FAMILY_SRC_NOMIDI.get(tname, []):
+                    add(src)
+            if have_rob:
+                for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB).get(tname, []):
+                    add(src)
+            if have_lua:
+                for src in FAMILY_SRC_LUA.get(tname, []):
+                    add(src)
+
+        return srcs
+
+    srcs = srcs_for(targets) + ['src/main.c']
 
     # ── Write build.ninja ─────────────────────────────────────────────────────
 
@@ -1536,84 +1552,134 @@ def main():
     res_link = f' {win_res}' if win_res else ''
     # a Windows linker writes gemu.exe whatever it is told; name it so, or
     # ninja would relink every time (native MSYS2 builds keep the old name)
-    binary = f'{bin_dir}/gemu.exe' if cross_windows else f'{bin_dir}/gemu'
-    lines.append(f'build {binary}: link {" ".join(all_objs)}{res_link}')
-    lines.append(f'  LDFLAGS = {ldflags}')
+    # ── The programs: gemu, the launcher, and gemu-core-F for each family ────
+    # gemu-core-F is the emulator of one family's machines (-M NAME runs
+    # one): the shared objects and F's, with the few sources that read the
+    # generated tables (TABLE_SRC) compiled again against F's own
+    # (BUILD/core-F/generated).  gemu is the launcher (src/launcher.c): it
+    # knows every configured machine, lists those whose core it finds
+    # (core/src/gemu_cores.c: beside itself, then on PATH) and runs that
+    # core; with no arguments, the Machine Manager (GTK, macOS).  A core
+    # can be installed - or left out - on its own.
+    exe_sfx = '.exe' if cross_windows or on_windows else ''
+    TABLE_SRC = ({'src/main.c', 'hardware/romdb.c', 'core/src/gemu_display_menu.c'}
+                 | {f'src/{f}_setup.c' for f in FAMILY_SRC})
+    MANAGER_SRC = {'core/src/machine_manager_gtk.c', 'core/src/machine_manager_mac.m'}
+    fam_def_re = r' -DHAVE_(?:' + '|'.join(f.upper() for f in FAMILY_SRC) + r')(?=\s|$)'
+    gen_inc_re = r'-I' + re.escape(build_dir) + r'(?=\s|$)'
+
+    def core_cflags(fam):
+        """unified_cflags with family fam's tables and HAVE_ define alone"""
+        c = re.sub(fam_def_re, '', unified_cflags)
+        c = re.sub(gen_inc_re, lambda _: f'-I{build_dir}/core-{fam}', c)
+        return f'{c} -DHAVE_{fam.upper()}'
+
+    # each core's tables and device registry; the launcher's registry has
+    # no family's types (nor their code), only every machine's parts
+    core_srcs = {}
+    for fam in targets:
+        generate_data(f'{build_dir}/core-{fam}', [fam], have_alsa, have_winmidi)
+        core_srcs[fam] = [x for x in srcs_for([fam]) if x not in MANAGER_SRC] + ['src/main.c']
+        write_device_types(f'{build_dir}/core-{fam}/generated/device_types.c', dev_types,
+                           set(core_srcs[fam]), machine_parts({fam}))
+    launcher_srcs = srcs_for([]) + ['src/launcher.c']
+    launcher_types = f'{build_dir}/generated/launcher_types.c'
+    write_device_types(launcher_types, dev_types, set(launcher_srcs), parts)
+
+    emitted = set(all_objs)
+
+    def cc(src, obj, cflags):
+        if obj not in emitted:
+            emitted.add(obj)
+            arc = ' -fobjc-arc' if src.endswith('.m') else ''
+            lines.append(f'build {obj}: cc {src}')
+            lines.append(f'  CFLAGS = {cflags}{arc}')
+        return obj
+
+    def programs(objdir, extra_cflags, link_flags, out_dir, core_name, launcher_name):
+        """Emit the cores and the launcher built with extra_cflags, objects
+        under objdir (build_dir: the ones above); return their paths."""
+        x = f' {extra_cflags}' if extra_cflags else ''
+        def obj(src, sub=''):
+            return f'{objdir}{sub}/{src.rsplit(".", 1)[0]}.o'
+        out = []
+        for fam in targets:
+            sub = f'/core-{fam}'
+            objs = [cc(src, obj(src, sub), core_cflags(fam) + x) if src in TABLE_SRC
+                    else cc(src, obj(src), unified_cflags + x)
+                    for src in core_srcs[fam]]
+            objs.append(cc(f'{build_dir}/core-{fam}/generated/device_types.c',
+                           f'{objdir}{sub}/generated/device_types.o', core_cflags(fam) + x))
+            binary = f'{out_dir}/{core_name(fam)}'
+            lines.append(f'build {binary}: link {" ".join(objs)}{res_link}')
+            lines.append(f'  LDFLAGS = {link_flags}')
+            out.append(binary)
+        objs = [cc(src, obj(src), unified_cflags + x) for src in launcher_srcs]
+        objs.append(cc(launcher_types, f'{objdir}/generated/launcher_types.o', unified_cflags + x))
+        binary = f'{out_dir}/{launcher_name}'
+        lines.append(f'build {binary}: link {" ".join(objs)}{res_link}')
+        lines.append(f'  LDFLAGS = {link_flags}')
+        return [binary] + out
+
+    # a core links the libraries of every family (they're probed once);
+    # the ones it doesn't use stay out of its list of needed libraries
+    if on_mac:
+        prog_ldflags = f'-Wl,-dead_strip_dylibs {ldflags}'
+    elif on_windows:
+        prog_ldflags = ldflags
+    else:
+        prog_ldflags = f'-Wl,--as-needed {ldflags}'
+    # a Windows linker writes gemu.exe whatever it is told; name it so, or
+    # ninja would relink every time
+    main_programs = programs(build_dir, '', prog_ldflags, bin_dir,
+                             lambda fam: f'gemu-core-{fam}{exe_sfx}', f'gemu{exe_sfx}')
+    binary = main_programs[0]
     lines.append(f'build gemu: phony {binary}')
-    for tname in targets:
-        lines.append(f'build gemu-{tname}: phony {binary}')
-    # gemu-nosse.exe (--enable-nosse, 32-bit Windows): every object again,
-    # for CPUs without SSE (and Windows that never turns it on: NT 4).  The
-    # flags go to the link too: with -flto, code is generated there.
-    nosse_binary = None
-    if args.nosse:
-        nosse_flags = '-march=pentiumpro -mno-sse -mfpmath=387'
-        nosse_objs = []
-        for obj in all_objs:
-            src = (types_src if obj == f'{build_dir}/generated/device_types.o'
-                   else obj[len(build_dir) + 1:-2] + '.c')
-            nobj = f'{build_dir}/nosse/{obj[len(build_dir) + 1:]}'
-            lines.append(f'build {nobj}: cc {src}')
-            lines.append(f'  CFLAGS = {unified_cflags} {nosse_flags} -DGEMU_NOSSE')
-            nosse_objs.append(nobj)
+    for fam, core in zip(targets, main_programs[1:]):
+        lines.append(f'build gemu-core-{fam}: phony {core}')
+    # --enable-crtdll (32-bit Windows): the launcher and cores again, for the
+    # oldest PCs and Windows, in BINDIR/crtdll - every object again for the
+    # 486 (no CMOV or FCOMI, the Pentium Pro's; the Pentium added nothing
+    # compilers use) and without SSE, linked against crtdll.dll, the C
+    # runtime in every Windows 95 and NT, not msvcrt.dll.  mingw-w64's
+    # libcrtdll.a stands in for libmsvcrt.a (DIR/crtdll, from
+    # tools/build-windows.sh), with what crtdll.dll lacks (stat,
+    # _getmainargs ...) made from what it has.  GEMU_CRTDLL: win32_compat.c
+    # (crtdll.dll lacks some calls); GEMU_NOSSE: main.c's alert on a PC
+    # that could run the SSE build.  Names are 8.3 - Windows 3.1 (Win32s)
+    # and NT 3.1 on FAT have no others: gemu.exe and gcFAMILY.exe.
+    crtdll_programs = []
+    if args.crtdll:
+        if not args.nosse_runtime:
+            die('--enable-crtdll needs --nosse-runtime=DIR')
         # the compiler's own runtime is built for its default CPU (llvm-mingw:
         # Pentium 4, SSE2 throughout - printf, pow, sin...); without SSE ones
         # in DIR/lib come first, startup code (-B) and libraries (-L) alike
-        rt = ''
-        if args.nosse_runtime:
-            rt_lib = os.path.abspath(os.path.join(args.nosse_runtime, 'lib'))
-            if not os.path.isfile(os.path.join(rt_lib, 'libmingwex.a')):
-                die(f'--nosse-runtime: no libmingwex.a in {rt_lib}')
-            rt = f'-B{rt_lib}/ -L{rt_lib}'
-        nosse_binary = f'{bin_dir}/gemu-nosse.exe'
-        lines.append(f'build {nosse_binary}: link {" ".join(nosse_objs)}{res_link}')
-        lines.append(f'  LDFLAGS = {rt} {ldflags} {nosse_flags}')
-        lines.append(f'build gemu-nosse: phony {nosse_binary}')
-    # gemu-nosse-crtdll.exe (--enable-crtdll): gemu-nosse.exe for the oldest
-    # PCs and Windows - every object again for the 486 (no CMOV or FCOMI,
-    # the Pentium Pro's; the Pentium added nothing compilers use), linked
-    # against crtdll.dll, the C runtime in every Windows 95 and NT, not
-    # msvcrt.dll (which 95 has only with IE 4 or a program that brings it).
-    # mingw-w64's libcrtdll.a stands in for libmsvcrt.a (DIR/crtdll, from
-    # tools/build-windows.sh), with what crtdll.dll lacks (stat, _getmainargs
-    # ...) made from what it has.  GEMU_CRTDLL: win32_compat.c (crtdll.dll
-    # has no _wfopen) and win32_file.c (nor 64-bit file positions).
-    crtdll_binary = None
-    if args.crtdll:
-        if not (args.nosse and args.nosse_runtime):
-            die('--enable-crtdll needs --enable-nosse and --nosse-runtime=DIR')
+        rt_lib = os.path.abspath(os.path.join(args.nosse_runtime, 'lib'))
+        if not os.path.isfile(os.path.join(rt_lib, 'libmingwex.a')):
+            die(f'--nosse-runtime: no libmingwex.a in {rt_lib}')
         crtdll_dir = os.path.abspath(os.path.join(args.nosse_runtime, 'crtdll'))
         if not os.path.isfile(os.path.join(crtdll_dir, 'libmsvcrt.a')):
             die(f'--enable-crtdll: no libmsvcrt.a (crtdll.dll\'s) in {crtdll_dir}')
         i486_flags = '-march=i486 -mno-sse -mfpmath=387'
-        crtdll_objs = []
-        for obj in all_objs:
-            src = (types_src if obj == f'{build_dir}/generated/device_types.o'
-                   else obj[len(build_dir) + 1:-2] + '.c')
-            cobj = f'{build_dir}/crtdll/{obj[len(build_dir) + 1:]}'
-            lines.append(f'build {cobj}: cc {src}')
-            lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
-            crtdll_objs.append(cobj)
-        crtdll_binary = f'{bin_dir}/gemu-nosse-crtdll.exe'
-        lines.append(f'build {crtdll_binary}: link {" ".join(crtdll_objs)}{res_link}')
         # and its header says NT 3.1, the first NT, which has crtdll.dll
         # too (after ldflags' 4.0: the last wins).  3.10 is the oldest
         # version later Windows still load, and they treat it as they did
         # 3.50: like any program made for before 4.0.
         nt31 = ('-Wl,--major-os-version,3 -Wl,--minor-os-version,10 '
                 '-Wl,--major-subsystem-version,3 -Wl,--minor-subsystem-version,10')
-        # Win32s (Windows 3.1), which runs this build alone (it has
-        # crtdll.dll, not msvcrt.dll), has no threads, events or
-        # semaphores: the pthread calls go through core/src/win32s_pthread.c,
+        # Win32s (Windows 3.1) has no threads, events or semaphores: the
+        # pthread calls go through core/src/win32s_pthread.c,
         # single-threaded there and winpthreads' own elsewhere.
         win32s_wrap = ' '.join(f'-Wl,--wrap={f}' for f in (
             'pthread_create', 'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock',
             'pthread_mutex_trylock', 'pthread_mutex_unlock', 'pthread_cond_init',
             'pthread_cond_destroy', 'pthread_cond_signal', 'pthread_cond_broadcast',
             'pthread_cond_wait', 'pthread_cond_timedwait32', 'pthread_cond_timedwait64'))
-        lines.append(f'  LDFLAGS = -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {i486_flags} {nt31} '
-                     f'{win32s_wrap}')
-        lines.append(f'build gemu-nosse-crtdll: phony {crtdll_binary}')
+        crtdll_programs = programs(
+            f'{build_dir}/crtdll', f'{i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL',
+            f'-B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {ldflags} {i486_flags} {nt31} {win32s_wrap}',
+            f'{bin_dir}/crtdll', lambda fam: f'gc{fam}.exe', 'gemu.exe')
     # gemu-img (src/gemu_img.c): the disk image tool, standalone - no SDL
     # (named .exe on any Windows build: the linker writes that whatever it's
     # told, and the old name would make ninja relink it every time)
@@ -1626,17 +1692,19 @@ def main():
     img_ldflags = args.extra_ldflags if sys.platform == 'darwin' else ''
     lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}{img_ldflags}'.rstrip())
     lines.append(f'build gemu-img: phony {img_binary}')
-    # gemu-img-crtdll.exe (--enable-crtdll): gemu-img as gemu-nosse-crtdll.exe
-    # is built - for the 486, crtdll.dll for its C runtime, a header saying NT 3.1
+    # BINDIR/crtdll/gemu-img.exe (--enable-crtdll): gemu-img as the crtdll
+    # cores are built - for the 486, crtdll.dll for its C runtime, a header
+    # saying NT 3.1
     img_crtdll_binary = None
-    if crtdll_binary:
+    if args.crtdll:
         img_crtdll_obj = f'{build_dir}/crtdll/src/gemu_img.o'
         lines.append(f'build {img_crtdll_obj}: cc src/gemu_img.c')
         lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
-        img_crtdll_binary = f'{bin_dir}/gemu-img-crtdll.exe'
+        img_crtdll_binary = f'{bin_dir}/crtdll/gemu-img.exe'
         lines.append(f'build {img_crtdll_binary}: link {img_crtdll_obj}{res_link}')
         lines.append(f'  LDFLAGS = -static -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {i486_flags} {nt31}')
         lines.append(f'build gemu-img-crtdll: phony {img_crtdll_binary}')
+        lines.append(f'build gemu-crtdll: phony {" ".join(crtdll_programs)} {img_crtdll_binary}')
     # SingleStepTests 8088 harness (not built by default): ninja x86-sst
     if 'cpu/x86/i8086.c' in srcs:
         sst_obj = f'{build_dir}/tests/x86_sst.o'
@@ -1725,9 +1793,8 @@ def main():
     lines.append(f'build tests: phony {" ".join(test_exes)}')
     lines.append(f'build check: run_tests {" ".join(test_exes)}')
     lines.append('')
-    lines.append(f'default {binary} {img_binary}' + (f' {nosse_binary}' if nosse_binary else '')
-                 + (f' {crtdll_binary}' if crtdll_binary else '')
-                 + (f' {img_crtdll_binary}' if img_crtdll_binary else ''))
+    lines.append(f'default {" ".join(main_programs)} {img_binary}'
+                 + (f' {" ".join(crtdll_programs)} {img_crtdll_binary}' if args.crtdll else ''))
     lines.append('')
 
     os.makedirs(bin_dir, exist_ok=True)
@@ -1735,23 +1802,21 @@ def main():
     with open('build.ninja', 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
 
-    # Symlinks for backward compat: gemu-chip8, gemu-mos, gemu-rca → gemu
-    if not on_windows:
-        for tname in targets:
-            alias = os.path.join(bin_dir, f'gemu-{tname}')
-            if os.path.islink(alias):
+    # the per-family names before the cores (gemu-mos ...: links to gemu,
+    # or older builds of their own): gone, so nothing old runs by them
+    for fam in FAMILY_SRC:
+        for old in (f'gemu-{fam}', f'gemu-{fam}.exe'):
+            alias = os.path.join(bin_dir, old)
+            if os.path.islink(alias) or os.path.isfile(alias):
                 os.unlink(alias)
-            elif os.path.exists(alias):
-                print(f'  warning: {alias} exists and is not a symlink; skipping')
-                continue
-            os.symlink('gemu', alias)
 
     # ── Summary ───────────────────────────────────────────────────────────────
 
     print('Configuration:')
-    print(f'  binary    : {binary}, {img_binary}' + (f', {nosse_binary}' if nosse_binary else '')
-          + (f', {crtdll_binary}' if crtdll_binary else '')
-          + (f', {img_crtdll_binary}' if img_crtdll_binary else ''))
+    print(f'  launcher  : {binary}, with {img_binary}')
+    print(f'  cores     : {", ".join(os.path.basename(c) for c in main_programs[1:])}')
+    if args.crtdll:
+        print(f'  crtdll    : {bin_dir}/crtdll (the launcher, the cores and gemu-img for the 486)')
     print(f'  families  : {", ".join(targets)}')
     print(f'  SDL2      : {"yes" if args.sdl else "no"}')
     print(f'  Window icon: {"yes (gemu.exe resource)" if win_res else "yes (SDL2_image)" if have_sdl_image else "no"}')

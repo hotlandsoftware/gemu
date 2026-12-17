@@ -1498,7 +1498,7 @@ static NSImage *device_image(NSString *name) {
         NSMutableArray *m = [NSMutableArray array];
         for (int i = 0; i < N_TYPES; i++) {
             const MachineType *t = &types[i];
-            if (strcmp(t->family, families[f].family) != 0) continue;
+            if (strcmp(t->family, families[f].family) != 0 || !type_installed(t)) continue;
             NSString *hay = [NSString stringWithFormat:@"%s %s %s %s", t->name, t->desc, t->status, families[f].label];
             if (!q.length || [hay localizedStandardContainsString:q]) [m addObject:@(i)];
         }
@@ -2633,6 +2633,9 @@ static NSView *details_view(GemuVm *vm, GemuPreview *preview) {
 
 /* Starts argv; nil and a reason if it can't. */
 + (GemuChild *)start:(NSArray<NSString *> *)argv vm:(GemuVm *)vm error:(int *)bad {
+    /* it runs in its family's core (gemu-core-FAMILY), found as gemu finds it */
+    const char *core = family_core(vm.t->family);
+    if (!core) { *bad = ENOENT; return nil; }
     int err[2], prv[2];
     if (pipe(err) != 0) { *bad = errno; return nil; }
     if (pipe(prv) != 0) { *bad = errno; close(err[0]); close(err[1]); return nil; }
@@ -2656,7 +2659,7 @@ static NSView *details_view(GemuVm *vm, GemuPreview *preview) {
     const char **cargv = calloc(argv.count + 1, sizeof *cargv), **cenv = calloc(env.count + 1, sizeof *cenv);
     for (NSUInteger i = 0; i < argv.count; i++) cargv[i] = argv[i].fileSystemRepresentation;
     for (NSUInteger i = 0; i < env.count; i++) cenv[i] = env[i].UTF8String;
-    cargv[0] = self_exe().fileSystemRepresentation;        /* not whatever argv[0] would find */
+    cargv[0] = core;
     pid_t pid = 0;
     *bad = posix_spawn(&pid, cargv[0], &fa, &at, (char *const *)cargv, (char *const *)cenv);
     free(cargv);
