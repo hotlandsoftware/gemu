@@ -1334,8 +1334,11 @@ def main():
     if on_windows:
         # gemu's own main(), not SDL2main's WinMain: that calls SDL before
         # main(), so gemu.exe couldn't start without SDL2.dll (and its argv
-        # is UTF-8, which the ANSI fopen() everywhere else doesn't take)
-        unified_cflags = unified_cflags.replace('-Dmain=SDL_main', '-DSDL_MAIN_HANDLED')
+        # is UTF-8, which the ANSI fopen() everywhere else doesn't take).
+        # SDL_MAIN_HANDLED whether or not sdl2.pc says -Dmain=SDL_main:
+        # SDL_main.h renames main() itself (MSYS2's SDL2 no longer says it)
+        unified_cflags = unified_cflags.replace('-Dmain=SDL_main', '')
+        unified_cflags += ' -DSDL_MAIN_HANDLED'
 
     ld_parts = [base_ldflags] + sdl2_libs + crypto_libs + ['-lm']
     if have_sdl_image: ld_parts += sdl_image_libs
@@ -1772,6 +1775,10 @@ def main():
             objs = [test_obj] + [obj_of[s] for s in t['links']]
             if 'core/src/dev/device.c' in t['links'] and 'core/src/dev/parts.c' not in t['links']:
                 objs.append(obj_of['core/src/dev/parts.c'])
+            # Windows: what newer Windows brought, and Win32s (scheduler.c's
+            # waits and clock): core/src/win32_compat.c, Windows' DLLs alone
+            if on_windows and 'core/src/win32_compat.c' not in t['links']:
+                objs.append(obj_of['core/src/win32_compat.c'])
             if 'core/src/dev/device.c' in t['links']:
                 # its own type registry: the types it links (and its own)
                 reg_src = f'{build_dir}/tests/{name}_types.c'
