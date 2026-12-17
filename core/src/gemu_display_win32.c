@@ -37,6 +37,8 @@
 #include "gemu_display_priv.h"
 #include "gemu/video_win32.h"
 #include "gemu_menubar_win32.h"
+#include "monitor_vc_win32.h"
+#include "gemu/monitor_vc.h"
 #ifdef GEMU_PIXP
 #include "pixp_profile.h"
 #endif
@@ -253,8 +255,10 @@ static bool on_message(void *ud, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRES
             SendMessageW(hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0);
             return true;
         }
-        if (down && d->n_heads > 1 && ctrl_down() && alt_down() && wp >= '1' && wp <= '9') {
-            gemu_display_select_head(d, (int)(wp - '1'));
+        /* the machine's monitors, then the monitor's window (-monitor vc) */
+        if (down && ctrl_down() && alt_down() && wp >= '1' && wp <= '9' &&
+            gemu_display_console_key(d, (int)(wp - '1'))) {
+            release_all_keys(b);
             return true;
         }
         SDL_Keycode kc = gemu_win32_key_from_vk(wp, lp);
@@ -623,6 +627,7 @@ static uint32_t w32_do_poll(GemuDisplay *d) {
     draw_skipped(b);
     poll_window(b);
     close_requested_heads(d);
+    gemu_monitor_vc_win32_poll(gemu_video_win32_window(b->video));
     /* Pick up new top-level menus (the monitor is attached after creation). */
     DWORD now = GetTickCount();
     if (b->menubar && now - b->menubar_refreshed >= W32_MENU_REFRESH) {
@@ -650,9 +655,19 @@ static void w32_do_set_geometry(GemuDisplay *d, int w, int h, int aspect_w, int 
     gemu_video_win32_set_geometry(b->video, w, h, aspect_w, aspect_h);
 }
 
+/* -monitor vc: the monitor has a window of its own (Ctrl+Alt+2) */
+static void w32_do_show_console(GemuDisplay *d, bool show) {
+    W32Backend *b = d->backend;
+    HWND main = gemu_video_win32_window(b->video);
+    if (show) gemu_monitor_vc_win32_show(main);
+    else if (main) SetForegroundWindow(main);
+}
+
 static void w32_do_destroy(GemuDisplay *d) {
     W32Backend *b = d->backend;
     if (!b) return;
+    gemu_monitor_vc_win32_close();
+    gemu_monitor_vc_set_host(false);
     for (int i = 0; i < GEMU_DISPLAY_MAX_HEADS; i++)
         gemu_video_win32_destroy(b->heads[i].video);
     gemu_menubar_win32_free(b->menubar);
@@ -829,6 +844,8 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
     d->do_present_head = w32_do_present_head;
     d->do_raise_head   = w32_do_raise_head;
     d->do_close_head   = w32_do_close_head;
+    d->do_show_console = w32_do_show_console;
+    gemu_monitor_vc_set_host(true);       /* (before the menu bar: View > Monitor) */
 
     if (gemu_display_show_menubar()) {   /* -display sdl,show-menubar=off */
         b->menubar = gemu_menubar_win32_new(gemu_video_win32_window(b->video), build_menubar, d);

@@ -62,6 +62,7 @@ CORE_SRC = [
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
+    'core/src/monitor_vc.c', 'core/src/vc_console.c',   # -monitor vc
     'core/src/gemu_cores.c',    # where gemu-core-FAMILY is (the launcher, the Machine Managers)
 ] + LZMA_SRC
 
@@ -71,6 +72,7 @@ CORE_SRC_CACA = ['core/src/gemu_display_caca.c']
 CORE_SRC_WIN32 = [
     'core/src/gemu_display_win32.c', 'core/src/video_win32.c',
     'core/src/gemu_menubar_win32.c', 'core/src/win32_keys.c',
+    'core/src/monitor_vc_win32.c',  # -monitor vc: the monitor's window
     'core/src/netplay_dialog_win32.c',
     'core/src/input_dialog_win32.c',
     'core/src/list_dialog_win32.c',    # pick a ROM out of an archive

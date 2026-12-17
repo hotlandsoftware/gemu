@@ -8,6 +8,8 @@
  * include path (same hack that lets rca share it). */
 #include "input_menu.h"
 #include "gemu_menubar_sdl.h"
+#include "gemu/monitor_vc.h"
+#include "vc_console.h"
 #ifdef __APPLE__
 #include "gemu_menubar_mac.h"
 #endif
@@ -89,6 +91,12 @@ typedef struct {
     /* When the machine last sent a frame: while it isn't (paused, halted)
      * poll redraws the last one so menus and resizing keep working. */
     Uint32 last_frame, last_redraw;
+
+    /* -monitor vc: the console shown in the window instead (Ctrl+Alt+2) */
+    VcConsole *vc;
+    bool       vc_shown;
+    uint32_t  *vc_px;
+    int        vc_cols, vc_rows, vc_k;
 } SdlBackend;
 
 /* ── Binding table ───────────────────────────────────────────────────────── */
@@ -437,6 +445,90 @@ static void fit_menubar(SdlBackend *b, SDL_Window *win, int win_w, int win_h, in
         SDL_SetWindowSize(win, need, win_h);
 }
 
+/* ── The monitor console (-monitor vc) ───────────────────────────────────── */
+
+static int menubar_height(const SdlBackend *b, int out_h);
+
+/* Draw the console when it changed, or the window did (force). */
+static void vc_draw(SdlBackend *b, bool force) {
+    SDL_Window *win = gemu_video_sdl_get_window(b->video);
+    int win_w = 0, win_h = 0, out_w = 0, out_h = 0;
+    if (win) SDL_GetWindowSize(win, &win_w, &win_h);
+    SDL_GetRendererOutputSize(gemu_video_sdl_get_renderer(b->video), &out_w, &out_h);
+    int k = win_w > 0 && out_w >= 2 * win_w ? out_w / win_w : 1;    /* HiDPI */
+    int cols = out_w / (VC_CHAR_W * k), rows = (out_h - menubar_height(b, out_h)) / (VC_CHAR_H * k);
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    if (cols != b->vc_cols || rows != b->vc_rows || k != b->vc_k || !b->vc_px) {
+        uint32_t *px = realloc(b->vc_px, (size_t)cols * rows * VC_CHAR_W * VC_CHAR_H * sizeof(*px));
+        if (!px) return;
+        b->vc_px = px;
+        b->vc_cols = cols;
+        b->vc_rows = rows;
+        b->vc_k = k;
+        force = true;
+    }
+    if (vc_console_sync(b->vc, SDL_GetTicks()) || force) {
+        vc_console_render(b->vc, b->vc_px, cols, rows);
+        gemu_video_sdl_show_alt(b->video, b->vc_px, cols * VC_CHAR_W, rows * VC_CHAR_H, k);
+    }
+}
+
+static void sdl_set_mouse_captured(GemuDisplay *d, SdlBackend *b, bool captured);
+
+static void sdl_do_show_console(GemuDisplay *d, bool show) {
+    SdlBackend *b = d->backend;
+    if (show == b->vc_shown) return;
+    if (show) {
+        if (!b->vc && !(b->vc = vc_console_new())) return;
+        if (b->mouse_captured) sdl_set_mouse_captured(d, b, false);
+        b->n_held = 0;                /* the machine's keys go up */
+        b->vc_shown = d->console_shown = true;
+        vc_draw(b, true);
+    } else {
+        b->vc_shown = d->console_shown = false;
+        gemu_video_sdl_show_alt(b->video, NULL, 0, 0, 0);
+    }
+}
+
+/* An event while the console shows: true if it was the console's. */
+static bool vc_event(SdlBackend *b, const SDL_Event *ev) {
+    switch (ev->type) {
+    case SDL_TEXTINPUT:
+        vc_console_text(b->vc, ev->text.text);
+        return true;
+    case SDL_KEYDOWN: {
+        SDL_Keycode kc = ev->key.keysym.sym;
+        bool ctrl = (ev->key.keysym.mod & KMOD_CTRL) != 0;
+        switch (kc) {
+        case SDLK_RETURN: case SDLK_KP_ENTER: vc_console_key(b->vc, VC_KEY_ENTER); break;
+        case SDLK_BACKSPACE: vc_console_key(b->vc, VC_KEY_BACKSPACE); break;
+        case SDLK_DELETE:    vc_console_key(b->vc, VC_KEY_DELETE); break;
+        case SDLK_LEFT:      vc_console_key(b->vc, VC_KEY_LEFT); break;
+        case SDLK_RIGHT:     vc_console_key(b->vc, VC_KEY_RIGHT); break;
+        case SDLK_HOME:      vc_console_key(b->vc, VC_KEY_HOME); break;
+        case SDLK_END:       vc_console_key(b->vc, VC_KEY_END); break;
+        case SDLK_UP:        vc_console_key(b->vc, ctrl ? VC_KEY_SCROLL_UP : VC_KEY_UP); break;
+        case SDLK_DOWN:      vc_console_key(b->vc, ctrl ? VC_KEY_SCROLL_DOWN : VC_KEY_DOWN); break;
+        case SDLK_PAGEUP:    vc_console_key(b->vc, VC_KEY_PAGE_UP); break;
+        case SDLK_PAGEDOWN:  vc_console_key(b->vc, VC_KEY_PAGE_DOWN); break;
+        case SDLK_u:         if (ctrl) vc_console_key(b->vc, VC_KEY_KILL); break;
+        default: break;
+        }
+        return true;
+    }
+    case SDL_KEYUP:
+        return false;    /* (the machine's held keys were let go already) */
+    case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP:
+    case SDL_MOUSEWHEEL:
+        if (ev->type == SDL_MOUSEWHEEL)
+            vc_console_key(b->vc, ev->wheel.y > 0 ? VC_KEY_SCROLL_UP : VC_KEY_SCROLL_DOWN);
+        return true;
+    default:
+        return false;
+    }
+}
+
 static uint32_t sdl_do_poll(GemuDisplay *d) {
     SdlBackend *b = d->backend;
     SDL_Window *win = gemu_video_sdl_get_window(b->video);
@@ -485,11 +577,12 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
             continue;
         }
 
-        /* Ctrl+Alt+1..9 switches monitors, as in QEMU */
-        if (ev.type == SDL_KEYDOWN && d->n_heads > 1 &&
+        /* Ctrl+Alt+1..9 switches monitors, then the monitor console
+         * (-monitor vc), as QEMU's consoles */
+        if (ev.type == SDL_KEYDOWN &&
             (ev.key.keysym.mod & KMOD_CTRL) && (ev.key.keysym.mod & KMOD_ALT) &&
-            ev.key.keysym.sym >= SDLK_1 && ev.key.keysym.sym <= SDLK_9) {
-            gemu_display_select_head(d, ev.key.keysym.sym - SDLK_1);
+            ev.key.keysym.sym >= SDLK_1 && ev.key.keysym.sym <= SDLK_9 &&
+            gemu_display_console_key(d, ev.key.keysym.sym - SDLK_1)) {
             taint_alt(b);
             continue;
         }
@@ -521,6 +614,11 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
                 continue;
             }
         }
+
+        /* The console takes the keys typed, and the machine has none of
+         * the mouse */
+        if (b->vc_shown && vc_event(b, &ev))
+            continue;
 
         switch (ev.type) {
         case SDL_CONTROLLERDEVICEADDED:
@@ -709,6 +807,7 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
 #ifdef __APPLE__
     gemu_menubar_mac_poll(b->mac_bar);
 #endif
+    if (b->vc_shown) vc_draw(b, false);
     redraw_if_idle(b);
     /* A tainted Alt's release, one poll per step so the machine sees each
      * edge: the dummy key goes down with Alt still held, then both go up. */
@@ -728,7 +827,8 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
 static bool sdl_do_is_key_held(GemuDisplay *d, const char *name) {
     /* Keys pressed to drive the menu aren't the guest's. */
     SdlBackend *b = d->backend;
-    if ((b->menu && input_menu_is_open(b->menu)) || gemu_menubar_active(b->menubar)) return false;
+    if ((b->menu && input_menu_is_open(b->menu)) || gemu_menubar_active(b->menubar) ||
+        b->vc_shown) return false;
     SDL_Keycode kc = SDL_GetKeyFromName(name);
     if (kc == SDLK_UNKNOWN) return false;
     SDL_Scancode sc = SDL_GetScancodeFromKey(kc);
@@ -765,6 +865,9 @@ static void sdl_do_destroy(GemuDisplay *d) {
         if (b->head_video[i]) gemu_video_sdl_destroy(b->head_video[i]);
     if (b->video) gemu_video_sdl_destroy(b->video);
     SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+    vc_console_free(b->vc);
+    free(b->vc_px);
+    gemu_monitor_vc_set_host(false);
     free(b);
     d->backend = NULL;
 }
@@ -1003,7 +1106,10 @@ static GemuDisplay *sdl_create(const GemuDisplayConfig *cfg, bool native_bar) {
     d->do_present_head = sdl_do_present_head;
     d->do_raise_head   = sdl_do_raise_head;
     d->do_close_head   = sdl_do_close_head;
+    d->do_show_console = sdl_do_show_console;
+    d->console_in_window = true;
     d->do_destroy     = sdl_do_destroy;
+    gemu_monitor_vc_set_host(true);
     gemu_window_title(d->title, sizeof(d->title), NULL, false);
     d->pointer.x = d->pointer.y = -1;
 

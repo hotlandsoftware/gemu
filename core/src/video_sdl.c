@@ -32,6 +32,11 @@ struct GemuVideoSdl {
     int           (*top_margin)(int out_h);   /* space above the picture (menu bar) */
     void          (*overlay_cb)(void *ud, SDL_Renderer *r, int pixel_scale);
     void           *overlay_ud;
+    /* a screen shown instead of the machine's (the monitor console), at
+     * the top left, alt_k output pixels to its pixel */
+    SDL_Texture    *alt;
+    int             alt_w, alt_h, alt_k;
+    bool            alt_on;
 };
 
 static void gemu_video_sdl_clear(GemuVideoSdl *v);
@@ -122,6 +127,7 @@ static void video_sdl_free(GemuVideoSdl *v) {
     video_sdl_restore_console(v);
     if (v->scaled)   SDL_DestroyTexture(v->scaled);
     if (v->texture)  SDL_DestroyTexture(v->texture);
+    if (v->alt)      SDL_DestroyTexture(v->alt);
     if (v->renderer) SDL_DestroyRenderer(v->renderer);
     if (v->window)   SDL_DestroyWindow(v->window);
     free(v);
@@ -335,7 +341,13 @@ void gemu_video_sdl_redraw(GemuVideoSdl *v) {
     if (top > oh - 1) top = oh - 1;
     v->dst = fit_rect(v, ow, oh - top);
     v->dst.y += top;
-    draw_scaled(v, &v->dst);
+    if (v->alt_on && v->alt) {
+        SDL_Rect a = { 0, top, v->alt_w * v->alt_k, v->alt_h * v->alt_k };
+        set_scale_mode(v->alt, false);
+        SDL_RenderCopy(v->renderer, v->alt, NULL, &a);
+    } else {
+        draw_scaled(v, &v->dst);
+    }
     if (v->overlay_cb) {
         /* Draw overlay at native window pixels, not logical (fb) pixels.
          * Compute integer scale so the menu can size fonts/boxes proportionally. */
@@ -377,6 +389,27 @@ void gemu_video_sdl_set_overlay(GemuVideoSdl *v,
     if (!v) return;
     v->overlay_cb = cb;
     v->overlay_ud = ud;
+}
+
+void gemu_video_sdl_show_alt(GemuVideoSdl *v, const uint32_t *argb, int w, int h, int k) {
+    if (!v) return;
+    if (!argb || w <= 0 || h <= 0) {
+        v->alt_on = false;
+        gemu_video_sdl_redraw(v);
+        return;
+    }
+    if (!v->alt || w != v->alt_w || h != v->alt_h) {
+        if (v->alt) SDL_DestroyTexture(v->alt);
+        v->alt = SDL_CreateTexture(v->renderer, SDL_PIXELFORMAT_ARGB8888,
+                                   SDL_TEXTUREACCESS_STREAMING, w, h);
+        if (!v->alt) { v->alt_on = false; return; }
+        v->alt_w = w;
+        v->alt_h = h;
+    }
+    SDL_UpdateTexture(v->alt, NULL, argb, w * (int)sizeof(uint32_t));
+    v->alt_k = k > 0 ? k : 1;
+    v->alt_on = true;
+    gemu_video_sdl_redraw(v);
 }
 
 void gemu_video_sdl_set_top_margin(GemuVideoSdl *v, int (*fn)(int out_h)) {

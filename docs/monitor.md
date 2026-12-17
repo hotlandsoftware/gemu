@@ -10,6 +10,19 @@ terminal:
 
 Uses stdin/stdout for the monitor prompt.
 
+> ``-monitor vc``
+
+The monitor as a console of the machine's window, as in QEMU's graphical
+displays: Ctrl+Alt+2 shows it, Ctrl+Alt+1 goes back to the machine. On a
+machine with several monitors of its own (screens), the console comes after
+them: with two, it is Ctrl+Alt+3. The View menu lists it too. In the console,
+Up and Down go through the lines typed before, and Ctrl+Up/Down and
+Ctrl+PgUp/PgDn scroll back through what was printed. With `-display sdl` and
+`-display mac` it is drawn in the window; with `-display win32` it is a
+window of its own, which also comes up when the monitor says something
+between commands (a breakpoint hit). Other displays have no console for it
+and use stdio.
+
 > ``-monitor telnet:127.0.0.1:4444,server,nowait``
 
 Starts a telnet monitor server on the given host and port. One client can be

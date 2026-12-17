@@ -10,6 +10,7 @@
 #include "gemu/vnc.h"
 #include "gemu/util.h"
 #include "gemu/screendump.h"
+#include "gemu/monitor_vc.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -98,6 +99,10 @@ void gemu_monitor_set_machine(const char *name) {
     snprintf(machine_name, sizeof(machine_name), "%s", name ? name : "");
 }
 
+bool mon_default_is_vc(void) {
+    return strcasecmp(default_monitor_spec, "vc") == 0;
+}
+
 const char *mon_machine_name(void) {
     return machine_name[0] ? machine_name : NULL;
 }
@@ -144,6 +149,16 @@ static void mon_vprintf(const GemuMonitor *cmon, const char *fmt, va_list ap) {
             mon_sendall(mon->client_fd, buf, len);
         return;
     }
+    if (mon->backend == MON_BACKEND_VC) {
+        /* the display's console; what's printed between commands (a
+         * breakpoint hit) is news, for a window that isn't showing it */
+        char buf[65536];
+        int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+        if (n > 0)
+            gemu_monitor_vc_write(buf, n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1,
+                                  !mon->dispatching);
+        return;
+    }
     if (mon->backend == MON_BACKEND_NONE) return;
     /* GMP backends have no console; machine output still goes to stdout
      * (which gmp-stdio has redirected to stderr). */
@@ -184,6 +199,10 @@ static bool parse_monitor_spec(GemuMonitor *mon, const char *spec) {
     }
     if (strcasecmp(spec, "none") == 0) {
         mon->backend = MON_BACKEND_NONE;
+        return true;
+    }
+    if (strcasecmp(spec, "vc") == 0) {
+        mon->backend = MON_BACKEND_VC;
         return true;
     }
 
@@ -758,6 +777,19 @@ void gemu_monitor_clear_roms(GemuMonitor *mon) {
 
 void gemu_monitor_start(GemuMonitor *mon) {
     if (!mon || mon->backend == MON_BACKEND_NONE) return;
+    if (mon->backend == MON_BACKEND_VC) {
+        if (gemu_monitor_vc_host()) {
+            /* no reader thread: the display hands typed lines to the queue */
+            mon->running = true;
+            gemu_monitor_vc_attach(mon);
+            static const char hello[] = "GEMU monitor - type 'help' for more information\n";
+            if (!gemu_monitor_vc_end())
+                gemu_monitor_vc_write(hello, sizeof(hello) - 1, false);   /* (not news) */
+            return;
+        }
+        fprintf(stderr, "monitor: this display has no console for -monitor vc; using stdio\n");
+        mon->backend = MON_BACKEND_STDIO;
+    }
     if (mon->backend == MON_BACKEND_STDIO && !isatty(STDIN_FILENO))
         return; /* no console, stay silent */
     if ((mon->backend == MON_BACKEND_TELNET || mon->backend == MON_BACKEND_GMP) &&
@@ -777,6 +809,11 @@ void gemu_monitor_start(GemuMonitor *mon) {
 }
 
 void gemu_monitor_stop(GemuMonitor *mon) {
+    if (mon && mon->backend == MON_BACKEND_VC && mon->running) {
+        gemu_monitor_vc_attach(NULL);
+        mon->running = false;
+        return;
+    }
     if (!mon || !mon->thread_started) return;
     pthread_mutex_lock(&mon->lock);
     mon->running = false;
@@ -878,9 +915,11 @@ GemuMonCmd gemu_monitor_poll(GemuMonitor *mon) {
 
         /* Run the command without the lock: handlers may take a while and
          * the reader must stay free to queue the next line. */
+        mon->dispatching = true;
         GemuMonCmd cmd = entry.type == MON_ENTRY_TEXT ? mon_dispatch(mon, entry.text)
                        : entry.type == MON_ENTRY_FN   ? entry.fn(mon, entry.fn_ud)
                        : entry.cmd;
+        mon->dispatching = false;
 
         pthread_mutex_lock(&mon->lock);
         mon->capturing = false;

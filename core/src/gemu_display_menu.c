@@ -20,6 +20,7 @@
 #include "gemu/gemu.h"
 #include "gemu/args.h"
 #include "gemu/archive.h"
+#include "gemu/monitor_vc.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -454,11 +455,31 @@ static void reset_bindings(void *ud, int arg) {
 }
 
 static bool head_is(void *ud, int head) {
-    return gemu_display_head(ud) == head;
+    const GemuDisplay *d = ud;
+    return !d->console_shown && gemu_display_head(ud) == head;
 }
 
 static void select_head(void *ud, int head) {
+    GemuDisplay *d = ud;
+    if (d->console_shown) d->do_show_console(d, false);
     gemu_display_select_head(ud, head);
+}
+
+/* -monitor vc's console (QEMU's compatmonitor0) */
+static bool console_is(void *ud, int arg) {
+    (void)arg;
+    return ((const GemuDisplay *)ud)->console_shown;
+}
+
+static bool console_running(void *ud, int arg) {
+    (void)ud; (void)arg;
+    return gemu_monitor_vc_active();
+}
+
+static void show_console(void *ud, int arg) {
+    (void)arg;
+    GemuDisplay *d = ud;
+    if (gemu_monitor_vc_active()) d->do_show_console(d, true);
 }
 
 static void detach_head(void *ud, int head) {
@@ -601,18 +622,30 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
             gemu_menu_add(debug, GEMU_MENU_ACTION, d->debug_items[i].label, debug_item, d, i);
     }
 
-    /* View: which monitor the window shows, on machines with several */
-    if (d->n_heads > 1) {
+    /* View: which monitor the window shows, on machines with several, and
+     * the monitor console (-monitor vc) after them, as QEMU's consoles */
+    bool console = d->do_show_console && gemu_monitor_vc_wanted();
+    if (d->n_heads > 1 || console) {
         GemuMenu *view = gemu_menu_add_submenu(bar, "View");
         char label[96];
-        for (int i = 0; i < d->n_heads; i++) {
-            snprintf(label, sizeof(label), "%s%s", d->heads[i].name,
-                     d->head_detached[i] ? " (own window)" : "");
+        for (int i = 0; i < gemu_display_pictures(d); i++) {
+            snprintf(label, sizeof(label), "%s%s", d->n_heads > 1 ? d->heads[i].name : "Picture",
+                     d->n_heads > 1 && d->head_detached[i] ? " (own window)" : "");
             it = gemu_menu_add(view, GEMU_MENU_RADIO, label, select_head, d, i);
             it->checked = head_is;
             if (i < 9) snprintf(it->shortcut, sizeof(it->shortcut), "Ctrl+Alt+%d", i + 1);
         }
-        if (d->do_detach_head) {
+        if (console) {
+            int n = gemu_display_pictures(d);
+            /* a console in the window is one of its views; a window of its
+             * own (Windows) is just opened */
+            it = gemu_menu_add(view, d->console_in_window ? GEMU_MENU_RADIO : GEMU_MENU_ACTION,
+                               "Monitor", show_console, d, 0);
+            if (d->console_in_window) it->checked = console_is;
+            it->enabled = console_running;
+            if (n < 9) snprintf(it->shortcut, sizeof(it->shortcut), "Ctrl+Alt+%d", n + 1);
+        }
+        if (d->do_detach_head && d->n_heads > 1) {
             gemu_menu_add_separator(view);
             snprintf(label, sizeof(label), "Detach %s to new window", d->heads[d->head].name);
             it = gemu_menu_add(view, GEMU_MENU_ACTION, label, detach_head, d, d->head);

@@ -81,6 +81,7 @@ typedef enum {
     MON_BACKEND_TELNET,
     MON_BACKEND_GMP,
     MON_BACKEND_GMP_STDIO,
+    MON_BACKEND_VC,          /* the display's console (monitor_vc.c) */
 } MonBackend;
 
 typedef struct {
@@ -106,6 +107,7 @@ struct GemuMonitor {
     bool            thread_abandoned; /* Windows: reader stuck in console
                                          read; leak mon instead of joining */
     bool            paused;
+    bool            dispatching;      /* gemu_monitor_poll is running an entry */
     uint32_t        last_step_count;
 
     /* Output capture for QMP human-monitor-command.  Only touched by the
@@ -187,6 +189,7 @@ void mon_printf(const GemuMonitor *mon, const char *fmt, ...)
 #endif
     ;
 const char *mon_machine_name(void);   /* NULL when unknown */
+bool mon_default_is_vc(void);         /* -monitor vc */
 
 /* monitor_qmp.c - GMP, the QMP-compatible JSON protocol */
 void mon_qmp_stdio_loop(GemuMonitor *mon, FILE *out);

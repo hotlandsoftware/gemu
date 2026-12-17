@@ -29,6 +29,10 @@ void gemu_video_sdl_present_indexed(GemuVideoSdl *v, const uint8_t *px, const ui
 void gemu_video_sdl_mouse_logical(GemuVideoSdl *v, int *x, int *y);
 /* Reserve fn(output height) pixels above the picture (the menu bar). */
 void gemu_video_sdl_set_top_margin(GemuVideoSdl *v, int (*fn)(int out_h));
+/* Show argb (w x h, each pixel k output pixels square) at the top left,
+ * below the top margin, instead of the machine's frames, which are still
+ * taken; argb NULL goes back to them.  Call again with a new screen. */
+void gemu_video_sdl_show_alt(GemuVideoSdl *v, const uint32_t *argb, int w, int h, int k);
 SDL_Renderer *gemu_video_sdl_get_renderer(const GemuVideoSdl *v);
 int  gemu_video_sdl_width(const GemuVideoSdl *v);
 int  gemu_video_sdl_height(const GemuVideoSdl *v);

@@ -109,6 +109,12 @@ struct GemuDisplay {
     void     (*do_present_head)(struct GemuDisplay *, int head, const uint32_t *argb, int w, int h);
     void     (*do_raise_head)  (struct GemuDisplay *, int head);
     void     (*do_close_head)  (struct GemuDisplay *, int head);  /* then head_closed */
+    /* -monitor vc: show the monitor's console (true) or go back to the
+     * picture; NULL = the backend has no console.  console_shown: the
+     * window shows it instead of the picture. */
+    void     (*do_show_console)(struct GemuDisplay *, bool show);
+    bool       console_shown;
+    bool       console_in_window;   /* false: a window of its own */
     void     (*do_destroy)    (struct GemuDisplay *);
     void      *backend;
 };
@@ -150,6 +156,12 @@ bool     gemu_display_vnc_key_held(GemuDisplay *d, const char *name);
 typedef struct GemuMenu GemuMenu;
 /* The standard menu bar for this window; free with gemu_menu_free(). */
 GemuMenu *gemu_display_build_menubar(GemuDisplay *d);
+/* Ctrl+Alt+1..9 (n = 0..8), QEMU's consoles: the machine's monitors, then
+ * the monitor console (-monitor vc).  true if n was one of them. */
+bool      gemu_display_console_key(GemuDisplay *d, int n);
+/* How many pictures come before the console in that count (at least 1). */
+int       gemu_display_pictures(const GemuDisplay *d);
+
 /* A detached monitor's window was closed: the head is back in View. */
 void      gemu_display_head_closed(GemuDisplay *d, int head);
 /* Text for the About box (multi-line). */

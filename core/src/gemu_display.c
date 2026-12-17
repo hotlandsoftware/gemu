@@ -5,6 +5,7 @@
 #include "gemu/sdl_dll.h"
 #include "gemu/audio_out.h"
 #include "gemu/dev/scheduler.h"
+#include "gemu/monitor_vc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -625,6 +626,25 @@ bool gemu_display_detach_head(GemuDisplay *d, int head) {
 
 void gemu_display_head_closed(GemuDisplay *d, int head) {
     if (d && head >= 0 && head < d->n_heads) d->head_detached[head] = false;
+}
+
+int gemu_display_pictures(const GemuDisplay *d) {
+    return d && d->n_heads > 1 ? d->n_heads : 1;
+}
+
+bool gemu_display_console_key(GemuDisplay *d, int n) {
+    if (!d) return false;
+    bool vc = d->do_show_console && gemu_monitor_vc_active();
+    int pictures = gemu_display_pictures(d);
+    if (d->n_heads <= 1 && !vc) return false;    /* one picture, nothing to switch */
+    if (vc && n == pictures) {
+        d->do_show_console(d, true);
+        return true;
+    }
+    if (n >= pictures) return false;
+    if (d->console_shown) d->do_show_console(d, false);
+    if (d->n_heads > 1) gemu_display_select_head(d, n);
+    return true;
 }
 
 /* Switch the window to another monitor, keeping its whole-number scale.

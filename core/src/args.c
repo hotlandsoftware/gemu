@@ -339,7 +339,9 @@ static void split_machine_spec(const char *spec, char *machine, size_t machine_s
 
 static void print_monitor_help(void) {
     printf("Monitor backends:\n"
-           "  stdio                                      console monitor on stdin/stdout\n"
+           "  stdio                                      console monitor on stdin/stdout (default)\n"
+           "  vc                                         console in the window: Ctrl+Alt+2\n"
+           "                                             (after the machine's monitors)\n"
            "  none                                       disable monitor\n"
            "  telnet:127.0.0.1:4444,server,nowait       listen for one telnet client\n"
            "  gmp:127.0.0.1:4444                        listen for GMP/QMP JSON clients\n"
