@@ -1,6 +1,5 @@
 /* Magic Fly on the core (stage M6), with the stand-in from
- * tests/data/mos/standin.py.  Built with -DM_HEAD against HEAD's driver it
- * runs HEAD's own frame.  Run: ninja check-magicfly_core */
+ * tests/data/mos/standin.py.  Run: ninja check-magicfly_core */
 #include "../hardware/machine/mos/machine_magicfly.c"
 #include "test_env.h"
 #include "data/mos/standin.h"
@@ -11,22 +10,7 @@ static unsigned checks;
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
-#ifdef M_HEAD
-#define CPU(s) (&(s)->cpu)
-static void frame(MagicflyState *s) {      /* HEAD's magicfly_run, one frame, no display */
-    s->held_actions = 0;
-    if (s->coin_latch > 0) s->coin_latch--;
-    s->cpu.nmi = true;
-    uint64_t target = s->cpu.cycle_count + MAGICFLY_CYCLES_PER_FRAME;
-    while (s->cpu.cycle_count < target) magicfly_step_insn(s);
-    magicfly_dac_flush(s);
-    magicfly_render(s);
-    s->frame++;
-}
-#else
-#define CPU(s) ((s)->cpu)
 static void frame(MagicflyState *s) { magicfly_frame(s); }
-#endif
 
 static const char *write_file(const char *name, const unsigned char *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -58,7 +42,7 @@ static void report(MagicflyState *s, int frames) {
     hash("video", s->videoram, sizeof s->videoram);
     hash("color", s->colorram, sizeof s->colorram);
     hash("pixels", s->pixels_argb, sizeof s->pixels_argb);
-    printf(" SP%02X Y%02X\n", CPU(s)->SP, CPU(s)->Y);
+    printf(" SP%02X Y%02X\n", s->cpu->SP, s->cpu->Y);
 }
 
 static MosConfig cfg_for(bool mezzo) {
@@ -78,9 +62,7 @@ static MosConfig cfg_for(bool mezzo) {
     return c;
 }
 
-#ifndef M_HEAD
 void magicfly_core_checks(void);
-#endif
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
@@ -105,14 +87,11 @@ int main(int argc, char **argv) {
         CHECK(s->nvram[0] == (uint8_t)500);
         magicfly_destroy(s);
     }
-#ifndef M_HEAD
     if (argc < 2) magicfly_core_checks();
-#endif
     printf("magicfly_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef M_HEAD
 static float *cap;
 static size_t cap_n, cap_cap;
 static void capture(void *ud, const float *samples, size_t frames) {
@@ -204,4 +183,3 @@ void magicfly_core_checks(void) {
     e.machine_opts = "dip1=0";
     CHECK(!magicfly_create(&e));
 }
-#endif

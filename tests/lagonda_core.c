@@ -2,30 +2,12 @@
  * EPROMs (roms/lagonda, or LAGONDA_ROMS=DIR; skipped when they're not
  * here).  The clock is set to a fixed time; at frame 60 the car is driven
  * (120 mph, 3,000 rpm, drive) and the oil pressure warning comes on (the
- * speech card says it).  Built with -DZ_HEAD against HEAD's driver it runs
- * HEAD's frame.  Run: ninja check-lagonda_core */
+ * speech card says it).  Run: ninja check-lagonda_core */
 #include "../hardware/machine/z80/machine_lagonda.c"
 #include "z80_harness.h"
 
-#ifdef Z_HEAD
-#define CPU(s)    (&(s)->cpu)
-#define VDP(s, i) (&(s)->vdp[i])
-#define RTC(s)    (&(s)->rtc)
-#define MSM(s)    (&(s)->speech.msm)
-#define INSNS(s)  ((s)->insn_count)
-static void frame(LagondaState *s) {     /* HEAD's lagonda_run, one frame */
-    handle_input(s, 1.0 / 59.94);
-    while (!lag_step(s)) {}
-}
-#else
-#define CPU(s)    ((s)->cpu)
-#define VDP(s, i) ((s)->vdp[i])
-#define RTC(s)    ((s)->rtc)
-#define MSM(s)    ((s)->msm)
-#define INSNS(s)  lag_insns(s)
 static void frame(LagondaState *s) { lagonda_frame(s); }
 void lagonda_core_checks(Z80Config *c);
-#endif
 
 #define OUT_FILE "lagonda-out.txt"
 
@@ -35,13 +17,13 @@ static void report(LagondaState *s, int frames) {
     for (int i = 0; i < LAG_VDP_N; i++) {
         char l[8];
         snprintf(l, sizeof l, "v%d", i);
-        hash(l, VDP(s, i)->vram, sizeof VDP(s, i)->vram);
+        hash(l, s->vdp[i]->vram, sizeof s->vdp[i]->vram);
         snprintf(l, sizeof l, "fb%d", i);
-        hash(l, VDP(s, i)->fb, sizeof VDP(s, i)->fb);
+        hash(l, s->vdp[i]->fb, sizeof s->vdp[i]->fb);
     }
     fprintf(rep, " sp %02X %04X %d msm %d %d trip %04X", s->speech.latch, s->speech.counter,
-            s->speech.playing, MSM(s)->signal, MSM(s)->step, s->trip_bcd);
-    z80_report(CPU(s), INSNS(s));
+            s->speech.playing, s->msm->signal, s->msm->step, s->trip_bcd);
+    z80_report(s->cpu, lag_insns(s));
 }
 
 static const struct { const char *file, *region; } roms[] = {
@@ -97,7 +79,7 @@ int main(int argc, char **argv) {
     }
     LagondaState *s = lagonda_create(&c);
     CHECK(s);
-    mm58167_set_time(RTC(s), 6, 15, 3, 12, 34, 56);
+    mm58167_set_time(s->rtc, 6, 15, 3, 12, 34, 56);
     static const int at[] = { 1, 10, 60, 100, 200, 400 };
     int done = 0;
     for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
@@ -110,14 +92,11 @@ int main(int argc, char **argv) {
     }
     CHECK(s->trip_bcd != 0);   /* it drove: the trip counter counted */
     lagonda_destroy(s);
-#ifndef Z_HEAD
     if (argc < 2) lagonda_core_checks(&c);
-#endif
     fprintf(rep, "lagonda_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef Z_HEAD
 /* The core machine's own checks (stage Z3). */
 void lagonda_core_checks(Z80Config *c) {
     LagondaState *s = lagonda_create(c), *t = lagonda_create(c);
@@ -188,4 +167,3 @@ void lagonda_core_checks(Z80Config *c) {
     lagonda_destroy(t);
     lagonda_destroy(s);
 }
-#endif

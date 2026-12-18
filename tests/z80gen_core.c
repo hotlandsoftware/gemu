@@ -1,10 +1,7 @@
 /* The generic Z80 on the core (stage Z2).  A stand-in program (the timer
  * interrupting at IM 1, the serial port printing, a write to ROM) and, when
- * roms/tests/zex/zexdoc.com is here, ZEXDOC under -cpm.  Built with
- * -DZ_HEAD against HEAD's driver it runs HEAD's machine to the same cycle
- * targets (HEAD's run loop sliced frames from wherever the last one ended;
- * the targets here are absolute, which the core's frames are too).
- * Run: ninja check-z80gen_core */
+ * roms/tests/zex/zexdoc.com is here, ZEXDOC under -cpm, run to absolute
+ * cycle targets.  Run: ninja check-z80gen_core */
 #include "../hardware/machine/z80/machine_z80.c"
 #include "z80_harness.h"
 
@@ -28,31 +25,15 @@ static const unsigned char standin[0x200] = {
 
 #define OUT_FILE "z80gen-out.txt"
 
-#ifdef Z_HEAD
-#define CPU(s) (&(s)->cpu)
-#define INSNS(s) ((s)->insn_count)
-static uint64_t per_frame(const Z80Config *cfg) {
-    uint64_t n = cfg->clock_hz / 60u;
-    return cfg->cpm_path ? n * 50 : n;
-}
-static uint64_t frames_run;
-static void frame(Z80GenericState *s, const Z80Config *cfg) {   /* HEAD's machine, one frame */
-    uint64_t target = ++frames_run * per_frame(cfg);
-    while (s->cpu.cycles < target && !s->exit_requested) step_one(s);
-}
-#else
-#define CPU(s) ((s)->cpu)
-#define INSNS(s) generic_insns(s)
 static void frame(Z80GenericState *s, const Z80Config *cfg) { (void)cfg; generic_frame(s); }
 void z80gen_core_checks(void);
-#endif
 
 static void report(Z80GenericState *s, int frames) {
     fprintf(rep, "%4d", frames);
     hash("ram", s->mem, sizeof s->mem);
     hash_output(OUT_FILE);
     fprintf(rep, " tmr %04X %02X %d", s->timer_reload, s->timer_ctrl, s->timer_pending);
-    z80_report(CPU(s), INSNS(s));
+    z80_report(s->cpu, generic_insns(s));
 }
 
 static Z80Config cfg_for(const char *rom, const char *cpm) {
@@ -69,9 +50,6 @@ static Z80Config cfg_for(const char *rom, const char *cpm) {
 static void run(Z80Config *c, const int *at, size_t n, bool verbose) {
     Z80GenericState *s = z80_generic_create(c);
     CHECK(s);
-#ifdef Z_HEAD
-    frames_run = 0;
-#endif
     int done = 0;
     for (size_t i = 0; i < n; i++) {
         while (done < at[i] && !s->exit_requested) { frame(s, c); done++; }
@@ -111,14 +89,11 @@ int main(int argc, char **argv) {
     } else if (argc > 1) {
         fprintf(rep, "zexdoc: not here (%s)\n", zex);
     }
-#ifndef Z_HEAD
     if (argc < 2) z80gen_core_checks();
-#endif
     fprintf(rep, "z80gen_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef Z_HEAD
 /* The core machine's own checks (stage Z2). */
 void z80gen_core_checks(void) {
     Z80Config c = cfg_for("z80gen.rom", NULL);
@@ -168,4 +143,3 @@ void z80gen_core_checks(void) {
     z80_generic_destroy(t);
     z80_generic_destroy(s);
 }
-#endif

@@ -200,12 +200,17 @@ void gemu_input_page_label(const GemuInputSet *s, int page, char *buf, size_t le
 void gemu_input_page_range(const GemuInputSet *s, int page, int *first, int *count);
 /* An action's name as shown: "P2 A" is "A" on its own page */
 const char *gemu_input_action_label(const char *name);
-/* Action i's key name: gemu.ini's, else the default; "" for none */
+/* An action's key name and its controller binding ("Controller a"), as
+ * every backend binds them: gemu.ini's [ini_section] value (even empty:
+ * unbound), else the default; "" for none.  ini_section may be NULL. */
+void gemu_action_key(const char *ini_section, const GemuActionDef *def,
+                     char *buf, size_t len);
+void gemu_action_controller(const char *ini_section, const GemuActionDef *def,
+                            char *buf, size_t len);
+/* The same for action i of the Input menu's set */
 void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len);
 /* Bind action i to key `name` ("" for none); false if gemu.ini can't be written */
 bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name);
-/* Action i's controller binding ("Controller a"): gemu.ini's, else the
- * default; "" for none */
 void gemu_input_controller(const GemuInputSet *s, int i, char *buf, size_t len);
 /* Bind action i to a controller input ("" for none) */
 bool gemu_input_set_controller(const GemuInputSet *s, int i, const char *name);

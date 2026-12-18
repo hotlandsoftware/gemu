@@ -1,38 +1,17 @@
 /* The COSMAC VIP on the core (stage R2), with the stand-in from
- * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
- * runs HEAD's own frame.  Run: ninja check-vip_core */
+ * tests/data/rca/standin.py.  Run: ninja check-vip_core */
 #include "../hardware/machine/rca/machine_vip.c"
 #include "test_env.h"
 #include "rca_harness.h"
 
-#ifdef R_HEAD
-#define CPU(s) (&(s)->cpu)
-static void frame(RcaVipState *s) {           /* HEAD's rca_machine_run, one frame */
-    const RcaConfig *cfg = s->cfg;
-    s->key_down = -1;
-    if (rca_vip_has_keypad(cfg))
-        for (int k = 0; k < 16; k++) if (s->keys[k]) { s->key_down = k; break; }
-    s->cpu.EF[3] = !vip_ascii_pending(s) && (!rca_vip_has_keypad(cfg) || s->key_down < 0);
-    const int n = cfg->vga == RCA_VGA_CDP1869 ? CDP1869_MCYCLES_PER_FRAME : CDP1861_MCYCLES_PER_FRAME;
-    for (int i = 0; i < n; i++) {
-        s->cpu.EF[1] = !s->ef2_down;
-        if (s->tape.playing) s->cpu.EF[2] = (bool)vip_tape_ef3(&s->tape, s->cpu.cycle_count);
-        else s->cpu.EF[2] = !rca_vip_has_vp601(cfg) || s->ascii_key < 0;
-        s->cpu.EF[3] = !vip_ascii_pending(s) && (!rca_vip_has_keypad(cfg) || s->key_down < 0);
-        cdp1802_step(&s->cpu);
-    }
-}
-#else
-#define CPU(s) ((s)->cpu)
 static void frame(RcaVipState *s) { vip_frame(s); }
 void vip_core_checks(void);
-#endif
 
 static void report(RcaVipState *s, int frames) {
     printf("%4d", frames);
     hash("ram", s->mem, 0x8000);
     hash("vram", s->vram, sizeof s->vram);
-    cpu_report(CPU(s));
+    cpu_report(s->cpu);
 }
 
 int main(int argc, char **argv) {
@@ -50,14 +29,11 @@ int main(int argc, char **argv) {
     }
     CHECK(s->mem[0x600] == (uint8_t)500 && s->mem[0x601] == 0xFF);   /* frames; no key */
     rca_vip_destroy(s);
-#ifndef R_HEAD
     if (argc < 2) vip_core_checks();
-#endif
     printf("vip_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef R_HEAD
 static float *cap;
 static size_t cap_n;
 static void capture(void *ud, const float *s, size_t n) {
@@ -201,4 +177,3 @@ void vip_core_checks(void) {
     rca_vip_destroy(s);
     monitor_checks();
 }
-#endif

@@ -54,10 +54,7 @@
 
 /* devices.inc descriptions end in " [status]"; the lists don't need it */
 static char *strip_status(const char *desc) {
-    const char *b = strrchr(desc, '[');
-    size_t n = strlen(desc);
-    if (b && n && desc[n - 1] == ']' && b > desc && b[-1] == ' ') n = (size_t)(b - 1 - desc);
-    return g_strndup(desc, n);
+    return g_strndup(desc, desc_len(desc));
 }
 
 static char *device_desc(const char *name) {
@@ -82,20 +79,17 @@ static GtkWidget *icon_image(const char *names, int px) {
 
 /* ── Sizes ───────────────────────────────────────────────────────────────── */
 
-/* For -m: the biggest unit that is exact. */
+/* (machine_manager_tables.h) */
 static char *size_arg(guint64 b) {
-    if (b >= (1ull << 30) && !(b & ((1ull << 30) - 1))) return g_strdup_printf("%" G_GUINT64_FORMAT "G", b >> 30);
-    if (b >= (1ull << 20) && !(b & ((1ull << 20) - 1))) return g_strdup_printf("%" G_GUINT64_FORMAT "M", b >> 20);
-    return g_strdup_printf("%" G_GUINT64_FORMAT "K", b >> 10);
+    char s[32];
+    size_arg_text(b, s, sizeof s);
+    return g_strdup(s);
 }
 
 static char *size_human(guint64 b) {
-    if (b >= (1ull << 30) && !(b & ((1ull << 30) - 1))) return g_strdup_printf("%" G_GUINT64_FORMAT " GB", b >> 30);
-    if (b >= (1ull << 20) && !(b & ((1ull << 20) - 1))) return g_strdup_printf("%" G_GUINT64_FORMAT " MB", b >> 20);
-    if (b >= (1ull << 30)) return g_strdup_printf("%.1f GB", (double)b / (1ull << 30));
-    if (b >= (1ull << 20)) return g_strdup_printf("%.1f MB", (double)b / (1ull << 20));
-    if (b >= (1ull << 10)) return g_strdup_printf("%" G_GUINT64_FORMAT " KB", b >> 10);
-    return g_strdup_printf("%" G_GUINT64_FORMAT " bytes", b);
+    char s[32];
+    size_human_text(b, s, sizeof s);
+    return g_strdup(s);
 }
 
 /* ── State ───────────────────────────────────────────────────────────────── */
@@ -518,19 +512,10 @@ static char *new_vm_id(Manager *mg, const char *type) {
     }
 }
 
-/* A type's description without its "(1977) (NTSC)" tail, for a default
- * name - the details show the whole description anyway. */
 static char *short_name(const char *desc) {
-    char *s = g_strdup(desc);
-    for (;;) {
-        g_strchomp(s);
-        size_t n = strlen(s);
-        char *open = n && s[n - 1] == ')' ? strrchr(s, '(') : NULL;
-        if (!open || open == s) break;
-        *open = '\0';
-    }
-    if (!s[0]) { g_free(s); s = g_strdup(desc); }
-    return s;
+    char s[256];
+    short_name_text(desc, s, sizeof s);
+    return g_strdup(s);
 }
 
 /* "Name", or "Name (2)" if the user already has one called that */
@@ -582,10 +567,9 @@ static void message(Manager *mg, GtkWindow *parent, GtkMessageType type, const c
 }
 
 static char *type_subtitle(const MachineType *t) {
-    const FamilyInfo *fi = family_info(t->family);
-    return g_strdup_printf("%s  ·  %s%s%s%s%s", t->name, fi ? fi->label : t->family,
-                           t->status[0] ? "  ·  " : "", t->status,
-                           t->alias[0] ? "  ·  variant of " : "", t->alias);
+    char s[256];
+    type_subtitle_text(t, s, sizeof s);
+    return g_strdup(s);
 }
 
 static const char *status_color(const char *s) {
@@ -1827,20 +1811,9 @@ static void on_sound(GtkComboBox *c, gpointer data) {
 }
 
 static char *sound_label(const char *id) {
-    for (int i = 0; i < N_SOUNDHW; i++)
-        if (strcmp(soundhws[i].name, id) == 0) return strip_status(soundhws[i].desc);
-    /* "ay8910,msm6295": several chips */
-    GString *s = g_string_new(NULL);
-    char **v = g_strsplit(id, ",", -1);
-    for (int i = 0; v[i]; i++) {
-        char *one = NULL;
-        for (int k = 0; k < N_SOUNDHW && !one; k++)
-            if (strcmp(soundhws[k].name, v[i]) == 0) one = strip_status(soundhws[k].desc);
-        g_string_append_printf(s, "%s%s", i ? " + " : "", one ? one : v[i]);
-        g_free(one);
-    }
-    g_strfreev(v);
-    return g_string_free(s, FALSE);
+    char s[512];
+    sound_label_text(id, s, sizeof s);
+    return g_strdup(s);
 }
 
 static GtkWidget *page_audio(Manager *mg) {

@@ -469,8 +469,7 @@ int mos_setup(int argc, char *argv[]) {
     char *rem[32]; int nrem = 0;
     if (!gemu_args_parse(argc, argv, &def, &args, &nrem, rem))
         return 1;
-    gemu_monitor_set_default((args.display_type == GEMU_DISPLAY_CURSES &&
-                              !args.monitor_spec) ? "none" : args.monitor_spec);
+    gemu_monitor_set_default(args.monitor_spec);
     /* -M NAME,OPTS: the machine's settings (only the NES has any; its
      * devices check them: machine_nes.c) */
     cfg.machine_opts = args.machine_opts && *args.machine_opts ? args.machine_opts : NULL;

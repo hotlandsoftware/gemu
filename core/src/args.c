@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <stdint.h>
 #ifndef _WIN32
@@ -751,6 +752,24 @@ bool gemu_args_parse(int argc, char **argv,
      * goes wherever SDL's does, display_mask()) */
     if (out->display_type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
         out->display_type = GEMU_DISPLAY_WIN32;
+
+    /* -display curses owns the terminal: its keys come from stdin and its
+     * picture fills the screen, so a monitor there would take keystrokes
+     * from the machine and print over the picture.  No monitor by default;
+     * one on stdio is refused, and vc too (this display has no console for
+     * it: it would end up on stdio).  The telnet one works beside it. */
+    if (out->display_type == GEMU_DISPLAY_CURSES) {
+        if (!out->monitor_spec) {
+            out->monitor_spec = "none";
+        } else if (strcasecmp(out->monitor_spec, "stdio") == 0 ||
+                   strcasecmp(out->monitor_spec, "gmp-stdio") == 0 ||
+                   strcasecmp(out->monitor_spec, "vc") == 0) {
+            fprintf(stderr, "%s: -display curses uses the terminal: the monitor can't be on "
+                            "stdio too (try -monitor telnet:127.0.0.1:4444,server,nowait)\n",
+                    def->prog);
+            return false;
+        }
+    }
 
     return true;
 }

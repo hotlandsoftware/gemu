@@ -516,3 +516,82 @@ static bool port_ok(const char *s) {
     long v = strtol(s, &end, 10);
     return s[0] && !*end && v > 0 && v < 65536;
 }
+
+/* ── Text the managers show ──────────────────────────────────────────────────
+ * Into buf; each manager turns it into its toolkit's string. */
+
+/* The length of desc without the " [status]" devices.inc descriptions end in. */
+static size_t desc_len(const char *desc) {
+    size_t n = strlen(desc);
+    const char *b = strrchr(desc, '[');
+    if (b && n && desc[n - 1] == ']' && b > desc && b[-1] == ' ') n = (size_t)(b - 1 - desc);
+    return n;
+}
+
+/* For -m: the biggest unit that is exact. */
+static void size_arg_text(uint64_t b, char *buf, size_t len) {
+    unsigned long long v = b;
+    if (v >= 1ull << 30 && !(v & ((1ull << 30) - 1)))      snprintf(buf, len, "%lluG", v >> 30);
+    else if (v >= 1ull << 20 && !(v & ((1ull << 20) - 1))) snprintf(buf, len, "%lluM", v >> 20);
+    else                                                   snprintf(buf, len, "%lluK", v >> 10);
+}
+
+static void size_human_text(uint64_t b, char *buf, size_t len) {
+    unsigned long long v = b;
+    if (v >= 1ull << 30 && !(v & ((1ull << 30) - 1)))      snprintf(buf, len, "%llu GB", v >> 30);
+    else if (v >= 1ull << 20 && !(v & ((1ull << 20) - 1))) snprintf(buf, len, "%llu MB", v >> 20);
+    else if (v >= 1ull << 30) snprintf(buf, len, "%.1f GB", (double)v / (1ull << 30));
+    else if (v >= 1ull << 20) snprintf(buf, len, "%.1f MB", (double)v / (1ull << 20));
+    else if (v >= 1ull << 10) snprintf(buf, len, "%llu KB", v >> 10);
+    else                      snprintf(buf, len, "%llu bytes", v);
+}
+
+/* A type's description without its "(1977) (NTSC)" tail, for a default
+ * name - the details show the whole description anyway. */
+static void short_name_text(const char *desc, char *buf, size_t len) {
+    snprintf(buf, len, "%s", desc);
+    for (;;) {
+        size_t n = strlen(buf);
+        while (n && isspace((unsigned char)buf[n - 1])) buf[--n] = '\0';
+        char *open = n && buf[n - 1] == ')' ? strrchr(buf, '(') : NULL;
+        if (!open || open == buf) break;
+        *open = '\0';
+    }
+    if (!buf[0]) snprintf(buf, len, "%s", desc);
+}
+
+/* "nes  ·  MOS 6502  ·  working  ·  variant of famicom" */
+static void type_subtitle_text(const MachineType *t, char *buf, size_t len) {
+    const FamilyInfo *fi = family_info(t->family);
+    snprintf(buf, len, "%s  ·  %s%s%s%s%s", t->name, fi ? fi->label : t->family,
+             t->status[0] ? "  ·  " : "", t->status,
+             t->alias[0] ? "  ·  variant of " : "", t->alias);
+}
+
+/* A -soundhw value as shown: its description (names can carry options:
+ * "2a03,output=midi"), else its chips', "A + B" for several
+ * ("ay8910,msm6295"); a name not in the table as it is. */
+static void sound_label_text(const char *ids, char *buf, size_t len) {
+    for (int i = 0; i < N_SOUNDHW; i++)
+        if (strcmp(soundhws[i].name, ids) == 0) {
+            snprintf(buf, len, "%.*s", (int)desc_len(soundhws[i].desc), soundhws[i].desc);
+            return;
+        }
+    size_t at = 0;
+    buf[0] = '\0';
+    for (const char *p = ids; *p && at < len; ) {
+        size_t n = strcspn(p, ",");
+        const char *label = p;
+        int label_len = (int)n;
+        for (int i = 0; i < N_SOUNDHW; i++)
+            if (strlen(soundhws[i].name) == n && !strncmp(soundhws[i].name, p, n)) {
+                label = soundhws[i].desc;
+                label_len = (int)desc_len(label);
+                break;
+            }
+        int w = snprintf(buf + at, len - at, "%s%.*s", at ? " + " : "", label_len, label);
+        if (w < 0) break;
+        at += (size_t)w;
+        p += n + (p[n] == ',');
+    }
+}

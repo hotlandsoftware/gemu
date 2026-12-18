@@ -1,7 +1,5 @@
 /* 5 Clown on the core (stage M5), with the stand-in from
- * tests/data/mos/standin.py.  Built with -DM_HEAD against HEAD's driver it
- * runs HEAD's own frame (main CPU, then sound CPU, a frame's cycles each)
- * and prints what stage M compares.  Run: ninja check-fiveclown_core */
+ * tests/data/mos/standin.py.  Run: ninja check-fiveclown_core */
 #include "../hardware/machine/mos/machine_5clown.c"
 #include "test_env.h"
 #include "data/mos/standin.h"
@@ -12,33 +10,7 @@ static unsigned checks;
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
-#ifdef M_HEAD
-#define CPU(s)  (&(s)->cpu)
-#define ACPU(s) (&(s)->audiocpu)
-static void frame(FiveClownState *s) {      /* HEAD's fiveclown_run, one frame, no display */
-    s->held_actions = 0;
-    if (s->coin_latch > 0) s->coin_latch--;
-    s->cpu.nmi = true;
-    uint64_t target = s->cpu.cycle_count + FIVECLOWN_CYCLES_PER_FRAME;
-    while (s->cpu.cycle_count < target) mos6502_step(&s->cpu);
-    uint64_t audio_target = s->audiocpu.cycle_count + FIVECLOWN_CYCLES_PER_FRAME;
-    while (s->audiocpu.cycle_count < audio_target) {
-        uint64_t prev = s->audiocpu.cycle_count;
-        mos6502_step(&s->audiocpu);
-        if (s->oki.audio_dev) {
-            uint64_t delta = s->audiocpu.cycle_count - prev;
-            for (uint64_t i = 0; i < delta; i++) oki6295_tick(&s->oki);
-        }
-    }
-    if (s->oki.audio_dev) oki6295_flush(&s->oki);
-    fiveclown_render(s);
-    s->frame++;
-}
-#else
-#define CPU(s)  ((s)->cpu)
-#define ACPU(s) ((s)->audiocpu)
 static void frame(FiveClownState *s) { fiveclown_frame(s); }
-#endif
 
 static const char *write_file(const char *name, const unsigned char *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -66,8 +38,8 @@ static void report(FiveClownState *s, int frames) {
     hash("audio", s->audio_ram, sizeof s->audio_ram);
     hash("pixels", s->pixels_argb, sizeof s->pixels_argb);
     printf(" main A%02X X%02X Y%02X SP%02X PC%04X audio A%02X X%02X Y%02X SP%02X PC%04X\n",
-           CPU(s)->A, CPU(s)->X, CPU(s)->Y, CPU(s)->SP, CPU(s)->PC,
-           ACPU(s)->A, ACPU(s)->X, ACPU(s)->Y, ACPU(s)->SP, ACPU(s)->PC);
+           s->cpu->A, s->cpu->X, s->cpu->Y, s->cpu->SP, s->cpu->PC,
+           s->audiocpu->A, s->audiocpu->X, s->audiocpu->Y, s->audiocpu->SP, s->audiocpu->PC);
 }
 
 static MosConfig cfg_for(void) {
@@ -86,9 +58,7 @@ static MosConfig cfg_for(void) {
     return c;
 }
 
-#ifndef M_HEAD
 void fiveclown_core_checks(void);   /* the core's own checks (below main) */
-#endif
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
@@ -111,14 +81,11 @@ int main(int argc, char **argv) {
      * clears the count) */
     CHECK(s->nvram[0] == (uint8_t)500 && s->audio_ram[0] == (uint8_t)499);
     fiveclown_destroy(s);
-#ifndef M_HEAD
     if (argc < 2) fiveclown_core_checks();
-#endif
     printf("fiveclown_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef M_HEAD
 /* The core machine's own checks (stage M5). */
 void fiveclown_core_checks(void) {
     test_config_remove("5clown.nvram");
@@ -171,4 +138,3 @@ void fiveclown_core_checks(void) {
     e.machine_opts = "dip5=1";
     CHECK(!fiveclown_create(&e));
 }
-#endif

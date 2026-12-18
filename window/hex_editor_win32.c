@@ -14,7 +14,7 @@
  * fills the remainder.
  */
 #if defined(_WIN32)
-#include "hex_editor.h"
+#include "hex_editor_core.h"
 #include "gemu/gemu_display.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -24,14 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HEX_MAX_TABS   8
-#define HEX_LINE_BYTES 16
-/* Column layout mirrors the GTK version's text-based rendering exactly
- * (character offsets on a "XXXX: XX XX ... XX  AAAA..." line), so the
- * geometry/hit-testing math is identical, just against pixel cells
- * instead of GtkTextIter offsets. */
-#define HEX_DATA_START  6
-#define HEX_ASCII_START 55
+/* The column layout is hex_editor_core.h's, as the GTK version's:
+ * character cells here, GtkTextIter offsets there. */
 
 #define IDC_TAB    100
 #define IDC_GOTO   101
@@ -42,11 +36,7 @@
 #define IDC_VIEW   106
 
 typedef struct {
-    const char *label;
-    const uint8_t *data;
-    size_t   size;
-    bool     read_only;
-    uint32_t base_addr;
+    HexRegion mem;
     int      scroll_line;   /* preserved across tab switches */
 } HexEditorTab;
 
@@ -68,36 +58,6 @@ struct HexEditorWin32 {
 static ATOM g_view_class;
 static ATOM g_win_class;
 
-/* ── Formatting (mirrors hex_editor_gtk.c's format_hex_line/hex_byte_col) ── */
-
-static int hex_byte_col(int i) {
-    int col = HEX_DATA_START + i * 3;
-    if (i >= 8) col += 1;
-    return col;
-}
-
-static int format_hex_line(char *out, size_t out_sz,
-                           uint32_t addr, const uint8_t *bytes, int n) {
-    char *p = out;
-    p += snprintf(p, out_sz - (size_t)(p - out), "%04X: ", addr);
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        if (i < n)
-            p += snprintf(p, out_sz - (size_t)(p - out),
-                         "%02X%s", bytes[i], (i == 7) ? "  " : " ");
-        else
-            p += snprintf(p, out_sz - (size_t)(p - out),
-                         "  %s", (i == 7) ? "  " : " ");
-    }
-    if (p > out && p[-1] == ' ') p--;
-    p += snprintf(p, out_sz - (size_t)(p - out), " ");
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        char c = (i < n && bytes[i] >= 32 && bytes[i] < 127) ? (char)bytes[i] : '.';
-        *p++ = c;
-    }
-    *p = '\0';
-    return (int)(p - out);
-}
-
 /* ── Small helpers ───────────────────────────────────────────────────────── */
 
 static HexEditorTab *cur_tab(HexEditorWin32 *he) {
@@ -106,26 +66,12 @@ static HexEditorTab *cur_tab(HexEditorWin32 *he) {
 }
 
 static int tab_line_count(const HexEditorTab *tab) {
-    if (!tab->data || tab->size == 0) return 0;
-    return (int)((tab->size + HEX_LINE_BYTES - 1) / HEX_LINE_BYTES);
+    if (!tab->mem.data || tab->mem.size == 0) return 0;
+    return (int)((tab->mem.size + HEX_LINE_BYTES - 1) / HEX_LINE_BYTES);
 }
 
 static void set_status(HexEditorWin32 *he, const char *text) {
     SetWindowTextA(he->status, text);
-}
-
-static uint8_t read_byte(const HexEditorTab *tab, uint32_t addr) {
-    if (!tab || !tab->data) return 0;
-    uint32_t off = addr - tab->base_addr;
-    return (off < tab->size) ? tab->data[off] : 0;
-}
-
-static bool write_byte(HexEditorTab *tab, uint32_t addr, uint8_t val) {
-    if (!tab || tab->read_only || !tab->data) return false;
-    uint32_t off = addr - tab->base_addr;
-    if (off >= tab->size) return false;
-    ((uint8_t *)tab->data)[off] = val;
-    return true;
 }
 
 static void update_entries(HexEditorWin32 *he, uint32_t addr, uint8_t val) {
@@ -160,8 +106,8 @@ static void select_byte(HexEditorWin32 *he, int line, int byte_idx, uint32_t add
     he->sel_byte = byte_idx;
 
     HexEditorTab *tab = cur_tab(he);
-    update_entries(he, addr, read_byte(tab, addr));
-    EnableWindow(he->write_btn, tab && !tab->read_only);
+    update_entries(he, addr, tab ? hex_read(&tab->mem, addr) : 0);
+    EnableWindow(he->write_btn, tab && !tab->mem.read_only);
 
     char status[64];
     snprintf(status, sizeof(status), "Selected $%04X", addr);
@@ -172,52 +118,40 @@ static void select_byte(HexEditorWin32 *he, int line, int byte_idx, uint32_t add
 /* Move selection by delta bytes if the result stays in range. */
 static void move_selection(HexEditorWin32 *he, int32_t delta, bool scroll) {
     HexEditorTab *tab = cur_tab(he);
-    if (!tab) return;
-    uint32_t base = tab->base_addr, size = (uint32_t)tab->size;
-
-    if (delta < 0 && he->selected_addr - base < (uint32_t)(-delta)) return;
-    uint32_t new_addr = he->selected_addr + (uint32_t)delta;
-    if (new_addr - base >= size) return;
-
-    uint32_t off = new_addr - base;
-    int line = (int)(off / HEX_LINE_BYTES), bi = (int)(off % HEX_LINE_BYTES);
+    uint32_t new_addr;
+    if (!tab || !hex_step(&tab->mem, he->selected_addr, delta, &new_addr)) return;
+    int line = hex_line_of(&tab->mem, new_addr);
     if (scroll) scroll_to_line(he, tab, line);
-    select_byte(he, line, bi, new_addr);
+    select_byte(he, line, hex_byte_of(&tab->mem, new_addr), new_addr);
 }
 
 static void move_cursor_digit(HexEditorWin32 *he, int32_t delta) {
     HexEditorTab *tab = cur_tab(he);
-    if (!tab) return;
-    uint32_t base = tab->base_addr;
-    int32_t digit = (int32_t)((he->selected_addr - base) * 2u) + he->edit_nibble + delta;
-    int32_t max_digit = (int32_t)(tab->size * 2u) - 1;
-    if (digit < 0 || digit > max_digit) return;
-
-    uint32_t new_addr = base + (uint32_t)(digit / 2);
-    int32_t byte_delta = (int32_t)(new_addr - base) - (int32_t)(he->selected_addr - base);
-    he->edit_nibble = digit & 1;
-    move_selection(he, byte_delta, false);
+    uint32_t new_addr;
+    int nibble;
+    if (!tab || !hex_step_digit(&tab->mem, he->selected_addr, he->edit_nibble, delta,
+                                &new_addr, &nibble)) return;
+    he->edit_nibble = nibble;
+    move_selection(he, (int32_t)(new_addr - he->selected_addr), false);
 }
 
 static void edit_selected_nibble(HexEditorWin32 *he, int nibble_val) {
     HexEditorTab *tab = cur_tab(he);
-    if (!tab || !tab->data) return;
-    if (tab->read_only) { set_status(he, "Read-only memory"); return; }
+    if (!tab || !tab->mem.data) return;
+    if (tab->mem.read_only) { set_status(he, "Read-only memory"); return; }
 
-    uint8_t old_val = read_byte(tab, he->selected_addr);
-    uint8_t new_val = he->edit_nibble == 0
-        ? (uint8_t)((old_val & 0x0Fu) | (uint8_t)(nibble_val << 4))
-        : (uint8_t)((old_val & 0xF0u) | (uint8_t)nibble_val);
-    if (!write_byte(tab, he->selected_addr, new_val)) return;
+    uint8_t new_val = hex_set_nibble(hex_read(&tab->mem, he->selected_addr),
+                                     he->edit_nibble, nibble_val);
+    if (!hex_write(&tab->mem, he->selected_addr, new_val)) return;
 
     uint32_t written_addr = he->selected_addr;
-    uint32_t off = he->selected_addr - tab->base_addr;
-    int line = (int)(off / HEX_LINE_BYTES), bi = (int)(off % HEX_LINE_BYTES);
+    uint32_t off = he->selected_addr - tab->mem.base_addr;
+    int line = hex_line_of(&tab->mem, written_addr), bi = hex_byte_of(&tab->mem, written_addr);
 
     if (he->edit_nibble == 0) {
         he->edit_nibble = 1;
         select_byte(he, line, bi, he->selected_addr);
-    } else if (off + 1 < tab->size) {
+    } else if (off + 1 < tab->mem.size) {
         he->edit_nibble = 0;
         move_selection(he, 1, true);
     } else {
@@ -231,28 +165,6 @@ static void edit_selected_nibble(HexEditorWin32 *he, int nibble_val) {
 }
 
 /* ── Hex-view child window ───────────────────────────────────────────────── */
-
-static bool byte_at_pos(HexEditorTab *tab, int line, int col,
-                        int *byte_idx, int *nibble, uint32_t *addr) {
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        int start = hex_byte_col(i);
-        if (col < start || col >= start + 2) continue;
-        size_t off = (size_t)line * HEX_LINE_BYTES + (size_t)i;
-        if (off >= tab->size) return false;
-        *byte_idx = i; *nibble = col - start;
-        *addr = tab->base_addr + (uint32_t)off;
-        return true;
-    }
-    if (col >= HEX_ASCII_START && col < HEX_ASCII_START + HEX_LINE_BYTES) {
-        int i = col - HEX_ASCII_START;
-        size_t off = (size_t)line * HEX_LINE_BYTES + (size_t)i;
-        if (off >= tab->size) return false;
-        *byte_idx = i; *nibble = 0;
-        *addr = tab->base_addr + (uint32_t)off;
-        return true;
-    }
-    return false;
-}
 
 /* Plain TextOutA sizes its OPAQUE background fill from the font's real
  * glyph-advance metrics, not from he->char_w. Since every fragment below is
@@ -273,7 +185,7 @@ static void view_paint(HexEditorWin32 *he, HDC hdc, RECT client) {
     HFONT old_font = (HFONT)SelectObject(hdc, he->font);
     SetBkMode(hdc, OPAQUE);
 
-    if (!tab || !tab->data || tab->size == 0) {
+    if (!tab || !tab->mem.data || tab->mem.size == 0) {
         SetTextColor(hdc, RGB(0, 0, 0));
         SetBkColor(hdc, RGB(255, 255, 255));
         hex_text_out(hdc, 4, 2, "(no data)", 9, he->char_w);
@@ -289,9 +201,9 @@ static void view_paint(HexEditorWin32 *he, HDC hdc, RECT client) {
         int line_no = tab->scroll_line + row;
         if (line_no >= n_lines) break;
         size_t off = (size_t)line_no * HEX_LINE_BYTES;
-        uint32_t addr = tab->base_addr + (uint32_t)off;
-        int n = (int)((tab->size - off) < HEX_LINE_BYTES ? tab->size - off : HEX_LINE_BYTES);
-        int len = format_hex_line(line, sizeof(line), addr, tab->data + off, n);
+        uint32_t addr = tab->mem.base_addr + (uint32_t)off;
+        int n = (int)((tab->mem.size - off) < HEX_LINE_BYTES ? tab->mem.size - off : HEX_LINE_BYTES);
+        int len = hex_format_line(line, sizeof(line), addr, tab->mem.data + off, n);
 
         int y = row * he->char_h;
         bool sel_row = he->has_selection && he->cur_tab >= 0 &&
@@ -404,14 +316,14 @@ static LRESULT CALLBACK view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_LBUTTONDOWN: {
         if (!he) break;
         HexEditorTab *tab = cur_tab(he);
-        if (!tab || !tab->data) break;
+        if (!tab || !tab->mem.data) break;
         SetFocus(hwnd);
         int x = (int)(short)LOWORD(lp), y = (int)(short)HIWORD(lp);
         int col = x / he->char_w;
         int row = y / he->char_h;
         int line = tab->scroll_line + row;
         int byte_idx, nibble; uint32_t addr;
-        if (byte_at_pos(tab, line, col, &byte_idx, &nibble, &addr)) {
+        if (hex_byte_at(&tab->mem, line, col, &byte_idx, &nibble, &addr)) {
             he->edit_nibble = nibble;
             select_byte(he, line, byte_idx, addr);
         }
@@ -436,10 +348,7 @@ static LRESULT CALLBACK view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_CHAR: {
         if (!he || !he->has_selection) break;
-        int c = (int)wp, digit = -1;
-        if (c >= '0' && c <= '9') digit = c - '0';
-        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        int digit = hex_digit_value((unsigned)wp);
         if (digit >= 0) { edit_selected_nibble(he, digit); return 0; }
         break;
     }
@@ -452,43 +361,29 @@ static LRESULT CALLBACK view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 static void on_goto(HexEditorWin32 *he) {
     HexEditorTab *tab = cur_tab(he);
-    char text[32];
+    char text[32], msg[64];
     GetWindowTextA(he->goto_edit, text, sizeof(text));
-    uint32_t addr = (uint32_t)strtoul(text, NULL, 16);
-
-    if (!tab || !tab->data || tab->size == 0) {
-        set_status(he, "No data to navigate");
-        return;
-    }
-    uint32_t base = tab->base_addr, end = base + (uint32_t)tab->size;
-    if (addr < base || addr >= end) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "Address $%04X out of range ($%04X-$%04X)",
-                addr, base, end - 1);
-        set_status(he, msg);
-        return;
-    }
-    uint32_t off = addr - base;
-    int line = (int)(off / HEX_LINE_BYTES), bi = (int)(off % HEX_LINE_BYTES);
+    uint32_t addr;
+    if (!tab) { set_status(he, "No data to navigate"); return; }
+    if (!hex_parse_goto(&tab->mem, text, &addr, msg, sizeof msg)) { set_status(he, msg); return; }
+    int line = hex_line_of(&tab->mem, addr);
     he->edit_nibble = 0;
     scroll_to_line(he, tab, line);
-    select_byte(he, line, bi, addr);
+    select_byte(he, line, hex_byte_of(&tab->mem, addr), addr);
 }
 
 static void on_write(HexEditorWin32 *he) {
     HexEditorTab *tab = cur_tab(he);
-    if (!he->has_selection || !tab || tab->read_only) return;
+    if (!he->has_selection || !tab || tab->mem.read_only) return;
 
     char text[8];
     GetWindowTextA(he->value_edit, text, sizeof(text));
-    char *end = NULL;
-    uint32_t val = (uint32_t)strtoul(text, &end, 16);
-    if (end == text || val > 0xFF) { set_status(he, "Invalid hex value"); return; }
+    uint8_t val;
+    if (!hex_parse_value(text, &val)) { set_status(he, "Invalid hex value"); return; }
 
-    if (write_byte(tab, he->selected_addr, (uint8_t)val)) {
+    if (hex_write(&tab->mem, he->selected_addr, val)) {
         char status[64];
-        snprintf(status, sizeof(status), "Wrote $%02X to $%04X",
-                (uint8_t)val, he->selected_addr);
+        snprintf(status, sizeof(status), "Wrote $%02X to $%04X", val, he->selected_addr);
         set_status(he, status);
         InvalidateRect(he->view, NULL, FALSE);
     }
@@ -568,9 +463,9 @@ void hex_editor_win32_set_region(HexEditorWin32 *he, int index, uint8_t *data, s
                                   bool read_only) {
     if (!he || index < 0 || index >= he->n_tabs) return;
     HexEditorTab *tab = &he->tabs[index];
-    tab->data = data;
-    tab->size = size;
-    tab->read_only = read_only;
+    tab->mem.data = data;
+    tab->mem.size = size;
+    tab->mem.read_only = read_only;
     tab->scroll_line = 0;
     if (he->cur_tab == index) switch_to_tab(he, index);   /* selection, scroll bar, redraw */
 }
@@ -671,11 +566,7 @@ HexEditorWin32 *hex_editor_win32_create(const HexRegion *regions, int n_regions)
 
     for (int i = 0; i < n_regions; i++) {
         HexEditorTab *tab = &he->tabs[he->n_tabs++];
-        *tab = (HexEditorTab){
-            .label = regions[i].label, .data = regions[i].data,
-            .size = regions[i].size, .read_only = regions[i].read_only,
-            .base_addr = regions[i].base_addr,
-        };
+        *tab = (HexEditorTab){ .mem = regions[i] };
         TCITEMA item = { .mask = TCIF_TEXT };
         item.pszText = (char *)regions[i].label;
         SendMessageA(he->tab_ctrl, TCM_INSERTITEMA, (WPARAM)(i), (LPARAM)&item);

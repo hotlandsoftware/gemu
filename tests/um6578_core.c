@@ -1,6 +1,5 @@
 /* The UM6578 on the core (stage M7), with the stand-in from
- * tests/data/mos/standin.py.  Built with -DM_HEAD against HEAD's driver it
- * runs HEAD's own frame (to the PPU's frame).  Run: ninja check-um6578_core */
+ * tests/data/mos/standin.py.  Run: ninja check-um6578_core */
 #include "../hardware/machine/mos/machine_um6578.c"
 #include "test_env.h"
 #include "data/mos/standin.h"
@@ -11,24 +10,11 @@ static unsigned checks;
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
-#ifdef M_HEAD
-#define CPU(s) (&(s)->cpu)
-static void frame(Um6578State *s) {        /* HEAD's um6578_run, one frame, no display */
-    um6578_handle_keys(s, 0);
-    um6578_mouse_frame_tick(s);
-    s->ppu.dirty = false;
-    while (!s->ppu.dirty) um6578_step_insn(s);
-    apu2a03_flush(&s->apu);
-    s->frame++;
-}
-#else
-#define CPU(s) ((s)->cpu)
 static void frame(Um6578State *s) {        /* the run loop's frame, no display */
     um6578_handle_keys(s, 0);
     um6578_mouse_frame_tick(s);
     um6578_frame(s);
 }
-#endif
 
 static const char *write_file(const char *name, const unsigned char *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -53,8 +39,8 @@ static void report(Um6578State *s, int frames) {
     hash("ram", s->ram_lo, sizeof s->ram_lo);
     hash("vram", s->ppu.vram, sizeof s->ppu.vram);
     hash("pixels", s->ppu.pixels_argb, sizeof s->ppu.pixels_argb);
-    printf(" PC%04X A%02X SP%02X cyc %llu line %d\n", CPU(s)->PC, CPU(s)->A, CPU(s)->SP,
-           (unsigned long long)CPU(s)->cycle_count, s->ppu.scanline);
+    printf(" PC%04X A%02X SP%02X cyc %llu line %d\n", s->cpu->PC, s->cpu->A, s->cpu->SP,
+           (unsigned long long)s->cpu->cycle_count, s->ppu.scanline);
 }
 
 static MosConfig cfg_for(void) {
@@ -71,9 +57,7 @@ static MosConfig cfg_for(void) {
     return c;
 }
 
-#ifndef M_HEAD
 void um6578_core_checks(void);
-#endif
 
 int main(int argc, char **argv) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
@@ -90,14 +74,11 @@ int main(int argc, char **argv) {
     }
     CHECK(s->ram_lo[0] == (uint8_t)497);   /* NMIs on after 3 frames of VRAM filling */
     um6578_destroy(s);
-#ifndef M_HEAD
     if (argc < 2) um6578_core_checks();
-#endif
     printf("um6578_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef M_HEAD
 static float *cap;
 static size_t cap_n, cap_cap;
 static void capture(void *ud, const float *samples, size_t frames) {
@@ -190,4 +171,3 @@ void um6578_core_checks(void) {
     e.machine_opts = "dips=1";
     CHECK(!um6578_create(&e));
 }
-#endif

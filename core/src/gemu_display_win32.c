@@ -82,11 +82,9 @@ static void build_bindings(W32Backend *b) {
     b->n_bindings = 0;
     for (int i = 0; i < b->n_actions && b->n_bindings < W32_MAX_BINDINGS; i++) {
         const GemuActionDef *def = &b->action_defs[i];
-        char val[64] = "";
-        bool has_binding = false;
-        if (b->ini_section)
-            has_binding = gemu_ini_read(b->ini_section, def->name, val, sizeof(val));
-        SDL_Keycode kc = gemu_win32_key_from_name(has_binding ? val : def->default_key);
+        char key_name[64];
+        gemu_action_key(b->ini_section, def, key_name, sizeof key_name);
+        SDL_Keycode kc = gemu_win32_key_from_name(key_name);
         if (kc == SDLK_UNKNOWN) continue;
         b->bindings[b->n_bindings].key = kc;
         b->bindings[b->n_bindings].bit = def->bit;

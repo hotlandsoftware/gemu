@@ -1,31 +1,17 @@
 /* The Studio II on the core (stage R3), with the stand-in from
- * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
- * runs HEAD's own frame.  Run: ninja check-studio2_core */
+ * tests/data/rca/standin.py.  Run: ninja check-studio2_core */
 #include "../hardware/machine/rca/machine_studio2.c"
 #include "test_env.h"
 #include "rca_harness.h"
 
-#ifdef R_HEAD
-#define CPU(s) (&(s)->cpu)
-static void frame(RcaStudio2State *s) {       /* HEAD's rca_studio2_run, one frame */
-    studio2_update_ef(s);
-    const unsigned n = s->vdc.lines_total * CDP1861_MCYCLES_PER_LINE;
-    for (unsigned i = 0; i < n; i++) {
-        studio2_update_ef(s);
-        cdp1802_step(&s->cpu);
-    }
-}
-#else
-#define CPU(s) ((s)->cpu)
 static void frame(RcaStudio2State *s) { studio2_frame(s); }
 void studio2_core_checks(void);
-#endif
 
 static void report(RcaStudio2State *s, int frames) {
     printf("%4d", frames);
     hash("ram", s->ram, sizeof s->ram);
     hash("vram", s->vram, sizeof s->vram);
-    cpu_report(CPU(s));
+    cpu_report(s->cpu);
 }
 
 int main(int argc, char **argv) {
@@ -46,14 +32,11 @@ int main(int argc, char **argv) {
         CHECK(s->ram[0x080] == (uint8_t)500);      /* $0880: the frame count */
         rca_studio2_destroy(s);
     }
-#ifndef R_HEAD
     if (argc < 2) studio2_core_checks();
-#endif
     printf("studio2_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef R_HEAD
 /* The core machine's own checks (stage R3). */
 void studio2_core_checks(void) {
     RcaConfig c = rca_cfg(RCA_MACHINE_STUDIO2, RCA_VGA_CDP1861, "studio2.rom", 0);
@@ -90,4 +73,3 @@ void studio2_core_checks(void) {
     rca_studio2_destroy(t);
     rca_studio2_destroy(s);
 }
-#endif

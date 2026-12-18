@@ -1,5 +1,5 @@
 #ifdef GEMU_GTK
-#include "hex_editor.h"
+#include "hex_editor_core.h"
 #include "gemu/gemu_display.h"
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -9,19 +9,13 @@
 
 /* ── Per-tab state ──────────────────────────────────────────────────────── */
 
-#define HEX_MAX_TABS 8
-
 typedef struct {
-    const char    *label;
+    HexRegion      mem;          /* the memory shown */
     GtkWidget     *scrolled;
     GtkWidget     *text_view;
     GtkTextBuffer *buf;
     GtkTextTag    *hl_tag;       /* highlight for selected byte */
     GtkTextTag    *cursor_tag;   /* block cursor for active hex/ASCII cells */
-    const uint8_t *data;         /* live pointer, or NULL */
-    size_t         size;         /* bytes */
-    bool           read_only;
-    uint32_t       base_addr;    /* displayed starting address */
     int            hl_line;      /* currently highlighted line, or -1 */
     int            hl_byte;      /* currently highlighted byte index */
 } HexEditorTab;
@@ -46,29 +40,6 @@ struct HexEditorGtk {
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
-/* Standard hex line: "XXXX: XX XX ... XX  AAAA...\n" */
-#define HEX_LINE_BYTES   16
-#define HEX_DATA_START   6
-#define HEX_ASCII_START  55
-#define HEX_FMT_BUF      128   /* big enough for one formatted line + NUL */
-
-/* byte index → starting column of its first hex digit in the data area.
- * Bytes 0-15 are printed as "XX " except a double space after byte 7
- * (a visual gap splitting the line into two groups of 8). */
-static int hex_byte_col(int i) {
-    int col = HEX_DATA_START + i * 3;
-    if (i >= 8) col += 1;  /* the extra separator space after byte 7 */
-    return col;
-}
-
-static int hex_digit_value(guint keyval) {
-    gunichar ch = gdk_keyval_to_unicode(keyval);
-    if (ch >= '0' && ch <= '9') return (int)(ch - '0');
-    if (ch >= 'a' && ch <= 'f') return (int)(ch - 'a') + 10;
-    if (ch >= 'A' && ch <= 'F') return (int)(ch - 'A') + 10;
-    return -1;
-}
-
 /* Given a text offset into the buffer, return the line number and column. */
 static void text_offset_to_line_col(GtkTextBuffer *buf, int offset,
                                      int *line, int *col) {
@@ -78,49 +49,24 @@ static void text_offset_to_line_col(GtkTextBuffer *buf, int offset,
     *col  = gtk_text_iter_get_line_offset(&iter);
 }
 
-/* Format one hex line into `out` (without trailing newline).  Returns the
- * number of characters written (excluding null terminator). */
-static int format_hex_line(char *out, size_t out_sz,
-                            uint32_t addr, const uint8_t *bytes, int n) {
-    char *p = out;
-    p += snprintf(p, out_sz - (size_t)(p - out), "%04X: ", addr);
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        if (i < n)
-            p += snprintf(p, out_sz - (size_t)(p - out),
-                          "%02X%s", bytes[i], (i == 7) ? "  " : " ");
-        else
-            p += snprintf(p, out_sz - (size_t)(p - out),
-                          "  %s", (i == 7) ? "  " : " ");
-    }
-    /* Remove the trailing space after the last hex byte */
-    if (p > out && p[-1] == ' ') p--;
-
-    p += snprintf(p, out_sz - (size_t)(p - out), " ");
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        char c = (i < n && bytes[i] >= 32 && bytes[i] < 127) ? (char)bytes[i] : '.';
-        *p++ = c;
-    }
-    *p = '\0';
-    return (int)(p - out);
-}
 
 /* Rebuild the entire text buffer for a tab from its live data. */
 static void hex_tab_rebuild(HexEditorTab *tab) {
     tab->hl_line = -1;  /* set_text wipes all tags; cache must follow */
 
-    if (!tab->buf || !tab->data || tab->size == 0) {
+    if (!tab->buf || !tab->mem.data || tab->mem.size == 0) {
         gtk_text_buffer_set_text(tab->buf, "(no data)\n", -1);
         return;
     }
 
     gtk_text_buffer_set_text(tab->buf, "", 0);
 
-    size_t remain = tab->size;
-    uint32_t addr = tab->base_addr;
-    for (size_t off = 0; off < tab->size; off += HEX_LINE_BYTES, addr += HEX_LINE_BYTES) {
+    size_t remain = tab->mem.size;
+    uint32_t addr = tab->mem.base_addr;
+    for (size_t off = 0; off < tab->mem.size; off += HEX_LINE_BYTES, addr += HEX_LINE_BYTES) {
         int n = (int)(remain < HEX_LINE_BYTES ? remain : HEX_LINE_BYTES);
         char line[HEX_FMT_BUF];
-        int len = format_hex_line(line, sizeof(line), addr, tab->data + off, n);
+        int len = hex_format_line(line, sizeof(line), addr, tab->mem.data + off, n);
         line[len] = '\n';
         line[len + 1] = '\0';
         gtk_text_buffer_insert_at_cursor(tab->buf, line, -1);
@@ -202,10 +148,10 @@ static int hex_buffer_data_line_count(GtkTextBuffer *buf) {
  * the work to the visible viewport keeps the cost constant regardless of
  * buffer size. */
 static void hex_tab_update(HexEditorTab *tab) {
-    if (!tab->buf || !tab->data || tab->size == 0) return;
+    if (!tab->buf || !tab->mem.data || tab->mem.size == 0) return;
 
     int n_lines = hex_buffer_data_line_count(tab->buf);
-    size_t expected = (tab->size + HEX_LINE_BYTES - 1) / HEX_LINE_BYTES;
+    size_t expected = (tab->mem.size + HEX_LINE_BYTES - 1) / HEX_LINE_BYTES;
     if ((size_t)n_lines != expected) {
         hex_tab_rebuild(tab);
         return;
@@ -221,10 +167,10 @@ static void hex_tab_update(HexEditorTab *tab) {
 
     for (int line = first_line; line <= last_line; line++) {
         size_t off = (size_t)line * HEX_LINE_BYTES;
-        if (off >= tab->size) break;
-        uint32_t addr = tab->base_addr + (uint32_t)off;
-        int n = (int)((tab->size - off) < (size_t)HEX_LINE_BYTES
-                      ? (tab->size - off) : HEX_LINE_BYTES);
+        if (off >= tab->mem.size) break;
+        uint32_t addr = tab->mem.base_addr + (uint32_t)off;
+        int n = (int)((tab->mem.size - off) < (size_t)HEX_LINE_BYTES
+                      ? (tab->mem.size - off) : HEX_LINE_BYTES);
 
         GtkTextIter ls, le;
         gtk_text_buffer_get_iter_at_line(tab->buf, &ls, line);
@@ -235,7 +181,7 @@ static void hex_tab_update(HexEditorTab *tab) {
         if (!old_text) continue;
 
         char new_line[HEX_FMT_BUF];
-        format_hex_line(new_line, sizeof(new_line), addr, tab->data + off, n);
+        hex_format_line(new_line, sizeof(new_line), addr, tab->mem.data + off, n);
 
         if (strcmp(old_text, new_line) != 0) {
             hex_buffer_replace_line(tab->buf, line, new_line);
@@ -307,40 +253,12 @@ static void hex_tab_place_cursor(HexEditorTab *tab, int line, int byte_idx,
     gtk_text_buffer_apply_tag(tab->buf, tab->cursor_tag, &s, &e);
 }
 
-/* Given a text offset in the buffer, determine which byte was clicked.
- * Returns true and sets *byte_idx, *nibble and *addr if a valid hex/ASCII
- * cell was clicked.
- * Hit-testing walks hex_byte_col() directly so the click target can never
- * drift out of sync with where bytes are actually highlighted/drawn. */
+/* The byte under text offset `offset`, as hex_byte_at(). */
 static bool hex_tab_byte_at_pos(HexEditorTab *tab, int offset,
                                  int *byte_idx, int *nibble, uint32_t *addr) {
     int line, col;
     text_offset_to_line_col(tab->buf, offset, &line, &col);
-
-    for (int i = 0; i < HEX_LINE_BYTES; i++) {
-        int start = hex_byte_col(i);
-        if (col < start || col >= start + 2) continue;
-
-        size_t data_off = (size_t)line * HEX_LINE_BYTES + (size_t)i;
-        if (data_off >= tab->size) return false;
-
-        *byte_idx = i;
-        *nibble   = col - start;
-        *addr     = tab->base_addr + (uint32_t)data_off;
-        return true;
-    }
-
-    if (col >= HEX_ASCII_START && col < HEX_ASCII_START + HEX_LINE_BYTES) {
-        int i = col - HEX_ASCII_START;
-        size_t data_off = (size_t)line * HEX_LINE_BYTES + (size_t)i;
-        if (data_off >= tab->size) return false;
-
-        *byte_idx = i;
-        *nibble   = 0;
-        *addr     = tab->base_addr + (uint32_t)data_off;
-        return true;
-    }
-    return false;
+    return hex_byte_at(&tab->mem, line, col, byte_idx, nibble, addr);
 }
 
 static HexEditorTab *hex_tab_for_text_view(HexEditorGtk *he, GtkWidget *text_view) {
@@ -366,23 +284,9 @@ static void hex_update_entries(HexEditorGtk *he, uint32_t addr, uint8_t val) {
     gtk_entry_set_text(GTK_ENTRY(he->value_entry), buf);
 }
 
-/* Read current byte value from the active tab's data at the selected address. */
+/* The selected byte's value. */
 static uint8_t hex_read_byte(const HexEditorGtk *he) {
-    if (!he->cur_tab || !he->cur_tab->data) return 0;
-    uint32_t off = he->selected_addr - he->cur_tab->base_addr;
-    if (off >= he->cur_tab->size) return 0;
-    return he->cur_tab->data[off];
-}
-
-/* Write a byte to the active tab's data (only if not read-only). */
-static bool hex_write_byte(HexEditorGtk *he, uint32_t addr, uint8_t val) {
-    if (!he->cur_tab || he->cur_tab->read_only || !he->cur_tab->data)
-        return false;
-    uint32_t off = addr - he->cur_tab->base_addr;
-    if (off >= he->cur_tab->size) return false;
-
-    ((uint8_t *)he->cur_tab->data)[off] = val;
-    return true;
+    return he->cur_tab ? hex_read(&he->cur_tab->mem, he->selected_addr) : 0;
 }
 
 /* Select a byte: highlight it, update entries. */
@@ -396,7 +300,7 @@ static void hex_select_byte(HexEditorGtk *he, int line, int byte_idx, uint32_t a
     hex_update_entries(he, addr, hex_read_byte(he));
 
     gtk_widget_set_sensitive(he->write_btn,
-                             he->cur_tab && !he->cur_tab->read_only);
+                             he->cur_tab && !he->cur_tab->mem.read_only);
 
     char status[64];
     snprintf(status, sizeof(status), "Selected $%04X", addr);
@@ -415,7 +319,7 @@ static void hex_update_cur_tab(HexEditorGtk *he) {
     he->has_selection = false;
     he->edit_nibble = 0;
     gtk_widget_set_sensitive(he->write_btn,
-                             he->cur_tab && !he->cur_tab->read_only);
+                             he->cur_tab && !he->cur_tab->mem.read_only);
     gtk_label_set_text(GTK_LABEL(he->status_label), "");
 }
 
@@ -423,9 +327,9 @@ void hex_editor_gtk_set_region(HexEditorGtk *he, int index, uint8_t *data, size_
                                 bool read_only) {
     if (!he || index < 0 || index >= he->n_tabs) return;
     HexEditorTab *tab = &he->tabs[index];
-    tab->data = data;
-    tab->size = size;
-    tab->read_only = read_only;
+    tab->mem.data = data;
+    tab->mem.size = size;
+    tab->mem.read_only = read_only;
     if (he->cur_tab == tab) hex_update_cur_tab(he);   /* selection, Write button */
     if (he->visible) hex_tab_rebuild(tab);            /* else show() rebuilds every tab */
 }
@@ -472,29 +376,25 @@ static void on_write_clicked(GtkButton *btn, gpointer ud) {
     (void)btn;
     HexEditorGtk *he = ud;
     hex_sync_cur_tab(he);
-    if (!he->has_selection || !he->cur_tab || he->cur_tab->read_only) return;
+    if (!he->has_selection || !he->cur_tab || he->cur_tab->mem.read_only) return;
 
-    const char *text = gtk_entry_get_text(GTK_ENTRY(he->value_entry));
-    char *end = NULL;
-    uint32_t val = (uint32_t)strtoul(text, &end, 16);
-    if (end == text || val > 0xFF) {
+    uint8_t val;
+    if (!hex_parse_value(gtk_entry_get_text(GTK_ENTRY(he->value_entry)), &val)) {
         gtk_label_set_text(GTK_LABEL(he->status_label), "Invalid hex value");
         return;
     }
 
-    if (hex_write_byte(he, he->selected_addr, (uint8_t)val)) {
+    if (hex_write(&he->cur_tab->mem, he->selected_addr, val)) {
         char status[64];
-        snprintf(status, sizeof(status), "Wrote $%02X to $%04X",
-                 (uint8_t)val, he->selected_addr);
+        snprintf(status, sizeof(status), "Wrote $%02X to $%04X", val, he->selected_addr);
         gtk_label_set_text(GTK_LABEL(he->status_label), status);
 
         /* In-place update so scroll is preserved */
         hex_tab_update(he->cur_tab);
 
         /* Re-select the byte */
-        uint32_t off = he->selected_addr - he->cur_tab->base_addr;
-        int line = (int)(off / HEX_LINE_BYTES);
-        int bi   = (int)(off % HEX_LINE_BYTES);
+        int line = hex_line_of(&he->cur_tab->mem, he->selected_addr);
+        int bi   = hex_byte_of(&he->cur_tab->mem, he->selected_addr);
         hex_tab_highlight_byte(he->cur_tab, line, bi);
         hex_tab_place_cursor(he->cur_tab, line, bi, he->edit_nibble);
     }
@@ -508,27 +408,19 @@ static void on_value_activate(GtkEntry *entry, gpointer ud) {
 static void on_goto_activate(GtkEntry *entry, gpointer ud) {
     HexEditorGtk *he = ud;
     hex_sync_cur_tab(he);
-    const char *text = gtk_entry_get_text(entry);
-    uint32_t addr = (uint32_t)strtoul(text, NULL, 16);
-
-    if (!he->cur_tab || !he->cur_tab->data || he->cur_tab->size == 0) {
+    uint32_t addr;
+    char msg[64];
+    if (!he->cur_tab) {
         gtk_label_set_text(GTK_LABEL(he->status_label), "No data to navigate");
         return;
     }
-
-    uint32_t base = he->cur_tab->base_addr;
-    uint32_t end  = base + (uint32_t)he->cur_tab->size;
-    if (addr < base || addr >= end) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "Address $%04X out of range ($%04X-$%04X)",
-                 addr, base, end - 1);
+    if (!hex_parse_goto(&he->cur_tab->mem, gtk_entry_get_text(entry), &addr, msg, sizeof msg)) {
         gtk_label_set_text(GTK_LABEL(he->status_label), msg);
         return;
     }
 
-    uint32_t off = addr - base;
-    int line = (int)(off / HEX_LINE_BYTES);
-    int bi   = (int)(off % HEX_LINE_BYTES);
+    int line = hex_line_of(&he->cur_tab->mem, addr);
+    int bi   = hex_byte_of(&he->cur_tab->mem, addr);
 
     GtkTextIter iter;
     gtk_text_buffer_get_iter_at_line_offset(he->cur_tab->buf, &iter, line,
@@ -543,17 +435,11 @@ static void on_goto_activate(GtkEntry *entry, gpointer ud) {
 
 /* Move the selection by `delta` bytes if the result stays in range. */
 static void hex_move_selection(HexEditorGtk *he, int32_t delta, bool scroll) {
-    uint32_t base = he->cur_tab->base_addr;
-    uint32_t size = (uint32_t)he->cur_tab->size;
+    uint32_t new_addr;
+    if (!hex_step(&he->cur_tab->mem, he->selected_addr, delta, &new_addr)) return;
 
-    if (delta < 0 && he->selected_addr - base < (uint32_t)(-delta)) return;
-    uint32_t new_addr = he->selected_addr + (uint32_t)delta;
-    if (new_addr - base >= size) return;
-
-    uint32_t off = new_addr - base;
-    int line = (int)(off / HEX_LINE_BYTES);
-    int bi   = (int)(off % HEX_LINE_BYTES);
-    hex_select_byte(he, line, bi, new_addr);
+    int line = hex_line_of(&he->cur_tab->mem, new_addr);
+    hex_select_byte(he, line, hex_byte_of(&he->cur_tab->mem, new_addr), new_addr);
 
     if (scroll) {
         GtkTextIter iter;
@@ -564,38 +450,28 @@ static void hex_move_selection(HexEditorGtk *he, int32_t delta, bool scroll) {
 }
 
 static void hex_move_cursor_digit(HexEditorGtk *he, int32_t delta) {
-    uint32_t base = he->cur_tab->base_addr;
-    int32_t digit = (int32_t)((he->selected_addr - base) * 2u)
-                    + he->edit_nibble + delta;
-    int32_t max_digit = (int32_t)(he->cur_tab->size * 2u) - 1;
-
-    if (digit < 0 || digit > max_digit) return;
-
-    uint32_t new_addr = base + (uint32_t)(digit / 2);
-    int32_t byte_delta = (int32_t)(new_addr - base)
-                         - (int32_t)(he->selected_addr - base);
-    he->edit_nibble = digit & 1;
-    hex_move_selection(he, byte_delta, false);
+    uint32_t new_addr;
+    int nibble;
+    if (!hex_step_digit(&he->cur_tab->mem, he->selected_addr, he->edit_nibble, delta,
+                        &new_addr, &nibble)) return;
+    he->edit_nibble = nibble;
+    hex_move_selection(he, (int32_t)(new_addr - he->selected_addr), false);
 }
 
 static void hex_edit_selected_nibble(HexEditorGtk *he, int nibble_val) {
-    if (!he->cur_tab || !he->cur_tab->data)
+    if (!he->cur_tab || !he->cur_tab->mem.data)
         return;
-    if (he->cur_tab->read_only) {
+    if (he->cur_tab->mem.read_only) {
         gtk_label_set_text(GTK_LABEL(he->status_label), "Read-only memory");
         return;
     }
 
-    uint8_t old_val = hex_read_byte(he);
-    uint8_t new_val = he->edit_nibble == 0
-        ? (uint8_t)((old_val & 0x0Fu) | (uint8_t)(nibble_val << 4))
-        : (uint8_t)((old_val & 0xF0u) | (uint8_t)nibble_val);
-
-    if (!hex_write_byte(he, he->selected_addr, new_val))
+    uint8_t new_val = hex_set_nibble(hex_read_byte(he), he->edit_nibble, nibble_val);
+    if (!hex_write(&he->cur_tab->mem, he->selected_addr, new_val))
         return;
 
     uint32_t written_addr = he->selected_addr;
-    uint32_t off = he->selected_addr - he->cur_tab->base_addr;
+    uint32_t off = he->selected_addr - he->cur_tab->mem.base_addr;
     int line = (int)(off / HEX_LINE_BYTES);
     int bi   = (int)(off % HEX_LINE_BYTES);
     hex_tab_update(he->cur_tab);
@@ -603,7 +479,7 @@ static void hex_edit_selected_nibble(HexEditorGtk *he, int nibble_val) {
     if (he->edit_nibble == 0) {
         he->edit_nibble = 1;
         hex_select_byte(he, line, bi, he->selected_addr);
-    } else if (off + 1 < he->cur_tab->size) {
+    } else if (off + 1 < he->cur_tab->mem.size) {
         he->edit_nibble = 0;
         hex_move_selection(he, 1, true);
     } else {
@@ -636,10 +512,10 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
 
     hex_sync_cur_tab(he);
 
-    if (!he->has_selection || !he->cur_tab || !he->cur_tab->data)
+    if (!he->has_selection || !he->cur_tab || !he->cur_tab->mem.data)
         return FALSE;
 
-    int digit = hex_digit_value(ev->keyval);
+    int digit = hex_digit_value(gdk_keyval_to_unicode(ev->keyval));
     if (digit >= 0) {
         hex_edit_selected_nibble(he, digit);
         return TRUE;
@@ -721,24 +597,16 @@ static GtkWidget *hex_create_tab_view(HexEditorGtk *he, HexEditorTab *tab) {
 
 /* Initialize one tab's data source, build its view, rebuild its contents,
  * and append it to the notebook. */
-static void hex_editor_add_tab(HexEditorGtk *he, const char *label,
-                                const uint8_t *data, size_t size,
-                                bool read_only, uint32_t base_addr) {
+static void hex_editor_add_tab(HexEditorGtk *he, const HexRegion *region) {
     if (he->n_tabs >= HEX_MAX_TABS) return;
     HexEditorTab *tab = &he->tabs[he->n_tabs++];
-    *tab = (HexEditorTab){
-        .label     = label,
-        .data      = data,
-        .size      = size,
-        .read_only = read_only,
-        .base_addr = base_addr,
-    };
+    *tab = (HexEditorTab){ .mem = *region };
     hex_create_tab_view(he, tab);
     /* Don't populate the buffer here - hex_editor_gtk_show() rebuilds all tabs
      * on first display; building large regions now would queue thousands of
      * GTK repaint events that starve the GL renderer before it's ready. */
     gtk_notebook_append_page(GTK_NOTEBOOK(he->notebook), tab->scrolled,
-                              gtk_label_new(tab->label));
+                              gtk_label_new(tab->mem.label));
 }
 
 /* ── Public API ──────────────────────────────────────────────────────────── */
@@ -773,9 +641,7 @@ HexEditorGtk *hex_editor_gtk_create(const HexRegion *regions, int n_regions) {
     gtk_box_pack_start(GTK_BOX(vbox), he->notebook, TRUE, TRUE, 0);
 
     for (int i = 0; i < n_regions; i++)
-        hex_editor_add_tab(he, regions[i].label, regions[i].data,
-                           regions[i].size, regions[i].read_only,
-                           regions[i].base_addr);
+        hex_editor_add_tab(he, &regions[i]);
 
     /* ── Bottom control bar ── */
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -848,7 +714,7 @@ void hex_editor_gtk_show(HexEditorGtk *he) {
 
     /* Rebuild all tabs with fresh data, preserving scroll positions */
     for (int i = 0; i < he->n_tabs; i++) {
-        if (!he->tabs[i].data) continue;
+        if (!he->tabs[i].mem.data) continue;
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(
             GTK_SCROLLED_WINDOW(he->tabs[i].scrolled));
         double saved = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
@@ -880,8 +746,8 @@ void hex_editor_gtk_refresh(HexEditorGtk *he) {
         /* On skip frames, just restore the selection highlight if any. */
         if (he->has_selection && he->cur_tab) {
             HexEditorTab *sel_tab = he->cur_tab;
-            uint32_t off = he->selected_addr - sel_tab->base_addr;
-            if (off < sel_tab->size) {
+            uint32_t off = he->selected_addr - sel_tab->mem.base_addr;
+            if (off < sel_tab->mem.size) {
                 int line = (int)(off / HEX_LINE_BYTES);
                 int bi   = (int)(off % HEX_LINE_BYTES);
                 hex_tab_highlight_byte(sel_tab, line, bi);
@@ -896,15 +762,15 @@ void hex_editor_gtk_refresh(HexEditorGtk *he) {
      * changed lines are replaced. */
     for (int i = 0; i < he->n_tabs; i++) {
         HexEditorTab *tab = &he->tabs[i];
-        if (!tab->data || tab->read_only) continue;
+        if (!tab->mem.data || tab->mem.read_only) continue;
         hex_tab_update(tab);
     }
 
     /* Restore selection highlight on the active tab */
     if (he->has_selection && he->cur_tab) {
         HexEditorTab *sel_tab = he->cur_tab;
-        uint32_t off = he->selected_addr - sel_tab->base_addr;
-        if (off < sel_tab->size) {
+        uint32_t off = he->selected_addr - sel_tab->mem.base_addr;
+        if (off < sel_tab->mem.size) {
             int line = (int)(off / HEX_LINE_BYTES);
             int bi   = (int)(off % HEX_LINE_BYTES);
             hex_tab_highlight_byte(sel_tab, line, bi);

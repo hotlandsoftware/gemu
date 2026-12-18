@@ -6,7 +6,7 @@
 #include "gemu_menubar_sdl.h"
 #include "gemu_display_priv.h"
 #include "gemu/menu.h"
-#include "vgafont16.h"
+#include "gemu/sdl_draw.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <strings.h>
@@ -21,8 +21,8 @@
 #  define getcwd _getcwd
 #endif
 
-#define GLYPH_W   8
-#define GLYPH_H   16
+#define GLYPH_W   GEMU_SDL_GLYPH_W
+#define GLYPH_H   GEMU_SDL_GLYPH_H
 #define MAX_DEPTH 4                 /* bar menu + 3 submenu levels */
 #define MAX_FILES 4096
 
@@ -100,43 +100,11 @@ struct GemuMenubar {
 
 /* ── Drawing helpers ─────────────────────────────────────────────────────── */
 
-static void set_color(SDL_Renderer *r, uint32_t rgb) {
-    SDL_SetRenderDrawColor(r, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb, 255);
-}
-
-static void fill(SDL_Renderer *r, int x, int y, int w, int h, uint32_t rgb) {
-    set_color(r, rgb);
-    SDL_RenderFillRect(r, &(SDL_Rect){ x, y, w, h });
-}
-
-static void frame(SDL_Renderer *r, SDL_Rect rc, uint32_t rgb, int t) {
-    fill(r, rc.x, rc.y, rc.w, t, rgb);
-    fill(r, rc.x, rc.y + rc.h - t, rc.w, t, rgb);
-    fill(r, rc.x, rc.y, t, rc.h, rgb);
-    fill(r, rc.x + rc.w - t, rc.y, t, rc.h, rgb);
-}
-
-/* Font atlas: 16x16 glyphs of 8x16, white on transparent. */
+/* The font (gemu/sdl_draw.h), made again for another renderer. */
 static void ensure_font(GemuMenubar *mb, SDL_Renderer *r) {
     if (mb->font && mb->font_owner == r) return;
     if (mb->font) SDL_DestroyTexture(mb->font);
-    mb->font = NULL;
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 16 * GLYPH_W, 16 * GLYPH_H, 32,
-                                                    SDL_PIXELFORMAT_ARGB8888);
-    if (!s) return;
-    uint32_t *px = s->pixels;
-    int pitch = s->pitch / 4;
-    for (int ch = 0; ch < 256; ch++)
-        for (int y = 0; y < GLYPH_H; y++)
-            for (int x = 0; x < GLYPH_W; x++)
-                px[((ch / 16) * GLYPH_H + y) * pitch + (ch % 16) * GLYPH_W + x] =
-                    (vgafont16[ch * 16 + y] & (0x80 >> x)) ? 0xFFFFFFFFu : 0;
-    mb->font = SDL_CreateTextureFromSurface(r, s);
-    SDL_FreeSurface(s);
-    if (mb->font) {
-        SDL_SetTextureBlendMode(mb->font, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(mb->font, SDL_ScaleModeNearest);
-    }
+    mb->font = gemu_sdl_font(r);
     mb->font_owner = r;
 }
 
@@ -145,26 +113,18 @@ static int text_w(const GemuMenubar *mb, const char *s) {
 }
 
 static void text(GemuMenubar *mb, SDL_Renderer *r, int x, int y, const char *s, uint32_t rgb) {
-    if (!mb->font) return;
-    SDL_SetTextureColorMod(mb->font, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb);
-    int sc = mb->scale;
-    for (; *s; s++, x += GLYPH_W * sc) {
-        unsigned ch = (unsigned char)*s;
-        SDL_Rect src = { (int)(ch % 16) * GLYPH_W, (int)(ch / 16) * GLYPH_H, GLYPH_W, GLYPH_H };
-        SDL_Rect dst = { x, y, GLYPH_W * sc, GLYPH_H * sc };
-        SDL_RenderCopy(r, mb->font, &src, &dst);
-    }
+    gemu_sdl_text(r, mb->font, x, y, s, 0, mb->scale, rgb);
 }
 
 /* Dotted rectangle (the Windows focus indicator). */
 static void dotted_frame(SDL_Renderer *r, SDL_Rect rc, uint32_t rgb, int t) {
     for (int x = rc.x; x < rc.x + rc.w; x += 2 * t) {
-        fill(r, x, rc.y, t, t, rgb);
-        fill(r, x, rc.y + rc.h - t, t, t, rgb);
+        gemu_sdl_fill(r, x, rc.y, t, t, rgb);
+        gemu_sdl_fill(r, x, rc.y + rc.h - t, t, t, rgb);
     }
     for (int y = rc.y; y < rc.y + rc.h; y += 2 * t) {
-        fill(r, rc.x, y, t, t, rgb);
-        fill(r, rc.x + rc.w - t, y, t, t, rgb);
+        gemu_sdl_fill(r, rc.x, y, t, t, rgb);
+        gemu_sdl_fill(r, rc.x + rc.w - t, y, t, t, rgb);
     }
 }
 
@@ -173,16 +133,16 @@ static void dotted_frame(SDL_Renderer *r, SDL_Rect rc, uint32_t rgb, int t) {
  * focus rectangle around the label. */
 static void button(GemuMenubar *mb, SDL_Renderer *r, SDL_Rect rc, const char *label, bool focus) {
     int t = mb->scale, b = focus ? 2 * t : t;
-    fill(r, rc.x + t, rc.y, rc.w - 2 * t, b, 0x000000);              /* outline */
-    fill(r, rc.x + t, rc.y + rc.h - b, rc.w - 2 * t, b, 0x000000);
-    fill(r, rc.x, rc.y + t, b, rc.h - 2 * t, 0x000000);
-    fill(r, rc.x + rc.w - b, rc.y + t, b, rc.h - 2 * t, 0x000000);
+    gemu_sdl_fill(r, rc.x + t, rc.y, rc.w - 2 * t, b, 0x000000);              /* outline */
+    gemu_sdl_fill(r, rc.x + t, rc.y + rc.h - b, rc.w - 2 * t, b, 0x000000);
+    gemu_sdl_fill(r, rc.x, rc.y + t, b, rc.h - 2 * t, 0x000000);
+    gemu_sdl_fill(r, rc.x + rc.w - b, rc.y + t, b, rc.h - 2 * t, 0x000000);
     SDL_Rect in = { rc.x + b, rc.y + b, rc.w - 2 * b, rc.h - 2 * b };
-    fill(r, in.x, in.y, in.w, in.h, C_BTN_FACE);
-    fill(r, in.x, in.y, in.w - t, 2 * t, C_BTN_LIGHT);               /* bevel */
-    fill(r, in.x, in.y, 2 * t, in.h - t, C_BTN_LIGHT);
-    fill(r, in.x + t, in.y + in.h - 2 * t, in.w - t, 2 * t, C_BTN_DARK);
-    fill(r, in.x + in.w - 2 * t, in.y + t, 2 * t, in.h - t, C_BTN_DARK);
+    gemu_sdl_fill(r, in.x, in.y, in.w, in.h, C_BTN_FACE);
+    gemu_sdl_fill(r, in.x, in.y, in.w - t, 2 * t, C_BTN_LIGHT);               /* bevel */
+    gemu_sdl_fill(r, in.x, in.y, 2 * t, in.h - t, C_BTN_LIGHT);
+    gemu_sdl_fill(r, in.x + t, in.y + in.h - 2 * t, in.w - t, 2 * t, C_BTN_DARK);
+    gemu_sdl_fill(r, in.x + in.w - 2 * t, in.y + t, 2 * t, in.h - t, C_BTN_DARK);
     int tw = text_w(mb, label), tx = rc.x + (rc.w - tw) / 2;
     int ty = rc.y + (rc.h - GLYPH_H * t) / 2;
     text(mb, r, tx, ty, label, C_MENU_FG);
@@ -333,18 +293,18 @@ static void draw_level(GemuMenubar *mb, SDL_Renderer *r, Level *lv, int x, int y
     if (y < 0) y = 0;
     lv->rect = (SDL_Rect){ x, y, w, h };
 
-    fill(r, x + 3 * sc, y + 3 * sc, w, h, C_SHADOW);            /* drop shadow */
-    fill(r, x, y, w, h, C_MENU_BG);
-    frame(r, lv->rect, C_BORDER, sc);
+    gemu_sdl_fill(r, x + 3 * sc, y + 3 * sc, w, h, C_SHADOW);            /* drop shadow */
+    gemu_sdl_fill(r, x, y, w, h, C_MENU_BG);
+    gemu_sdl_frame(r, lv->rect, C_BORDER, sc);
     int iy = y + sc;
     for (int i = 0; i < m->n; i++) {
         const GemuMenuItem *it = &m->items[i];
         int ih = item_h(mb, it);
         if (it->type == GEMU_MENU_SEPARATOR) {
-            fill(r, x + 4 * sc, iy + ih / 2, w - 8 * sc, sc, C_MENU_DIS);
+            gemu_sdl_fill(r, x + 4 * sc, iy + ih / 2, w - 8 * sc, sc, C_MENU_DIS);
         } else {
             bool en = gemu_menu_item_enabled(it), hi = i == lv->sel && en;
-            if (hi) fill(r, x + sc, iy, w - 2 * sc, ih, C_MENU_HI);
+            if (hi) gemu_sdl_fill(r, x + sc, iy, w - 2 * sc, ih, C_MENU_HI);
             uint32_t fg = !en ? C_MENU_DIS : hi ? C_MENU_HIFG : C_MENU_FG;
             int ty = iy + 2 * sc;
             if (gemu_menu_item_checked(it))
@@ -374,20 +334,20 @@ static void draw_dialog_frame(GemuMenubar *mb, SDL_Renderer *r, int w, int h) {
     /* Windows 3.1 dialog frame, drawn outside dlg_rect: black outline, a
      * grey border band, then a black line around the title and client. */
     int fw = 5 * sc;
-    fill(r, x - fw, y - fw, w + 2 * fw, h + 2 * fw, 0x000000);
-    fill(r, x - fw + sc, y - fw + sc, w + 2 * fw - 2 * sc, h + 2 * fw - 2 * sc, C_DLG_FRAME);
-    frame(r, (SDL_Rect){ x - sc, y - sc, w + 2 * sc, h + 2 * sc }, 0x000000, sc);
-    fill(r, x, y, w, h, C_DLG_BG);
+    gemu_sdl_fill(r, x - fw, y - fw, w + 2 * fw, h + 2 * fw, 0x000000);
+    gemu_sdl_fill(r, x - fw + sc, y - fw + sc, w + 2 * fw - 2 * sc, h + 2 * fw - 2 * sc, C_DLG_FRAME);
+    gemu_sdl_frame(r, (SDL_Rect){ x - sc, y - sc, w + 2 * sc, h + 2 * sc }, 0x000000, sc);
+    gemu_sdl_fill(r, x, y, w, h, C_DLG_BG);
     int th = (GLYPH_H + 6) * sc;
-    fill(r, x, y, w, th, C_DLG_TITLE);
-    fill(r, x, y + th, w, sc, 0x000000);
+    gemu_sdl_fill(r, x, y, w, th, C_DLG_TITLE);
+    gemu_sdl_fill(r, x, y + th, w, sc, 0x000000);
     /* system-menu box: grey square with the "spacebar" dash */
-    fill(r, x, y, th, th, C_DLG_FRAME);
-    fill(r, x + th, y, sc, th, 0x000000);
+    gemu_sdl_fill(r, x, y, th, th, C_DLG_FRAME);
+    gemu_sdl_fill(r, x + th, y, sc, th, 0x000000);
     int dw = th / 2, dx = x + (th - dw) / 2, dy = y + th / 2 - sc;
-    fill(r, dx + sc, dy + sc, dw, 3 * sc, C_BTN_DARK);
-    fill(r, dx, dy, dw, 3 * sc, C_BTN_LIGHT);
-    frame(r, (SDL_Rect){ dx, dy, dw, 3 * sc }, 0x000000, sc);
+    gemu_sdl_fill(r, dx + sc, dy + sc, dw, 3 * sc, C_BTN_DARK);
+    gemu_sdl_fill(r, dx, dy, dw, 3 * sc, C_BTN_LIGHT);
+    gemu_sdl_frame(r, (SDL_Rect){ dx, dy, dw, 3 * sc }, 0x000000, sc);
     text(mb, r, x + th + (w - th - text_w(mb, mb->dlg_title)) / 2, y + 3 * sc,
          mb->dlg_title, C_DLG_TITLEFG);
 }
@@ -441,14 +401,14 @@ static void draw_file(GemuMenubar *mb, SDL_Renderer *r) {
     y += lh + 6 * sc;
 
     mb->list_rect = (SDL_Rect){ x, y, cw, rows * lh };
-    fill(r, x, y, cw, rows * lh, 0xFFFFFF);
-    frame(r, (SDL_Rect){ x - sc, y - sc, cw + 2 * sc, rows * lh + 2 * sc }, 0x000000, sc);
+    gemu_sdl_fill(r, x, y, cw, rows * lh, 0xFFFFFF);
+    gemu_sdl_frame(r, (SDL_Rect){ x - sc, y - sc, cw + 2 * sc, rows * lh + 2 * sc }, 0x000000, sc);
     if (mb->file_sel < mb->file_top) mb->file_top = mb->file_sel;
     if (mb->file_sel >= mb->file_top + rows) mb->file_top = mb->file_sel - rows + 1;
     for (int i = 0; i < rows && mb->file_top + i < mb->n_files; i++) {
         const FileEntry *f = &mb->files[mb->file_top + i];
         bool hi = mb->file_top + i == mb->file_sel;
-        if (hi) fill(r, x, y + i * lh, cw, lh, C_MENU_HI);
+        if (hi) gemu_sdl_fill(r, x, y + i * lh, cw, lh, C_MENU_HI);
         char name[300];
         snprintf(name, sizeof(name), "%s%s", f->name, f->dir ? "/" : "");
         if ((int)strlen(name) > maxc - 1) name[maxc - 1] = '\0';
@@ -474,15 +434,15 @@ void gemu_menubar_render(GemuMenubar *mb, SDL_Renderer *r) {
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 
     int sc = mb->scale, bh = gemu_menubar_height(mb->out_h);
-    fill(r, 0, 0, mb->out_w, bh, C_BAR_BG);
+    gemu_sdl_fill(r, 0, 0, mb->out_w, bh, C_BAR_BG);
     int x = 4 * sc;
     mb->n_titles = 0;
     for (int i = 0; mb->bar && i < mb->bar->n && i < 16; i++) {
         const char *t = mb->bar->items[i].label;
         int w = text_w(mb, t) + 12 * sc;
         mb->title_rect[i] = (SDL_Rect){ x, 0, w, bh };
-        if (i == mb->open)       fill(r, x, 0, w, bh, C_BAR_HI);
-        else if (i == mb->hover) fill(r, x, 0, w, bh, C_BAR_HOVER);
+        if (i == mb->open)       gemu_sdl_fill(r, x, 0, w, bh, C_BAR_HI);
+        else if (i == mb->hover) gemu_sdl_fill(r, x, 0, w, bh, C_BAR_HOVER);
         text(mb, r, x + 6 * sc, 2 * sc, t, C_BAR_FG);
         x += w;
         mb->n_titles++;

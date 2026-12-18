@@ -177,13 +177,18 @@ const char *gemu_input_action_label(const char *name) {
     return name;
 }
 
-void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len) {
-    if (i < 0 || i >= s->n_actions) { snprintf(buf, len, "%s", ""); return; }
+void gemu_action_key(const char *ini_section, const GemuActionDef *def,
+                     char *buf, size_t len) {
     char val[64];
-    if (gemu_ini_read(s->ini_section, s->actions[i].name, val, sizeof(val)))
+    if (ini_section && gemu_ini_read(ini_section, def->name, val, sizeof(val)))
         snprintf(buf, len, "%s", val);
     else
-        snprintf(buf, len, "%s", s->actions[i].default_key ? s->actions[i].default_key : "");
+        snprintf(buf, len, "%s", def->default_key ? def->default_key : "");
+}
+
+void gemu_input_key(const GemuInputSet *s, int i, char *buf, size_t len) {
+    if (i < 0 || i >= s->n_actions) { snprintf(buf, len, "%s", ""); return; }
+    gemu_action_key(s->ini_section, &s->actions[i], buf, len);
 }
 
 bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name) {
@@ -191,10 +196,8 @@ bool gemu_input_set_key(const GemuInputSet *s, int i, const char *name) {
     return gemu_ini_write(s->ini_section, s->actions[i].name, name ? name : "");
 }
 
-/* An action's controller binding, as SDL's window reads it: gemu.ini's
- * (even empty: unbound), else the default */
-static void action_controller(const char *ini_section, const GemuActionDef *def,
-                              char *buf, size_t len) {
+void gemu_action_controller(const char *ini_section, const GemuActionDef *def,
+                            char *buf, size_t len) {
     char key[96], val[64];
     snprintf(key, sizeof(key), "%s.controller", def->name);
     if (ini_section && gemu_ini_read(ini_section, key, val, sizeof(val))) {
@@ -207,7 +210,7 @@ static void action_controller(const char *ini_section, const GemuActionDef *def,
 
 void gemu_input_controller(const GemuInputSet *s, int i, char *buf, size_t len) {
     if (i < 0 || i >= s->n_actions) { snprintf(buf, len, "%s", ""); return; }
-    action_controller(s->ini_section, &s->actions[i], buf, len);
+    gemu_action_controller(s->ini_section, &s->actions[i], buf, len);
 }
 
 bool gemu_input_set_controller(const GemuInputSet *s, int i, const char *name) {
@@ -225,7 +228,7 @@ void gemu_pad_bindings_build(GemuPadBindings *pb, const GemuActionDef *actions,
     pb->n = 0;
     for (int i = 0; i < n_actions && pb->n < GEMU_PAD_MAX_BINDINGS; i++) {
         char name[64];
-        action_controller(ini_section, &actions[i], name, sizeof(name));
+        gemu_action_controller(ini_section, &actions[i], name, sizeof(name));
         GemuPadInput in;
         if (gemu_gamepad_parse(name, &in)) {
             pb->bindings[pb->n].in  = in;

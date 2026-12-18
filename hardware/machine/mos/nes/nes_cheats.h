@@ -29,6 +29,21 @@ typedef struct NesCheats {
 bool nes_gg_decode(const char *code, uint16_t *addr, uint8_t *val, uint8_t *cmp, bool *has_cmp);
 bool nes_gg_encode(uint16_t addr, uint8_t val, int cmp, char out[9]);
 
+/* What the Game Genie windows show and edit (one copy for GTK, SDL, Win32):
+ *   describe  the patch code makes, "$8123 = $05" or "$8123 = $05 if $A0"
+ *             ("" when it isn't a code)
+ *   split     code's Address/Value/Compare boxes, in hex (cmp "" without
+ *             one); false when it isn't a code
+ *   join      the code for those boxes; false while Address or Value is
+ *             empty, or with *err set for an address outside $8000-$FFFF
+ *   normalize text (say, typed into the Name box) as a code, upper case;
+ *             false when it isn't one */
+void nes_gg_describe(const char *code, char *out, size_t len);
+bool nes_gg_split(const char *code, char addr[5], char val[3], char cmp[3]);
+bool nes_gg_join(const char *addr, const char *val, const char *cmp, char code[9],
+                 const char **err);
+bool nes_gg_normalize(const char *text, char code[9]);
+
 /* Loads path (if it exists).  changed is called after every edit. */
 void nes_cheats_init(NesCheats *c, const char *path, void (*changed)(void *ud), void *ud);
 

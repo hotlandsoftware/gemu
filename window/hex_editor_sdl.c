@@ -16,7 +16,7 @@
  */
 #if !defined(_WIN32)
 #include "hex_editor.h"
-#include "vgafont16.h"
+#include "gemu/sdl_draw.h"
 #include <SDL2/SDL.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -24,8 +24,8 @@
 #include <string.h>
 
 #define HEX_MAX_TABS   8
-#define GLYPH_W        8
-#define GLYPH_H        16
+#define GLYPH_W   GEMU_SDL_GLYPH_W
+#define GLYPH_H   GEMU_SDL_GLYPH_H
 #define LINE_BYTES     16
 #define TAB_H          (GLYPH_H + 8)
 #define STATUS_H       (GLYPH_H + 8)
@@ -68,35 +68,8 @@ struct HexEditorSdl {
 
 /* ── Drawing ─────────────────────────────────────────────────────────────── */
 
-static void fill(SDL_Renderer *r, int x, int y, int w, int h, uint32_t rgb) {
-    SDL_SetRenderDrawColor(r, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb, 255);
-    SDL_RenderFillRect(r, &(SDL_Rect){ x, y, w, h });
-}
-
 static void text(HexEditorSdl *he, int x, int y, const char *s, uint32_t rgb) {
-    SDL_SetTextureColorMod(he->font, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb);
-    for (; *s; s++, x += GLYPH_W) {
-        unsigned ch = (unsigned char)*s;
-        SDL_Rect src = { (int)(ch % 16) * GLYPH_W, (int)(ch / 16) * GLYPH_H, GLYPH_W, GLYPH_H };
-        SDL_RenderCopy(he->ren, he->font, &src, &(SDL_Rect){ x, y, GLYPH_W, GLYPH_H });
-    }
-}
-
-static bool make_font(HexEditorSdl *he) {
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 16 * GLYPH_W, 16 * GLYPH_H, 32,
-                                                    SDL_PIXELFORMAT_ARGB8888);
-    if (!s) return false;
-    uint32_t *px = s->pixels;
-    int pitch = s->pitch / 4;
-    for (int ch = 0; ch < 256; ch++)
-        for (int y = 0; y < GLYPH_H; y++)
-            for (int x = 0; x < GLYPH_W; x++)
-                px[((ch / 16) * GLYPH_H + y) * pitch + (ch % 16) * GLYPH_W + x] =
-                    (vgafont16[ch * 16 + y] & (0x80 >> x)) ? 0xFFFFFFFFu : 0;
-    he->font = SDL_CreateTextureFromSurface(he->ren, s);
-    SDL_FreeSurface(s);
-    if (he->font) SDL_SetTextureBlendMode(he->font, SDL_BLENDMODE_BLEND);
-    return he->font != NULL;
+    gemu_sdl_text(he->ren, he->font, x, y, s, 0, 1, rgb);
 }
 
 /* Hex lines that fit between the tabs and the status line. */
@@ -125,23 +98,23 @@ static void draw(HexEditorSdl *he) {
     SDL_Renderer *r = he->ren;
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(r, &ow, &oh);
-    fill(r, 0, 0, ow, oh, C_BG);
+    gemu_sdl_fill(r, 0, 0, ow, oh, C_BG);
 
     /* tabs */
-    fill(r, 0, 0, ow, TAB_H, C_FACE);
+    gemu_sdl_fill(r, 0, 0, ow, TAB_H, C_FACE);
     int x = PAD;
     for (int i = 0; i < he->n_tabs; i++) {
         int w = (int)strlen(he->labels[i]) * GLYPH_W + 16;
         he->tab_rect[i] = (SDL_Rect){ x, 2, w, TAB_H - 2 };
         bool cur = i == he->cur;
-        fill(r, x, cur ? 2 : 4, w, TAB_H - (cur ? 2 : 4), cur ? C_BG : C_FACE);
-        fill(r, x, cur ? 2 : 4, w, 1, C_TEXT);                    /* outline */
-        fill(r, x, cur ? 2 : 4, 1, TAB_H, C_TEXT);
-        fill(r, x + w - 1, cur ? 2 : 4, 1, TAB_H, C_TEXT);
+        gemu_sdl_fill(r, x, cur ? 2 : 4, w, TAB_H - (cur ? 2 : 4), cur ? C_BG : C_FACE);
+        gemu_sdl_fill(r, x, cur ? 2 : 4, w, 1, C_TEXT);                    /* outline */
+        gemu_sdl_fill(r, x, cur ? 2 : 4, 1, TAB_H, C_TEXT);
+        gemu_sdl_fill(r, x + w - 1, cur ? 2 : 4, 1, TAB_H, C_TEXT);
         text(he, x + 8, cur ? 6 : 7, he->labels[i], C_TEXT);
         x += w + 2;
     }
-    fill(r, 0, TAB_H - 1, ow, 1, C_TEXT);
+    gemu_sdl_fill(r, 0, TAB_H - 1, ow, 1, C_TEXT);
 
     /* hex view */
     const HexRegion *reg = &he->tabs[he->cur];
@@ -165,10 +138,10 @@ static void draw(HexEditorSdl *he) {
                 snprintf(buf, sizeof(buf), "%02X", v);
                 char asc[2] = { (char)(v >= 0x20 && v < 0x7F ? v : '.'), 0 };
                 if (hi) {
-                    fill(r, hx - 1, y, 2 * GLYPH_W + 2, GLYPH_H, C_HI);
-                    fill(r, ax, y, GLYPH_W, GLYPH_H, C_HI);
+                    gemu_sdl_fill(r, hx - 1, y, 2 * GLYPH_W + 2, GLYPH_H, C_HI);
+                    gemu_sdl_fill(r, ax, y, GLYPH_W, GLYPH_H, C_HI);
                     if (!reg->read_only)   /* which nibble the next digit replaces */
-                        fill(r, hx + (he->low_nibble ? GLYPH_W : 0), y + GLYPH_H - 2, GLYPH_W, 2, C_HITEXT);
+                        gemu_sdl_fill(r, hx + (he->low_nibble ? GLYPH_W : 0), y + GLYPH_H - 2, GLYPH_W, 2, C_HITEXT);
                 }
                 text(he, hx, y, buf, hi ? C_HITEXT : (reg->read_only ? C_RO : C_TEXT));
                 text(he, ax, y, asc, hi ? C_HITEXT : C_DIM);
@@ -178,8 +151,8 @@ static void draw(HexEditorSdl *he) {
 
     /* status line */
     int sy = oh - STATUS_H;
-    fill(r, 0, sy, ow, STATUS_H, C_FACE);
-    fill(r, 0, sy, ow, 1, C_TEXT);
+    gemu_sdl_fill(r, 0, sy, ow, STATUS_H, C_FACE);
+    gemu_sdl_fill(r, 0, sy, ow, 1, C_TEXT);
     char status[200];
     if (he->goto_open) {
         snprintf(status, sizeof(status), "Go to address (hex): %s_   Enter = go, Esc = cancel", he->goto_buf);
@@ -383,7 +356,7 @@ HexEditorSdl *hex_editor_sdl_create(const HexRegion *regions, int n_regions) {
                                TAB_H + ROWS_DEFAULT * GLYPH_H + STATUS_H + 2 * PAD,
                                SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
     he->ren = he->win ? SDL_CreateRenderer(he->win, -1, 0) : NULL;
-    if (!he->ren || !make_font(he)) {
+    if (!he->ren || !(he->font = gemu_sdl_font(he->ren))) {
         hex_editor_sdl_destroy(he);
         return NULL;
     }

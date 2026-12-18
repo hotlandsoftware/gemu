@@ -101,8 +101,6 @@ typedef struct {
 
 /* ── Binding table ───────────────────────────────────────────────────────── */
 
-static const char *default_controller_binding(const GemuActionDef *def);
-
 static void build_bindings(SdlBackend *b) {
     b->n_bindings   = 0;
     b->n_controller_bindings = 0;
@@ -110,11 +108,8 @@ static void build_bindings(SdlBackend *b) {
 
     for (int i = 0; i < b->n_actions && b->n_bindings < SDL_MAX_BINDINGS; i++) {
         const GemuActionDef *def = &b->action_defs[i];
-        char val[64] = "";
-        bool has_key_binding = false;
-        if (b->ini_section)
-            has_key_binding = gemu_ini_read(b->ini_section, def->name, val, sizeof(val));
-        const char *key_name = has_key_binding ? val : def->default_key;
+        char key_name[64];
+        gemu_action_key(b->ini_section, def, key_name, sizeof key_name);
 
         SDL_Keycode kc = SDL_GetKeyFromName(key_name);
         if (kc != SDLK_UNKNOWN) {
@@ -125,18 +120,10 @@ static void build_bindings(SdlBackend *b) {
             if (kc == SDLK_TAB) b->tab_is_action = true;
         }
 
-        char controller_val[64] = "";
-        char controller_key[96];
-        snprintf(controller_key, sizeof(controller_key), "%s.controller", def->name);
-        bool has_controller_binding = false;
-        if (b->ini_section)
-            has_controller_binding = gemu_ini_read(b->ini_section, controller_key,
-                                                   controller_val, sizeof(controller_val));
-        const char *controller_name = has_controller_binding
-                                    ? controller_val
-                                    : default_controller_binding(def);
+        char controller_name[64];
+        gemu_action_controller(b->ini_section, def, controller_name, sizeof controller_name);
 
-        if (controller_name && strncmp(controller_name, "Controller ", 11) == 0 &&
+        if (strncmp(controller_name, "Controller ", 11) == 0 &&
             b->n_controller_bindings < SDL_MAX_BINDINGS) {
             const char *name = controller_name + 11;
             size_t len = strlen(name);
@@ -171,10 +158,6 @@ static void build_bindings(SdlBackend *b) {
             }
         }
     }
-}
-
-static const char *default_controller_binding(const GemuActionDef *def) {
-    return gemu_input_default_controller(def);
 }
 
 static uint32_t key_to_bits(const SdlBackend *b, SDL_Keycode kc) {
@@ -988,7 +971,7 @@ static InputMenu *make_input_menu(const GemuDisplayConfig *cfg) {
         for (int i = 0; i < nb; i++) {
             names[i]               = cfg->actions[i].name;
             defaults[i]            = SDL_GetKeyFromName(cfg->actions[i].default_key);
-            controller_defaults[i] = default_controller_binding(&cfg->actions[i]);
+            controller_defaults[i] = gemu_input_default_controller(&cfg->actions[i]);
         }
         menu = input_menu_create(NULL, nb, names, defaults,
                                  controller_defaults, cfg->ini_section,

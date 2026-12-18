@@ -1,36 +1,20 @@
 /* The Pecom 32 on the core (stage R4), with the stand-in from
- * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
- * runs HEAD's own frame.  Run: ninja check-pecom_core */
+ * tests/data/rca/standin.py.  Run: ninja check-pecom_core */
 #include "../hardware/machine/rca/machine_pecom.c"
 #include "test_env.h"
 #include "rca_harness.h"
 
-#ifdef R_HEAD
-#define CPU(s) (&(s)->cpu)
-#define VIS(s) (&(s)->vis)
-static void frame(RcaPecom32State *s) {       /* HEAD's rca_pecom32_run, one frame */
-    for (unsigned i = 0; i < PECOM32_MCYCLES_PER_FRAME; i++) {
-        pecom_video_timing(s, i);
-        cdp1802_step(&s->cpu);
-    }
-    s->vis.non_display = true;
-    s->cpu.EF[0] = !s->key_ctrl;
-}
-#else
-#define CPU(s) ((s)->cpu)
-#define VIS(s) ((s)->vis)
 static void frame(RcaPecom32State *s) { pecom_frame(s); }
 void pecom_core_checks(void);
-#endif
 
 static void report(RcaPecom32State *s, int frames) {
     printf("%4d", frames);
     hash("ram", s->ram1, 0x1000);
-    hash("page", VIS(s)->page_ram, sizeof VIS(s)->page_ram);
-    hash("char", VIS(s)->char_ram, sizeof VIS(s)->char_ram);
-    cdp1869_render(VIS(s));
-    hash("bitmap", VIS(s)->bitmap, sizeof VIS(s)->bitmap);
-    cpu_report(CPU(s));
+    hash("page", s->vis->page_ram, sizeof s->vis->page_ram);
+    hash("char", s->vis->char_ram, sizeof s->vis->char_ram);
+    cdp1869_render(s->vis);
+    hash("bitmap", s->vis->bitmap, sizeof s->vis->bitmap);
+    cpu_report(s->cpu);
 }
 
 int main(int argc, char **argv) {
@@ -47,14 +31,11 @@ int main(int argc, char **argv) {
     }
     CHECK(s->ram1[0x600] != 0 && !s->boot_mirror);
     rca_pecom32_destroy(s);
-#ifndef R_HEAD
     if (argc < 2) pecom_core_checks();
-#endif
     printf("pecom_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef R_HEAD
 /* The core machine's own checks (stage R4). */
 void pecom_core_checks(void) {
     RcaConfig c = rca_cfg(RCA_MACHINE_PECOM32, RCA_VGA_CDP1869, "pecom.rom", 0);
@@ -120,4 +101,3 @@ void pecom_core_checks(void) {
     rca_pecom32_destroy(t);
     rca_pecom32_destroy(s);
 }
-#endif

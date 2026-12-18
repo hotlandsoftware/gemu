@@ -44,12 +44,8 @@ static void reload(GtkCheatDialog *d) {
     int keep = selected(d);
     gtk_list_store_clear(d->store);
     for (int i = 0; i < c->n; i++) {
-        uint16_t a; uint8_t v, k; bool h;
-        char patch[48] = "";
-        if (nes_gg_decode(c->list[i].code, &a, &v, &k, &h)) {
-            if (h) snprintf(patch, sizeof(patch), "$%04X = $%02X if $%02X", a, v, k);
-            else   snprintf(patch, sizeof(patch), "$%04X = $%02X", a, v);
-        }
+        char patch[48];
+        nes_gg_describe(c->list[i].code, patch, sizeof patch);
         GtkTreeIter it;
         gtk_list_store_append(d->store, &it);
         gtk_list_store_set(d->store, &it, COL_ON, c->list[i].enabled, COL_CODE, c->list[i].code,
@@ -73,13 +69,11 @@ static void on_code_changed(GtkEditable *e, gpointer ud) {
     (void)e;
     GtkCheatDialog *d = ud;
     if (d->syncing) return;
-    uint16_t a; uint8_t v, k; bool h;
-    if (!nes_gg_decode(gtk_entry_get_text(GTK_ENTRY(d->field[F_CODE])), &a, &v, &k, &h)) return;
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%04X", a); set_field(d, F_ADDR, buf);
-    snprintf(buf, sizeof(buf), "%02X", v); set_field(d, F_VAL, buf);
-    if (h) snprintf(buf, sizeof(buf), "%02X", k); else buf[0] = '\0';
-    set_field(d, F_CMP, buf);
+    char a[5], v[3], k[3];
+    if (!nes_gg_split(gtk_entry_get_text(GTK_ENTRY(d->field[F_CODE])), a, v, k)) return;
+    set_field(d, F_ADDR, a);
+    set_field(d, F_VAL, v);
+    set_field(d, F_CMP, k);
 }
 
 static void on_patch_changed(GtkEditable *e, gpointer ud) {
@@ -89,12 +83,10 @@ static void on_patch_changed(GtkEditable *e, gpointer ud) {
     const char *as = gtk_entry_get_text(GTK_ENTRY(d->field[F_ADDR]));
     const char *vs = gtk_entry_get_text(GTK_ENTRY(d->field[F_VAL]));
     const char *cs = gtk_entry_get_text(GTK_ENTRY(d->field[F_CMP]));
-    if (!*as || !*vs) return;
-    unsigned long a = strtoul(as, NULL, 16), v = strtoul(vs, NULL, 16);
-    if (a < 0x8000 || a > 0xFFFF) { set_status(d, "Game Genie codes patch $8000-$FFFF"); return; }
     char code[9];
-    if (nes_gg_encode((uint16_t)a, (uint8_t)v, *cs ? (int)strtoul(cs, NULL, 16) : -1, code))
-        set_field(d, F_CODE, code);
+    const char *err;
+    if (nes_gg_join(as, vs, cs, code, &err)) set_field(d, F_CODE, code);
+    else if (err) set_status(d, err);
 }
 
 static void on_selection(GtkTreeSelection *sel, gpointer ud) {
@@ -121,13 +113,9 @@ static void clear_fields(GtkCheatDialog *d) {
 
 /* The code to add/update: the Code entry, or a code typed into Name. */
 static bool code_to_use(GtkCheatDialog *d) {
-    uint16_t a; uint8_t v, k; bool h;
     if (*gtk_entry_get_text(GTK_ENTRY(d->field[F_CODE]))) return true;
-    const char *name = gtk_entry_get_text(GTK_ENTRY(d->field[F_NAME]));
-    if (nes_gg_decode(name, &a, &v, &k, &h)) {
-        char code[9];
-        snprintf(code, sizeof(code), "%s", name);
-        for (char *p = code; *p; p++) *p = (char)g_ascii_toupper(*p);
+    char code[9];
+    if (nes_gg_normalize(gtk_entry_get_text(GTK_ENTRY(d->field[F_NAME])), code)) {
         set_field(d, F_NAME, "");
         gtk_entry_set_text(GTK_ENTRY(d->field[F_CODE]), code);   /* decodes */
         return true;

@@ -19,15 +19,15 @@
  * in hex_editor_sdl.c.
  */
 #include "cheat_dialog.h"
-#include "vgafont16.h"
+#include "gemu/sdl_draw.h"
 #include <SDL2/SDL.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define GLYPH_W   8
-#define GLYPH_H   16
+#define GLYPH_W   GEMU_SDL_GLYPH_W
+#define GLYPH_H   GEMU_SDL_GLYPH_H
 #define ROW_H     (GLYPH_H + 2)
 #define LIST_ROWS 10
 #define WIN_W     (70 * GLYPH_W)
@@ -77,60 +77,8 @@ static const char *button_label[N_BUTTONS] = { "Add", "Update", "Delete", "Close
 
 /* ── Drawing ─────────────────────────────────────────────────────────────── */
 
-static void fill(SDL_Renderer *r, int x, int y, int w, int h, uint32_t rgb) {
-    SDL_SetRenderDrawColor(r, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb, 255);
-    SDL_RenderFillRect(r, &(SDL_Rect){ x, y, w, h });
-}
-
-static void frame(SDL_Renderer *r, SDL_Rect rc, uint32_t rgb) {
-    fill(r, rc.x, rc.y, rc.w, 1, rgb);
-    fill(r, rc.x, rc.y + rc.h - 1, rc.w, 1, rgb);
-    fill(r, rc.x, rc.y, 1, rc.h, rgb);
-    fill(r, rc.x + rc.w - 1, rc.y, 1, rc.h, rgb);
-}
-
 static void text(SdlCheatDialog *d, int x, int y, const char *s, uint32_t rgb) {
-    SDL_SetTextureColorMod(d->font, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb);
-    for (; *s; s++, x += GLYPH_W) {
-        unsigned ch = (unsigned char)*s;
-        SDL_Rect src = { (int)(ch % 16) * GLYPH_W, (int)(ch / 16) * GLYPH_H, GLYPH_W, GLYPH_H };
-        SDL_RenderCopy(d->ren, d->font, &src, &(SDL_Rect){ x, y, GLYPH_W, GLYPH_H });
-    }
-}
-
-static bool make_font(SdlCheatDialog *d) {
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 16 * GLYPH_W, 16 * GLYPH_H, 32,
-                                                    SDL_PIXELFORMAT_ARGB8888);
-    if (!s) return false;
-    uint32_t *px = s->pixels;
-    int pitch = s->pitch / 4;
-    for (int ch = 0; ch < 256; ch++)
-        for (int y = 0; y < GLYPH_H; y++)
-            for (int x = 0; x < GLYPH_W; x++)
-                px[((ch / 16) * GLYPH_H + y) * pitch + (ch % 16) * GLYPH_W + x] =
-                    (vgafont16[ch * 16 + y] & (0x80 >> x)) ? 0xFFFFFFFFu : 0;
-    d->font = SDL_CreateTextureFromSurface(d->ren, s);
-    SDL_FreeSurface(s);
-    if (d->font) SDL_SetTextureBlendMode(d->font, SDL_BLENDMODE_BLEND);
-    return d->font != NULL;
-}
-
-/* Windows 3.1 push button (as in gemu_menubar_sdl.c, at 1x). */
-static void button(SdlCheatDialog *d, SDL_Rect rc, const char *label, bool dflt) {
-    SDL_Renderer *r = d->ren;
-    int b = dflt ? 2 : 1;
-    fill(r, rc.x + 1, rc.y, rc.w - 2, b, C_TEXT);
-    fill(r, rc.x + 1, rc.y + rc.h - b, rc.w - 2, b, C_TEXT);
-    fill(r, rc.x, rc.y + 1, b, rc.h - 2, C_TEXT);
-    fill(r, rc.x + rc.w - b, rc.y + 1, b, rc.h - 2, C_TEXT);
-    SDL_Rect in = { rc.x + b, rc.y + b, rc.w - 2 * b, rc.h - 2 * b };
-    fill(r, in.x, in.y, in.w, in.h, C_FACE);
-    fill(r, in.x, in.y, in.w - 1, 2, C_LIGHT);
-    fill(r, in.x, in.y, 2, in.h - 1, C_LIGHT);
-    fill(r, in.x + 1, in.y + in.h - 2, in.w - 1, 2, C_DARK);
-    fill(r, in.x + in.w - 2, in.y + 1, 2, in.h - 1, C_DARK);
-    int tw = (int)strlen(label) * GLYPH_W;
-    text(d, rc.x + (rc.w - tw) / 2, rc.y + (rc.h - GLYPH_H) / 2, label, C_TEXT);
+    gemu_sdl_text(d->ren, d->font, x, y, s, 0, 1, rgb);
 }
 
 static int list_y0(void) { return PAD + ROW_H + 2; }   /* below the header row */
@@ -165,15 +113,15 @@ static void draw(SdlCheatDialog *d) {
     NesCheats *c = d->cheats;
     layout(d);
     int H = win_h(d);
-    fill(r, 0, 0, WIN_W, H, C_FACE);
+    gemu_sdl_fill(r, 0, 0, WIN_W, H, C_FACE);
 
     /* the list */
     SDL_Rect L = d->list_rect;
-    fill(r, L.x, L.y, L.w, L.h, C_BG);
-    frame(r, L, d->focus == FOCUS_LIST ? C_HI : C_TEXT);
-    fill(r, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
+    gemu_sdl_fill(r, L.x, L.y, L.w, L.h, C_BG);
+    gemu_sdl_frame(r, L, d->focus == FOCUS_LIST ? C_HI : C_TEXT, 1);
+    gemu_sdl_fill(r, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
     text(d, L.x + 6, L.y + 2, "On  Code      Name", C_TEXT);
-    fill(r, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
+    gemu_sdl_fill(r, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
     if (d->sel >= c->n) d->sel = c->n - 1;
     if (d->sel >= 0 && d->sel < d->top) d->top = d->sel;
     if (d->sel >= d->top + LIST_ROWS) d->top = d->sel - LIST_ROWS + 1;
@@ -182,15 +130,15 @@ static void draw(SdlCheatDialog *d) {
     for (int row = 0; row < LIST_ROWS && d->top + row < c->n; row++) {
         int i = d->top + row, y = list_y0() + row * ROW_H;
         bool hi = i == d->sel;
-        if (hi) fill(r, L.x + 1, y, L.w - 2, ROW_H, C_HI);
+        if (hi) gemu_sdl_fill(r, L.x + 1, y, L.w - 2, ROW_H, C_HI);
         uint32_t fg = hi ? C_HITEXT : C_TEXT;
         SDL_Rect box = { L.x + 8, y + 3, 12, 12 };          /* checkbox */
-        fill(r, box.x, box.y, box.w, box.h, C_BG);
-        frame(r, box, C_TEXT);
+        gemu_sdl_fill(r, box.x, box.y, box.w, box.h, C_BG);
+        gemu_sdl_frame(r, box, C_TEXT, 1);
         if (c->list[i].enabled) {                            /* the 3.1 "X" check */
             for (int k = 2; k < 10; k++) {
-                fill(r, box.x + k, box.y + k, 1, 1, C_TEXT);
-                fill(r, box.x + 11 - k, box.y + k, 1, 1, C_TEXT);
+                gemu_sdl_fill(r, box.x + k, box.y + k, 1, 1, C_TEXT);
+                gemu_sdl_fill(r, box.x + 11 - k, box.y + k, 1, 1, C_TEXT);
             }
         }
         text(d, L.x + 6 + 4 * GLYPH_W, y + 1, c->list[i].code, fg);
@@ -204,23 +152,23 @@ static void draw(SdlCheatDialog *d) {
     for (int f = 0; f < N_FIELDS; f++) {
         SDL_Rect R = d->field_rect[f];
         text(d, R.x - ((int)strlen(labels[f]) + 1) * GLYPH_W, R.y + 3, labels[f], C_TEXT);
-        fill(r, R.x, R.y, R.w, R.h, C_BG);
-        frame(r, R, d->focus == f ? C_HI : C_TEXT);
-        if (d->focus == f) frame(r, (SDL_Rect){ R.x + 1, R.y + 1, R.w - 2, R.h - 2 }, C_HI);
+        gemu_sdl_fill(r, R.x, R.y, R.w, R.h, C_BG);
+        gemu_sdl_frame(r, R, d->focus == f ? C_HI : C_TEXT, 1);
+        if (d->focus == f) gemu_sdl_frame(r, (SDL_Rect){ R.x + 1, R.y + 1, R.w - 2, R.h - 2 }, C_HI, 1);
         text(d, R.x + 4, R.y + 3, d->field[f], C_TEXT);
         if (d->focus == f && (SDL_GetTicks() / 500) % 2 == 0)       /* caret */
-            fill(r, R.x + 4 + (int)strlen(d->field[f]) * GLYPH_W, R.y + 3, 1, GLYPH_H, C_TEXT);
+            gemu_sdl_fill(r, R.x + 4 + (int)strlen(d->field[f]) * GLYPH_W, R.y + 3, 1, GLYPH_H, C_TEXT);
     }
 
     /* buttons */
     bool fields_focused = d->focus != FOCUS_LIST;
     for (int b = 0; b < N_BUTTONS; b++)
-        button(d, d->button_rect[b], button_label[b],
-               fields_focused && b == (d->sel >= 0 ? B_UPDATE : B_ADD));
+        gemu_sdl_button(d->ren, d->font, d->button_rect[b], button_label[b],
+                        fields_focused && b == (d->sel >= 0 ? B_UPDATE : B_ADD), true);
 
     /* status */
     int sy = H - GLYPH_H - 6;
-    fill(r, 0, sy - 4, WIN_W, 1, C_DARK);
+    gemu_sdl_fill(r, 0, sy - 4, WIN_W, 1, C_DARK);
     char status[200];
     if (d->status[0]) {
         snprintf(status, sizeof(status), "%s", d->status);
@@ -244,27 +192,17 @@ static void set_status(SdlCheatDialog *d, bool err, const char *msg) {
 
 /* Code -> Address/Value/Compare. */
 static void decode_fields(SdlCheatDialog *d) {
-    uint16_t a; uint8_t v, k; bool h;
-    if (!nes_gg_decode(d->field[F_CODE], &a, &v, &k, &h)) return;
-    snprintf(d->field[F_ADDR], sizeof(d->field[F_ADDR]), "%04X", a);
-    snprintf(d->field[F_VAL], sizeof(d->field[F_VAL]), "%02X", v);
-    if (h) snprintf(d->field[F_CMP], sizeof(d->field[F_CMP]), "%02X", k);
-    else d->field[F_CMP][0] = '\0';
+    nes_gg_split(d->field[F_CODE], d->field[F_ADDR], d->field[F_VAL], d->field[F_CMP]);
 }
 
 /* Address/Value/Compare -> Code. */
 static void encode_fields(SdlCheatDialog *d) {
-    if (!d->field[F_ADDR][0] || !d->field[F_VAL][0]) return;
-    unsigned long a = strtoul(d->field[F_ADDR], NULL, 16);
-    unsigned long v = strtoul(d->field[F_VAL], NULL, 16);
-    int cmp = d->field[F_CMP][0] ? (int)strtoul(d->field[F_CMP], NULL, 16) : -1;
     char code[9];
-    if (a < 0x8000 || a > 0xFFFF) {
-        set_status(d, true, "Game Genie codes patch $8000-$FFFF");
-        return;
-    }
-    if (nes_gg_encode((uint16_t)a, (uint8_t)v, cmp, code))
+    const char *err;
+    if (nes_gg_join(d->field[F_ADDR], d->field[F_VAL], d->field[F_CMP], code, &err))
         snprintf(d->field[F_CODE], sizeof(d->field[F_CODE]), "%s", code);
+    else if (err)
+        set_status(d, true, err);
 }
 
 static void type_char(SdlCheatDialog *d, char ch) {
@@ -312,11 +250,8 @@ static void clear_fields(SdlCheatDialog *d) {
 
 /* The code to add/update: the Code field, or a code typed into Name. */
 static bool code_to_use(SdlCheatDialog *d) {
-    uint16_t a; uint8_t v, k; bool h;
     if (d->field[F_CODE][0]) return true;
-    if (nes_gg_decode(d->field[F_NAME], &a, &v, &k, &h)) {
-        for (char *p = d->field[F_NAME]; *p; p++) *p = (char)toupper((unsigned char)*p);
-        snprintf(d->field[F_CODE], sizeof(d->field[F_CODE]), "%s", d->field[F_NAME]);
+    if (nes_gg_normalize(d->field[F_NAME], d->field[F_CODE])) {
         d->field[F_NAME][0] = '\0';
         decode_fields(d);
         return true;
@@ -542,7 +477,7 @@ CheatDialog *cheat_dialog_sdl_create(NesCheats *cheats) {
     d->win = SDL_CreateWindow("GEMU - Game Genie", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               WIN_W, win_h(d), SDL_WINDOW_HIDDEN);
     d->ren = d->win ? SDL_CreateRenderer(d->win, -1, 0) : NULL;
-    if (!d->ren || !make_font(d)) {
+    if (!d->ren || !(d->font = gemu_sdl_font(d->ren))) {
         sdl_destroy(&d->base);
         return NULL;
     }

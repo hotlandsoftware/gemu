@@ -61,7 +61,7 @@ CORE_SRC = [
     'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c', 'core/src/gamepad.c',
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
-    'core/src/gemu_menubar_sdl.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
+    'core/src/gemu_menubar_sdl.c', 'core/src/sdl_draw.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
     'core/src/monitor_vc.c', 'core/src/vc_console.c',   # -monitor vc
     'core/src/gemu_cores.c',    # where gemu-core-FAMILY is (the launcher, the Machine Managers)
 ] + LZMA_SRC
@@ -242,7 +242,7 @@ FAMILY_SRC = {
         # Hex editors, chosen by display at run time (hex_editor_select.c):
         # the native Win32 one is empty off Windows, the SDL one on it; the
         # GTK one is FAMILY_SRC_GTK's.
-        'window/hex_editor_select.c',
+        'window/hex_editor_select.c', 'window/hex_editor_core.c',
         'window/hex_editor_win32.c',
         'window/hex_editor_sdl.c',
         'hardware/machine/mos/nes/nes_cheats.c', 'window/cheat_dialog_sdl.c',

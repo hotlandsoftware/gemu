@@ -57,10 +57,8 @@ static NSArray<NSString *> *list_items(const char *list) {
 
 /* devices.inc descriptions end in " [status]"; the lists don't need it */
 static NSString *strip_status(const char *desc) {
-    NSString *s = str(desc);
-    NSRange b = [s rangeOfString:@" [" options:NSBackwardsSearch];
-    return [s hasSuffix:@"]"] && b.location != NSNotFound && b.location > 0
-        ? [s substringToIndex:b.location] : s;
+    return [[NSString alloc] initWithBytes:desc length:desc_len(desc)
+                                  encoding:NSUTF8StringEncoding] ?: str(desc);
 }
 
 static NSString *device_desc(NSString *name) {
@@ -74,20 +72,17 @@ static bool is_category(const char *device, const char *category) {
 
 /* ── Sizes ───────────────────────────────────────────────────────────────── */
 
-/* For -m: the biggest unit that is exact. */
+/* (machine_manager_tables.h) */
 static NSString *size_arg(uint64_t b) {
-    if (b >= (1ull << 30) && !(b & ((1ull << 30) - 1))) return [NSString stringWithFormat:@"%lluG", b >> 30];
-    if (b >= (1ull << 20) && !(b & ((1ull << 20) - 1))) return [NSString stringWithFormat:@"%lluM", b >> 20];
-    return [NSString stringWithFormat:@"%lluK", b >> 10];
+    char s[32];
+    size_arg_text(b, s, sizeof s);
+    return str(s);
 }
 
 static NSString *size_human(uint64_t b) {
-    if (b >= (1ull << 30) && !(b & ((1ull << 30) - 1))) return [NSString stringWithFormat:@"%llu GB", b >> 30];
-    if (b >= (1ull << 20) && !(b & ((1ull << 20) - 1))) return [NSString stringWithFormat:@"%llu MB", b >> 20];
-    if (b >= (1ull << 30)) return [NSString stringWithFormat:@"%.1f GB", (double)b / (1ull << 30)];
-    if (b >= (1ull << 20)) return [NSString stringWithFormat:@"%.1f MB", (double)b / (1ull << 20)];
-    if (b >= (1ull << 10)) return [NSString stringWithFormat:@"%llu KB", b >> 10];
-    return [NSString stringWithFormat:@"%llu bytes", b];
+    char s[32];
+    size_human_text(b, s, sizeof s);
+    return str(s);
 }
 
 /* ── Key files ───────────────────────────────────────────────────────────── *
@@ -432,16 +427,10 @@ static NSString *new_ident(NSArray<GemuVm *> *vms, const MachineType *t) {
     }
 }
 
-/* A type's description without its "(1977) (NTSC)" tail, for a default
- * name - the details show the whole description anyway. */
 static NSString *short_name(const char *desc) {
-    NSString *s = trimmed(str(desc));
-    while ([s hasSuffix:@")"]) {
-        NSUInteger open = [s rangeOfString:@"(" options:NSBackwardsSearch].location;
-        if (open == NSNotFound || open == 0) break;
-        s = trimmed([s substringToIndex:open]);
-    }
-    return s.length ? s : str(desc);
+    char s[256];
+    short_name_text(desc, s, sizeof s);
+    return str(s);
 }
 
 /* "Name", or "Name (2)" if the user already has one called that */
@@ -453,22 +442,15 @@ static NSString *unique_name(NSArray<GemuVm *> *vms, NSString *base) {
 }
 
 static NSString *type_subtitle(const MachineType *t) {
-    const FamilyInfo *fi = family_info(t->family);
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%s  ·  %s", t->name, fi ? fi->label : t->family];
-    if (t->status[0]) [s appendFormat:@"  ·  %s", t->status];
-    if (t->alias[0]) [s appendFormat:@"  ·  variant of %s", t->alias];
-    return s;
+    char s[256];
+    type_subtitle_text(t, s, sizeof s);
+    return str(s);
 }
 
 static NSString *sound_label(NSString *ids) {
-    NSMutableArray *names = [NSMutableArray array];       /* "ay8910,msm6295": several chips */
-    for (NSString *one in [ids componentsSeparatedByString:@","]) {
-        NSString *label = one;
-        for (int i = 0; i < N_SOUNDHW; i++)
-            if (strcmp(soundhws[i].name, one.UTF8String) == 0) label = strip_status(soundhws[i].desc);
-        [names addObject:label];
-    }
-    return [names componentsJoinedByString:@" + "];
+    char s[512];
+    sound_label_text(ids.UTF8String ?: "", s, sizeof s);
+    return str(s);
 }
 
 /* The JIT makes x86-64 code: elsewhere everything is interpreted. */

@@ -80,11 +80,8 @@ static void build_bindings(CacaBackend *b, const GemuDisplayConfig *cfg) {
     b->n_bindings = 0;
     for (int i = 0; i < cfg->n_actions && b->n_bindings < CACA_MAX_BINDINGS; i++) {
         const GemuActionDef *def = &cfg->actions[i];
-        char val[64] = "";
-        bool has_binding = false;
-        if (cfg->ini_section)
-            has_binding = gemu_ini_read(cfg->ini_section, def->name, val, sizeof(val));
-        const char *key_name = has_binding ? val : def->default_key;
+        char key_name[64];
+        gemu_action_key(cfg->ini_section, def, key_name, sizeof key_name);
         int ck = sdl_name_to_caca(key_name);
         if (!ck) continue;
         b->bindings[b->n_bindings].key = ck;

@@ -2,8 +2,7 @@
  * its store: count line 20 up to line 23's limit (600, about 5,400
  * instructions, five seconds), then STP.  Run is switched on at frame 1;
  * at frame 400, after the stop, Stop and Run again carry on (and stop
- * again at once); at 450 KC obeys one instruction while stopped.  Built
- * with -DO_HEAD against HEAD's driver it runs HEAD's frame.
+ * again at once); at 450 KC obeys one instruction while stopped.
  * Run: ninja check-baby_core */
 #include "../hardware/machine/other/machine_baby.c"
 #include "gemu/sha256.h"
@@ -13,14 +12,8 @@ static unsigned checks;
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
-#ifdef O_HEAD
-#define M(s) (&(s)->m)
-static void tick(BabyState *s) { baby_run_frame(s); baby_render(s); }
-#else
-#define M(s) ((s)->m)
 static void tick(BabyState *s) { baby_frame(s); baby_render(s); }
 void baby_core_checks(void);
-#endif
 
 static void hash(const char *label, const void *p, size_t n) {
     uint8_t d[GEMU_SHA256_DIGEST_LEN];
@@ -35,11 +28,11 @@ static void hash(const char *label, const void *p, size_t n) {
 
 static void report(BabyState *s, int frames) {
     printf("%4d", frames);
-    hash("store", M(s)->store, sizeof M(s)->store);
+    hash("store", s->m->store, sizeof s->m->store);
     hash("fb", s->fb, sizeof s->fb);
-    printf(" A %08X CI %08X PI %08X stopped %d run %d steps %llu line20 %u\n", (unsigned)M(s)->a,
-           (unsigned)M(s)->ci, (unsigned)M(s)->pi, M(s)->stopped, s->run,
-           (unsigned long long)M(s)->steps, (unsigned)M(s)->store[20]);
+    printf(" A %08X CI %08X PI %08X stopped %d run %d steps %llu line20 %u\n", (unsigned)s->m->a,
+           (unsigned)s->m->ci, (unsigned)s->m->pi, s->m->stopped, s->run,
+           (unsigned long long)s->m->steps, (unsigned)s->m->store[20]);
 }
 
 /* The program, from line 1 (CI starts at 0). */
@@ -56,7 +49,7 @@ static void load_program(BabyState *s) {
         [9] = SSEM_INSN(SSEM_JMP, 24),   /* CI = 0: line 1 next */
         [21] = 1, [23] = 600, [24] = 0,
     };
-    memcpy(M(s)->store, prog, sizeof prog);
+    memcpy(s->m->store, prog, sizeof prog);
 }
 
 int main(int argc, char **argv) {
@@ -77,16 +70,13 @@ int main(int argc, char **argv) {
         }
         if (argc > 1) report(s, done);
     }
-    CHECK(M(s)->store[20] == 601 && !s->run && M(s)->ci == 0);   /* KC obeyed the JMP */
+    CHECK(s->m->store[20] == 601 && !s->run && s->m->ci == 0);   /* KC obeyed the JMP */
     other_baby_destroy(s);
-#ifndef O_HEAD
     if (argc < 2) baby_core_checks();
-#endif
     printf("baby_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef O_HEAD
 /* The core machine's own checks (stage O1). */
 void baby_core_checks(void) {
     OtherConfig c = { .machine = OTHER_MACHINE_BABY, .display_type = GEMU_DISPLAY_NONE };
@@ -129,4 +119,3 @@ void baby_core_checks(void) {
     other_baby_destroy(t);
     other_baby_destroy(s);
 }
-#endif

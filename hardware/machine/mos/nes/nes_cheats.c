@@ -2,6 +2,7 @@
 #include "gemu/util.h"
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -57,6 +58,45 @@ bool nes_gg_encode(uint16_t addr, uint8_t val, int cmp, char out[9]) {
     int len = eight ? 8 : 6;
     for (int i = 0; i < len; i++) out[i] = gg_alpha[n[i]];
     out[len] = '\0';
+    return true;
+}
+
+/* ── The Game Genie windows' boxes ───────────────────────────────────────── */
+
+void nes_gg_describe(const char *code, char *out, size_t len) {
+    uint16_t a; uint8_t v, k; bool h;
+    if (!nes_gg_decode(code, &a, &v, &k, &h))  out[0] = '\0';
+    else if (h) snprintf(out, len, "$%04X = $%02X if $%02X", a, v, k);
+    else        snprintf(out, len, "$%04X = $%02X", a, v);
+}
+
+bool nes_gg_split(const char *code, char addr[5], char val[3], char cmp[3]) {
+    uint16_t a; uint8_t v, k; bool h;
+    if (!nes_gg_decode(code, &a, &v, &k, &h)) return false;
+    snprintf(addr, 5, "%04X", a);
+    snprintf(val, 3, "%02X", v);
+    if (h) snprintf(cmp, 3, "%02X", k);
+    else   cmp[0] = '\0';
+    return true;
+}
+
+bool nes_gg_join(const char *addr, const char *val, const char *cmp, char code[9],
+                 const char **err) {
+    *err = NULL;
+    if (!*addr || !*val) return false;
+    unsigned long a = strtoul(addr, NULL, 16), v = strtoul(val, NULL, 16);
+    if (a < 0x8000 || a > 0xFFFF) {
+        *err = "Game Genie codes patch $8000-$FFFF";
+        return false;
+    }
+    return nes_gg_encode((uint16_t)a, (uint8_t)v, *cmp ? (int)strtoul(cmp, NULL, 16) : -1, code);
+}
+
+bool nes_gg_normalize(const char *text, char code[9]) {
+    uint16_t a; uint8_t v, k; bool h;
+    if (!nes_gg_decode(text, &a, &v, &k, &h)) return false;
+    snprintf(code, 9, "%s", text);
+    for (char *p = code; *p; p++) *p = (char)toupper((unsigned char)*p);
     return true;
 }
 

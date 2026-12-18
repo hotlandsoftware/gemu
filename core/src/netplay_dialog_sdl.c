@@ -18,7 +18,7 @@
  * window.
  */
 #include "gemu/netplay_dialog.h"
-#include "vgafont16.h"
+#include "gemu/sdl_draw.h"
 #include <SDL2/SDL.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -26,8 +26,8 @@
 #include <string.h>
 #include <strings.h>
 
-#define GLYPH_W   8
-#define GLYPH_H   16
+#define GLYPH_W   GEMU_SDL_GLYPH_W
+#define GLYPH_H   GEMU_SDL_GLYPH_H
 #define ROW_H     (GLYPH_H + 2)
 #define WIN_W     (112 * GLYPH_W)
 #define PAD       8
@@ -137,83 +137,31 @@ static bool lobby(const SdlNetplayDialog *d) {
 
 /* ── Drawing ─────────────────────────────────────────────────────────────── */
 
-static void fill(SDL_Renderer *r, int x, int y, int w, int h, uint32_t rgb) {
-    SDL_SetRenderDrawColor(r, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb, 255);
-    SDL_RenderFillRect(r, &(SDL_Rect){ x, y, w, h });
-}
-
-static void frame(SDL_Renderer *r, SDL_Rect rc, uint32_t rgb) {
-    fill(r, rc.x, rc.y, rc.w, 1, rgb);
-    fill(r, rc.x, rc.y + rc.h - 1, rc.w, 1, rgb);
-    fill(r, rc.x, rc.y, 1, rc.h, rgb);
-    fill(r, rc.x + rc.w - 1, rc.y, 1, rc.h, rgb);
-}
-
 /* Text, cut to max characters (0 = no limit). */
 static void text(SdlNetplayDialog *d, int x, int y, const char *s, int max, uint32_t rgb) {
-    SDL_SetTextureColorMod(d->font, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb);
-    for (int i = 0; *s && (!max || i < max); s++, i++, x += GLYPH_W) {
-        unsigned ch = (unsigned char)*s;
-        SDL_Rect src = { (int)(ch % 16) * GLYPH_W, (int)(ch / 16) * GLYPH_H, GLYPH_W, GLYPH_H };
-        SDL_RenderCopy(d->ren, d->font, &src, &(SDL_Rect){ x, y, GLYPH_W, GLYPH_H });
-    }
-}
-
-static bool make_font(SdlNetplayDialog *d) {
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 16 * GLYPH_W, 16 * GLYPH_H, 32,
-                                                    SDL_PIXELFORMAT_ARGB8888);
-    if (!s) return false;
-    uint32_t *px = s->pixels;
-    int pitch = s->pitch / 4;
-    for (int ch = 0; ch < 256; ch++)
-        for (int y = 0; y < GLYPH_H; y++)
-            for (int x = 0; x < GLYPH_W; x++)
-                px[((ch / 16) * GLYPH_H + y) * pitch + (ch % 16) * GLYPH_W + x] =
-                    (vgafont16[ch * 16 + y] & (0x80 >> x)) ? 0xFFFFFFFFu : 0;
-    d->font = SDL_CreateTextureFromSurface(d->ren, s);
-    SDL_FreeSurface(s);
-    if (d->font) SDL_SetTextureBlendMode(d->font, SDL_BLENDMODE_BLEND);
-    return d->font != NULL;
-}
-
-/* Windows 3.1 push button; greyed out when it does nothing now. */
-static void button(SdlNetplayDialog *d, SDL_Rect rc, const char *label, bool dflt, bool enabled) {
-    SDL_Renderer *r = d->ren;
-    int b = dflt ? 2 : 1;
-    fill(r, rc.x + 1, rc.y, rc.w - 2, b, C_TEXT);
-    fill(r, rc.x + 1, rc.y + rc.h - b, rc.w - 2, b, C_TEXT);
-    fill(r, rc.x, rc.y + 1, b, rc.h - 2, C_TEXT);
-    fill(r, rc.x + rc.w - b, rc.y + 1, b, rc.h - 2, C_TEXT);
-    SDL_Rect in = { rc.x + b, rc.y + b, rc.w - 2 * b, rc.h - 2 * b };
-    fill(r, in.x, in.y, in.w, in.h, C_FACE);
-    fill(r, in.x, in.y, in.w - 1, 2, C_LIGHT);
-    fill(r, in.x, in.y, 2, in.h - 1, C_LIGHT);
-    fill(r, in.x + 1, in.y + in.h - 2, in.w - 1, 2, C_DARK);
-    fill(r, in.x + in.w - 2, in.y + 1, 2, in.h - 1, C_DARK);
-    int tw = (int)strlen(label) * GLYPH_W;
-    text(d, rc.x + (rc.w - tw) / 2, rc.y + (rc.h - GLYPH_H) / 2, label, 0, enabled ? C_TEXT : C_DIM);
+    gemu_sdl_text(d->ren, d->font, x, y, s, max, 1, rgb);
 }
 
 static void field_box(SdlNetplayDialog *d, int f, const char *label) {
     SDL_Rect R = d->field_rect[f];
     if (label) text(d, PAD, R.y + 3, label, 0, C_TEXT);
-    fill(d->ren, R.x, R.y, R.w, R.h, C_BG);
-    frame(d->ren, R, d->focus == f ? C_HI : C_TEXT);
-    if (d->focus == f) frame(d->ren, (SDL_Rect){ R.x + 1, R.y + 1, R.w - 2, R.h - 2 }, C_HI);
+    gemu_sdl_fill(d->ren, R.x, R.y, R.w, R.h, C_BG);
+    gemu_sdl_frame(d->ren, R, d->focus == f ? C_HI : C_TEXT, 1);
+    if (d->focus == f) gemu_sdl_frame(d->ren, (SDL_Rect){ R.x + 1, R.y + 1, R.w - 2, R.h - 2 }, C_HI, 1);
     int cols = (R.w - 8) / GLYPH_W, len = (int)strlen(d->field[f]);
     const char *s = d->field[f] + (len > cols - 1 ? len - (cols - 1) : 0);   /* show the end */
     text(d, R.x + 4, R.y + 3, s, cols, C_TEXT);
     if (d->focus == f && (SDL_GetTicks() / 500) % 2 == 0)
-        fill(d->ren, R.x + 4 + (int)strlen(s) * GLYPH_W, R.y + 3, 1, GLYPH_H, C_TEXT);
+        gemu_sdl_fill(d->ren, R.x + 4 + (int)strlen(s) * GLYPH_W, R.y + 3, 1, GLYPH_H, C_TEXT);
 }
 
 static void list_box(SdlNetplayDialog *d, SDL_Rect L, const char *header, bool focused) {
-    fill(d->ren, L.x, L.y, L.w, L.h, C_BG);
-    frame(d->ren, L, focused ? C_HI : C_TEXT);
+    gemu_sdl_fill(d->ren, L.x, L.y, L.w, L.h, C_BG);
+    gemu_sdl_frame(d->ren, L, focused ? C_HI : C_TEXT, 1);
     if (header) {
-        fill(d->ren, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
+        gemu_sdl_fill(d->ren, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
         text(d, L.x + 6, L.y + 2, header, (L.w - 12) / GLYPH_W, C_TEXT);
-        fill(d->ren, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
+        gemu_sdl_fill(d->ren, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
     }
 }
 
@@ -276,9 +224,9 @@ static void draw_table(SdlNetplayDialog *d, Table *t, int n_rows, CellFn cell, R
     SDL_Renderer *r = d->ren;
     SDL_Rect L = t->rect;
     int right = L.x + L.w - 1;
-    fill(r, L.x, L.y, L.w, L.h, C_BG);
-    frame(r, L, focused ? C_HI : C_TEXT);
-    fill(r, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
+    gemu_sdl_fill(r, L.x, L.y, L.w, L.h, C_BG);
+    gemu_sdl_frame(r, L, focused ? C_HI : C_TEXT, 1);
+    gemu_sdl_fill(r, L.x + 1, L.y + 1, L.w - 2, ROW_H, C_FACE);
     for (int c = 0; c < t->n; c++) {
         int x = col_x(t, c), w = col_w(t, c);
         if (x >= right) break;
@@ -288,11 +236,11 @@ static void draw_table(SdlNetplayDialog *d, Table *t, int n_rows, CellFn cell, R
                  c == t->sort ? (t->desc ? " \x1F" : " \x1E") : "");   /* the font's down / up triangles */
         text(d, x + 5, L.y + 2, title, (w - 8) / GLYPH_W, C_TEXT);
         if (c < t->n - 1) {                       /* the edge you drag */
-            fill(r, x + w - 2, L.y + 1, 1, ROW_H, C_DARK);
-            fill(r, x + w - 1, L.y + 1, 1, ROW_H, C_LIGHT);
+            gemu_sdl_fill(r, x + w - 2, L.y + 1, 1, ROW_H, C_DARK);
+            gemu_sdl_fill(r, x + w - 1, L.y + 1, 1, ROW_H, C_LIGHT);
         }
     }
-    fill(r, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
+    gemu_sdl_fill(r, L.x + 1, L.y + ROW_H + 1, L.w - 2, 1, C_TEXT);
     t->rows = (L.h - ROW_H - 5) / ROW_H;
     if (t->top > n_rows - t->rows) t->top = n_rows - t->rows;
     if (t->top < 0) t->top = 0;
@@ -301,7 +249,7 @@ static void draw_table(SdlNetplayDialog *d, Table *t, int n_rows, CellFn cell, R
         int y = row_y(t, row);
         bool hi = false;
         uint32_t fg = color(d, t->top + row, &hi);
-        if (hi) { fill(r, L.x + 1, y, L.w - 2, ROW_H, C_HI); fg = C_HITEXT; }
+        if (hi) { gemu_sdl_fill(r, L.x + 1, y, L.w - 2, ROW_H, C_HI); fg = C_HITEXT; }
         for (int c = 0; c < t->n; c++) {
             int x = col_x(t, c), w = col_w(t, c);
             if (x >= right) break;
@@ -465,8 +413,8 @@ static void draw_connect(SdlNetplayDialog *d) {
     (void)r;
     text(d, PAD, PAD + 3, "Mode:", 0, C_TEXT);
     SDL_Rect mode = { d->field_rect[F_NAME].x, PAD, 26 * GLYPH_W + 8, FIELD_H };
-    fill(r, mode.x, mode.y, mode.w, mode.h, C_FACE);
-    frame(r, mode, C_TEXT);
+    gemu_sdl_fill(r, mode.x, mode.y, mode.w, mode.h, C_FACE);
+    gemu_sdl_frame(r, mode, C_TEXT, 1);
     text(d, mode.x + 4, mode.y + 3, netplay_mode_name(NETPLAY_MODE_KAILLERA), 0, C_TEXT);
     field_box(d, F_NAME, "Name:");
     field_box(d, F_SERVER, "Server:");
@@ -474,8 +422,8 @@ static void draw_connect(SdlNetplayDialog *d) {
          "host[:port]", 0, C_DIM);
     SDL_Rect cd = d->button_rect[B_CONN_DOWN];
     text(d, PAD, cd.y + 3, "Connection:", 0, C_TEXT);
-    button(d, cd, "<", false, d->conn > NETPLAY_CONN_MIN);
-    button(d, d->button_rect[B_CONN_UP], ">", false, d->conn < NETPLAY_CONN_MAX);
+    gemu_sdl_button(d->ren, d->font, cd, "<", false, d->conn > NETPLAY_CONN_MIN);
+    gemu_sdl_button(d->ren, d->font, d->button_rect[B_CONN_UP], ">", false, d->conn < NETPLAY_CONN_MAX);
     char conn[64];
     snprintf(conn, sizeof(conn), "%s (%d frame%s a packet)", netplay_conn_name(d->conn), d->conn,
              d->conn == 1 ? "" : "s");
@@ -483,10 +431,10 @@ static void draw_connect(SdlNetplayDialog *d) {
 
     draw_table(d, &d->tab[T_SERVERS], d->n_servers, server_cell, server_color,
                d->servers_busy ? "(fetching the server lists...)" : "(no servers - type one above)", false);
-    button(d, d->button_rect[B_REFRESH], "Refresh list", false, !d->servers_busy);
-    button(d, d->button_rect[B_CONNECT], d->info.state == NETPLAY_CONNECTING ? "Connecting" : "Connect",
+    gemu_sdl_button(d->ren, d->font, d->button_rect[B_REFRESH], "Refresh list", false, !d->servers_busy);
+    gemu_sdl_button(d->ren, d->font, d->button_rect[B_CONNECT], d->info.state == NETPLAY_CONNECTING ? "Connecting" : "Connect",
            true, button_enabled(d, B_CONNECT));
-    button(d, d->button_rect[B_CLOSE], "Close", false, true);
+    gemu_sdl_button(d->ren, d->font, d->button_rect[B_CLOSE], "Close", false, true);
     list_box(d, d->clog_rect, NULL, false);
     draw_log(d, d->clog_rect, CLOG_ROWS, 0);
 }
@@ -499,14 +447,14 @@ static void draw_lobby(SdlNetplayDialog *d) {
     draw_table(d, &d->tab[T_USERS], d->n_users, user_cell, user_color, NULL, false);
 
     for (int b = B_CREATE; b <= B_DISCONNECT; b++)
-        button(d, d->button_rect[b], button_label[b], false, button_enabled(d, b));
+        gemu_sdl_button(d->ren, d->font, d->button_rect[b], button_label[b], false, button_enabled(d, b));
     list_box(d, d->chat_rect, NULL, false);
     draw_log(d, d->chat_rect, CHAT_ROWS, d->chat_back);
     if (d->chat_back)
         text(d, d->chat_rect.x + d->chat_rect.w - 22 * GLYPH_W, d->chat_rect.y + 3,
              "(scrolled back - PgDn)", 0, C_DIM);
     field_box(d, F_CHAT, NULL);
-    button(d, d->button_rect[B_SEND], "Send", d->focus == F_CHAT, true);
+    gemu_sdl_button(d->ren, d->font, d->button_rect[B_SEND], "Send", d->focus == F_CHAT, true);
 }
 
 static void draw(SdlNetplayDialog *d) {
@@ -516,11 +464,11 @@ static void draw(SdlNetplayDialog *d) {
         SDL_SetWindowSize(d->win, WIN_W, H);
         SDL_RenderSetLogicalSize(d->ren, WIN_W, H);
     }
-    fill(d->ren, 0, 0, WIN_W, H, C_FACE);
+    gemu_sdl_fill(d->ren, 0, 0, WIN_W, H, C_FACE);
     if (lobby(d)) draw_lobby(d);
     else draw_connect(d);
     int sy = H - GLYPH_H - 6;
-    fill(d->ren, 0, sy - 4, WIN_W, 1, C_DARK);
+    gemu_sdl_fill(d->ren, 0, sy - 4, WIN_W, 1, C_DARK);
     char status[200];
     text(d, PAD, sy, status_text(d, status, sizeof(status)), (WIN_W - 2 * PAD) / GLYPH_W, C_TEXT);
     SDL_RenderPresent(d->ren);
@@ -971,7 +919,7 @@ NetplayDialog *netplay_dialog_sdl_create(Netplay *np) {
     d->win = SDL_CreateWindow("GEMU - Netplay", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               WIN_W, win_h(d), SDL_WINDOW_HIDDEN);
     d->ren = d->win ? SDL_CreateRenderer(d->win, -1, 0) : NULL;
-    if (!d->ren || !make_font(d)) {
+    if (!d->ren || !(d->font = gemu_sdl_font(d->ren))) {
         sdl_destroy(&d->base);
         return NULL;
     }

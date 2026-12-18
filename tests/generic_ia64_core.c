@@ -2,14 +2,9 @@
  * and the Windows XP 64-bit CD (roms/; IA64_FW=FILE, IA64_CD=FILE; the
  * boot part is skipped without them): from power-on to the CD's prompt
  * and its "No bootable image found" (no key pressed), reported at time
- * base targets (ITC ticks, 200 MHz, one per slot here).
- *
- * Built with -DI_HEAD against HEAD's driver it steps HEAD's machine slot
- * by slot.  HEAD took its time from the host (the ITC from elapsed
- * nanoseconds, the ACPI PM timer and the RTC from the clock); here
- * clock_gettime() and time() are a fake clock of 5 ns a time-base tick
- * from 2001-06-01, which is what the core machine's deterministic clock
- * (GEMU_CPI=1, GEMU_FIXED_TIME) gives.  Run: ninja check-generic_ia64_core */
+ * base targets (ITC ticks, 200 MHz, one per slot here), on the
+ * machine's deterministic clock (GEMU_CPI=1, GEMU_FIXED_TIME: 5 ns a
+ * time-base tick from 2001-06-01).  Run: ninja check-generic_ia64_core */
 #ifndef _WIN32
 #  define _POSIX_C_SOURCE 200809L
 #endif
@@ -22,26 +17,7 @@
 
 #define FAKE_EPOCH 991353600     /* 2001-06-01 00:00:00 UTC */
 
-#ifdef I_HEAD
-static uint64_t fake_ns(void);
-static int fake_clock_gettime(clockid_t c, struct timespec *ts) {
-    (void)c;
-    uint64_t ns = fake_ns();
-    ts->tv_sec = (time_t)(ns / 1000000000u);
-    ts->tv_nsec = (long)(ns % 1000000000u);
-    return 0;
-}
-static time_t fake_time(time_t *t) {
-    time_t v = (time_t)(FAKE_EPOCH + fake_ns() / 1000000000u);
-    if (t) *t = v;
-    return v;
-}
-#define clock_gettime fake_clock_gettime
-#define time fake_time
-#endif
 #include "../hardware/machine/ia64/machine_generic_ia64.c"
-#undef time
-#undef clock_gettime
 #include "gemu/sha256.h"
 
 static unsigned checks;
@@ -49,22 +25,10 @@ static unsigned checks;
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
-static Ia64GenericState *g_s;
 static FILE *rep;
 
-#ifdef I_HEAD
-static uint64_t fake_ns(void) { return g_s ? merced_get_time_base(g_s->cpu) * 5u : 0; }
-/* HEAD's machine, slot by slot, to the time base target. */
-static void run_to(Ia64GenericState *s, uint64_t tb) {
-    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
-        MercedStatus st = merced_step(s->cpu);
-        if (st != MERCED_OK) { s->halted = true; s->halt_status = st; }
-    }
-}
-#else
 static void run_to(Ia64GenericState *s, uint64_t tb) { generic_run_to(s, tb); }
 void generic_ia64_core_checks(GenericConfig *c, const char *fw);
-#endif
 
 static void hash(const char *label, const void *p, size_t n) {
     uint8_t d[GEMU_SHA256_DIGEST_LEN];
@@ -127,7 +91,7 @@ int main(int argc, char **argv) {
         char opt[700];
         snprintf(opt, sizeof opt, "if=ide,index=2,media=cdrom,file=%s,readonly=on", cd);
         CHECK(gemu_drive_add(opt));
-        Ia64GenericState *s = g_s = ia64_generic_create(&c);
+        Ia64GenericState *s = ia64_generic_create(&c);
         CHECK(s && ia64_generic_load_firmware(s, fw));
         static const uint64_t at[] = { 10, 50, 100, 200, 400, 700, 1000, 1500, 2000, 3000 };
         /* ninja check (no argument) stops at 200 M: the whole boot takes a minute */
@@ -136,17 +100,13 @@ int main(int argc, char **argv) {
             if (argc > 1) report(s, at[i] * 1000000u);
         }
         CHECK(!s->halted);
-        g_s = NULL;
         ia64_generic_destroy(s);
     }
-#ifndef I_HEAD
     if (argc < 2) generic_ia64_core_checks(&c, fw);
-#endif
     fprintf(rep, "generic_ia64_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef I_HEAD
 /* The core machine's own checks (stage I1). */
 void generic_ia64_core_checks(GenericConfig *c, const char *fw) {
     Ia64GenericState *s = ia64_generic_create(c);
@@ -188,4 +148,3 @@ void generic_ia64_core_checks(GenericConfig *c, const char *fw) {
     ia64_generic_destroy(t);
     ia64_generic_destroy(s);
 }
-#endif

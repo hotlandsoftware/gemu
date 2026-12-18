@@ -1,7 +1,6 @@
 /* CHIP-8 on the core (stage K1), with a stand-in program: drawing, the
  * delay and sound timers, RND, a store (Fx55), SKP on a held key and two
- * key waits (Fx0A), with a keypad script.  Built with -DK_HEAD against
- * HEAD's driver it runs HEAD's frame (its SDL run loop's).
+ * key waits (Fx0A), with a keypad script.
  * Run: ninja check-chip8_core */
 #include "../hardware/machine/chip8/machine_chip8.c"
 #include "gemu/sha256.h"
@@ -28,33 +27,6 @@ static const unsigned char standin[] = {
     0x00, 0xE0, 0x12, 0x08,
 };
 
-#ifdef K_HEAD
-#define C8(s) (s)
-#define MACH Chip8State
-/* HEAD's SDL run loop, one frame: the keys, a key wait resolved by a key
- * pressed this frame, the frame's instructions, the timers. */
-static void frame(MACH *s, const Chip8Config *cfg, uint32_t held, uint32_t pressed) {
-    memcpy(s->keys_prev, s->keys, CHIP8_NUM_KEYS);
-    for (int k = 0; k < CHIP8_NUM_KEYS; k++) s->keys[k] = (held >> k) & 1;
-    if (s->wait_key) {
-        if (!pressed) return;
-        s->V[s->wait_reg] = (uint8_t)__builtin_ctz(pressed);
-        s->wait_key = false;
-        s->PC += 2;
-    }
-    int budget = cfg->cpu_hz;
-    while (budget > 0 && !s->wait_key) {
-        GemuTb *tb = gemu_tb_lookup(&s->tb_cache, s->PC);
-        if (!tb) tb = chip8_translate_block(s, s->PC);
-        if (!tb) break;
-        chip8_execute_tb(s, tb);
-        budget -= (int)tb->n_insns;
-    }
-    if (s->delay > 0) s->delay--;
-    if (s->sound > 0) s->sound--;
-}
-#else
-#define C8(s) ((s)->cpu)
 #define MACH Chip8Machine
 static void frame(MACH *s, const Chip8Config *cfg, uint32_t held, uint32_t pressed) {
     (void)cfg;
@@ -62,7 +34,6 @@ static void frame(MACH *s, const Chip8Config *cfg, uint32_t held, uint32_t press
     chip8_frame(s, pressed);
 }
 void chip8_core_checks(Chip8Config *c);
-#endif
 
 static void hash(const char *label, const void *p, size_t n) {
     uint8_t d[GEMU_SHA256_DIGEST_LEN];
@@ -77,12 +48,12 @@ static void hash(const char *label, const void *p, size_t n) {
 
 static void report(MACH *s, int frames) {
     printf("%4d", frames);
-    hash("mem", C8(s)->mem, sizeof C8(s)->mem);
-    hash("vram", C8(s)->vram, sizeof C8(s)->vram);
-    printf(" PC %03X I %03X SP %X DT %02X ST %02X wait %d V", C8(s)->PC, C8(s)->I, C8(s)->SP,
-           C8(s)->delay, C8(s)->sound, C8(s)->wait_key);
-    for (int r = 0; r < 16; r++) printf(" %02X", C8(s)->V[r]);
-    printf(" insn %llu\n", (unsigned long long)C8(s)->insn_count);
+    hash("mem", s->cpu->mem, sizeof s->cpu->mem);
+    hash("vram", s->cpu->vram, sizeof s->cpu->vram);
+    printf(" PC %03X I %03X SP %X DT %02X ST %02X wait %d V", s->cpu->PC, s->cpu->I, s->cpu->SP,
+           s->cpu->delay, s->cpu->sound, s->cpu->wait_key);
+    for (int r = 0; r < 16; r++) printf(" %02X", s->cpu->V[r]);
+    printf(" insn %llu\n", (unsigned long long)s->cpu->insn_count);
 }
 
 /* The keypad: key 5 held over frames 40-49 (SKP: the program waits for a
@@ -118,16 +89,13 @@ int main(int argc, char **argv) {
         }
         if (argc > 1) report(s, done);
     }
-    CHECK(C8(s)->V[4] == 7 && C8(s)->V[5] == 0xA);   /* both key waits saw their key */
+    CHECK(s->cpu->V[4] == 7 && s->cpu->V[5] == 0xA);   /* both key waits saw their key */
     chip8_machine_destroy(s);
-#ifndef K_HEAD
     if (argc < 2) chip8_core_checks(&c);
-#endif
     printf("chip8_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef K_HEAD
 /* One instruction at 200h on a bare CPU. */
 static Chip8State *one(Chip8State *q, uint16_t op, bool shift, bool jump) {
     memset(q, 0, sizeof *q);
@@ -265,4 +233,3 @@ void chip8_core_checks(Chip8Config *c) {
     wrap_checks(c);
     stray_pc_checks(c);
 }
-#endif

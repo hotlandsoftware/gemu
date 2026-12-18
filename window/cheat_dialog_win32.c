@@ -51,12 +51,8 @@ static void reload(W32CheatDialog *d) {
     SendMessageW(d->list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(d->list, LVM_DELETEALLITEMS, 0, 0);
     for (int i = 0; i < c->n; i++) {
-        uint16_t a; uint8_t v, k; bool h;
-        char patch[48] = "";
-        if (nes_gg_decode(c->list[i].code, &a, &v, &k, &h)) {
-            if (h) snprintf(patch, sizeof(patch), "$%04X = $%02X if $%02X", a, v, k);
-            else   snprintf(patch, sizeof(patch), "$%04X = $%02X", a, v);
-        }
+        char patch[48];
+        nes_gg_describe(c->list[i].code, patch, sizeof patch);
         gemu_win32_lv_set(d->list, i, 0, c->list[i].code, i);
         gemu_win32_lv_set(d->list, i, 1, c->list[i].name, 0);
         gemu_win32_lv_set(d->list, i, 2, patch, 0);
@@ -75,13 +71,11 @@ static void reload(W32CheatDialog *d) {
 static void on_code_changed(W32CheatDialog *d) {
     char code[16];
     field_text(d, F_CODE, code, sizeof(code));
-    uint16_t a; uint8_t v, k; bool h;
-    if (!nes_gg_decode(code, &a, &v, &k, &h)) return;
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%04X", a); set_field(d, F_ADDR, buf);
-    snprintf(buf, sizeof(buf), "%02X", v); set_field(d, F_VAL, buf);
-    if (h) snprintf(buf, sizeof(buf), "%02X", k); else buf[0] = '\0';
-    set_field(d, F_CMP, buf);
+    char a[5], v[3], k[3];
+    if (!nes_gg_split(code, a, v, k)) return;
+    set_field(d, F_ADDR, a);
+    set_field(d, F_VAL, v);
+    set_field(d, F_CMP, k);
 }
 
 /* Patch typed: show its code. */
@@ -90,12 +84,10 @@ static void on_patch_changed(W32CheatDialog *d) {
     field_text(d, F_ADDR, as, sizeof(as));
     field_text(d, F_VAL, vs, sizeof(vs));
     field_text(d, F_CMP, cs, sizeof(cs));
-    if (!*as || !*vs) return;
-    unsigned long a = strtoul(as, NULL, 16), v = strtoul(vs, NULL, 16);
-    if (a < 0x8000 || a > 0xFFFF) { set_status(d, "Game Genie codes patch $8000-$FFFF"); return; }
     char code[9];
-    if (nes_gg_encode((uint16_t)a, (uint8_t)v, *cs ? (int)strtoul(cs, NULL, 16) : -1, code))
-        set_field(d, F_CODE, code);
+    const char *err;
+    if (nes_gg_join(as, vs, cs, code, &err)) set_field(d, F_CODE, code);
+    else if (err) set_status(d, err);
 }
 
 static void on_selection(W32CheatDialog *d) {
@@ -115,10 +107,7 @@ static bool code_to_use(W32CheatDialog *d) {
     field_text(d, F_CODE, code, sizeof(code));
     if (*code) return true;
     field_text(d, F_NAME, name, sizeof(name));
-    uint16_t a; uint8_t v, k; bool h;
-    if (nes_gg_decode(name, &a, &v, &k, &h)) {
-        snprintf(code, sizeof(code), "%s", name);
-        for (char *p = code; *p; p++) if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+    if (nes_gg_normalize(name, code)) {
         set_field(d, F_NAME, "");
         gemu_win32_set_text(d->field[F_CODE], code);   /* decodes */
         return true;

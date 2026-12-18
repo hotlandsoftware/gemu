@@ -1,38 +1,20 @@
 /* Destroyer on the core (stage R5), with the stand-in from
- * tests/data/rca/standin.py.  Built with -DR_HEAD against HEAD's driver it
- * runs HEAD's own frame.  Run: ninja check-destroyer_core */
+ * tests/data/rca/standin.py.  Run: ninja check-destroyer_core */
 #include "../hardware/machine/rca/machine_destroyer.c"
 #include "test_env.h"
 #include "rca_harness.h"
 
-#ifdef R_HEAD
-#define CPU(s) (&(s)->cpu)
-#define VIS(s) (&(s)->vis)
-static void frame(RcaDestroyerState *s) {     /* HEAD's rca_destroyer_run, one frame */
-    for (unsigned i = 0; i < DESTROYER_MCYCLES_PER_FRAME; i++) {
-        destroyer_video_timing(s, i);
-        cdp1802_step(&s->cpu);
-    }
-    s->vis.non_display = true;
-    s->cpu.EF[0] = true;
-    if (s->coin1_latch > 0) s->coin1_latch--;
-    if (s->coin2_latch > 0) s->coin2_latch--;
-}
-#else
-#define CPU(s) ((s)->cpu)
-#define VIS(s) ((s)->vis)
 static void frame(RcaDestroyerState *s) { destroyer_frame(s); }
 void destroyer_core_checks(void);
-#endif
 
 static void report(RcaDestroyerState *s, int frames) {
     printf("%4d", frames);
     hash("ram", s->mem + 0x2000, 0x100);
-    hash("page", VIS(s)->page_ram, sizeof VIS(s)->page_ram);
-    hash("char", VIS(s)->char_ram, sizeof VIS(s)->char_ram);
-    cdp1869_render(VIS(s));
-    hash("bitmap", VIS(s)->bitmap, sizeof VIS(s)->bitmap);
-    cpu_report(CPU(s));
+    hash("page", s->vis->page_ram, sizeof s->vis->page_ram);
+    hash("char", s->vis->char_ram, sizeof s->vis->char_ram);
+    cdp1869_render(s->vis);
+    hash("bitmap", s->vis->bitmap, sizeof s->vis->bitmap);
+    cpu_report(s->cpu);
 }
 
 int main(int argc, char **argv) {
@@ -49,14 +31,11 @@ int main(int argc, char **argv) {
     }
     CHECK(s->mem[0x2080] == (uint8_t)500);   /* one IRQ a frame */
     rca_destroyer_destroy(s);
-#ifndef R_HEAD
     if (argc < 2) destroyer_core_checks();
-#endif
     printf("destroyer_core: %u checks passed\n", checks);
     return 0;
 }
 
-#ifndef R_HEAD
 /* The core machine's own checks (stage R5). */
 void destroyer_core_checks(void) {
     RcaConfig c = rca_cfg(RCA_MACHINE_DESTROYER, RCA_VGA_CDP1869, "destroyer.rom", 0);
@@ -136,4 +115,3 @@ void destroyer_core_checks(void) {
     rca_destroyer_destroy(t);
     rca_destroyer_destroy(s);
 }
-#endif
