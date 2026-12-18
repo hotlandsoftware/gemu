@@ -52,9 +52,28 @@ bool gemu_parse_size(const char *s, unsigned default_shift, uint64_t *v) {
     return true;
 }
 
-static bool parse_bool(const char *s, bool *v) {
-    static const char *yes[] = { "on", "yes", "true", "1" }, *no[] = { "off", "no", "false", "0" };
-    for (unsigned i = 0; i < 4; i++) {
+char *gemu_opt_next(char **p, char **val) {
+    char *s = *p;
+    if (!*s) return NULL;
+    char *out = s, *key = s;
+    *val = NULL;
+    while (*s) {
+        if (*s == ',') {
+            if (s[1] == ',') { *out++ = ','; s += 2; continue; }
+            s++;
+            break;
+        }
+        if (*s == '=' && !*val) { *out++ = '\0'; *val = out; s++; continue; }
+        *out++ = *s++;
+    }
+    *out = '\0';
+    *p = s;
+    return key;
+}
+
+bool gemu_parse_bool(const char *s, bool *v) {
+    static const char *yes[] = { "on", "yes", "y", "true", "1" }, *no[] = { "off", "no", "n", "false", "0" };
+    for (unsigned i = 0; i < 5; i++) {
         if (!strcasecmp(s, yes[i])) { *v = true; return true; }
         if (!strcasecmp(s, no[i]))  { *v = false; return true; }
     }
@@ -122,7 +141,7 @@ static bool set_value(GemuDevice *d, unsigned i, const char *text, bool is_defau
             v->b = true;
             return true;
         }
-        if (!parse_bool(text, &v->b)) {
+        if (!gemu_parse_bool(text, &v->b)) {
             gemu_machine_set_error(m, "%s: %s%s=%s: not on/off", d->path, who, o->name, text);
             return false;
         }
@@ -206,51 +225,32 @@ static bool parse_given(GemuDevice *d, const char *opts) {
     const GemuOptionDef *defs = d->type->options;
     GemuDeviceCore *c = d->core;
     GemuMachine *m = d->machine;
-    size_t len = strlen(opts);
-    char *buf = malloc(len + 1);
+    char *buf = strdup(opts);
     if (!buf) {
         gemu_machine_set_error(m, "%s: out of memory", d->path);
         return false;
     }
     bool ok = true;
-    const char *p = opts;
-    while (ok && *p) {
-        /* one key[=value] into buf */
-        size_t n = 0;
-        while (*p) {
-            if (*p == ',') {
-                if (p[1] == ',') { buf[n++] = ','; p += 2; continue; }
-                break;
-            }
-            buf[n++] = *p++;
-        }
-        buf[n] = 0;
-        if (*p == ',')
-            p++;
-        if (!n)
+    char *p = buf, *key, *val;
+    while (ok && (key = gemu_opt_next(&p, &val))) {
+        if (!*key && !val)
             continue;                              /* an empty item: ",a=1" */
-        char *eq = strchr(buf, '=');
-        const char *val = NULL;
-        if (eq) {
-            *eq = 0;
-            val = eq + 1;
-        }
         unsigned i;
         for (i = 0; i < c->nopt; i++)
-            if (!strcmp(defs[i].name, buf))
+            if (!strcmp(defs[i].name, key))
                 break;
         if (i == c->nopt) {
             char list[256];
             list_options(list, sizeof list, defs);
             if (c->nopt)
                 gemu_machine_set_error(m, "%s: %s has no option \"%s\" (it has: %s)",
-                                       d->path, d->type->name, buf, list);
+                                       d->path, d->type->name, key, list);
             else
                 gemu_machine_set_error(m, "%s: %s has no options (\"%s\" given)",
-                                       d->path, d->type->name, buf);
+                                       d->path, d->type->name, key);
             ok = false;
         } else if (c->given[i]) {
-            gemu_machine_set_error(m, "%s: option %s given twice", d->path, buf);
+            gemu_machine_set_error(m, "%s: option %s given twice", d->path, key);
             ok = false;
         } else {
             ok = set_value(d, i, val, false);

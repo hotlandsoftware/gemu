@@ -23,31 +23,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include "gemu/dev/option.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
-typedef SOCKET sock_t;
-#  define INVALID_SOCK    INVALID_SOCKET
-#  define sock_close(s)   closesocket(s)
+#endif
+#include "gemu/sock.h"
+#ifdef _WIN32
 #  define SHUT_RDWR       SD_BOTH
-#  ifndef MSG_NOSIGNAL
-#    define MSG_NOSIGNAL 0
-#  endif
 #else
-#  include <unistd.h>
-#  include <netdb.h>
 #  include <sys/select.h>
-#  include <sys/socket.h>
 #  include <sys/un.h>
-#  include <netinet/in.h>
-#  include <arpa/inet.h>
 #  include <errno.h>
-typedef int sock_t;
-#  define INVALID_SOCK    (-1)
-#  define sock_close(s)   close(s)
 #endif
 
 #define VNC_PORT_BASE    5900
@@ -121,13 +108,14 @@ static bool parse_spec(const char *spec, VncConfig *cfg, char *err, size_t err_l
         snprintf(cfg->host, sizeof(cfg->host), "%s", host);
     }
 
-    for (char *o = opts; o && *o; ) {
-        char *next = strchr(o, ',');
-        if (next) *next++ = '\0';
-        char *val = strchr(o, '=');
-        if (val) *val++ = '\0';
+    char *o, *val;
+    while (opts && (o = gemu_opt_next(&opts, &val))) {
         if (strcmp(o, "password") == 0) {
-            cfg->password = !val || strcmp(val, "on") == 0 || strcmp(val, "true") == 0;
+            cfg->password = true;               /* a bare "password" is on */
+            if (val && !gemu_parse_bool(val, &cfg->password)) {
+                snprintf(err, err_len, "password=%s: expected on or off", val);
+                return false;
+            }
         } else if (strcmp(o, "to") == 0 && val) {
             cfg->display_max = atoi(val);
             if (cfg->display_max < cfg->display) cfg->display_max = cfg->display;
@@ -143,7 +131,6 @@ static bool parse_spec(const char *spec, VncConfig *cfg, char *err, size_t err_l
             snprintf(err, err_len, "unsupported option '%s'", o);
             return false;
         }
-        o = next;
     }
     cfg->enabled = true;
     return true;
@@ -176,7 +163,7 @@ typedef struct {
 typedef struct VncClient VncClient;
 
 struct GemuVncServer {
-    sock_t          listen_fds[VNC_MAX_LISTEN];  /* one per address (v4/v6) */
+    gemu_sock_t          listen_fds[VNC_MAX_LISTEN];  /* one per address (v4/v6) */
     int             n_listen;
     pthread_t       accept_thread;
     volatile bool   running;
@@ -205,7 +192,7 @@ struct GemuVncServer {
 
 struct VncClient {
     GemuVncServer *s;
-    sock_t         fd;
+    gemu_sock_t         fd;
     char           peer[64];
     pthread_t      reader, writer;
     bool           writer_started;
@@ -227,21 +214,10 @@ struct VncClient {
 
 /* ── I/O helpers ─────────────────────────────────────────────────────────── */
 
-static bool recvall(sock_t fd, void *buf, size_t n) {
+static bool recvall(gemu_sock_t fd, void *buf, size_t n) {
     char *p = buf;
     while (n) {
         int r = (int)recv(fd, p, (int)n, 0);
-        if (r <= 0) return false;
-        p += r;
-        n -= (size_t)r;
-    }
-    return true;
-}
-
-static bool sendall(sock_t fd, const void *buf, size_t n) {
-    const char *p = buf;
-    while (n) {
-        int r = (int)send(fd, p, (int)n, MSG_NOSIGNAL);
         if (r <= 0) return false;
         p += r;
         n -= (size_t)r;
@@ -343,7 +319,7 @@ static bool vnc_auth(VncClient *c) {
     if (RAND_bytes(challenge, (int)sizeof(challenge)) != 1)
 #endif
         for (size_t i = 0; i < sizeof(challenge); i++) challenge[i] = (uint8_t)rand();
-    if (!sendall(c->fd, challenge, 16) || !recvall(c->fd, response, 16)) return false;
+    if (!gemu_sock_sendall(c->fd, challenge, 16) || !recvall(c->fd, response, 16)) return false;
 
     pthread_mutex_lock(&s->lock);
     bool valid = s->password_valid;
@@ -374,14 +350,14 @@ static bool vnc_auth(VncClient *c) {
 #endif
     uint8_t result[4];
     gemu_put_be32(result, ok ? 0 : 1);
-    sendall(c->fd, result, 4);
+    gemu_sock_sendall(c->fd, result, 4);
     return ok;
 }
 
 static bool handshake(VncClient *c, bool *shared) {
     GemuVncServer *s = c->s;
     char ver[13] = {0};
-    if (!sendall(c->fd, "RFB 003.008\n", 12) || !recvall(c->fd, ver, 12)) return false;
+    if (!gemu_sock_sendall(c->fd, "RFB 003.008\n", 12) || !recvall(c->fd, ver, 12)) return false;
     int major = 0, minor = 0;
     if (sscanf(ver, "RFB %d.%d", &major, &minor) != 2 || major != 3) return false;
 
@@ -389,17 +365,17 @@ static bool handshake(VncClient *c, bool *shared) {
     if (minor < 7) {                                   /* 3.3: server picks */
         uint8_t b[4];
         gemu_put_be32(b, sec);
-        if (!sendall(c->fd, b, 4)) return false;
+        if (!gemu_sock_sendall(c->fd, b, 4)) return false;
     } else {
         uint8_t offer[2] = { 1, sec }, chosen;
-        if (!sendall(c->fd, offer, 2) || !recvall(c->fd, &chosen, 1) || chosen != sec)
+        if (!gemu_sock_sendall(c->fd, offer, 2) || !recvall(c->fd, &chosen, 1) || chosen != sec)
             return false;
     }
     if (sec == 2) {
         if (!vnc_auth(c)) return false;
     } else if (minor >= 8) {
         uint8_t ok[4] = {0};
-        if (!sendall(c->fd, ok, 4)) return false;
+        if (!gemu_sock_sendall(c->fd, ok, 4)) return false;
     }
 
     uint8_t shared_flag;
@@ -420,7 +396,7 @@ static bool handshake(VncClient *c, bool *shared) {
     gemu_put_be16(init + 8, 255); gemu_put_be16(init + 10, 255); gemu_put_be16(init + 12, 255);
     init[14] = 16; init[15] = 8; init[16] = 0;
     gemu_put_be32(init + 20, (uint32_t)strlen(name));
-    return sendall(c->fd, init, 24) && sendall(c->fd, name, strlen(name));
+    return gemu_sock_sendall(c->fd, init, 24) && gemu_sock_sendall(c->fd, name, strlen(name));
 }
 
 /* ── Updates ─────────────────────────────────────────────────────────────── */
@@ -480,12 +456,12 @@ static bool send_update(VncClient *c, const uint32_t *frame, int fw, int fh,
 
     uint8_t hdr[4] = { 0, 0 };
     gemu_put_be16(hdr + 2, (uint16_t)(n + (resize ? 1 : 0)));
-    bool ok = sendall(c->fd, hdr, 4);
+    bool ok = gemu_sock_sendall(c->fd, hdr, 4);
     if (ok && resize) {
         uint8_t r[12] = {0};
         gemu_put_be16(r + 4, (uint16_t)cw); gemu_put_be16(r + 6, (uint16_t)ch);
         gemu_put_be32(r + 8, (uint32_t)ENC_DESKTOP_SIZE);
-        ok = sendall(c->fd, r, 12);
+        ok = gemu_sock_sendall(c->fd, r, 12);
     }
     uint8_t *row = malloc((size_t)cw * 4);
     if (!row) ok = false;
@@ -495,11 +471,11 @@ static bool send_update(VncClient *c, const uint32_t *frame, int fw, int fh,
         gemu_put_be16(r, (uint16_t)x0); gemu_put_be16(r + 2, (uint16_t)y0);
         gemu_put_be16(r + 4, (uint16_t)w); gemu_put_be16(r + 6, (uint16_t)h);
         gemu_put_be32(r + 8, ENC_RAW);
-        ok = sendall(c->fd, r, 12);
+        ok = gemu_sock_sendall(c->fd, r, 12);
         for (int y = y0; ok && y < y0 + h; y++) {
             const uint32_t *src = want + (size_t)y * cw + x0;
             for (int x = 0; x < w; x++) put_pixel(row + x * fmt.bytes_pp, &fmt, src[x]);
-            ok = sendall(c->fd, row, (size_t)w * fmt.bytes_pp);
+            ok = gemu_sock_sendall(c->fd, row, (size_t)w * fmt.bytes_pp);
         }
     }
     free(row);
@@ -679,7 +655,7 @@ done:
         fprintf(stderr, "vnc: client %s disconnected\n", c->peer);
     }
     client_remove(c);
-    sock_close(c->fd);
+    gemu_sock_close(c->fd);
     free(c->last);
     free(c);
     return NULL;
@@ -690,24 +666,24 @@ static void *accept_main(void *arg) {
     while (s->running) {
         fd_set fds;
         FD_ZERO(&fds);
-        sock_t maxfd = 0;
+        gemu_sock_t maxfd = 0;
         for (int i = 0; i < s->n_listen; i++) {
             FD_SET(s->listen_fds[i], &fds);
             if (s->listen_fds[i] > maxfd) maxfd = s->listen_fds[i];
         }
         struct timeval tv = { 0, 200000 };
         if (select((int)maxfd + 1, &fds, NULL, NULL, &tv) <= 0) continue;
-        sock_t lfd = INVALID_SOCK;
-        for (int i = 0; i < s->n_listen && lfd == INVALID_SOCK; i++)
+        gemu_sock_t lfd = GEMU_BAD_SOCK;
+        for (int i = 0; i < s->n_listen && lfd == GEMU_BAD_SOCK; i++)
             if (FD_ISSET(s->listen_fds[i], &fds)) lfd = s->listen_fds[i];
-        if (lfd == INVALID_SOCK) continue;
+        if (lfd == GEMU_BAD_SOCK) continue;
         struct sockaddr_storage ss;
         socklen_t sl = sizeof(ss);
-        sock_t fd = accept(lfd, (struct sockaddr *)&ss, &sl);
-        if (fd == INVALID_SOCK) continue;
+        gemu_sock_t fd = accept(lfd, (struct sockaddr *)&ss, &sl);
+        if (fd == GEMU_BAD_SOCK) continue;
 
         VncClient *c = calloc(1, sizeof(*c));
-        if (!c) { sock_close(fd); continue; }
+        if (!c) { gemu_sock_close(fd); continue; }
         c->s = s;
         c->fd = fd;
         c->alive = true;
@@ -729,7 +705,7 @@ static void *accept_main(void *arg) {
         pthread_t t;
         if (!room || pthread_create(&t, NULL, reader_main, c) != 0) {
             if (room) client_remove(c);
-            sock_close(fd);
+            gemu_sock_close(fd);
             free(c);
             continue;
         }
@@ -752,7 +728,7 @@ static bool addr_in_use(void) {
  * empty), like QEMU: "localhost" gets both ::1 and 127.0.0.1.  Returns the
  * number of sockets added to fds - 0 if the port is taken on any of them
  * (so to= moves on), skipping addresses the host can't use at all. */
-static int listen_tcp(const char *host, int port, sock_t *fds, int max_fds,
+static int listen_tcp(const char *host, int port, gemu_sock_t *fds, int max_fds,
                       char *where, size_t where_len) {
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = AF_UNSPEC;
@@ -765,17 +741,17 @@ static int listen_tcp(const char *host, int port, sock_t *fds, int max_fds,
     int n = 0;
     where[0] = '\0';
     for (struct addrinfo *ai = res; ai && n < max_fds; ai = ai->ai_next) {
-        sock_t s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s == INVALID_SOCK) continue;
+        gemu_sock_t s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == GEMU_BAD_SOCK) continue;
         int one = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
         if (ai->ai_family == AF_INET6)   /* v4 gets its own socket */
             setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
         if (bind(s, ai->ai_addr, (socklen_t)ai->ai_addrlen) != 0 || listen(s, 4) != 0) {
             bool busy = addr_in_use();
-            sock_close(s);
+            gemu_sock_close(s);
             if (busy) {
-                while (n > 0) sock_close(fds[--n]);
+                while (n > 0) gemu_sock_close(fds[--n]);
                 break;
             }
             continue;
@@ -792,26 +768,23 @@ static int listen_tcp(const char *host, int port, sock_t *fds, int max_fds,
 }
 
 static GemuVncServer *server_start(const VncConfig *cfg) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return NULL;
-#endif
+    if (!gemu_sock_startup()) return NULL;
     GemuVncServer *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
 
     if (cfg->unix_socket) {
 #ifndef _WIN32
-        sock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        gemu_sock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
         struct sockaddr_un sa = {0};
         sa.sun_family = AF_UNIX;
         snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", cfg->path);
         unlink(cfg->path);
-        if (fd != INVALID_SOCK && bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+        if (fd != GEMU_BAD_SOCK && bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
             listen(fd, 4) == 0) {
             s->listen_fds[s->n_listen++] = fd;
             snprintf(s->where, sizeof(s->where), "unix:%s", cfg->path);
-        } else if (fd != INVALID_SOCK) {
-            sock_close(fd);
+        } else if (fd != GEMU_BAD_SOCK) {
+            gemu_sock_close(fd);
         }
 #endif
     } else {
@@ -844,7 +817,7 @@ static GemuVncServer *server_start(const VncConfig *cfg) {
     s->pointer.x = s->pointer.y = -1;
     s->running = true;
     if (pthread_create(&s->accept_thread, NULL, accept_main, s) != 0) {
-        for (int i = 0; i < s->n_listen; i++) sock_close(s->listen_fds[i]);
+        for (int i = 0; i < s->n_listen; i++) gemu_sock_close(s->listen_fds[i]);
         free(s);
         return NULL;
     }
@@ -878,7 +851,7 @@ void gemu_vnc_shutdown(void) {
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
     pthread_join(s->accept_thread, NULL);
-    for (int i = 0; i < s->n_listen; i++) sock_close(s->listen_fds[i]);
+    for (int i = 0; i < s->n_listen; i++) gemu_sock_close(s->listen_fds[i]);
 #ifndef _WIN32
     if (g_cfg.unix_socket) unlink(g_cfg.path);
 #endif

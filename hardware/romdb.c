@@ -10,7 +10,8 @@
 #include <strings.h>
 #include <unistd.h>
 #ifdef HAVE_LIBZIP
-#include <zip.h>
+#include "gemu/archive.h"
+#include "gemu/util.h"
 #endif
 
 static const RomDbEntry rom_db[] = {
@@ -64,81 +65,67 @@ void romdb_print_needed(const char *machine_alias) {
 }
 
 #ifdef HAVE_LIBZIP
-/* Extracted once per -rom FILE.zip, cleaned up on normal process exit -
- * the extracted paths need to outlive this function (the machine's own
- * create() reads them later, after ROM-database matching is done). */
-static char zip_tmpdir[64];
-static bool zip_tmpdir_active = false;
+/* -rom FILE.zip: the archive's files go to a folder of their own in the
+ * temporary directory, removed at exit - the paths have to outlive this
+ * (the machine's create() reads them after the matching).  Flat: folders
+ * in the archive are dropped, which also keeps a name like "../x" from
+ * writing outside the folder. */
+#define ROMDB_MAX_EXTRACTED 8
+static char *extracted[ROMDB_MAX_EXTRACTED];
+static int n_extracted;
 
-static void romdb_zip_cleanup(void) {
-    if (!zip_tmpdir_active) return;
-    DIR *d = opendir(zip_tmpdir);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] == '.') continue;
-            char path[600];
-            snprintf(path, sizeof(path), "%s/%s", zip_tmpdir, ent->d_name);
-            remove(path);
+static void remove_extracted(void) {
+    for (int i = 0; i < n_extracted; i++) {
+        DIR *d = opendir(extracted[i]);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (ent->d_name[0] == '.') continue;
+                char path[4096];
+                snprintf(path, sizeof(path), "%s/%s", extracted[i], ent->d_name);
+                remove(path);
+            }
+            closedir(d);
         }
-        closedir(d);
+        rmdir(extracted[i]);
+        free(extracted[i]);
     }
-    rmdir(zip_tmpdir);
-    zip_tmpdir_active = false;
+    n_extracted = 0;
 }
 
-/* Extracts every regular file in the zip to a fresh temp directory (flat -
- * subfolder structure inside the zip, if any, is discarded) and returns
- * that directory's path, or NULL on failure. */
-static const char *romdb_extract_zip(const char *zip_path) {
-    int err = 0;
-    zip_t *za = zip_open(zip_path, ZIP_RDONLY, &err);
-    if (!za) {
-        fprintf(stderr, "gemu: cannot open zip '%s'\n", zip_path);
+/* The folder archive's files were put in, or NULL, having said why. */
+static const char *extract_archive(const char *archive) {
+    if (n_extracted == ROMDB_MAX_EXTRACTED) {
+        fprintf(stderr, "gemu: too many ROM archives (max %d)\n", ROMDB_MAX_EXTRACTED);
         return NULL;
     }
-
-    snprintf(zip_tmpdir, sizeof(zip_tmpdir), "/tmp/gemu-rom-XXXXXX");
-    if (!mkdtemp(zip_tmpdir)) {
-        fprintf(stderr, "gemu: cannot create temp dir for '%s'\n", zip_path);
-        zip_close(za);
+    char **names;
+    int n = gemu_archive_list(archive, &names);
+    if (n < 0) return NULL;
+    char *dir = gemu_make_temp_dir("gemu-rom-");
+    if (!dir) {
+        fprintf(stderr, "gemu: cannot create temp dir for '%s'\n", archive);
+        gemu_archive_names_free(names, n);
         return NULL;
     }
-    zip_tmpdir_active = true;
-    atexit(romdb_zip_cleanup);
-
-    zip_int64_t n = zip_get_num_entries(za, 0);
-    for (zip_int64_t i = 0; i < n; i++) {
-        const char *name = zip_get_name(za, i, 0);
-        if (!name || !*name) continue;
-        /* Flatten any subfolder path and skip directory entries (those
-         * end in '/'); also avoids zip-slip writes outside the temp dir. */
-        const char *base = strrchr(name, '/');
-        base = base ? base + 1 : name;
-        if (!*base) continue;
-
-        zip_stat_t zst;
-        if (zip_stat_index(za, i, 0, &zst) != 0) continue;
-
-        zip_file_t *zf = zip_fopen_index(za, i, 0);
-        if (!zf) continue;
-        uint8_t *buf = malloc(zst.size);
-        if (!buf) { zip_fclose(zf); continue; }
-        zip_int64_t got = zip_fread(zf, buf, zst.size);
-        zip_fclose(zf);
-        if (got != (zip_int64_t)zst.size) { free(buf); continue; }
-
-        char outpath[600];
-        snprintf(outpath, sizeof(outpath), "%s/%s", zip_tmpdir, base);
-        FILE *out = fopen(outpath, "wb");
-        if (out) {
-            fwrite(buf, 1, zst.size, out);
-            fclose(out);
-        }
-        free(buf);
+    if (n_extracted == 0) atexit(remove_extracted);
+    extracted[n_extracted++] = dir;
+    for (int i = 0; i < n; i++) {
+        const char *base = gemu_path_base(names[i]);
+        if (!*base || base[0] == '.') continue;
+        size_t len;
+        uint8_t *data = gemu_archive_read_index(archive, i, &len);
+        if (!data) continue;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", dir, base);
+        FILE *out = fopen(path, "wb");
+        bool ok = out && fwrite(data, 1, len, out) == len;
+        if (out && fclose(out) != 0) ok = false;
+        if (!ok) fprintf(stderr, "gemu: cannot write '%s'\n", path);
+        free(data);
     }
-    zip_close(za);
-    return zip_tmpdir;
+    gemu_archive_names_free(names, n);
+    return dir;
 }
 #endif
 
@@ -161,9 +148,9 @@ bool romdb_is_zip(const char *path) {
 int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud) {
 #ifdef HAVE_LIBZIP
     if (romdb_is_zip(dir)) {
-        const char *extracted = romdb_extract_zip(dir);
-        if (!extracted) return -1;
-        dir = extracted;
+        const char *folder = extract_archive(dir);
+        if (!folder) return -1;
+        dir = folder;
     }
 #endif
     DIR *d = opendir(dir);

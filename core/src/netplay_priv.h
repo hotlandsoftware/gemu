@@ -4,22 +4,7 @@
 #include "gemu/netplay.h"
 #include <pthread.h>
 
-#ifdef _WIN32
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
-typedef SOCKET np_sock_t;
-#  define NP_BAD_SOCK INVALID_SOCKET
-#  define np_closesocket closesocket
-#else
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <netdb.h>
-#  include <unistd.h>
-typedef int np_sock_t;
-#  define NP_BAD_SOCK (-1)
-#  define np_closesocket close
-#endif
+#include "gemu/sock.h"
 
 #define NP_LOG_LINES   300
 #define NP_QUEUE       512    /* combined frames received and not yet played */
@@ -80,7 +65,7 @@ struct Netplay {
     pthread_t       thread;
     bool            thread_running;
     volatile bool   quit;
-    np_sock_t       sock;
+    gemu_sock_t       sock;
     void           *proto;                /* the mode's own state */
 };
 

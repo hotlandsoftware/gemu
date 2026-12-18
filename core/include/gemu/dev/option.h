@@ -11,7 +11,7 @@
  * with a message in gemu_machine_error().
  *
  * Values: int - decimal, 0x hex, 0 octal, optionally negative; bool -
- * on/off, yes/no, true/false, 1/0; size - an int with an optional K, M or G
+ * on/off, yes/no, y/n, true/false, 1/0; size - an int with an optional K, M or G
  * (powers of 1024); choice - one of the listed words; string and file -
  * any text (file is a path, for the front end's benefit).
  */
@@ -64,6 +64,15 @@ bool gemu_opts_route(const char *spec, const GemuDeviceType *const *types, unsig
  * suffix; a plain number counts in units of 1 << default_shift bytes (0:
  * bytes, 10: KiB, 20: MiB).  False for anything else or on overflow. */
 bool gemu_parse_size(const char *s, unsigned default_shift, uint64_t *v);
+
+/* A yes or no: on, yes, y, true or 1; off, no, n, false or 0 (case
+ * ignored).  False for anything else. */
+bool gemu_parse_bool(const char *s, bool *v);
+
+/* The next item of an option string, "key=val,key,key=val" with ",," a
+ * comma inside it, split in place: the key, with *val after its first '='
+ * (NULL without one) and *p moved past the item; NULL at the end. */
+char *gemu_opt_next(char **p, char **val);
 
 /* A -device argument, "type,key=val,...": the type name and the rest.
  * Returns false if there's no type name. */

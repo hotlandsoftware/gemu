@@ -514,7 +514,7 @@ static void receive(Netplay *np, const uint8_t *buf, size_t len) {
 
 /* ── The session's thread ────────────────────────────────────────────────── */
 
-static bool wait_readable(np_sock_t s, int ms) {
+static bool wait_readable(gemu_sock_t s, int ms) {
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(s, &fds);
@@ -544,8 +544,8 @@ static void *session(void *arg) {
         fail(np, msg);
         return NULL;
     }
-    np_sock_t s = socket(ai->ai_family, SOCK_DGRAM, 0);
-    if (s == NP_BAD_SOCK) {
+    gemu_sock_t s = socket(ai->ai_family, SOCK_DGRAM, 0);
+    if (s == GEMU_BAD_SOCK) {
         freeaddrinfo(ai);
         fail(np, "Can't open a network socket");
         return NULL;
@@ -646,10 +646,7 @@ static bool kai_start(Netplay *np, const char *server, char *err, size_t err_len
         snprintf(err, err_len, "bad server address '%s'", server);
         return false;
     }
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { snprintf(err, err_len, "WSAStartup failed"); return false; }
-#endif
+    if (!gemu_sock_startup()) { snprintf(err, err_len, "WSAStartup failed"); return false; }
     if (pthread_create(&np->thread, NULL, session, np) != 0) {
         snprintf(err, err_len, "can't start the network thread");
         return false;
@@ -660,7 +657,7 @@ static bool kai_start(Netplay *np, const char *server, char *err, size_t err_len
 
 static void kai_stop(Netplay *np) {
     Kai *k = K(np);
-    if (k && np->sock != NP_BAD_SOCK && k->addrlen && np->info.state != NETPLAY_CONNECTING) {
+    if (k && np->sock != GEMU_BAD_SOCK && k->addrlen && np->info.state != NETPLAY_CONNECTING) {
         if (np->info.state >= NETPLAY_ROOM) kai_leave_game(np);
         Body b = {0};
         b_u8(&b, 0);

@@ -1110,7 +1110,8 @@ static void on_setting_text(GtkEntry *e, gpointer data) {
 /* A bool setting's current state, from a stored value or the default. */
 static bool setting_on(const GemuOptionDef *o, const char *v) {
     const char *s = v ? v : setting_default(o);
-    return !strcmp(s, "on") || !strcmp(s, "yes") || !strcmp(s, "true") || !strcmp(s, "1");
+    bool on;
+    return gemu_parse_bool(s, &on) && on;
 }
 
 static void on_display(GtkComboBox *c, gpointer data) {

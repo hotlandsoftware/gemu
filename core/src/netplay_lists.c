@@ -30,16 +30,16 @@ static const struct { const char *host, *path; } lists[] = {
 static char *http_get(const char *host, const char *path) {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *ai = NULL;
     if (getaddrinfo(host, "80", &hints, &ai) != 0 || !ai) return NULL;
-    np_sock_t s = NP_BAD_SOCK;
-    for (struct addrinfo *a = ai; a && s == NP_BAD_SOCK; a = a->ai_next) {
+    gemu_sock_t s = GEMU_BAD_SOCK;
+    for (struct addrinfo *a = ai; a && s == GEMU_BAD_SOCK; a = a->ai_next) {
         s = socket(a->ai_family, SOCK_STREAM, 0);
-        if (s != NP_BAD_SOCK && connect(s, a->ai_addr, (int)a->ai_addrlen) != 0) {
-            np_closesocket(s);
-            s = NP_BAD_SOCK;
+        if (s != GEMU_BAD_SOCK && connect(s, a->ai_addr, (int)a->ai_addrlen) != 0) {
+            gemu_sock_close(s);
+            s = GEMU_BAD_SOCK;
         }
     }
     freeaddrinfo(ai);
-    if (s == NP_BAD_SOCK) return NULL;
+    if (s == GEMU_BAD_SOCK) return NULL;
     char req[512];
     int n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: GEMU\r\n"
                                        "Connection: close\r\n\r\n", path, host);
@@ -57,7 +57,7 @@ static char *http_get(const char *host, const char *path) {
         if (got <= 0) break;
         len += (size_t)got;
     }
-    np_closesocket(s);
+    gemu_sock_close(s);
     if (!buf) return NULL;
     buf[len] = '\0';
     char *body = strstr(buf, "\r\n\r\n");
@@ -141,10 +141,7 @@ void netplay_refresh_servers(Netplay *np) {
     pthread_mutex_unlock(&np->lock);
     if (busy) return;
     if (np->list_running) { pthread_join(np->list_thread, NULL); np->list_running = false; }
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;   /* no Winsock: no list */
-#endif
+    if (!gemu_sock_startup()) return;   /* no Winsock: no list */
     pthread_mutex_lock(&np->lock);
     np->list_busy = true;
     np_changed(np);
@@ -193,8 +190,8 @@ static void *ping_all(void *arg) {
     struct sockaddr_storage *sa = addrs ? calloc((size_t)n, sizeof(*sa)) : NULL;
     uint32_t *sent = sa ? calloc((size_t)n, sizeof(*sent)) : NULL;
     int *ms = sent ? malloc((size_t)n * sizeof(*ms)) : NULL;
-    np_sock_t s = ms ? socket(AF_INET, SOCK_DGRAM, 0) : NP_BAD_SOCK;
-    if (s != NP_BAD_SOCK) {
+    gemu_sock_t s = ms ? socket(AF_INET, SOCK_DGRAM, 0) : GEMU_BAD_SOCK;
+    if (s != GEMU_BAD_SOCK) {
         for (int i = 0; i < n; i++) {
             ms[i] = -1;
             char host[64], *colon = strrchr(addrs[i], ':');
@@ -227,7 +224,7 @@ static void *ping_all(void *arg) {
                     ms[i] = (int)(now - sent[i]);
             }
         }
-        np_closesocket(s);
+        gemu_sock_close(s);
         pthread_mutex_lock(&np->lock);
         for (int i = 0; i < n; i++)
             for (int j = 0; j < np->n_servers; j++)

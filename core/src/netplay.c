@@ -48,7 +48,7 @@ Netplay *netplay_create(const char *emulator, const char *game) {
     pthread_mutex_init(&np->lock, NULL);
     snprintf(np->emulator, sizeof(np->emulator), "%s", emulator ? emulator : "GEMU");
     snprintf(np->game, sizeof(np->game), "%s", game ? game : "");
-    np->sock = NP_BAD_SOCK;
+    np->sock = GEMU_BAD_SOCK;
     np->info.state = NETPLAY_OFFLINE;
     return np;
 }
@@ -383,7 +383,7 @@ void netplay_disconnect(Netplay *np) {
     pthread_mutex_unlock(&np->lock);
     join_thread(np);
     pthread_mutex_lock(&np->lock);
-    if (np->sock != NP_BAD_SOCK) { np_closesocket(np->sock); np->sock = NP_BAD_SOCK; }
+    if (np->sock != GEMU_BAD_SOCK) { gemu_sock_close(np->sock); np->sock = GEMU_BAD_SOCK; }
     if (np->info.state != NETPLAY_OFFLINE) {
         np_clear_lists(np);
         np_set_state(np, NETPLAY_OFFLINE);

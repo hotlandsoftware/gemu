@@ -1,13 +1,20 @@
+#ifndef _WIN32
+#  define _POSIX_C_SOURCE 200809L   /* mkdtemp */
+#endif
 #include "gemu/util.h"
 #include "gemu/dev/scheduler.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #  include <direct.h>
+#  include <process.h>
 #  define gemu_mkdir(p) _mkdir(p)
 #else
 #  include <sys/stat.h>
+#  include <unistd.h>
 #  define gemu_mkdir(p) mkdir((p), 0755)
 #endif
 
@@ -34,4 +41,33 @@ void gemu_ensure_parent_dir(const char *path) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%.*s", (int)(dir_len - 1), path);
     gemu_mkdir(dir);
+}
+
+char *gemu_make_temp_dir(const char *prefix) {
+#ifdef _WIN32
+    const char *base = getenv("TEMP");
+    if (!base || !base[0]) base = getenv("TMP");
+    if (!base || !base[0]) base = ".";
+    size_t n = strlen(base) + strlen(prefix) + 32;
+    char *path = malloc(n);
+    if (!path) return NULL;
+    static unsigned seq;
+    for (int tries = 0; tries < 1000; tries++) {
+        snprintf(path, n, "%s\\%s%u-%u", base, prefix, (unsigned)_getpid(), seq++);
+        if (gemu_mkdir(path) == 0) return path;
+        if (errno != EEXIST) break;
+    }
+    free(path);
+    return NULL;
+#else
+    const char *base = getenv("TMPDIR");
+    if (!base || !base[0]) base = "/tmp";
+    size_t n = strlen(base) + strlen(prefix) + sizeof "/XXXXXX";
+    char *path = malloc(n);
+    if (!path) return NULL;
+    snprintf(path, n, "%s/%sXXXXXX", base, prefix);
+    if (mkdtemp(path)) return path;
+    free(path);
+    return NULL;
+#endif
 }

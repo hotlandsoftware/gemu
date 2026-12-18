@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/dev/option.h"
 
 #ifndef _WIN32
 #  define NET_HOST_IO 1
@@ -145,25 +146,14 @@ static bool opts_split(const char *spec, Opts *out, const char *what) {
         fprintf(stderr, "gemu: %s: option string too long\n", what);
         return false;
     }
-    char *w = out->buf;
-    const char *p = spec;
-    while (*p) {
+    strcpy(out->buf, spec);
+    char *p = out->buf, *key, *val;
+    while ((key = gemu_opt_next(&p, &val))) {
         if (out->n >= (int)(sizeof(out->o) / sizeof(out->o[0]))) {
             fprintf(stderr, "gemu: %s: too many options\n", what);
             return false;
         }
-        Opt *o = &out->o[out->n++];
-        o->key = w;
-        while (*p) {
-            if (*p == ',') {
-                if (p[1] == ',') { *w++ = ','; p += 2; continue; }
-                p++;
-                break;
-            }
-            if (*p == '=' && !o->val) { *w++ = '\0'; o->val = w; p++; continue; }
-            *w++ = *p++;
-        }
-        *w++ = '\0';
+        out->o[out->n++] = (Opt){ key, val };
     }
     return true;
 }
@@ -180,10 +170,7 @@ static const char *opt_take(Opts *o, const char *key) {
 }
 
 static bool opt_bool(const char *v, bool *out, const char *what, const char *key) {
-    if (!strcmp(v, "on") || !strcmp(v, "yes") || !strcmp(v, "y") ||
-        !strcmp(v, "true") || !strcmp(v, "1")) { *out = true; return true; }
-    if (!strcmp(v, "off") || !strcmp(v, "no") || !strcmp(v, "n") ||
-        !strcmp(v, "false") || !strcmp(v, "0")) { *out = false; return true; }
+    if (gemu_parse_bool(v, out)) return true;
     fprintf(stderr, "gemu: %s: %s=%s: expected on or off\n", what, key, v);
     return false;
 }

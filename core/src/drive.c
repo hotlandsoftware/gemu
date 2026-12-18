@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "gemu/dev/option.h"
 
 #ifdef _WIN32
 #  include "gemu/win32_file.h"
@@ -503,27 +504,6 @@ static void default_name(GemuDrive *d) {
         snprintf(d->name, sizeof(d->name), "%s%d", ifn, d->unit);
 }
 
-/* Split "a=b,c=d" honouring QEMU's ",," escape; returns the next option
- * (key and value point into buf) or NULL at the end. */
-static char *next_opt(char **p, char **val) {
-    char *s = *p;
-    if (!*s) return NULL;
-    char *out = s, *key = s;
-    *val = NULL;
-    while (*s) {
-        if (*s == ',') {
-            if (s[1] == ',') { *out++ = ','; s += 2; continue; }
-            s++;
-            break;
-        }
-        if (*s == '=' && !*val) { *out++ = '\0'; *val = out; s++; continue; }
-        *out++ = *s++;
-    }
-    *out = '\0';
-    *p = s;
-    return key;
-}
-
 static bool parse_int(const char *v, int *out) {
     char *end;
     long n = strtol(v, &end, 10);
@@ -532,10 +512,10 @@ static bool parse_int(const char *v, int *out) {
     return true;
 }
 
+/* A bare key ("snapshot") is on. */
 static bool parse_bool(const char *v, bool *out) {
-    if (!v || !strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "yes")) { *out = true; return true; }
-    if (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "no"))      { *out = false; return true; }
-    return false;
+    if (!v) { *out = true; return true; }
+    return gemu_parse_bool(v, out);
 }
 
 /* bus / unit from what was asked for (req_*), as QEMU's drive_new()
@@ -610,7 +590,7 @@ bool gemu_drive_add(const char *opts) {
     char buf[1024];
     if (snprintf(buf, sizeof(buf), "%s", opts) >= (int)sizeof(buf)) DRIVE_ERR("options too long");
     char *p = buf, *val;
-    for (char *key; (key = next_opt(&p, &val)) != NULL; ) {
+    for (char *key; (key = gemu_opt_next(&p, &val)) != NULL; ) {
         if (!*key) continue;
         if (!strcmp(key, "file")) {
             snprintf(file, sizeof(file), "%s", val ? val : "");

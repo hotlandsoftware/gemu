@@ -121,6 +121,27 @@ int main(void) {
     CHECK(!gemu_device_spec_split("", type, sizeof type, &rest));
     CHECK(!gemu_device_spec_split("averyveryverylongtypename,x", type, 8, &rest));
 
+    /* the tokenizer: ",," is a comma, a key alone has no value */
+    char spec[] = ",file=a,,b.img,snapshot,if=ide=x,=v,";
+    char *p = spec, *val, *key;
+    CHECK((key = gemu_opt_next(&p, &val)) && !*key && !val);
+    CHECK((key = gemu_opt_next(&p, &val)) && !strcmp(key, "file") && !strcmp(val, "a,b.img"));
+    CHECK((key = gemu_opt_next(&p, &val)) && !strcmp(key, "snapshot") && !val);
+    CHECK((key = gemu_opt_next(&p, &val)) && !strcmp(key, "if") && !strcmp(val, "ide=x"));
+    CHECK((key = gemu_opt_next(&p, &val)) && !*key && !strcmp(val, "v"));
+    CHECK(!gemu_opt_next(&p, &val));
+
+    /* yes or no */
+    static const char *const yes[] = { "on", "ON", "yes", "y", "true", "1" };
+    static const char *const no[] = { "off", "Off", "no", "n", "false", "0" };
+    for (unsigned i = 0; i < 6; i++) {
+        bool b = false;
+        CHECK(gemu_parse_bool(yes[i], &b) && b);
+        CHECK(gemu_parse_bool(no[i], &b) && !b);
+    }
+    bool b;
+    CHECK(!gemu_parse_bool("", &b) && !gemu_parse_bool("2", &b) && !gemu_parse_bool("onn", &b));
+
     gemu_machine_free(m);
     printf("option: %u checks passed\n", checks);
     return 0;

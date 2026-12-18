@@ -30,3 +30,8 @@ bool gemu_replace_file(const char *tmp, const char *path);
 
 /* Best-effort creation of the directory containing path. */
 void gemu_ensure_parent_dir(const char *path);
+
+/* A new, empty directory in the system's temporary directory ($TMPDIR or
+ * /tmp; %TEMP% or %TMP% on Windows), named prefix and a unique tail: its
+ * path, malloc'd, or NULL if none could be made. */
+char *gemu_make_temp_dir(const char *prefix);

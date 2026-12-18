@@ -5,24 +5,12 @@
 
 #ifdef _WIN32
 #  define FD_SETSIZE 1024          /* as net.c: must precede winsock2.h */
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include "gemu/win32_net.h"   /* getaddrinfo & co. on Windows 2000 too */
-typedef SOCKET ws_sock;
-#  define WS_BAD_SOCK INVALID_SOCKET
-#  define ws_close_sock closesocket
-#else
+#endif
+#include "gemu/sock.h"
+#ifndef _WIN32
 #  include <errno.h>
-#  include <fcntl.h>
-#  include <netdb.h>
 #  include <poll.h>
-#  include <sys/socket.h>
-#  include <netinet/in.h>
 #  include <netinet/tcp.h>
-#  include <unistd.h>
-typedef int ws_sock;
-#  define WS_BAD_SOCK (-1)
-#  define ws_close_sock close
 #endif
 #include "net_ws.h"
 #include <stdio.h>
@@ -50,7 +38,7 @@ struct NetWs {
 };
 
 struct NetWsConn {
-    ws_sock fd;
+    gemu_sock_t fd;
 #ifdef HAVE_SSL
     SSL_CTX *ctx;
     SSL *ssl;
@@ -127,18 +115,8 @@ static bool sock_would_block(int e) {
 #endif
 }
 
-static bool sock_nonblock(ws_sock fd, bool on) {
-#ifdef _WIN32
-    u_long v = on;
-    return ioctlsocket(fd, FIONBIO, &v) == 0;
-#else
-    int fl = fcntl(fd, F_GETFL);
-    return fl >= 0 && fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK) == 0;
-#endif
-}
-
 /* Wait until fd is readable (or writable); false on timeout or error. */
-static bool sock_wait(ws_sock fd, bool write, int ms) {
+static bool sock_wait(gemu_sock_t fd, bool write, int ms) {
 #ifdef _WIN32
     fd_set s, x;
     FD_ZERO(&s); FD_ZERO(&x);
@@ -211,7 +189,7 @@ static void conn_free(NetWsConn *c) {
     if (c->ssl) SSL_free(c->ssl);
     if (c->ctx) SSL_CTX_free(c->ctx);
 #endif
-    if (c->fd != WS_BAD_SOCK) ws_close_sock(c->fd);
+    if (c->fd != GEMU_BAD_SOCK) gemu_sock_close(c->fd);
     free(c->in);
     free(c->out);
     free(c->msg);
@@ -282,9 +260,9 @@ static bool tcp_connect(NetWsConn *c, const NetWs *w) {
         return false;
     }
     for (struct addrinfo *a = res; a; a = a->ai_next) {
-        ws_sock fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (fd == WS_BAD_SOCK) continue;
-        sock_nonblock(fd, true);
+        gemu_sock_t fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd == GEMU_BAD_SOCK) continue;
+        gemu_sock_nonblock(fd, true);
         int r = connect(fd, a->ai_addr, (int)a->ai_addrlen);
         bool ok = r == 0;
         if (!ok && sock_would_block(sock_err()) && sock_wait(fd, true, WS_CONNECT_MS)) {
@@ -299,7 +277,7 @@ static bool tcp_connect(NetWsConn *c, const NetWs *w) {
             freeaddrinfo(res);
             return true;
         }
-        ws_close_sock(fd);
+        gemu_sock_close(fd);
     }
     freeaddrinfo(res);
     fprintf(stderr, "gemu: network %s: cannot connect to %s port %s\n", w->url,
@@ -423,7 +401,7 @@ static bool ws_handshake(NetWsConn *c, const NetWs *w) {
 NetWsConn *net_ws_open(const NetWs *w) {
     NetWsConn *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
-    c->fd = WS_BAD_SOCK;
+    c->fd = GEMU_BAD_SOCK;
     bool ok = tcp_connect(c, w);
 #ifdef HAVE_SSL
     if (ok && w->tls) ok = tls_connect(c, w);

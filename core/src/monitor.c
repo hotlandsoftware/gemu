@@ -22,29 +22,15 @@
 #include <errno.h>
 #ifdef _WIN32
 #  include <io.h>
-#  include <ws2tcpip.h>
 #  define isatty(fd)   _isatty(fd)
 #  define STDIN_FILENO 0
 #  define STDOUT_FILENO 1
 #  define STDERR_FILENO 2
-#  define INVALID_SOCK   INVALID_SOCKET
-#  define sock_close(s)  closesocket(s)
-#  ifndef MSG_NOSIGNAL
-#    define MSG_NOSIGNAL 0
-#  endif
 #else
 #  include <strings.h>
 #  include <termios.h>
 #  include <unistd.h>
 #  include <sys/select.h>
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <arpa/inet.h>
-#  define INVALID_SOCK   (-1)
-#  define sock_close(s)  close(s)
-#  ifndef MSG_NOSIGNAL
-#    define MSG_NOSIGNAL 0
-#  endif
 #endif
 
 /* How long the reader waits for the emulator thread to run a command before
@@ -105,17 +91,6 @@ const char *mon_machine_name(void) {
     return machine_name[0] ? machine_name : NULL;
 }
 
-bool mon_sendall(sock_t fd, const void *buf, size_t n) {
-    const char *p = buf;
-    while (n) {
-        int r = send(fd, p, (int)n, MSG_NOSIGNAL);
-        if (r <= 0) return false;
-        p += r;
-        n -= (size_t)r;
-    }
-    return true;
-}
-
 static void capture_append(GemuMonitor *mon, const char *s, size_t n) {
     if (mon->capture_len + n + 1 > mon->capture_size) {
         size_t size = mon->capture_size ? mon->capture_size : 1024;
@@ -143,8 +118,8 @@ static void mon_vprintf(const GemuMonitor *cmon, const char *fmt, va_list ap) {
         size_t len = (n < (int)sizeof(buf)) ? (size_t)n : sizeof(buf) - 1;
         if (mon->capturing)
             capture_append(mon, buf, len);
-        else if (mon->client_fd != INVALID_SOCK)
-            mon_sendall(mon->client_fd, buf, len);
+        else if (mon->client_fd != GEMU_BAD_SOCK)
+            gemu_sock_sendall(mon->client_fd, buf, len);
         return;
     }
     if (mon->backend == MON_BACKEND_VC) {
@@ -256,50 +231,12 @@ static bool parse_monitor_spec(GemuMonitor *mon, const char *spec) {
 }
 
 static bool monitor_open_telnet(GemuMonitor *mon) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "monitor: WSAStartup failed\n");
+    char err[128];
+    mon->listen_fd = gemu_tcp_listen(mon->telnet_host, mon->telnet_port, 1, err, sizeof err);
+    if (mon->listen_fd == GEMU_BAD_SOCK) {
+        fprintf(stderr, "monitor: %s\n", err);
         return false;
     }
-#endif
-    mon->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (mon->listen_fd == INVALID_SOCK) {
-        fprintf(stderr, "monitor: socket failed\n");
-        return false;
-    }
-
-    int one = 1;
-    setsockopt(mon->listen_fd, SOL_SOCKET, SO_REUSEADDR,
-               (const char *)&one, sizeof(one));
-
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)mon->telnet_port);
-    if (strcmp(mon->telnet_host, "*") == 0 ||
-        strcmp(mon->telnet_host, "0.0.0.0") == 0) {
-        a.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-        /* inet_addr instead of inet_pton: the latter is Vista+ on Windows */
-        a.sin_addr.s_addr = inet_addr(mon->telnet_host);
-        if (a.sin_addr.s_addr == INADDR_NONE) {
-            fprintf(stderr, "monitor: invalid listen host '%s'\n", mon->telnet_host);
-            sock_close(mon->listen_fd);
-            mon->listen_fd = INVALID_SOCK;
-            return false;
-        }
-    }
-
-    if (bind(mon->listen_fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
-        listen(mon->listen_fd, 1) < 0) {
-        fprintf(stderr, "monitor: failed to listen on %s:%d\n",
-                mon->telnet_host, mon->telnet_port);
-        sock_close(mon->listen_fd);
-        mon->listen_fd = INVALID_SOCK;
-        return false;
-    }
-
     fprintf(stderr, "monitor: %s listening on %s:%d\n",
             mon->backend == MON_BACKEND_GMP ? "gmp" : "telnet",
             mon->telnet_host, mon->telnet_port);
@@ -501,15 +438,15 @@ static bool read_password_telnet(GemuMonitor *mon, char *out, size_t out_len) {
         if (ch == 8 || ch == 127) {
             if (n > 0) {
                 n--;
-                mon_sendall(mon->client_fd, "\b \b", 3);
+                gemu_sock_sendall(mon->client_fd, "\b \b", 3);
             }
             continue;
         }
         out[n++] = (char)ch;
-        mon_sendall(mon->client_fd, "*", 1);
+        gemu_sock_sendall(mon->client_fd, "*", 1);
     }
     out[n] = '\0';
-    mon_sendall(mon->client_fd, "\n", 1);
+    gemu_sock_sendall(mon->client_fd, "\n", 1);
     return true;
 }
 
@@ -547,7 +484,7 @@ static bool console_handle_line(GemuMonitor *mon, char *line) {
     return !mon_line_is_quit(line);
 }
 
-static bool telnet_read_line(sock_t fd, char *line, size_t len) {
+static bool telnet_read_line(gemu_sock_t fd, char *line, size_t len) {
     size_t n = 0;
     while (n + 1 < len) {
         unsigned char ch;
@@ -590,8 +527,8 @@ bool mon_accept_client(GemuMonitor *mon) {
     struct timeval tv = {1, 0};
     if (select((int)mon->listen_fd + 1, &rfds, NULL, NULL, &tv) <= 0)
         return false;
-    sock_t client = accept(mon->listen_fd, NULL, NULL);
-    if (client == INVALID_SOCK)
+    gemu_sock_t client = accept(mon->listen_fd, NULL, NULL);
+    if (client == GEMU_BAD_SOCK)
         return false;
     mon->client_fd = client;
     return true;
@@ -602,8 +539,8 @@ int mon_recv_client(GemuMonitor *mon, void *buf, size_t len) {
 }
 
 void mon_close_client(GemuMonitor *mon) {
-    sock_close(mon->client_fd);
-    mon->client_fd = INVALID_SOCK;
+    gemu_sock_close(mon->client_fd);
+    mon->client_fd = GEMU_BAD_SOCK;
 }
 
 static void monitor_telnet_loop(GemuMonitor *mon) {
@@ -657,8 +594,8 @@ GemuMonitor *gemu_monitor_create(void) {
     if (!mon) return NULL;
     pthread_mutex_init(&mon->lock, NULL);
     pthread_cond_init(&mon->done_cond, NULL);
-    mon->listen_fd = INVALID_SOCK;
-    mon->client_fd = INVALID_SOCK;
+    mon->listen_fd = GEMU_BAD_SOCK;
+    mon->client_fd = GEMU_BAD_SOCK;
     mon->paused = start_paused;
     parse_monitor_spec(mon, default_monitor_spec);
     return mon;
@@ -795,9 +732,9 @@ void gemu_monitor_start(GemuMonitor *mon) {
         mon->thread_started = true;
     } else {
         mon->running = false;
-        if (mon->listen_fd != INVALID_SOCK) {
-            sock_close(mon->listen_fd);
-            mon->listen_fd = INVALID_SOCK;
+        if (mon->listen_fd != GEMU_BAD_SOCK) {
+            gemu_sock_close(mon->listen_fd);
+            mon->listen_fd = GEMU_BAD_SOCK;
         }
     }
 }
@@ -815,13 +752,13 @@ void gemu_monitor_stop(GemuMonitor *mon) {
     pthread_mutex_unlock(&mon->lock);
     for (int i = 0; i < 50 && mon->replying; i++)
         gemu_sleep_ms(10);
-    if (mon->listen_fd != INVALID_SOCK) {
-        sock_close(mon->listen_fd);
-        mon->listen_fd = INVALID_SOCK;
+    if (mon->listen_fd != GEMU_BAD_SOCK) {
+        gemu_sock_close(mon->listen_fd);
+        mon->listen_fd = GEMU_BAD_SOCK;
     }
-    if (mon->client_fd != INVALID_SOCK) {
-        sock_close(mon->client_fd);
-        mon->client_fd = INVALID_SOCK;
+    if (mon->client_fd != GEMU_BAD_SOCK) {
+        gemu_sock_close(mon->client_fd);
+        mon->client_fd = GEMU_BAD_SOCK;
     }
 #ifdef _WIN32
     /* pthread_cancel doesn't interrupt fgets(stdin) on Windows.

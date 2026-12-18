@@ -39,28 +39,12 @@
 #define GENERIC_ITC_HZ        UINT64_C(200000000)
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-typedef SOCKET generic_sock_t;
-#  define GENERIC_INVALID_SOCK INVALID_SOCKET
-#  define generic_sock_close(s) closesocket(s)
-#else
+#endif
+#include "gemu/sock.h"
+#ifndef _WIN32
 #  include <fcntl.h>
 #  include <termios.h>
-#  include <unistd.h>
-#  include <sys/socket.h>
-#  include <netinet/in.h>
 #  include <netinet/tcp.h>
-#  include <arpa/inet.h>
-typedef int generic_sock_t;
-#  define GENERIC_INVALID_SOCK (-1)
-#  define generic_sock_close(s) close(s)
-#endif
-#ifndef INADDR_NONE   /* macOS hides it under _POSIX_C_SOURCE */
-#  define INADDR_NONE 0xffffffffu
-#endif
-#ifndef MSG_NOSIGNAL
-#  define MSG_NOSIGNAL 0
 #endif
 
 #define FB_W 640
@@ -208,8 +192,8 @@ struct Ia64GenericState {
     struct termios uart_saved_term;
     bool           uart_term_raw;
 #endif
-    generic_sock_t serial_listen_fd;
-    generic_sock_t serial_client_fd;
+    gemu_sock_t serial_listen_fd;
+    gemu_sock_t serial_client_fd;
 };
 
 #define QEMU_IA64_FW_BASE       UINT64_C(0x00100000)
@@ -785,17 +769,6 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
     }
 }
 
-static void generic_sock_set_nonblocking(generic_sock_t fd) {
-#ifdef _WIN32
-    u_long one = 1;
-    ioctlsocket(fd, FIONBIO, &one);
-#else
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-#endif
-}
-
 /* -serial stdio: put the host terminal (if any) into raw, byte-at-a-time
  * mode so a reader riding on COM1 sees a clean pipe with no line
  * buffering/echo/signal-generation in the way. Piped stdin (the common
@@ -833,43 +806,15 @@ static bool generic_serial_open_stdio(Ia64GenericState *s) {
  * Nothing but COM1 TX ever touches this fd - unlike stdio, it's a clean
  * wire a real debugger protocol can ride on. */
 static bool generic_serial_open_tcp(Ia64GenericState *s, const char *host, int port) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "generic: -serial tcp: WSAStartup failed\n");
+    char err[128];
+    gemu_sock_t fd = gemu_tcp_listen(host, port, 1, err, sizeof err);
+    if (fd == GEMU_BAD_SOCK) {
+        fprintf(stderr, "generic: -serial tcp: %s\n", err);
         return false;
     }
-#endif
-    generic_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == GENERIC_INVALID_SOCK) {
-        fprintf(stderr, "generic: -serial tcp: socket() failed\n");
-        return false;
-    }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
-
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)port);
-    if (strcmp(host, "*") == 0 || strcmp(host, "0.0.0.0") == 0) {
-        a.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-        a.sin_addr.s_addr = inet_addr(host);
-        if (a.sin_addr.s_addr == INADDR_NONE) {
-            fprintf(stderr, "generic: -serial tcp: invalid host '%s'\n", host);
-            generic_sock_close(fd);
-            return false;
-        }
-    }
-    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 1) < 0) {
-        fprintf(stderr, "generic: -serial tcp: failed to listen on %s:%d\n", host, port);
-        generic_sock_close(fd);
-        return false;
-    }
-    generic_sock_set_nonblocking(fd);
+    gemu_sock_nonblock(fd, true);
     s->serial_listen_fd = fd;
-    s->serial_client_fd = GENERIC_INVALID_SOCK;
+    s->serial_client_fd = GEMU_BAD_SOCK;
     fprintf(stderr, "generic: -serial tcp listening on %s:%d\n", host, port);
     return true;
 }
@@ -913,10 +858,10 @@ static void generic_serial_disable(Ia64GenericState *s) {
             tcsetattr(STDIN_FILENO, TCSANOW, &s->uart_saved_term);
 #endif
     } else if (s->serial_backend == GENERIC_SERIAL_TCP) {
-        if (s->serial_client_fd != GENERIC_INVALID_SOCK)
-            generic_sock_close(s->serial_client_fd);
-        if (s->serial_listen_fd != GENERIC_INVALID_SOCK)
-            generic_sock_close(s->serial_listen_fd);
+        if (s->serial_client_fd != GEMU_BAD_SOCK)
+            gemu_sock_close(s->serial_client_fd);
+        if (s->serial_listen_fd != GEMU_BAD_SOCK)
+            gemu_sock_close(s->serial_listen_fd);
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -951,17 +896,17 @@ static void generic_serial_poll(Ia64GenericState *s) {
         return;
     }
     if (s->serial_backend == GENERIC_SERIAL_TCP) {
-        if (s->serial_client_fd == GENERIC_INVALID_SOCK) {
-            generic_sock_t c = accept(s->serial_listen_fd, NULL, NULL);
-            if (c != GENERIC_INVALID_SOCK) {
-                generic_sock_set_nonblocking(c);
+        if (s->serial_client_fd == GEMU_BAD_SOCK) {
+            gemu_sock_t c = accept(s->serial_listen_fd, NULL, NULL);
+            if (c != GEMU_BAD_SOCK) {
+                gemu_sock_nonblock(c, true);
                 int one = 1;
                 setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
                 s->serial_client_fd = c;
                 fprintf(stderr, "generic: -serial tcp: client connected\n");
             }
         }
-        if (s->serial_client_fd != GENERIC_INVALID_SOCK) {
+        if (s->serial_client_fd != GEMU_BAD_SOCK) {
             for (;;) {
                 int n = recv(s->serial_client_fd, (char *)buf, sizeof(buf), 0);
                 if (n > 0) {
@@ -974,8 +919,8 @@ static void generic_serial_poll(Ia64GenericState *s) {
                 }
                 if (n == 0) {
                     fprintf(stderr, "generic: -serial tcp: client disconnected\n");
-                    generic_sock_close(s->serial_client_fd);
-                    s->serial_client_fd = GENERIC_INVALID_SOCK;
+                    gemu_sock_close(s->serial_client_fd);
+                    s->serial_client_fd = GEMU_BAD_SOCK;
                 }
                 break;
             }
@@ -991,11 +936,11 @@ static void generic_serial_tx(Ia64GenericState *s, uint8_t byte) {
         fputc((int)byte, stdout);
         fflush(stdout);
     } else if (s->serial_backend == GENERIC_SERIAL_TCP) {
-        if (s->serial_client_fd == GENERIC_INVALID_SOCK)
+        if (s->serial_client_fd == GEMU_BAD_SOCK)
             return;
         if (send(s->serial_client_fd, (const char *)&byte, 1, MSG_NOSIGNAL) <= 0) {
-            generic_sock_close(s->serial_client_fd);
-            s->serial_client_fd = GENERIC_INVALID_SOCK;
+            gemu_sock_close(s->serial_client_fd);
+            s->serial_client_fd = GEMU_BAD_SOCK;
         }
     }
 }
@@ -2347,8 +2292,8 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         return NULL;
     }
 
-    s->serial_listen_fd = GENERIC_INVALID_SOCK;
-    s->serial_client_fd = GENERIC_INVALID_SOCK;
+    s->serial_listen_fd = GEMU_BAD_SOCK;
+    s->serial_client_fd = GEMU_BAD_SOCK;
     if (cfg->serial_spec && !generic_serial_configure(s, cfg->serial_spec)) {
         ia64_generic_destroy(s);
         return NULL;

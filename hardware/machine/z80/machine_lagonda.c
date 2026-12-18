@@ -39,6 +39,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "gemu/dev/option.h"
 
 #define VDP_HZ     (10738635.0 / 2.0)   /* pixel clock */
 #define VCK_HZ     4000.0               /* 384 kHz resonator / 96 */
@@ -515,12 +516,6 @@ static void sensor_list(GemuMonitor *mon, LagondaState *s) {
                             switch_get(s, &switches[i]) ? "on" : "off", switches[i].what);
 }
 
-static bool parse_on_off(const char *v, bool *out) {
-    if (!strcmp(v, "on") || !strcmp(v, "1")) { *out = true; return true; }
-    if (!strcmp(v, "off") || !strcmp(v, "0")) { *out = false; return true; }
-    return false;
-}
-
 static GemuMonCmd cmd_sensor(GemuMonitor *mon, const char *args, void *ud) {
     LagondaState *s = ud;
     LagondaCar *c = &s->car;
@@ -565,7 +560,7 @@ static GemuMonCmd cmd_sensor(GemuMonitor *mon, const char *args, void *ud) {
     const SwitchDef *sw = find_switch(name);
     bool on;
     if (!sw) { gemu_monitor_printf(mon, "sensor: unknown '%s' (sensor list)\n", name); return GEMU_MON_NONE; }
-    if (!parse_on_off(val, &on)) { gemu_monitor_printf(mon, "sensor: %s is on or off\n", name); return GEMU_MON_NONE; }
+    if (!gemu_parse_bool(val, &on)) { gemu_monitor_printf(mon, "sensor: %s is on or off\n", name); return GEMU_MON_NONE; }
     switch_set(s, sw, on);
     return GEMU_MON_NONE;
 }

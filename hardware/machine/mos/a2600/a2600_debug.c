@@ -26,6 +26,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include "gemu/dev/option.h"
 
 /* ── Register names ──────────────────────────────────────────────────────── */
 
@@ -77,12 +78,6 @@ static uint8_t dis_peek(void *ud, uint16_t addr) {
 
 static void stop(Atari2600State *s) {
     gemu_monitor_pause(s->monitor);
-}
-
-static bool parse_onoff(const char *a, bool *out) {
-    if (!strcasecmp(a, "on") || !strcmp(a, "1"))  { *out = true;  return true; }
-    if (!strcasecmp(a, "off") || !strcmp(a, "0")) { *out = false; return true; }
-    return false;
 }
 
 static int64_t file_mtime(const char *path) {
@@ -317,7 +312,7 @@ static GemuMonCmd cmd_frameinfo(GemuMonitor *mon, const char *args, void *ud) {
         const char *a = args + 5;
         while (*a == ' ') a++;
         bool on = true;
-        if (*a && !parse_onoff(a, &on)) {
+        if (*a && !gemu_parse_bool(a, &on)) {
             gemu_monitor_printf(mon, "usage: frameinfo watch [on | off]\n");
             return GEMU_MON_NONE;
         }
@@ -348,7 +343,7 @@ void a26_debug_toggle_colors(void *ud) {
 static GemuMonCmd cmd_debugcolors(GemuMonitor *mon, const char *args, void *ud) {
     Atari2600State *s = ud;
     bool on = !s->tia.debug_colors;
-    if (*args && !parse_onoff(args, &on)) {
+    if (*args && !gemu_parse_bool(args, &on)) {
         gemu_monitor_printf(mon, "usage: debugcolors [on | off]\n");
         return GEMU_MON_NONE;
     }
@@ -415,7 +410,7 @@ static GemuMonCmd cmd_reload(GemuMonitor *mon, const char *args, void *ud) {
 static GemuMonCmd cmd_autoreload(GemuMonitor *mon, const char *args, void *ud) {
     Atari2600State *s = ud;
     bool on = true;
-    if (*args && !parse_onoff(args, &on)) {
+    if (*args && !gemu_parse_bool(args, &on)) {
         gemu_monitor_printf(mon, "usage: autoreload [on | off]\n");
         return GEMU_MON_NONE;
     }

@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "gemu/dev/option.h"
 
 /* ── Controls ────────────────────────────────────────────────────────────── */
 
@@ -521,8 +522,8 @@ static GemuMonCmd cmd_dip(GemuMonitor *mon, const char *args, void *ud) {
             gemu_monitor_printf(mon, "\n");
             return GEMU_MON_NONE;
         }
-        bool on = !strcmp(val, "on") || !strcmp(val, "1");
-        if (!on && strcmp(val, "off") && strcmp(val, "0")) {
+        bool on;
+        if (!gemu_parse_bool(val, &on)) {
             gemu_monitor_printf(mon, "dip: unknown '%s %s' (dip lists them)\n", name, val);
             return GEMU_MON_NONE;
         }

@@ -282,11 +282,12 @@ int gemu_archive_list(const char *archive, char ***names) {
     return -1;
 }
 
-static uint8_t *read_member(const char *archive, int want, size_t *len) {
+uint8_t *gemu_archive_read_index(const char *archive, int want, size_t *len) {
     if (is_7z(archive)) return read_7z(archive, want, len);
 #ifdef HAVE_LIBZIP
     if (is_zip(archive)) return read_zip(archive, want, len);
 #endif
+    fprintf(stderr, "gemu: '%s' is not an archive this build can open\n", archive);
     return NULL;
 }
 
@@ -384,7 +385,7 @@ uint8_t *gemu_archive_read(const char *path, const char *ext, size_t *len,
         if (want < 0) want = n ? 0 : -1;          /* nothing like a ROM: the first file */
         if (want < 0) fprintf(stderr, "gemu: '%s' is empty\n", archive);
     }
-    uint8_t *data = want >= 0 ? read_member(archive, want, len) : NULL;
+    uint8_t *data = want >= 0 ? gemu_archive_read_index(archive, want, len) : NULL;
     if (data && chosen && chosen_len) snprintf(chosen, chosen_len, "%s", names[want]);
     gemu_archive_names_free(names, n);
     return data;

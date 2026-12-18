@@ -56,8 +56,8 @@ static void qmp_send_json(QmpConn *c, cJSON *msg) {
         fputs("\r\n", c->out);
         fflush(c->out);
     } else {
-        mon_sendall(c->mon->client_fd, text, len);
-        mon_sendall(c->mon->client_fd, "\r\n", 2);
+        gemu_sock_sendall(c->mon->client_fd, text, len);
+        gemu_sock_sendall(c->mon->client_fd, "\r\n", 2);
     }
     cJSON_free(text);
 }

@@ -38,6 +38,10 @@ void gemu_archive_names_free(char **names, int n);
  * in ext. */
 int  gemu_archive_best(char *const *names, int n, const char *ext);
 
+/* The i'th file of gemu_archive_list's names, malloc'd, its size in *len;
+ * NULL, having said why on stderr, if it can't be read. */
+uint8_t *gemu_archive_read_index(const char *archive, int i, size_t *len);
+
 /* A ROM file's bytes, malloc'd, the size in *len:
  *   - path itself, if it's a file;
  *   - "archive#member": that member;

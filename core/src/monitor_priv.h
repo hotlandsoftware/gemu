@@ -6,11 +6,8 @@
 #include <stdio.h>
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
-#  include <winsock2.h>
-typedef SOCKET sock_t;
-#else
-typedef int sock_t;
 #endif
+#include "gemu/sock.h"
 
 #define MON_QUEUE_SIZE   32
 #define MON_LINE_MAX     256
@@ -154,8 +151,8 @@ struct GemuMonitor {
     MonBackend      backend;
     char            telnet_host[64];
     int             telnet_port;
-    sock_t          listen_fd;
-    sock_t          client_fd;
+    gemu_sock_t          listen_fd;
+    gemu_sock_t          client_fd;
 };
 
 /* monitor.c */
@@ -182,7 +179,6 @@ bool mon_accept_client(GemuMonitor *mon);
 bool mon_stdin_gets(char *line, size_t len);
 int  mon_recv_client(GemuMonitor *mon, void *buf, size_t len);
 void mon_close_client(GemuMonitor *mon);
-bool mon_sendall(sock_t fd, const void *buf, size_t n);
 void mon_printf(const GemuMonitor *mon, const char *fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 2, 3)))
