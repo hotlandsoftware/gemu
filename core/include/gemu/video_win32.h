@@ -42,9 +42,7 @@ void gemu_video_win32_draw(GemuVideoWin32 *v);
  * (mask < 256), scaled straight from the indices. */
 void gemu_video_win32_take_indexed(GemuVideoWin32 *v, const uint8_t *px, const uint32_t *pal,
                                    unsigned mask, int w, int h);
-bool gemu_video_win32_pending(const GemuVideoWin32 *v);   /* taken in, not drawn */
 /* GEMU_STATS: ms taking frames in, scaling and in GDI, and GDI calls, since the last call */
-void gemu_video_win32_stats(double *take_ms, double *scale_ms, double *gdi_ms, long *calls);
 /* Handle pending window messages (every window of the thread). */
 void gemu_video_win32_poll(void);
 /* Tool windows made of controls (Game Genie, netplay): poll gives their

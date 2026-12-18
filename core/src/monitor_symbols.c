@@ -21,13 +21,16 @@
 #include <sys/stat.h>
 
 static bool parse_value(const char *s, uint32_t *out, bool default_hex) {
+    int base = default_hex ? 16 : 10;
+    const char *digits = s;
+    if (*s == '$')                                        { digits = s + 1; base = 16; }
+    else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { digits = s + 2; base = 16; }
+    else if (*s == '%')                                   { digits = s + 1; base = 2; }
+    /* digits only: strtoul would also take spaces and a sign */
+    if (!isalnum((unsigned char)*digits)) return false;
     char *end;
-    unsigned long v;
-    if (*s == '$')                          v = strtoul(s + 1, &end, 16);
-    else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) v = strtoul(s + 2, &end, 16);
-    else if (*s == '%')                     v = strtoul(s + 1, &end, 2);
-    else                                    v = strtoul(s, &end, default_hex ? 16 : 10);
-    if (end == s || (*end && !isspace((unsigned char)*end))) return false;
+    unsigned long v = strtoul(digits, &end, base);
+    if (end == digits || (*end && !isspace((unsigned char)*end))) return false;
     *out = (uint32_t)v;
     return true;
 }

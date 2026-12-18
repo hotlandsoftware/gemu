@@ -212,13 +212,13 @@ int main(int argc, char *argv[]) {
     if (argc == 3 && strcmp(argv[1], "--machine-settings") == 0)
         return machine_settings(argv[2]);
 
-    /* Global -device ? and -soundhw ? - list across all families without -M */
+    /* Global -device ? and -soundhw ? (or help) - list across all families without -M */
     for (int i = 1; i < argc - 1; i++) {
-        if (strcmp(argv[i], "-device") == 0 && strcmp(argv[i + 1], "?") == 0) {
+        if (strcmp(argv[i], "-device") == 0 && gemu_args_is_help(argv[i + 1])) {
             list_all_devices();
             return 0;
         }
-        if (strcmp(argv[i], "-soundhw") == 0 && strcmp(argv[i + 1], "?") == 0) {
+        if (strcmp(argv[i], "-soundhw") == 0 && gemu_args_is_help(argv[i + 1])) {
             list_all_soundhw();
             return 0;
         }
@@ -233,8 +233,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* -M ? lists all machines */
-    if (machine_name && strcmp(machine_name, "?") == 0) {
+    /* -M ? (or -M help) lists all machines */
+    if (machine_name && gemu_args_is_help(machine_name)) {
         print_machines();
         return 0;
     }

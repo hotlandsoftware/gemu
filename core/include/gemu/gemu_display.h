@@ -121,8 +121,8 @@ GemuDisplay *gemu_display_create(GemuDisplayType type,
 
 /* The kind of window d actually is, for picking the matching tool windows
  * (Game Genie, netplay...): GEMU_DISPLAY_WIN32 where -display sdl was asked
- * for in a build without SDL (PiXP), GEMU_DISPLAY_NONE for a VNC-only
- * display or no display. */
+ * for without SDL2.dll, GEMU_DISPLAY_NONE for a VNC-only display or no
+ * display. */
 GemuDisplayType gemu_display_type(const GemuDisplay *d);
 
 /* Whether gemu_display_create() will return a display for `type`: true for
@@ -229,7 +229,6 @@ bool gemu_display_show_menubar(void);
  * GEMU_STATS=1 prints the speed every two seconds: frames a second, how
  * many were drawn, the time drawing took and how often the sound ran dry. */
 void gemu_display_set_frame_skip(bool on);
-bool gemu_display_frame_skip(void);
 void gemu_window_title(char *buf, size_t len, const char *role, bool paused);
 
 /* A cartridge (or other media) loaded from an archive holding several

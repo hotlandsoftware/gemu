@@ -1,7 +1,7 @@
 /*
  * gamepad.c - the first game controller, polled (gemu/gamepad.h): SDL's
- * GameController API when SDL is there, else (Windows without SDL2.dll,
- * PiXP) winmm's joystick API.
+ * GameController API when SDL is there, else (Windows without SDL2.dll)
+ * winmm's joystick API.
  */
 #include "gemu/gamepad.h"
 #include <stdint.h>
@@ -10,10 +10,7 @@
 #include <string.h>
 #include <strings.h>
 
-#ifndef GEMU_NO_SDL
-#define PAD_SDL 1
 #include <SDL2/SDL.h>
-#endif
 #ifdef _WIN32
 #define PAD_WINMM 1
 #define WIN32_LEAN_AND_MEAN
@@ -47,9 +44,7 @@ struct GemuGamepad {
     bool        primed;
     bool        prev_buttons[GEMU_PAD_BUTTONS];
     signed char prev_axes[GEMU_PAD_AXES];
-#ifdef PAD_SDL
     SDL_GameController *gc;
-#endif
 #ifdef PAD_WINMM
     UINT      joy_id;
     JOYCAPSW  caps;
@@ -66,7 +61,6 @@ static void clear_state(GemuGamepad *p) {
 
 /* ── SDL ─────────────────────────────────────────────────────────────────── */
 
-#ifdef PAD_SDL
 static void sdl_update(GemuGamepad *p) {
     SDL_GameControllerUpdate();               /* also finds pads plugged in */
     if (p->gc && !SDL_GameControllerGetAttached(p->gc)) {
@@ -90,7 +84,6 @@ static void sdl_update(GemuGamepad *p) {
     for (int a = 0; a < GEMU_PAD_AXES && a < SDL_CONTROLLER_AXIS_MAX; a++)
         p->axes[a] = SDL_GameControllerGetAxis(p->gc, (SDL_GameControllerAxis)a);
 }
-#endif
 
 /* ── winmm ───────────────────────────────────────────────────────────────── */
 
@@ -181,7 +174,6 @@ GemuGamepad *gemu_gamepad_open(void) {
     if (shared) { shared->refs++; return shared; }
     GemuGamepad *p = calloc(1, sizeof *p);
     if (!p) return NULL;
-#ifdef PAD_SDL
     bool sdl = true;
 #ifdef PAD_WINMM
     sdl = !gemu_sdl_dll_missing(false);
@@ -192,7 +184,6 @@ GemuGamepad *gemu_gamepad_open(void) {
         SDL_GameControllerEventState(SDL_IGNORE);
         p->via = VIA_SDL;
     }
-#endif
 #ifdef PAD_WINMM
     if (p->via == VIA_NONE) p->via = VIA_WINMM;
 #endif
@@ -204,21 +195,17 @@ GemuGamepad *gemu_gamepad_open(void) {
 
 void gemu_gamepad_close(GemuGamepad *p) {
     if (!p || --p->refs > 0) return;
-#ifdef PAD_SDL
     if (p->via == VIA_SDL) {
         if (p->gc) SDL_GameControllerClose(p->gc);
         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
     }
-#endif
     if (shared == p) shared = NULL;
     free(p);
 }
 
 void gemu_gamepad_update(GemuGamepad *p) {
     if (!p) return;
-#ifdef PAD_SDL
     if (p->via == VIA_SDL) sdl_update(p);
-#endif
 #ifdef PAD_WINMM
     if (p->via == VIA_WINMM) winmm_update(p);
 #endif

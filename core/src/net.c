@@ -863,10 +863,13 @@ static bool user_start(Backend *b) {
     c.vdhcp_start.s_addr = b->dhcp;
     c.vnameserver.s_addr = b->dns;
     c.in6_enabled = b->ipv6;
-    inet_pton(AF_INET6, "fec0::", &c.vprefix_addr6);
+    /* fec0::/64, the host fec0::2, DNS fec0::3 - as bytes (c is zeroed):
+     * inet_pton isn't in Winsock before Vista */
+    c.vprefix_addr6.s6_addr[0] = c.vhost6.s6_addr[0] = c.vnameserver6.s6_addr[0] = 0xfe;
+    c.vprefix_addr6.s6_addr[1] = c.vhost6.s6_addr[1] = c.vnameserver6.s6_addr[1] = 0xc0;
+    c.vhost6.s6_addr[15] = 2;
+    c.vnameserver6.s6_addr[15] = 3;
     c.vprefix_len = 64;
-    inet_pton(AF_INET6, "fec0::2", &c.vhost6);
-    inet_pton(AF_INET6, "fec0::3", &c.vnameserver6);
     c.vhostname = b->hostname[0] ? b->hostname : NULL;
     c.vdomainname = b->domainname[0] ? b->domainname : NULL;
     c.tftp_path = b->tftp[0] ? b->tftp : NULL;

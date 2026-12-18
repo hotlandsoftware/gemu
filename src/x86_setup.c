@@ -1,3 +1,4 @@
+#include "gemu/dev/option.h"
 #include "ibm5150.h"
 #include "romdb.h"
 #include "gemu/args.h"
@@ -104,12 +105,8 @@ static const GemuArgsDef def = {
 };
 
 static uint32_t parse_size(const char *s) {
-    char *end;
-    uint64_t v = strtoull(s, &end, 0);
-    if      (*end == 'K' || *end == 'k') v <<= 10;
-    else if (*end == 'M' || *end == 'm') v <<= 20;
-    else if (*end == '\0')               v <<= 10; /* plain number = KB */
-    if (v == 0 || v > IBM5150_RAM_MAX) {
+    uint64_t v;   /* plain number = KiB */
+    if (!gemu_parse_size(s, 10, &v) || v == 0 || v > IBM5150_RAM_MAX) {
         fprintf(stderr, "gemu: -m: invalid size '%s' (up to 640K)\n", s);
         return 0;
     }

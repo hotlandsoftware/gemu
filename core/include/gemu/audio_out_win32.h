@@ -1,8 +1,8 @@
 #pragma once
 /*
  * waveOut audio (core/src/audio_out_win32.c): gemu/audio_out.h's functions
- * on waveOut, for Windows.  Builds without SDL (PiXP) use it for all audio;
- * SDL builds hand over to it when SDL2.dll is missing (audio_out.c).
+ * on waveOut, for Windows: audio_out.c hands over to it when SDL2.dll is
+ * missing.
  * GEMU_AUDIO_BUFS sets how many ~12 ms buffers the device keeps;
  * GEMU_AUDIO_DUMP=FILE writes what it played, 16-bit raw (on Win32s, in
  * the device's own format: often 8-bit unsigned mono there).

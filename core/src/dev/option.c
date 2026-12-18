@@ -26,7 +26,7 @@ static bool parse_int(const char *s, int64_t *v) {
     return true;
 }
 
-static bool parse_size(const char *s, uint64_t *v) {
+bool gemu_parse_size(const char *s, unsigned default_shift, uint64_t *v) {
     if (!*s || *s == '-')
         return false;
     errno = 0;
@@ -34,9 +34,10 @@ static bool parse_size(const char *s, uint64_t *v) {
     unsigned long long x = strtoull(s, &end, 0);
     if (errno || end == s)
         return false;
-    unsigned shift = 0;
+    unsigned shift = default_shift;
     if (*end) {
         switch (*end) {
+        case 'b': case 'B': shift = 0;  break;
         case 'k': case 'K': shift = 10; break;
         case 'm': case 'M': shift = 20; break;
         case 'g': case 'G': shift = 30; break;
@@ -44,9 +45,9 @@ static bool parse_size(const char *s, uint64_t *v) {
         }
         if (end[1])
             return false;
-        if (x > (UINT64_MAX >> shift))
-            return false;
     }
+    if (x > (UINT64_MAX >> shift))
+        return false;
     *v = (uint64_t)x << shift;
     return true;
 }
@@ -103,7 +104,7 @@ static bool set_value(GemuDevice *d, unsigned i, const char *text, bool is_defau
     }
     case GEMU_OPT_SIZE: {
         uint64_t x;
-        if (!parse_size(text, &x)) {
+        if (!gemu_parse_size(text, 0, &x)) {
             gemu_machine_set_error(m, "%s: %s%s=%s: not a size (a number, optionally K, M or G)",
                                    d->path, who, o->name, text);
             return false;

@@ -47,8 +47,8 @@ static unsigned display_mask(unsigned mask) {
 }
 
 GemuDisplayType gemu_display_default_window(void) {
-#if defined(_WIN32) && !defined(GEMU_PIXP)
-    return GEMU_DISPLAY_WIN32;   /* (PiXP has no SDL: its "sdl" is this window) */
+#if defined(_WIN32)
+    return GEMU_DISPLAY_WIN32;
 #elif defined(__APPLE__)
     return GEMU_DISPLAY_MAC;
 #else
@@ -63,7 +63,7 @@ static void print_usage(const GemuArgsDef *def) {
            "Usage: %s -M <machine> [options] [rom]\n\n"
            "Options:\n", def->prog);
     if (def->n_machines > 0)
-        printf("  %-14s Machine type      (use -M ? to list)\n", "-M TYPE");
+        printf("  %-14s Machine type      (-M help lists them)\n", "-M TYPE");
     if (def->n_machines > 0)
         printf("  %-14s Machine feature toggles, e.g. nes,-feature\n", "-M M,OPTS");
     if (def->n_cpus > 0)
@@ -350,7 +350,7 @@ static void print_monitor_help(void) {
 
 /* ── Validation helpers ──────────────────────────────────────────────────── */
 
-static bool is_help(const char *s) {
+bool gemu_args_is_help(const char *s) {
     return strcmp(s, "?") == 0 || strcmp(s, "help") == 0;
 }
 
@@ -513,7 +513,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) {
+            if (gemu_args_is_help(v)) {
                 list_devices("machines", def->machines, def->n_machines);
                 exit(0);
             }
@@ -538,7 +538,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) {
+            if (gemu_args_is_help(v)) {
                 list_devices("CPUs", def->cpus, def->n_cpus);
                 exit(0);
             }
@@ -564,7 +564,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) {
+            if (gemu_args_is_help(v)) {
                 list_devices("accelerators", accels, n_accels);
                 exit(0);
             }
@@ -581,7 +581,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) {
+            if (gemu_args_is_help(v)) {
                 list_devices("video chips", def->vgas, def->n_vgas);
                 exit(0);
             }
@@ -614,7 +614,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) {
+            if (gemu_args_is_help(v)) {
                 list_displays(display_mask(def->display_mask));
                 exit(0);
             }
@@ -676,7 +676,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) { print_vnc_help(); exit(0); }
+            if (gemu_args_is_help(v)) { print_vnc_help(); exit(0); }
             if (!gemu_vnc_configure(v)) return false;
             out->vnc_addr = gemu_vnc_configured() ? v : NULL;   /* "-vnc none" */
             continue;
@@ -689,7 +689,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) { print_monitor_help(); exit(0); }
+            if (gemu_args_is_help(v)) { print_monitor_help(); exit(0); }
             out->monitor_spec = v;
             continue;
         }
@@ -701,7 +701,7 @@ bool gemu_args_parse(int argc, char **argv,
                 return false;
             }
             const char *v = argv[++i];
-            if (is_help(v)) { print_monitor_help(); exit(0); }
+            if (gemu_args_is_help(v)) { print_monitor_help(); exit(0); }
             static char gmp_spec[256];
             if (strcmp(v, "stdio") == 0)
                 snprintf(gmp_spec, sizeof(gmp_spec), "gmp-stdio");
@@ -766,7 +766,7 @@ void gemu_print_usage(const char *prog) {
 #define OPT(name, desc) fprintf(f, "  %-26s %s\n", name, desc)
 
     fprintf(f, "Standard options:\n");
-    OPT("-M <machine>",       "Select emulated machine (use -M ? to list all)");
+    OPT("-M <machine>",       "Select emulated machine (-M ? or -M help lists them)");
     OPT("-cpu <type>",        "CPU model, if selectable (use -cpu ? to list)");
     OPT("-accel <type>",      "Execution engine: jit (IA-64 default) | interpreter");
     OPT("-vga <type>",        "Video chip, if selectable (use -vga ? to list)");
@@ -809,6 +809,6 @@ void gemu_print_usage(const char *prog) {
 
 #undef OPT
 
-    fprintf(f, "Use '-M ?' to list all available machines.\n"
+    fprintf(f, "Use '-M ?' or '-M help' to list all available machines.\n"
                "Use '-M <machine> -h' for machine-specific options and examples.\n");
 }

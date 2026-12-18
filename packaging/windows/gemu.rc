@@ -2,7 +2,7 @@
 // GEMU window class loads, and SDL's windows take as the exe's first icon)
 // and version information.  GEMU_MAJOR/MINOR/PATCH and GEMU_VERSION_TEXT
 // ("0.0.1") come from core/include/gemu/gemu.h by way of gemu_version.rc.h,
-// which the build writes (configure; PiXP's Makefile).
+// which configure writes.
 #include <winver.h>
 #include "gemu_version.rc.h"
 

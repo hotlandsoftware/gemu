@@ -53,7 +53,7 @@ Run `./bin/gemu -M ?` for the full sorted list. Key entries:
 ./bin/gemu -M <machine> [options] [rom]
 ```
 
-- `-M ?` - list all machines
+- `-M ?` or `-M help` - list all machines (`-device`/`-soundhw` take `help` too)
 - `-M <machine> -h` - machine-specific help and usage examples
 - `-device ?` - list all attachable devices (all families, alphabetical)
 - `-soundhw ?` - list all sound hardware options (all families)

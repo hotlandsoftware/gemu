@@ -284,7 +284,6 @@ bool gemu_display_show_menubar(void) { return show_menubar; }
 static bool frame_skip = true;
 
 void gemu_display_set_frame_skip(bool on) { frame_skip = on; }
-bool gemu_display_frame_skip(void) { return frame_skip; }
 
 static char vm_name[128];
 
@@ -310,13 +309,11 @@ static void stats_init(GemuDisplay *d);
 static GemuDisplay *create_backend(GemuDisplayType type,
                                    const GemuDisplayConfig *cfg) {
     switch (type) {
-#ifndef GEMU_NO_SDL
     case GEMU_DISPLAY_SDL:
         return gemu_display_sdl_create(cfg);
 #ifdef __APPLE__
     case GEMU_DISPLAY_MAC:
         return gemu_display_mac_create(cfg);
-#endif
 #endif
 #ifdef _WIN32
     case GEMU_DISPLAY_WIN32:
@@ -352,9 +349,6 @@ static GemuDisplay *create_backend(GemuDisplayType type,
  * VNC-only display).  NULL for -display none without VNC. */
 GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg) {
-#if defined(GEMU_NO_SDL) && defined(_WIN32)
-    if (type == GEMU_DISPLAY_SDL) type = GEMU_DISPLAY_WIN32;   /* built without SDL (PiXP) */
-#endif
     if (type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
         type = GEMU_DISPLAY_WIN32;                                 /* SDL2.dll is missing */
     GemuDisplay *d = type == GEMU_DISPLAY_NONE ? NULL : create_backend(type, cfg);

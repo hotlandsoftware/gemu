@@ -84,8 +84,8 @@ void gemu_video_win32_picture_rect(const GemuVideoWin32 *v, int *x, int *y, int 
 
 /* GEMU scales frames itself (nearest neighbour) and hands GDI rows that
  * need no stretching.  Stretching in GDI (StretchDIBits or StretchBlt with
- * COLORONCOLOR) draws nothing at all in a Remote Desktop session on PiXP,
- * while SetDIBitsToDevice works everywhere (tests/rdp/render_test.c).
+ * COLORONCOLOR) was seen to draw nothing at all in a Remote Desktop session
+ * (Windows XP on a Raspberry Pi), while SetDIBitsToDevice works everywhere.
  *
  * Each frame only the part that changed is scaled and drawn again: a big
  * window over Remote Desktop would otherwise send the whole picture every
@@ -93,28 +93,9 @@ void gemu_video_win32_picture_rect(const GemuVideoWin32 *v, int *x, int *y, int 
  * strip drawn as soon as it's made, in the screen's own format (RGB565 on
  * a 16-bit screen, so GDI has nothing to convert).  A strip stays in the
  * cache; a whole picture doesn't (2x in 32 bits is nearly 1 MB), and on
- * the Pi writing that out to memory took four times as long as drawing it
- * (tests/rdp/blit_bench.c). */
+ * a Raspberry Pi writing that out to memory took four times as long as
+ * drawing it. */
 #define STRIP_ROWS 32
-
-/* for GEMU_STATS: time taking frames in, scaling, and in GDI */
-static LONGLONG st_take, st_scale, st_gdi;
-static long st_calls;
-
-void gemu_video_win32_stats(double *take_ms, double *scale_ms, double *gdi_ms, long *calls) {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    double k = 1000.0 / (double)f.QuadPart;
-    *take_ms = st_take * k; *scale_ms = st_scale * k; *gdi_ms = st_gdi * k; *calls = st_calls;
-    st_take = st_scale = st_gdi = 0;
-    st_calls = 0;
-}
-
-static LONGLONG qpc(void) {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return c.QuadPart;
-}
 
 /* First picture pixel showing framebuffer pixel s (picture size dn,
  * framebuffer size sn): the smallest d with d * sn / dn >= s. */
@@ -203,20 +184,15 @@ static bool stretch_rows8(GemuVideoWin32 *v, HDC dc, int sy0, int sy1) {
         v->src8 = p;
         v->src8_cap = need;
     }
-    LONGLONG t0 = qpc();
     for (int j = 0; j < rows; j++) {
         uint8_t *o = v->src8 + (size_t)(rows - 1 - j) * stride;   /* bottom-up */
         for (int sx = 0; sx < v->fb_w; sx++) o[sx] = index8(v, sx, sy0 + j);
     }
     Bmi8 b;
     bmi8(v, &b, v->fb_w, rows);
-    LONGLONG t1 = qpc();
-    st_scale += t1 - t0;
     SetStretchBltMode(dc, COLORONCOLOR);
     int r = StretchDIBits(dc, v->sc_x, v->sc_y + dy0, v->sc_w, dy1 - dy0, 0, 0, v->fb_w, rows,
                           v->src8, (BITMAPINFO *)&b, DIB_PAL_COLORS, SRCCOPY);
-    st_gdi += qpc() - t1;
-    st_calls++;
     return r != 0 && r != (int)GDI_ERROR;
 }
 
@@ -228,11 +204,8 @@ static void blit_strip(GemuVideoWin32 *v, HDC dc, int y0, int y1, int dx0, int d
     if (v->sc_bpp == 8) {                /* Win32s: bottom-up, palette indices */
         Bmi8 b;
         bmi8(v, &b, v->sc_stride, rows);
-        LONGLONG t0 = qpc();
         SetDIBitsToDevice(dc, v->sc_x + dx0, v->sc_y + y0, cols, rows,
                           dx0, 0, 0, rows, v->scaled, (BITMAPINFO *)&b, DIB_PAL_COLORS);
-        st_gdi += qpc() - t0;
-        st_calls++;
         return;
     }
     struct { BITMAPINFOHEADER h; DWORD masks[3]; } bmi = { .h = {
@@ -243,11 +216,8 @@ static void blit_strip(GemuVideoWin32 *v, HDC dc, int y0, int y1, int dx0, int d
         .biBitCount = (WORD)v->sc_bpp, /* 32: 0xAARRGGBB in memory is B,G,R,A, a DIB's order */
         .biCompression = v->sc_bpp == 16 ? BI_BITFIELDS : BI_RGB,
     }, .masks = { 0xF800, 0x07E0, 0x001F } };
-    LONGLONG t0 = qpc();
     SetDIBitsToDevice(dc, v->sc_x + dx0, v->sc_y + y0, cols, rows,
                       dx0, 0, 0, rows, v->scaled, (BITMAPINFO *)&bmi, DIB_RGB_COLORS);
-    st_gdi += qpc() - t0;
-    st_calls++;
 }
 
 /* One framebuffer row's [sx0,sx1) at twice the width into out (the
@@ -279,11 +249,11 @@ static void scale_row_2x(GemuVideoWin32 *v, uint8_t *out, int sy, int sx0, int s
     }
 }
 
-/* Whether GDI should stretch the frame itself: on the Pi's own 32-bit
+/* Whether GDI should stretch the frame itself: on a Raspberry Pi's 32-bit
  * screen GDI stretches a 256x240 frame to the whole screen in ~9 ms, where
  * making the big picture here (memory runs at 150-450 MB/s) and handing it
- * over took ~25 ms (tests/rdp/stretch_bench.c, mem_bench.c).  Not over
- * Remote Desktop, where PiXP's GDI stretching draws nothing; not on a
+ * over took ~25 ms.  Not over Remote Desktop, where GDI stretching was
+ * seen to draw nothing; not on a
  * 16-bit screen (untried); not at 1x, nothing to stretch. */
 static bool gdi_stretch(const GemuVideoWin32 *v, int bpp, int w, int h) {
     return bpp == 32 && (w != v->fb_w || h != v->fb_h) && !GetSystemMetrics(SM_REMOTESESSION);
@@ -295,7 +265,6 @@ static void stretch_rows(GemuVideoWin32 *v, HDC dc, int sy0, int sy1) {
     int rows = sy1 - sy0;
     int dy0 = dest_of(sy0, v->sc_h, v->fb_h), dy1 = dest_of(sy1, v->sc_h, v->fb_h);
     if (rows <= 0 || dy1 <= dy0) return;
-    LONGLONG t0 = qpc();
     const uint32_t *bits;
     if (v->indexed) {
         const unsigned m = v->imask;
@@ -310,13 +279,9 @@ static void stretch_rows(GemuVideoWin32 *v, HDC dc, int sy0, int sy1) {
         .biSize = sizeof(BITMAPINFOHEADER), .biWidth = v->fb_w, .biHeight = -rows,
         .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB,
     };
-    LONGLONG t1 = qpc();
-    st_scale += t1 - t0;
     SetStretchBltMode(dc, COLORONCOLOR);
     StretchDIBits(dc, v->sc_x, v->sc_y + dy0, v->sc_w, dy1 - dy0, 0, 0, v->fb_w, rows,
                   bits, (BITMAPINFO *)&bmi, DIB_RGB_COLORS, SRCCOPY);
-    st_gdi += qpc() - t1;
-    st_calls++;
 }
 
 /* Scale framebuffer area [sx0,sx1) x [sy0,sy1) and draw it. */
@@ -342,7 +307,6 @@ static void draw_area(GemuVideoWin32 *v, HDC dc, int sx0, int sy0, int sx1, int 
     for (int y0 = dy0; y0 < dy1; y0 += STRIP_ROWS) {
         int y1 = y0 + STRIP_ROWS < dy1 ? y0 + STRIP_ROWS : dy1;
         int last_sy = -1;
-        LONGLONG t0 = qpc();
         if (v->sc_bpp == 8) {           /* Win32s: indices, the strip's rows bottom-up */
             uint8_t *line = (uint8_t *)v->row;
             for (int dy = y0; dy < y1; dy++) {
@@ -356,7 +320,6 @@ static void draw_area(GemuVideoWin32 *v, HDC dc, int sx0, int sy0, int sx1, int 
                 for (int sx = sxa; sx <= sxb; sx++) line[sx] = index8(v, sx, sy);
                 for (int dx = dx0; dx < dx1; dx++) *out++ = line[xmap[dx]];
             }
-            st_scale += qpc() - t0;
             blit_strip(v, dc, y0, y1, dx0, dx1);
             continue;
         }
@@ -400,7 +363,6 @@ static void draw_area(GemuVideoWin32 *v, HDC dc, int sx0, int sy0, int sx1, int 
                 for (int dx = dx0; dx < dx1; dx++) *o++ = in[xmap[dx]];
             }
         }
-        st_scale += qpc() - t0;
         blit_strip(v, dc, y0, y1, dx0, dx1);
     }
 }
@@ -510,9 +472,7 @@ static void take_indexed(GemuVideoWin32 *v, const uint8_t *px, const uint32_t *p
 void gemu_video_win32_take_indexed(GemuVideoWin32 *v, const uint8_t *px, const uint32_t *pal,
                                    unsigned mask, int w, int h) {
     if (!v || !px || !pal || w <= 0 || h <= 0) return;
-    LONGLONG t0 = qpc();
     take_indexed(v, px, pal, mask, w, h);
-    st_take += qpc() - t0;
 }
 
 static void take_indexed(GemuVideoWin32 *v, const uint8_t *px, const uint32_t *pal,
@@ -584,10 +544,6 @@ void gemu_video_win32_take_argb(GemuVideoWin32 *v, const uint32_t *pixels, int w
         if (y > v->pend_y1) v->pend_y1 = y;
         memcpy(old + l, in + l, (size_t)(r - l + 1) * sizeof(*in));
     }
-}
-
-bool gemu_video_win32_pending(const GemuVideoWin32 *v) {
-    return v && v->pend_x1 >= 0;
 }
 
 void gemu_video_win32_draw(GemuVideoWin32 *v) {

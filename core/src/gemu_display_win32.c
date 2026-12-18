@@ -7,22 +7,8 @@
  * table and gemu.ini.  SDL's header gives the key codes; no SDL function is
  * called, so the window works without SDL2.dll.
  *
- * Elsewhere on Windows it is drawn as the SDL and GTK windows are: every
- * frame goes through gemu_display.c's frame skip and GEMU_STATS readout
- * (shared_frames).
- *
- * In PiXP (GEMU_PIXP: Windows XP on ARM, built without SDL, where it is the
- * -display sdl window) it does both itself, finer: when the machine runs
- * behind - it hasn't waited (Sleep, counted by PiXP's xp_sleep_stats.c)
- * since the last frame, and that frame took longer than SKIP_LATE_MS - the
- * next frame is not drawn (nor even compared with the last), never two in a
- * row: on the Pi, drawing a big window costs as much as a frame's
- * emulation.  A frame not drawn is drawn after SKIP_FLUSH_MS if no other
- * comes (machines that draw only when the picture changes).
- * --no-frame-skips (gemu_display_set_frame_skip()) or GEMU_FRAMESKIP=0
- * turns it off.  GEMU_STATS=1 prints the speed every two seconds, with the
- * CPU and Sleep time, drawing and sound; GEMU_STATS=2 adds where the time
- * went (pixp_profile.c; gemu.sym next to gemu.exe).
+ * Every frame goes through gemu_display.c's frame skip and GEMU_STATS
+ * readout (shared_frames), as the SDL and GTK windows' do.
  *
  * Alt or F10 puts focus on the menu bar, as in any Windows program, and so
  * does Ctrl+Shift+Tab, the SDL window's menu key.  Keys a machine binds,
@@ -39,9 +25,6 @@
 #include "gemu_menubar_win32.h"
 #include "monitor_vc_win32.h"
 #include "gemu/monitor_vc.h"
-#ifdef GEMU_PIXP
-#include "pixp_profile.h"
-#endif
 #include <SDL2/SDL.h>        /* SDL_Keycode and SDLK_* only */
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,8 +37,6 @@
 #define W32_MAX_HELD     32
 #define W32_MIN_WIDTH    320     /* without -scale: smallest picture width */
 #define W32_MENU_REFRESH 1000    /* ms between checks of the menu titles */
-#define SKIP_LATE_MS     18.0    /* a frame later than this: skip drawing the next */
-#define SKIP_FLUSH_MS    40.0    /* a frame not drawn is drawn by then anyway */
 
 struct W32Backend;
 typedef struct {                 /* a monitor in a window of its own */
@@ -93,43 +74,7 @@ typedef struct W32Backend {
     const char          *ini_section;
     GemuInputSet         inputs;     /* the Input menu's pages */
     GemuPadBindings      pad;        /* the game controller's bindings */
-
-#ifdef GEMU_PIXP
-    /* set GEMU_STATS=1: frames per second and where the time goes, on the
-     * console every STATS_PERIOD ms */
-    bool          stats;
-    LARGE_INTEGER stats_freq, stats_start, draw_time, poll_time;
-    uint64_t      stats_cpu;          /* the thread's CPU time at stats_start (100 ns) */
-    uint64_t      stats_proc_cpu;     /* the whole process's */
-    uint64_t      stats_sys_idle, stats_sys_total;   /* the system's */
-    int           stats_frames, stats_drawn;
-    bool          profile;            /* GEMU_STATS=2 */
-    int           profile_periods;
-
-    /* frame skip */
-    bool          skip;               /* allowed (GEMU_FRAMESKIP) */
-    bool          skipped;            /* the last frame wasn't drawn */
-    LONG          sleeps_seen;        /* gemu_sleep_count at the last frame */
-    const uint32_t *skip_frame;       /* ...and where it is: taken in only if drawn */
-    const uint8_t  *skip_px;          /* or that, a frame of palette indices */
-    const uint32_t *skip_pal;
-    unsigned      skip_mask;
-    int           skip_w, skip_h;
-    LARGE_INTEGER qpc_freq, last_frame;
-#endif
 } W32Backend;
-
-#ifdef GEMU_PIXP
-/* compat/xp/xp_sleep_stats.c: Sleep() on the thread named, counted */
-extern volatile DWORD    gemu_sleep_stats_thread;
-extern volatile LONGLONG gemu_sleep_stats_asked_ms, gemu_sleep_stats_slept_qpc;
-extern volatile LONG     gemu_sleep_stats_calls, gemu_sleep_count;
-/* audio_out_win32.c */
-void pixp_audio_stats(bool *open, double *queued_ms, long *dry, double *max_gap_ms, long *empty,
-                      double *took_hz, int *bufs);
-
-#define STATS_PERIOD 2000
-#endif
 
 /* ── Binding table ───────────────────────────────────────────────────────── */
 
@@ -321,208 +266,6 @@ static bool on_message(void *ud, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRES
 
 /* ── Backend callbacks ───────────────────────────────────────────────────── */
 
-#ifdef GEMU_PIXP
-/* ── Speed readout (GEMU_STATS=1) ────────────────────────────────────────── */
-
-static uint64_t ft64(FILETIME f) { return (uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime; }
-
-static uint64_t thread_cpu_100ns(void) {
-    FILETIME c, e, k, u;
-    return GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u) ? ft64(k) + ft64(u) : 0;
-}
-
-static uint64_t process_cpu_100ns(void) {
-    FILETIME c, e, k, u;
-    return GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) ? ft64(k) + ft64(u) : 0;
-}
-
-static void system_times(uint64_t *idle, uint64_t *total) {
-    FILETIME i, k, u;
-    if (!GetSystemTimes(&i, &k, &u)) { *idle = *total = 0; return; }
-    *idle = ft64(i);
-    *total = ft64(k) + ft64(u);          /* kernel time includes idle time */
-}
-
-static void stats_reset(W32Backend *b) {
-    QueryPerformanceCounter(&b->stats_start);
-    b->stats_cpu = thread_cpu_100ns();
-    b->stats_proc_cpu = process_cpu_100ns();
-    system_times(&b->stats_sys_idle, &b->stats_sys_total);
-    b->draw_time.QuadPart = b->poll_time.QuadPart = 0;
-    b->stats_frames = b->stats_drawn = 0;
-    gemu_sleep_stats_asked_ms = gemu_sleep_stats_slept_qpc = 0;
-    gemu_sleep_stats_calls = 0;
-    gemu_sleep_stats_thread = GetCurrentThreadId();
-}
-
-/* Per frame: the time between frames; the CPU time this thread used (the
- * machine, the drawing and the window) and the rest of GEMU's threads;
- * the drawing, the window messages, and Sleep() asked and taken.  And how
- * busy the whole system was. */
-static void stats_frame(W32Backend *b, const LARGE_INTEGER *t0, const LARGE_INTEGER *t1) {
-    b->draw_time.QuadPart += t1->QuadPart - t0->QuadPart;
-    b->stats_frames++;
-    double f = (double)b->stats_freq.QuadPart / 1000.0;     /* counts per ms */
-    double wall_ms = (double)(t1->QuadPart - b->stats_start.QuadPart) / f;
-    if (wall_ms < STATS_PERIOD) return;
-    int n = b->stats_frames;
-    double cpu_ms   = (double)(thread_cpu_100ns() - b->stats_cpu) / 10000.0;
-    double other_ms = (double)(process_cpu_100ns() - b->stats_proc_cpu) / 10000.0 - cpu_ms;
-    uint64_t idle, total;
-    system_times(&idle, &total);
-    double sys_busy = total > b->stats_sys_total
-        ? 100.0 * (1.0 - (double)(idle - b->stats_sys_idle) / (double)(total - b->stats_sys_total))
-        : 0;
-    fprintf(stderr, "gemu: %.1f fps (%.1f drawn), %.1f ms/frame: CPU %.1f (drawing %.1f, messages %.1f), "
-                    "Sleep %.1f for %.1f asked in %.1f calls; other threads %.1f; system %.0f%% busy\n",
-            n * 1000.0 / wall_ms, b->stats_drawn * 1000.0 / wall_ms, wall_ms / n, cpu_ms / n,
-            (double)b->draw_time.QuadPart / f / n, (double)b->poll_time.QuadPart / f / n,
-            (double)gemu_sleep_stats_slept_qpc / f / n, (double)gemu_sleep_stats_asked_ms / n,
-            (double)gemu_sleep_stats_calls / n, other_ms / n, sys_busy);
-    double v_take, v_scale, v_gdi;
-    long v_calls;
-    gemu_video_win32_stats(&v_take, &v_scale, &v_gdi, &v_calls);
-    if (b->stats_drawn)
-        fprintf(stderr, "  drawn frame: take %.2f ms, scale %.2f ms, GDI %.2f ms in %.1f calls\n",
-                v_take / b->stats_drawn, v_scale / b->stats_drawn, v_gdi / b->stats_drawn,
-                (double)v_calls / b->stats_drawn);
-    bool a_open;
-    double a_queued, a_gap, a_hz;
-    long a_dry, a_empty;
-    int a_bufs;
-    pixp_audio_stats(&a_open, &a_queued, &a_dry, &a_gap, &a_empty, &a_hz, &a_bufs);
-    if (a_open)
-        fprintf(stderr, "  sound: device took %.0f Hz (%d buffers), %.0f ms queued, ran dry %ld / %ld, "
-                        "longest gap %.0f ms\n", a_hz, a_bufs, a_queued, a_dry, a_empty, a_gap);
-    if (b->profile && ++b->profile_periods == 5) {   /* every ten seconds */
-        FILE *all = fopen("gemu_profile.txt", "w");
-        pixp_profile_report(stderr, 12, all);
-        if (all) fclose(all);
-        b->profile_periods = 0;
-    }
-    stats_reset(b);
-}
-
-static double ms_since(const W32Backend *b, const LARGE_INTEGER *t) {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return (double)(now.QuadPart - t->QuadPart) * 1000.0 / (double)b->qpc_freq.QuadPart;
-}
-
-/* Draw this frame?  Not when the last one came late, unless the last one
- * wasn't drawn either. */
-static bool draw_this_frame(W32Backend *b) {
-    double since = b->last_frame.QuadPart ? ms_since(b, &b->last_frame) : 0.0;
-    QueryPerformanceCounter(&b->last_frame);
-    LONG sleeps = gemu_sleep_count;
-    bool waited = sleeps != b->sleeps_seen;   /* paced to its speed: not behind */
-    b->sleeps_seen = sleeps;
-    if (!b->skip || b->skipped || waited || since < SKIP_LATE_MS || since > SKIP_FLUSH_MS) {
-        b->skipped = false;
-        return true;
-    }
-    b->skipped = true;
-    return false;
-}
-
-static void w32_do_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
-    W32Backend *b = d->backend;
-    LARGE_INTEGER t0, t1;
-    if (b->stats) QueryPerformanceCounter(&t0);
-    if (draw_this_frame(b)) {
-        b->skip_frame = NULL;
-        b->skip_px = NULL;
-        gemu_video_win32_take_argb(b->video, argb, w, h);
-        gemu_video_win32_draw(b->video);
-        b->stats_drawn++;
-    } else {
-        b->skip_frame = argb;              /* the machine's frame: still there until its next */
-        b->skip_px = NULL;
-        b->skip_w = w;
-        b->skip_h = h;
-    }
-    if (b->stats) {
-        QueryPerformanceCounter(&t1);
-        stats_frame(b, &t0, &t1);
-    }
-}
-
-static void w32_do_render_indexed(GemuDisplay *d, const uint8_t *px, const uint32_t *pal,
-                                  unsigned mask, int w, int h) {
-    W32Backend *b = d->backend;
-    LARGE_INTEGER t0, t1;
-    if (b->stats) QueryPerformanceCounter(&t0);
-    if (draw_this_frame(b)) {
-        b->skip_frame = NULL;
-        b->skip_px = NULL;
-        gemu_video_win32_take_indexed(b->video, px, pal, mask, w, h);
-        gemu_video_win32_draw(b->video);
-        b->stats_drawn++;
-    } else {
-        b->skip_frame = NULL;
-        b->skip_px = px;                   /* still there until the next frame */
-        b->skip_pal = pal;
-        b->skip_mask = mask;
-        b->skip_w = w;
-        b->skip_h = h;
-    }
-    if (b->stats) {
-        QueryPerformanceCounter(&t1);
-        stats_frame(b, &t0, &t1);
-    }
-}
-
-/* a frame not drawn, and no other since: draw it now */
-static void draw_skipped(W32Backend *b) {
-    if (b->skipped && ms_since(b, &b->last_frame) > SKIP_FLUSH_MS) {
-        b->skipped = false;
-        if (b->skip_frame) {
-            gemu_video_win32_take_argb(b->video, b->skip_frame, b->skip_w, b->skip_h);
-            b->skip_frame = NULL;
-        } else if (b->skip_px) {
-            gemu_video_win32_take_indexed(b->video, b->skip_px, b->skip_pal, b->skip_mask,
-                                          b->skip_w, b->skip_h);
-            b->skip_px = NULL;
-        }
-        if (gemu_video_win32_pending(b->video)) gemu_video_win32_draw(b->video);
-    }
-}
-
-static void poll_window(W32Backend *b) {
-    if (b->stats) {
-        LARGE_INTEGER t0, t1;
-        QueryPerformanceCounter(&t0);
-        gemu_video_win32_poll();
-        QueryPerformanceCounter(&t1);
-        b->poll_time.QuadPart += t1.QuadPart - t0.QuadPart;
-    } else {
-        gemu_video_win32_poll();
-    }
-}
-
-/* The skip and readout above, and Sleep() to the millisecond. */
-static void frames_init(GemuDisplay *d, W32Backend *b) {
-    (void)d;
-    QueryPerformanceFrequency(&b->qpc_freq);
-    gemu_sleep_stats_thread = GetCurrentThreadId();   /* the frame skip counts its waits */
-    const char *skip = getenv("GEMU_FRAMESKIP");
-    b->skip = gemu_display_frame_skip() && !(skip && strcmp(skip, "0") == 0);
-    const char *stats = getenv("GEMU_STATS");
-    b->stats = stats && *stats && strcmp(stats, "0") != 0;
-    if (b->stats) {
-        QueryPerformanceFrequency(&b->stats_freq);
-        stats_reset(b);
-        if (strcmp(stats, "2") == 0) b->profile = pixp_profile_start();
-        HDC screen = GetDC(NULL);
-        fprintf(stderr, "gemu: display %dx%d, %d bits per pixel%s\n",
-                GetDeviceCaps(screen, HORZRES), GetDeviceCaps(screen, VERTRES),
-                GetDeviceCaps(screen, BITSPIXEL) * GetDeviceCaps(screen, PLANES),
-                GetSystemMetrics(SM_REMOTESESSION) ? ", Remote Desktop" : "");
-        ReleaseDC(NULL, screen);
-    }
-}
-
-#else /* !GEMU_PIXP: gemu_display.c skips frames and reads out the speed */
 
 static void w32_do_render(GemuDisplay *d, const uint32_t *argb, int w, int h) {
     W32Backend *b = d->backend;
@@ -537,14 +280,6 @@ static void w32_do_render_indexed(GemuDisplay *d, const uint8_t *px, const uint3
     gemu_video_win32_draw(b->video);
 }
 
-static void draw_skipped(W32Backend *b) { (void)b; }
-static void poll_window(W32Backend *b)  { (void)b; gemu_video_win32_poll(); }
-static void frames_init(GemuDisplay *d, W32Backend *b) {
-    (void)b;
-    d->shared_frames = true;
-}
-
-#endif /* GEMU_PIXP */
 
 /* ── Detached monitor windows ────────────────────────────────────────────── */
 
@@ -624,8 +359,7 @@ static uint32_t w32_do_poll(GemuDisplay *d) {
         for (int i = 0; i < n_late; i++) set_held(b, late[i], false);
         update_actions(b);
     }
-    draw_skipped(b);
-    poll_window(b);
+    gemu_video_win32_poll();
     close_requested_heads(d);
     gemu_monitor_vc_win32_poll(gemu_video_win32_window(b->video));
     /* Pick up new top-level menus (the monitor is attached after creation). */
@@ -857,6 +591,6 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
      * machines pace their frames with it. */
     timeBeginPeriod(1);
 
-    frames_init(d, b);
+    d->shared_frames = true;   /* gemu_display.c skips frames and reads out the speed */
     return d;
 }

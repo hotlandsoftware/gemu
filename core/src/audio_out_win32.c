@@ -2,8 +2,8 @@
  * and gemu/audio_out_win32.h.
  *
  * The same ring, fade and crossfade as audio_out.c, played with waveOut
- * instead of SDL's audio callback: PiXP's audio (it has no SDL), and the
- * audio of Windows builds whose SDL2.dll is missing.
+ * instead of SDL's audio callback: the audio of Windows builds whose
+ * SDL2.dll is missing.
  *
  * One producer (the emulator thread, gemu_audio_queue) and one consumer
  * (a playback thread) share a ring with free-running indices, so neither
@@ -34,43 +34,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* For PiXP's GEMU_STATS (gemu_display_win32.c): the last device opened,
- * since the last call of pixp_audio_stats(). */
-static volatile LONG st_dry, st_wakes, st_level_sum, st_max_gap_ms, st_ring_empty;
-static volatile LONG st_open, st_rate, st_bufs, st_frames;
-
-#ifdef GEMU_PIXP
-static LARGE_INTEGER st_since;
-
-void pixp_audio_stats(bool *open, double *queued_ms, long *dry, double *max_gap_ms, long *empty,
-                      double *took_hz, int *bufs) {
-    *open = st_open != 0;
-    LARGE_INTEGER now, freq;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&freq);
-    LONG frames = InterlockedExchange(&st_frames, 0);
-    double secs = st_since.QuadPart ? (double)(now.QuadPart - st_since.QuadPart) / freq.QuadPart : 0;
-    st_since = now;
-    *took_hz = secs > 0 ? frames / secs : 0.0;   /* what the device really played per second */
-    *bufs = st_bufs;
-    LONG wakes = InterlockedExchange(&st_wakes, 0);
-    LONG level = InterlockedExchange(&st_level_sum, 0);
-    *queued_ms = wakes && st_rate ? 1000.0 * level / wakes / st_rate : 0.0;
-    *dry = InterlockedExchange(&st_dry, 0);
-    *max_gap_ms = InterlockedExchange(&st_max_gap_ms, 0);
-    *empty = InterlockedExchange(&st_ring_empty, 0);
-}
-#endif
-
 #define RING   (1u << 15)  /* samples: 0.7 s at 44.1 kHz, far above any run loop's queue */
 #define FRAMES 512         /* sample frames per waveOut buffer (~12 ms at 44.1 kHz) */
 #define MAX_BUFS 32        /* waveOut buffers in flight: GEMU_AUDIO_BUFS, default DEF_BUFS */
 #define MIN_AHEAD 1        /* buffers the device keeps before one goes back short */
-#ifdef GEMU_PIXP
-#define DEF_BUFS 16        /* ~186 ms: the Pi's driver crackles with 93 ms queued, not 186 (tests/rdp/tone_test.c) */
-#else
 #define DEF_BUFS 6         /* ~70 ms */
-#endif
 #define W32S_BUFS 12       /* Win32s: ~140 ms - refilled only once a frame or so */
 #define W32S_RETRY_MS 250  /* opening again while the start-up sound plays */
 #define W32S_RETRY_FOR 15000
@@ -104,7 +72,6 @@ struct GemuWaveOut {
     unsigned          out_frames;      /* device frames per buffer */
     uint32_t          step, phase;     /* source frames per device frame, 16.16; carried */
     DWORD             retry_at, give_up_at;   /* opening again while the device is busy */
-    DWORD             last_done;       /* refill()'s, when there's no thread */
 };
 
 static atomic_uint all_underruns;     /* every device's (gemu_waveout_underruns_all) */
@@ -126,7 +93,6 @@ static void mix(GemuWaveOut *a, float *out, int n) {
                 a->starved = true;
                 atomic_fetch_add_explicit(&a->underruns, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&all_underruns, 1, memory_order_relaxed);
-                InterlockedIncrement(&st_ring_empty);
             }
             a->gain = 0.0f;
         }
@@ -196,10 +162,6 @@ static void submit_converted(GemuWaveOut *a, int i) {
 /* Mix into buffer i and hand it to waveOut. */
 static void submit(GemuWaveOut *a, int i) {
     int n = FRAMES * (int)a->channels;
-    unsigned waiting = atomic_load(&a->w) - atomic_load(&a->r);
-    InterlockedExchangeAdd(&st_level_sum, (LONG)(waiting / a->channels));
-    InterlockedIncrement(&st_wakes);
-    InterlockedExchangeAdd(&st_frames, FRAMES);
 #ifndef _WIN64
     if (a->w32s) {
         submit_converted(a, i);
@@ -227,19 +189,13 @@ static void submit(GemuWaveOut *a, int i) {
  * the ring, would wait while it is full in between.  So a buffer goes back
  * only with a whole buffer's worth in the ring, unless the device is
  * nearly out. */
-static void refill(GemuWaveOut *a, DWORD *last) {
+static void refill(GemuWaveOut *a) {
     const unsigned whole = FRAMES * a->channels;
-    int finished = 0, queued = 0;
+    int queued = 0;
     for (int i = 0; i < a->nbufs; i++) {
         if (!a->busy[i]) continue;
-        if (a->hdr[i].dwFlags & WHDR_DONE) { a->busy[i] = false; finished++; }
+        if (a->hdr[i].dwFlags & WHDR_DONE) a->busy[i] = false;
         else queued++;
-    }
-    if (finished) {
-        DWORD now = GetTickCount();
-        if ((LONG)(now - *last) > st_max_gap_ms) st_max_gap_ms = (LONG)(now - *last);
-        *last = now;
-        if (!queued) InterlockedIncrement(&st_dry);   /* the device had nothing left */
     }
     for (int i = 0; i < a->nbufs && !a->quit; i++) {
         if (a->busy[i]) continue;
@@ -254,10 +210,9 @@ static DWORD WINAPI playback(void *ud) {
     GemuWaveOut *a = ud;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (int i = 0; i < a->nbufs; i++) submit(a, i);
-    DWORD last = GetTickCount();
     while (!a->quit) {
         WaitForSingleObject(a->wake, 4);   /* the ring is looked at every few ms */
-        refill(a, &last);
+        refill(a);
     }
     return 0;
 }
@@ -318,9 +273,7 @@ static MMRESULT w32s_try_open(GemuWaveOut *a) {
         waveOutPrepareHeader(a->wo, &a->hdr[i], sizeof(WAVEHDR));
         a->hdr[i].dwFlags |= WHDR_DONE;          /* free */
     }
-    a->last_done = GetTickCount();
     for (int i = 0; i < a->nbufs; i++) submit(a, i);   /* the device starts with silence */
-    st_open = 1;
     return mr;
 }
 
@@ -328,7 +281,7 @@ static MMRESULT w32s_try_open(GemuWaveOut *a) {
  * buffers back from the device refilled, or the open tried again. */
 static void service(GemuWaveOut *a) {
     if (a->wo) {
-        refill(a, &a->last_done);
+        refill(a);
         return;
     }
     DWORD now = GetTickCount();
@@ -389,8 +342,6 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
             free(a);
             return NULL;
         }
-        st_rate = rate;
-        st_bufs = a->nbufs;
         return a;
     }
 #endif
@@ -419,9 +370,6 @@ GemuWaveOut *gemu_waveout_open(const char *who, int rate, unsigned channels) {
         a->hdr[i].dwBufferLength = FRAMES * 2 * channels;
         waveOutPrepareHeader(a->wo, &a->hdr[i], sizeof(WAVEHDR));
     }
-    st_rate = rate;
-    st_bufs = a->nbufs;
-    st_open = 1;
     /* the thread id isn't wanted, but NT 3.1 writes it without checking
      * for NULL (later Windows allow NULL) */
     DWORD tid;
@@ -508,23 +456,3 @@ uint32_t gemu_waveout_underruns(const GemuWaveOut *a) {
 uint32_t gemu_waveout_underruns_all(void) {
     return atomic_load_explicit(&all_underruns, memory_order_relaxed);
 }
-
-#ifdef GEMU_NO_SDL
-/* No SDL (PiXP): gemu/audio_out.h is waveOut's */
-GemuAudioOut *gemu_audio_open(const char *who, int rate) {
-    return (GemuAudioOut *)gemu_waveout_open(who, rate, 1);
-}
-GemuAudioOut *gemu_audio_open_channels(const char *who, int rate, unsigned channels) {
-    return (GemuAudioOut *)gemu_waveout_open(who, rate, channels);
-}
-void gemu_audio_close(GemuAudioOut *a) { gemu_waveout_close((GemuWaveOut *)a); }
-void gemu_audio_flush(GemuAudioOut *a) { gemu_waveout_flush((GemuWaveOut *)a); }
-void gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n) {
-    gemu_waveout_queue((GemuWaveOut *)a, samples, n);
-}
-uint32_t gemu_audio_queued(const GemuAudioOut *a) { return gemu_waveout_queued((const GemuWaveOut *)a); }
-uint32_t gemu_audio_underruns(const GemuAudioOut *a) {
-    return gemu_waveout_underruns((const GemuWaveOut *)a);
-}
-uint32_t gemu_audio_underruns_all(void) { return gemu_waveout_underruns_all(); }
-#endif

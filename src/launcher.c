@@ -6,7 +6,7 @@
  *
  *   gemu -M NAME ...   runs NAME's core with the whole command line (exec on
  *                      Unix; on Windows a child it waits for, ended with it)
- *   gemu -M ?          lists the machines of the cores it finds
+ *   gemu -M ?          lists the machines of the cores it finds (or -M help)
  *   gemu -device ?, -soundhw ?   the same for devices and sound hardware
  *   gemu               the Machine Manager (GTK, macOS), else the usage
  *
@@ -319,15 +319,16 @@ int main(int argc, char *argv[]) {
             machine = argv[i + 1];
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "-help") || !strcmp(argv[i], "--help"))
             help = true;
-        else if (i + 1 < argc && !strcmp(argv[i], "-device") && !strcmp(argv[i + 1], "?"))
+        else if (i + 1 < argc && !strcmp(argv[i], "-device") && gemu_args_is_help(argv[i + 1]))
             dev_list = true;
-        else if (i + 1 < argc && !strcmp(argv[i], "-soundhw") && !strcmp(argv[i + 1], "?"))
+        else if (i + 1 < argc && !strcmp(argv[i], "-soundhw") && gemu_args_is_help(argv[i + 1]))
             snd_list = true;
     }
+    bool machine_list = machine && gemu_args_is_help(machine);
 
     const LauncherMachine *m = NULL;
     char base[128] = "";
-    if (machine && strcmp(machine, "?") != 0) {
+    if (machine && !machine_list) {
         machine_spec_name(machine, base, sizeof base);
         m = machine_find(base);
     }
@@ -336,7 +337,7 @@ int main(int argc, char *argv[]) {
         return win32s_refuse(m);
 #endif
 
-    if (machine && strcmp(machine, "?") == 0)
+    if (machine_list)
         return list_machines();
     if (!machine) {
         if (dev_list) return list_table3("Available devices", devices);

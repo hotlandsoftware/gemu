@@ -34,6 +34,9 @@ void gemu_print_table (const char *heading, const GemuDevDesc  *devs, int n);
 void gemu_print_table3(const char *heading, const GemuDevDesc3 *devs, int n);
 /* the general usage text (stderr), for "Usage: PROG -M <machine> ..." */
 void gemu_print_usage(const char *prog);
+/* An option value asking for the list of choices: "?" or "help" (QEMU's
+ * -M help, -device help ...). */
+bool gemu_args_is_help(const char *value);
 
 /* Bitmask helper: GEMU_DISP_F(GEMU_DISPLAY_SDL) | GEMU_DISP_F(...) */
 #define GEMU_DISP_F(t) (1u << (unsigned)(t))

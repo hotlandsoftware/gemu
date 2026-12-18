@@ -1,3 +1,4 @@
+#include "gemu/dev/option.h"
 #include "mos6502cfg.h"
 #include "machine_mos.h"
 #include "machine_apple1.h"
@@ -131,16 +132,12 @@ static const GemuArgsDef def = {
 /* ── Memory size parsing ─────────────────────────────────────────────────── */
 
 static uint32_t parse_size(const char *s) {
-    char *end;
-    uint32_t v = (uint32_t)strtoul(s, &end, 0);
-    if      (*end == 'K' || *end == 'k') v *= 1024u;
-    else if (*end == 'M' || *end == 'm') v *= 1024u * 1024u;
-    else if (*end == '\0')               v *= 1024u;
-    if (v == 0 || v > 0x10000u) {
+    uint64_t v;   /* plain number = KiB */
+    if (!gemu_parse_size(s, 10, &v) || v == 0 || v > 0x10000u) {
         fprintf(stderr, "gemu: -m: invalid size '%s' (must be 1–64, with optional K/M suffix)\n", s);
         return 0;
     }
-    return v;
+    return (uint32_t)v;
 }
 
 static bool parse_soundhw(const char *hw, MosSoundType *out, uint32_t *mask) {

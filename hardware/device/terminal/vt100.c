@@ -1,6 +1,6 @@
 /*
  * vt100.c - DEC VT100 terminal emulator: an SDL2 window, or on Windows a
- * native one (GDI) - under -display win32, without SDL2.dll, and in PiXP.
+ * native one (GDI) - under -display win32, and without SDL2.dll.
  *
  * Translated from uconsole.pas (Hans Otten / Eduardo Casino, MIT).
  *
@@ -1401,7 +1401,7 @@ Vt100State *vt100_create(GemuDisplayType dtype, const char *role) {
     if (!t) return NULL;
 
     /* The native window beside the native display, and wherever SDL
-     * can't be had (no SDL2.dll; PiXP) */
+     * can't be had (no SDL2.dll) */
 #if defined(VT_GDI) && defined(VT_SDL)
     t->gdi = dtype == GEMU_DISPLAY_WIN32 || gemu_sdl_dll_missing(false);
 #elif defined(VT_GDI)

@@ -60,6 +60,11 @@ typedef struct GemuDeviceType GemuDeviceType;
 bool gemu_opts_route(const char *spec, const GemuDeviceType *const *types, unsigned n,
                      char (*out)[GEMU_OPTS_ROUTE_LEN], char *err, size_t err_len);
 
+/* A size: a number (decimal, 0x hex or 0 octal) and an optional B, K, M or G
+ * suffix; a plain number counts in units of 1 << default_shift bytes (0:
+ * bytes, 10: KiB, 20: MiB).  False for anything else or on overflow. */
+bool gemu_parse_size(const char *s, unsigned default_shift, uint64_t *v);
+
 /* A -device argument, "type,key=val,...": the type name and the rest.
  * Returns false if there's no type name. */
 bool gemu_device_spec_split(const char *spec, char *type, unsigned type_len, const char **opts);

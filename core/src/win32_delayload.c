@@ -4,8 +4,8 @@
  * without them.  gemu_sdl_dll_missing() (gemu/sdl_dll.h) finds out whether
  * they load; if not, gemu opens its native window (-display win32) and
  * plays audio with waveOut, and the SDL calls code still makes on the way
- * (SDL_Init, SDL_GetTicks, ...) get the stand-ins below, as PiXP's
- * compat/SDL2 gives them, through the delay-load helper's failure hook.
+ * (SDL_Init, SDL_GetTicks, ...) get the stand-ins below, through the
+ * delay-load helper's failure hook.
  *
  * The 32-bit builds load ws2_32.dll (Winsock 2) on first use as well
  * (GEMU_DELAY_WS2): Windows 95 has it only with the Winsock 2 update.

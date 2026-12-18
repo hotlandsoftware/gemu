@@ -9,7 +9,7 @@
  *
  * Two ways in: SDL's GameController API, polled (its mapping database
  * names the buttons of most pads), when SDL is there; on Windows without
- * SDL2.dll, and in PiXP, winmm's joystick API (joyGetPosEx), with an XInput
+ * SDL2.dll, winmm's joystick API (joyGetPosEx), with an XInput
  * pad's layout: buttons 1-10 = A B X Y, the shoulders, Back, Start, the
  * sticks; X/Y the left stick, U/R the right, Z the triggers; the POV hat the
  * d-pad, or the left stick on a pad without one.
