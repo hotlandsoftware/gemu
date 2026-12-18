@@ -5,6 +5,7 @@
  * the player's accumulator, and a tick passes every tempo * rate units.
  */
 #include "smf.h"
+#include "gemu/bytes.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +39,6 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(err, errlen, fmt, ap);
     va_end(ap);
-}
-
-static uint32_t rd32be(const uint8_t *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
 /* Read a variable-length quantity; returns 0 on overrun. */
@@ -198,7 +194,7 @@ SmfSong *smf_parse(const void *data, size_t n, char *err, size_t errlen)
         seterr(err, errlen, "not a MIDI file");
         return NULL;
     }
-    uint32_t hlen = rd32be(d + off + 4);
+    uint32_t hlen = gemu_get_be32(d + off + 4);
     if (hlen < 6 || hlen > n - off - 8) { seterr(err, errlen, "bad MIDI header"); return NULL; }
     int ntracks = d[off + 10] << 8 | d[off + 11];
     int div = d[off + 12] << 8 | d[off + 13];
@@ -218,7 +214,7 @@ SmfSong *smf_parse(const void *data, size_t n, char *err, size_t errlen)
     uint32_t length = 0;
     int found = 0;
     while (off + 8 <= n && (found < ntracks || ntracks == 0)) {
-        uint32_t sz = rd32be(d + off + 4);
+        uint32_t sz = gemu_get_be32(d + off + 4);
         size_t avail = n - off - 8;
         if (sz > avail) sz = (uint32_t)avail;        /* truncated: take what is there */
         if (!memcmp(d + off, "MTrk", 4)) {
@@ -278,7 +274,6 @@ uint64_t smf_us_at(const SmfSong *s, uint32_t tick)
     return us;
 }
 int smf_ppqn(const SmfSong *s) { return s->ppqn; }
-uint32_t smf_tick(const SmfPlayer *p) { return p->tick; }
 bool smf_playing(const SmfPlayer *p) { return p->playing != 0; }
 
 /* ---- channel state chase ----------------------------------------------- */

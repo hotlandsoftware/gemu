@@ -1,4 +1,5 @@
 #pragma once
+#include "gemu/gemu.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -77,8 +78,7 @@ void         gemu_monitor_install_signal_handlers(void);
  * commands are only accepted when this name is in their machine list. */
 void         gemu_monitor_set_machine(const char *name);
 
-/* Enqueue a reset or quit command from non-stdin sources (e.g. a GTK menu). */
-void         gemu_monitor_enqueue_reset(GemuMonitor *mon);
+/* Enqueue a quit command from non-stdin sources (e.g. a GTK menu). */
 void         gemu_monitor_enqueue_quit(GemuMonitor *mon);
 /* Queue any monitor command line to run at the next gemu_monitor_poll()
  * without waiting for it - safe from the emulator thread (window menus). */
@@ -109,11 +109,7 @@ bool         gemu_monitor_bind(GemuMonitor *mon, const char *name,
 
 /* Print to whichever transport issued the current command (stdout, telnet
  * client, or the QMP human-monitor-command reply). */
-void         gemu_monitor_printf(const GemuMonitor *mon, const char *fmt, ...)
-#if defined(__GNUC__)
-    __attribute__((format(printf, 2, 3)))
-#endif
-    ;
+void         gemu_monitor_printf(const GemuMonitor *mon, const char *fmt, ...) GEMU_PRINTF(2, 3);
 
 /* Memory view backing x, xp, peek, poke and memsave.  read must not have
  * side effects (no clearing of status registers, no FIFO pops); return false

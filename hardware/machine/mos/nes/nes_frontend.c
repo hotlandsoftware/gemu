@@ -38,11 +38,8 @@
 #include <inttypes.h>
 #ifdef _WIN32
 #  include <direct.h>
-#  define strcasecmp      _stricmp
-#  define strncasecmp     _strnicmp
 #else
 #  include <sys/stat.h>
-#  include <strings.h>
 #endif
 #ifdef GEMU_GTK
 #  include <gtk/gtk.h>
@@ -1081,7 +1078,8 @@ NesState *nes_create(const MosConfig *cfg) {
             .get_framecount = nes_lua_get_framecount,
             .get_zapper     = nes_lua_get_zapper,
             .ud             = s,
-            .rom_path       = s->cart_path_buf[0] ? s->cart_path_buf : NULL,
+            /* (an arcade board's ROMs are chips, not one file) */
+            .rom_path       = s->cart_path_buf[0] && !s->cfg->is_arcade ? s->cart_path_buf : NULL,
         };
         g_lua = nes_lua_create(cfg->lua_path, &bus);
         if (g_lua) {

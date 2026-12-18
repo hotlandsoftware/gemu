@@ -3285,12 +3285,6 @@ MercedAccel merced_set_accel(Merced *m, MercedAccel accel) {
     return MERCED_ACCEL_JIT;
 }
 
-MercedAccel merced_get_accel(const Merced *m) {
-    const MercedTranslationCache *tc = m->translation_cache;
-    return tc && tc->jit && tc->jit->enabled ? MERCED_ACCEL_JIT
-                                              : MERCED_ACCEL_INTERPRETER;
-}
-
 void merced_set_direct_ram(Merced *m, MercedDirectPageFn page) {
     MercedJit *j = mj_of(m);
     if (!j) return;

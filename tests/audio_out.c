@@ -1,5 +1,6 @@
 /* Exercise the actual mono/stereo ring and SDL callback with a dummy sink. */
 #include "../core/src/audio_out.c"
+#undef NDEBUG   /* the checks are assert()s, some with the call under test inside */
 #include <assert.h>
 #include <math.h>
 

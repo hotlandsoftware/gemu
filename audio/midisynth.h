@@ -42,8 +42,6 @@ void msynth_set_reverb(MidiSynth *s, float room, float damp, float width, float 
 /* Added to every voice's reverb send, 0..1 (default 0): reverb for songs
  * that set CC91 low or to 0. */
 void msynth_set_reverb_send(MidiSynth *s, float extra);
-void msynth_set_polyphony(MidiSynth *s, int voices);  /* 1..256, default 64 */
-int  msynth_active_voices(const MidiSynth *s);
 
 /* Position inside the current 32-frame block.  Savestate code can store it
  * and put it back (after msynth_reset) so a restored synth quantizes

@@ -1,18 +1,13 @@
 /* Shared PCI/AC'97 plumbing. Controllers run from the machine clock; SDL
  * never reads guest RAM or mutates DMA/interrupt state. */
 #include "pci_audio.h"
+#include "gemu/bytes.h"
 #include "bus/pci.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t get32(const uint8_t *p) {
-    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-static void put32(uint8_t *p, uint32_t v) {
-    for (unsigned i = 0; i < 4; i++) p[i] = v >> (8 * i);
-}
 const char *pci_audio_name(PciAudioModel model) {
     return model == PCI_AUDIO_CS4281 ? "cs4281" : model == PCI_AUDIO_AC97 ? "ac97" : "none";
 }
@@ -89,12 +84,12 @@ void pci_audio_reset(PciAudio *s) {
     memset(s, 0, sizeof(*s));
     s->model = model; s->wiring = wiring; s->debug = debug;
     if (!model) return;
-    put32(s->cfg, model == PCI_AUDIO_CS4281 ? 0x60051013 : 0x24158086);
+    gemu_put_le32(s->cfg, model == PCI_AUDIO_CS4281 ? 0x60051013 : 0x24158086);
     s->cfg[8] = 1; s->cfg[10] = 1; s->cfg[11] = 4;
     s->cfg[0x3c] = 45; s->cfg[0x3d] = 1;
     s->cfg[6] = 0x10; s->cfg[0x34] = 0x40;
     s->cfg[0x40] = 1; s->cfg[0x42] = 2; /* PCI PM capability, D0/D3 */
-    put32(s->cfg + 0x2c, model == PCI_AUDIO_CS4281 ? 0x42538086 : 0x00008086);
+    gemu_put_le32(s->cfg + 0x2c, model == PCI_AUDIO_CS4281 ? 0x42538086 : 0x00008086);
     if (model == PCI_AUDIO_AC97) s->cfg[0x10] = s->cfg[0x14] = 1;
     codec_reset(s);
     if (model == PCI_AUDIO_CS4281) cs4281_reset(s);
@@ -175,17 +170,17 @@ void pci_audio_cfg_write(PciAudio *s, unsigned reg, unsigned size, uint32_t valu
                          s->model == PCI_AUDIO_CS4281 ? 0xffff0000 : 0xffffffc0};
     for (unsigned b = 0; b < 2; b++) {
         uint8_t *p = s->cfg + 0x10 + b * 4;
-        put32(p, (get32(p) & masks[b]) | (s->model == PCI_AUDIO_AC97));
+        gemu_put_le32(p, (gemu_get_le32(p) & masks[b]) | (s->model == PCI_AUDIO_AC97));
     }
     if (s->cfg[5] & 4) pci_audio_irq(s, false);
 }
 bool pci_audio_mem_claims(const PciAudio *s, uint64_t addr) {
     if (s->model != PCI_AUDIO_CS4281 || !(s->cfg[4] & 2) || (s->cfg[0x44] & 3)) return false;
-    return addr - get32(s->cfg + 0x10) < 4096 || addr - get32(s->cfg + 0x14) < 65536;
+    return addr - gemu_get_le32(s->cfg + 0x10) < 4096 || addr - gemu_get_le32(s->cfg + 0x14) < 65536;
 }
 bool pci_audio_mem_access(PciAudio *s, bool write, uint64_t addr, unsigned size, uint64_t *value) {
     if (!pci_audio_mem_claims(s, addr) || !size || size > 8) return false;
-    uint64_t off = addr - get32(s->cfg + 0x10);
+    uint64_t off = addr - gemu_get_le32(s->cfg + 0x10);
     pci_audio_poll(s);
     if (off < 4096) {
         if ((off & 3) + size > 4) return false;
@@ -194,7 +189,7 @@ bool pci_audio_mem_access(PciAudio *s, bool write, uint64_t addr, unsigned size,
         if (write) cs4281_write(s, off & ~3u, (uint32_t)*value << shift, mask);
         else *value = (cs4281_read(s, off & ~3u, mask) & mask) >> shift;
     } else {
-        off = addr - get32(s->cfg + 0x14);
+        off = addr - gemu_get_le32(s->cfg + 0x14);
         if (off + size > sizeof(s->u.cs.fifo)) return false;
         if (!write) *value = 0;
         for (unsigned i = 0; i < size; i++) {
@@ -206,7 +201,7 @@ bool pci_audio_mem_access(PciAudio *s, bool write, uint64_t addr, unsigned size,
 }
 bool pci_audio_io_access(PciAudio *s, bool write, uint16_t port, unsigned size, uint64_t *value) {
     if (s->model != PCI_AUDIO_AC97 || !(s->cfg[4] & 1) || (s->cfg[0x44] & 3) || !size || size > 4) return false;
-    uint32_t mixer = get32(s->cfg + 0x10) & ~3u, master = get32(s->cfg + 0x14) & ~3u;
+    uint32_t mixer = gemu_get_le32(s->cfg + 0x10) & ~3u, master = gemu_get_le32(s->cfg + 0x14) & ~3u;
     if (port >= mixer && port - mixer + size <= 256) {
         pci_audio_poll(s);
         unsigned r = port - mixer;
@@ -230,13 +225,13 @@ static unsigned pci_windows_op(const void *d, PciWindow *w) {
     const PciAudio *s = d;
     if (s->cfg[0x44] & 3) return 0;
     if (s->model == PCI_AUDIO_CS4281 && (s->cfg[4] & 2)) {
-        w[0] = (PciWindow){ false, get32(s->cfg + 0x10), 4096 };
-        w[1] = (PciWindow){ false, get32(s->cfg + 0x14), 65536 };
+        w[0] = (PciWindow){ false, gemu_get_le32(s->cfg + 0x10), 4096 };
+        w[1] = (PciWindow){ false, gemu_get_le32(s->cfg + 0x14), 65536 };
         return 2;
     }
     if (s->model == PCI_AUDIO_AC97 && (s->cfg[4] & 1)) {
-        w[0] = (PciWindow){ true, get32(s->cfg + 0x10) & ~3u, 256 };
-        w[1] = (PciWindow){ true, get32(s->cfg + 0x14) & ~3u, 64 };
+        w[0] = (PciWindow){ true, gemu_get_le32(s->cfg + 0x10) & ~3u, 256 };
+        w[1] = (PciWindow){ true, gemu_get_le32(s->cfg + 0x14) & ~3u, 64 };
         return 2;
     }
     return 0;

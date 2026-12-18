@@ -50,11 +50,9 @@ bool tia_sound_init(TiaSound *t, double tia_rate, bool want_output);
 void tia_sound_reset(TiaSound *t);         /* registers and counters; keeps the device */
 void tia_sound_destroy(TiaSound *t);
 void tia_sound_write(TiaSound *t, uint8_t reg, uint8_t val);   /* reg: 0x15-0x1A */
-/* One color clock: phase 0 after clocks 9 and 81, phase 1 (and an output
- * sample, the average of the volumes since the last one) after 37 and 149. */
-void tia_sound_clock(TiaSound *t);
-/* Exactly n tia_sound_clock() calls, done per segment between
- * the clock phases (the levels only change there and on register writes). */
+/* n color clocks: phase 0 after clocks 9 and 81, phase 1 (and an output
+ * sample, the average of the volumes since the last one) after 37 and 149.
+ * Done per segment between the clock phases (the levels only change there
+ * and on register writes). */
 void tia_sound_run(TiaSound *t, uint32_t n);
-void tia_sound_flush(TiaSound *t);        /* queue buffered samples to SDL */
 uint32_t tia_sound_queued(const TiaSound *t);   /* bytes waiting in SDL's queue */

@@ -13,6 +13,7 @@
  * get the frame scaled to the size they connected with.
  */
 #include "gemu/vnc.h"
+#include "gemu/bytes.h"
 #include "gemu/gemu_display.h"
 #ifdef HAVE_CRYPTO
 #  include <openssl/rand.h>
@@ -248,15 +249,6 @@ static bool sendall(sock_t fd, const void *buf, size_t n) {
     return true;
 }
 
-static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static void put32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-static uint16_t get16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
-static uint32_t get32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
 /* ── Pixel formats ───────────────────────────────────────────────────────── */
 
 static PixFmt default_fmt(void) {
@@ -268,7 +260,7 @@ static PixFmt parse_pixfmt(const uint8_t *b) {
     f.bytes_pp   = b[0] / 8;
     if (f.bytes_pp != 1 && f.bytes_pp != 2 && f.bytes_pp != 4) f.bytes_pp = 4;
     f.big_endian = b[2] != 0;
-    f.r_max = get16(b + 4); f.g_max = get16(b + 6); f.b_max = get16(b + 8);
+    f.r_max = gemu_get_be16(b + 4); f.g_max = gemu_get_be16(b + 6); f.b_max = gemu_get_be16(b + 8);
     f.r_shift = b[10]; f.g_shift = b[11]; f.b_shift = b[12];
     return f;
 }
@@ -381,7 +373,7 @@ static bool vnc_auth(VncClient *c) {
     (void)valid; (void)password; (void)response;
 #endif
     uint8_t result[4];
-    put32(result, ok ? 0 : 1);
+    gemu_put_be32(result, ok ? 0 : 1);
     sendall(c->fd, result, 4);
     return ok;
 }
@@ -396,7 +388,7 @@ static bool handshake(VncClient *c, bool *shared) {
     uint8_t sec = s->password_required ? 2 : 1;
     if (minor < 7) {                                   /* 3.3: server picks */
         uint8_t b[4];
-        put32(b, sec);
+        gemu_put_be32(b, sec);
         if (!sendall(c->fd, b, 4)) return false;
     } else {
         uint8_t offer[2] = { 1, sec }, chosen;
@@ -422,12 +414,12 @@ static bool handshake(VncClient *c, bool *shared) {
     c->ch = s->h > 0 ? s->h : 480;
     pthread_mutex_unlock(&s->lock);
     uint8_t init[24] = {0};
-    put16(init, (uint16_t)c->cw);
-    put16(init + 2, (uint16_t)c->ch);
+    gemu_put_be16(init, (uint16_t)c->cw);
+    gemu_put_be16(init + 2, (uint16_t)c->ch);
     init[4] = 32; init[5] = 24; init[6] = 0; init[7] = 1;
-    put16(init + 8, 255); put16(init + 10, 255); put16(init + 12, 255);
+    gemu_put_be16(init + 8, 255); gemu_put_be16(init + 10, 255); gemu_put_be16(init + 12, 255);
     init[14] = 16; init[15] = 8; init[16] = 0;
-    put32(init + 20, (uint32_t)strlen(name));
+    gemu_put_be32(init + 20, (uint32_t)strlen(name));
     return sendall(c->fd, init, 24) && sendall(c->fd, name, strlen(name));
 }
 
@@ -487,12 +479,12 @@ static bool send_update(VncClient *c, const uint32_t *frame, int fw, int fh,
     }
 
     uint8_t hdr[4] = { 0, 0 };
-    put16(hdr + 2, (uint16_t)(n + (resize ? 1 : 0)));
+    gemu_put_be16(hdr + 2, (uint16_t)(n + (resize ? 1 : 0)));
     bool ok = sendall(c->fd, hdr, 4);
     if (ok && resize) {
         uint8_t r[12] = {0};
-        put16(r + 4, (uint16_t)cw); put16(r + 6, (uint16_t)ch);
-        put32(r + 8, (uint32_t)ENC_DESKTOP_SIZE);
+        gemu_put_be16(r + 4, (uint16_t)cw); gemu_put_be16(r + 6, (uint16_t)ch);
+        gemu_put_be32(r + 8, (uint32_t)ENC_DESKTOP_SIZE);
         ok = sendall(c->fd, r, 12);
     }
     uint8_t *row = malloc((size_t)cw * 4);
@@ -500,9 +492,9 @@ static bool send_update(VncClient *c, const uint32_t *frame, int fw, int fh,
     for (int i = 0; ok && i < n; i++) {
         int x0 = rects[i][0], y0 = rects[i][1], w = rects[i][2], h = rects[i][3];
         uint8_t r[12];
-        put16(r, (uint16_t)x0); put16(r + 2, (uint16_t)y0);
-        put16(r + 4, (uint16_t)w); put16(r + 6, (uint16_t)h);
-        put32(r + 8, ENC_RAW);
+        gemu_put_be16(r, (uint16_t)x0); gemu_put_be16(r + 2, (uint16_t)y0);
+        gemu_put_be16(r + 4, (uint16_t)w); gemu_put_be16(r + 6, (uint16_t)h);
+        gemu_put_be32(r + 8, ENC_RAW);
         ok = sendall(c->fd, r, 12);
         for (int y = y0; ok && y < y0 + h; y++) {
             const uint32_t *src = want + (size_t)y * cw + x0;
@@ -614,10 +606,10 @@ static void *reader_main(void *arg) {
             uint8_t b[3];
             if (!recvall(c->fd, b, 3)) goto done;
             bool desk = false;
-            for (uint16_t i = 0, n = get16(b + 1); i < n; i++) {
+            for (uint16_t i = 0, n = gemu_get_be16(b + 1); i < n; i++) {
                 uint8_t e[4];
                 if (!recvall(c->fd, e, 4)) goto done;
-                if ((int32_t)get32(e) == ENC_DESKTOP_SIZE) desk = true;
+                if ((int32_t)gemu_get_be32(e) == ENC_DESKTOP_SIZE) desk = true;
             }
             pthread_mutex_lock(&s->lock);
             c->desktop_size = desk;
@@ -638,19 +630,19 @@ static void *reader_main(void *arg) {
         case 4: {                                          /* KeyEvent */
             uint8_t b[7];
             if (!recvall(c->fd, b, 7)) goto done;
-            client_key(c, get32(b + 3), b[0] != 0);
+            client_key(c, gemu_get_be32(b + 3), b[0] != 0);
             break;
         }
         case 5: {                                          /* PointerEvent */
             uint8_t b[5];
             if (!recvall(c->fd, b, 5)) goto done;
-            client_pointer(c, b[0], get16(b + 1), get16(b + 3));
+            client_pointer(c, b[0], gemu_get_be16(b + 1), gemu_get_be16(b + 3));
             break;
         }
         case 6: {                                          /* ClientCutText */
             uint8_t b[7];
             if (!recvall(c->fd, b, 7)) goto done;
-            for (uint32_t len = get32(b + 3); len; ) {
+            for (uint32_t len = gemu_get_be32(b + 3); len; ) {
                 uint8_t t[256];
                 size_t n = len < sizeof(t) ? len : sizeof(t);
                 if (!recvall(c->fd, t, n)) goto done;

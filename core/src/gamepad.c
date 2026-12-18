@@ -282,7 +282,3 @@ bool gemu_gamepad_pressed(GemuGamepad *p, char *buf, size_t len) {
     p->primed = true;
     return found;
 }
-
-const char *gemu_gamepad_name(const GemuGamepad *p) {
-    return p && p->connected ? p->name : NULL;
-}

@@ -1,5 +1,6 @@
 /* A SCSI disk / CD-ROM target on a GemuDrive: see scsi_target.h. */
 #include "storage/scsi_target.h"
+#include "gemu/bytes.h"
 #include "gemu/drive.h"
 
 #include <inttypes.h>
@@ -63,20 +64,8 @@ static void reply(ScsiTarget *t, uint32_t n, uint32_t alloc) {
     t->len = n < alloc ? n : alloc;
 }
 
-static void be16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static void be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-static uint32_t get_be16(const uint8_t *p) { return ((uint32_t)p[0] << 8) | p[1]; }
-static uint32_t get_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-static uint64_t get_be64(const uint8_t *p) {
-    return ((uint64_t)get_be32(p) << 32) | get_be32(p + 4);
-}
-
 static void inquiry(ScsiTarget *t, const uint8_t *cdb, unsigned lun) {
-    uint32_t alloc = get_be16(cdb + 3);
+    uint32_t alloc = gemu_get_be16(cdb + 3);
     uint8_t *r = t->buf;
     memset(r, 0, sizeof(t->buf));
     if (cdb[1] & 1) {                           /* EVPD */
@@ -151,10 +140,10 @@ static uint32_t mode_page(const ScsiTarget *t, unsigned page, uint8_t *p) {
         p[2] = 0x01;                            /* reads CD-R */
         p[4] = 0x01;                            /* audio play */
         p[6] = 0x29;                            /* lock, eject, tray loading */
-        be16(p + 8, 706);                       /* max speed, kB/s (4x) */
-        be16(p + 10, 256);                      /* volume levels */
-        be16(p + 12, 64);                       /* buffer, kB */
-        be16(p + 14, 706);                      /* current speed */
+        gemu_put_be16(p + 8, 706);                       /* max speed, kB/s (4x) */
+        gemu_put_be16(p + 10, 256);                      /* volume levels */
+        gemu_put_be16(p + 12, 64);                       /* buffer, kB */
+        gemu_put_be16(p + 14, 706);                      /* current speed */
         return 22;
     default:
         return 0;
@@ -164,7 +153,7 @@ static uint32_t mode_page(const ScsiTarget *t, unsigned page, uint8_t *p) {
 static void mode_sense(ScsiTarget *t, const uint8_t *cdb) {
     bool ten = cdb[0] == 0x5A;
     unsigned page = cdb[2] & 0x3F, pc = cdb[2] >> 6;
-    uint32_t alloc = ten ? get_be16(cdb + 7) : cdb[4];
+    uint32_t alloc = ten ? gemu_get_be16(cdb + 7) : cdb[4];
     bool dbd = (cdb[1] & 0x08) != 0;
     uint8_t *r = t->buf;
     memset(r, 0, sizeof(t->buf));
@@ -174,8 +163,8 @@ static void mode_sense(ScsiTarget *t, const uint8_t *cdb) {
     if (!dbd && !t->cdrom) {                    /* one block descriptor */
         uint8_t *b = r + n;
         uint64_t nb = blocks(t);
-        be32(b, nb > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)nb);
-        be32(b + 4, block_size(t));             /* density 0, block length */
+        gemu_put_be32(b, nb > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)nb);
+        gemu_put_be32(b + 4, block_size(t));             /* density 0, block length */
         n += 8;
     }
     uint32_t bd_len = n - hdr;
@@ -191,10 +180,10 @@ static void mode_sense(ScsiTarget *t, const uint8_t *cdb) {
     if (pc == 1)                                /* changeable values: none */
         memset(r + hdr + bd_len + 2, 0, n - hdr - bd_len > 2 ? n - hdr - bd_len - 2 : 0);
     if (ten) {
-        be16(r, n - 2);
+        gemu_put_be16(r, n - 2);
         r[2] = t->cdrom ? 0x00 : 0x00;          /* medium type */
         r[3] = dev_spec;
-        be16(r + 6, bd_len);
+        gemu_put_be16(r + 6, bd_len);
     } else {
         r[0] = (uint8_t)(n - 1);
         r[2] = dev_spec;
@@ -208,7 +197,7 @@ static void read_toc(ScsiTarget *t, const uint8_t *cdb) {
     bool msf = (cdb[1] & 2) != 0;
     unsigned format = cdb[2] & 0x0F;
     if (!format && (cdb[9] & 0xC0)) format = cdb[9] >> 6;   /* old-style format */
-    uint32_t alloc = get_be16(cdb + 7);
+    uint32_t alloc = gemu_get_be16(cdb + 7);
     uint8_t *r = t->buf;
     memset(r, 0, sizeof(t->buf));
     uint64_t nb = blocks(t);
@@ -227,15 +216,15 @@ static void read_toc(ScsiTarget *t, const uint8_t *cdb) {
                 uint32_t f = e[i].lba + 150;
                 d[5] = (uint8_t)(f / (60 * 75)); d[6] = (uint8_t)(f / 75 % 60); d[7] = (uint8_t)(f % 75);
             } else {
-                be32(d + 4, e[i].lba);
+                gemu_put_be32(d + 4, e[i].lba);
             }
             n += 8;
         }
-        be16(r, n - 2);
+        gemu_put_be16(r, n - 2);
         r[2] = 1; r[3] = 1;
         reply(t, n, alloc);
     } else if (format == 1) {                   /* session info: one session */
-        be16(r, 10);
+        gemu_put_be16(r, 10);
         r[2] = 1; r[3] = 1;
         r[5] = 0x14; r[6] = 1;
         if (msf) r[11] = 0, r[10] = 2;          /* 00:02:00 */
@@ -338,15 +327,15 @@ unsigned scsi_target_command(ScsiTarget *t, unsigned lun, const uint8_t *cdb,
         mode_sense(t, cdb);
         break;
     case 0x15: case 0x55: {                     /* MODE SELECT(6/10) */
-        uint32_t n = op == 0x15 ? cdb[4] : get_be16(cdb + 7);
+        uint32_t n = op == 0x15 ? cdb[4] : gemu_get_be16(cdb + 7);
         if (n) { t->dir = SCSI_DIR_OUT; t->len = n; t->discard = true; }
         break;
     }
     case 0x25: {                                /* READ CAPACITY(10) */
         if (!has_medium(t)) { check(t, KEY_NOT_READY, ASC_MEDIUM_NOT_PRESENT); break; }
         uint64_t last = blocks(t) - 1;
-        be32(r, last > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)last);
-        be32(r + 4, block_size(t));
+        gemu_put_be32(r, last > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)last);
+        gemu_put_be32(r + 4, block_size(t));
         reply(t, 8, 8);
         break;
     }
@@ -355,35 +344,35 @@ unsigned scsi_target_command(ScsiTarget *t, unsigned lun, const uint8_t *cdb,
         if (!has_medium(t)) { check(t, KEY_NOT_READY, ASC_MEDIUM_NOT_PRESENT); break; }
         memset(r, 0, 32);
         uint64_t last = blocks(t) - 1;
-        be32(r, (uint32_t)(last >> 32)); be32(r + 4, (uint32_t)last);
-        be32(r + 8, block_size(t));
-        reply(t, 32, get_be32(cdb + 10));
+        gemu_put_be32(r, (uint32_t)(last >> 32)); gemu_put_be32(r + 4, (uint32_t)last);
+        gemu_put_be32(r + 8, block_size(t));
+        reply(t, 32, gemu_get_be32(cdb + 10));
         break;
     }
     case 0x08: case 0x0A: {                     /* READ / WRITE(6) */
-        uint64_t lba = ((uint64_t)(cdb[1] & 0x1F) << 16) | get_be16(cdb + 2);
+        uint64_t lba = ((uint64_t)(cdb[1] & 0x1F) << 16) | gemu_get_be16(cdb + 2);
         media_xfer(t, lba, cdb[4] ? cdb[4] : 256, op == 0x0A, true);
         break;
     }
     case 0x28: case 0x2A: case 0x2E:            /* READ / WRITE / WRITE AND VERIFY(10) */
-        media_xfer(t, get_be32(cdb + 2), get_be16(cdb + 7), op != 0x28, true);
+        media_xfer(t, gemu_get_be32(cdb + 2), gemu_get_be16(cdb + 7), op != 0x28, true);
         break;
     case 0xA8: case 0xAA:                       /* READ / WRITE(12) */
-        media_xfer(t, get_be32(cdb + 2), get_be32(cdb + 6), op == 0xAA, true);
+        media_xfer(t, gemu_get_be32(cdb + 2), gemu_get_be32(cdb + 6), op == 0xAA, true);
         break;
     case 0x88: case 0x8A:                       /* READ / WRITE(16) */
-        media_xfer(t, get_be64(cdb + 2), get_be32(cdb + 10), op == 0x8A, true);
+        media_xfer(t, gemu_get_be64(cdb + 2), gemu_get_be32(cdb + 10), op == 0x8A, true);
         break;
     case 0x2F:                                  /* VERIFY(10): BYTCHK data is compared, unchecked */
-        media_xfer(t, get_be32(cdb + 2), get_be16(cdb + 7), false, false);
-        if (t->status == SCSI_STATUS_GOOD && (cdb[1] & 2) && get_be16(cdb + 7)) {
+        media_xfer(t, gemu_get_be32(cdb + 2), gemu_get_be16(cdb + 7), false, false);
+        if (t->status == SCSI_STATUS_GOOD && (cdb[1] & 2) && gemu_get_be16(cdb + 7)) {
             t->dir = SCSI_DIR_OUT;
-            t->len = get_be16(cdb + 7) * block_size(t);
+            t->len = gemu_get_be16(cdb + 7) * block_size(t);
             t->discard = true;
         }
         break;
     case 0x8F:                                  /* VERIFY(16) */
-        media_xfer(t, get_be64(cdb + 2), get_be32(cdb + 10), false, false);
+        media_xfer(t, gemu_get_be64(cdb + 2), gemu_get_be32(cdb + 10), false, false);
         break;
     case 0x43:                                  /* READ TOC */
         if (!t->cdrom) { check(t, KEY_ILLEGAL_REQUEST, ASC_INVALID_OPCODE); break; }
@@ -392,8 +381,8 @@ unsigned scsi_target_command(ScsiTarget *t, unsigned lun, const uint8_t *cdb,
         break;
     case 0xA0:                                  /* REPORT LUNS: LUN 0 */
         memset(r, 0, 16);
-        be32(r, 8);
-        reply(t, 16, get_be32(cdb + 6));
+        gemu_put_be32(r, 8);
+        reply(t, 16, gemu_get_be32(cdb + 6));
         break;
     default:
         check(t, KEY_ILLEGAL_REQUEST, ASC_INVALID_OPCODE);
@@ -407,10 +396,6 @@ out:
                 t->len, t->status, t->sense_key, t->asc);
     *len = t->len;
     return t->dir;
-}
-
-uint32_t scsi_target_remaining(const ScsiTarget *t) {
-    return t->len - t->pos;
 }
 
 uint8_t scsi_target_status(const ScsiTarget *t) {

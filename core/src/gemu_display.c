@@ -63,21 +63,10 @@ bool gemu_ini_write(const char *section, const char *key, const char *value) {
     gemu_config_path(path, sizeof(path), "gemu.ini");
     gemu_ensure_parent_dir(path);
 
-    /* the file as lines */
-    char *text = NULL;
+    /* the file as lines (none yet: empty) */
     size_t len = 0;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        rewind(f);
-        text = malloc(n > 0 ? (size_t)n + 1 : 1);
-        if (!text) { fclose(f); return false; }
-        len = n > 0 ? fread(text, 1, (size_t)n, f) : 0;
-        fclose(f);
-    }
-    if (!text && !(text = malloc(1))) return false;
-    text[len] = '\0';
+    char *text = (char *)gemu_read_file(path, &len);
+    if (!text && !(text = calloc(1, 1))) return false;
 
     /* where the key's line is, or where it goes: after the section's last
      * setting (blank lines and comments after it stay with what follows) */
@@ -114,7 +103,7 @@ bool gemu_ini_write(const char *section, const char *key, const char *value) {
         pos = next;
     }
 
-    f = fopen(path, "wb");
+    FILE *f = fopen(path, "wb");
     if (!f) { free(text); return false; }
     size_t at = found_key ? replace_from : insert_at;
     fwrite(text, 1, at, f);

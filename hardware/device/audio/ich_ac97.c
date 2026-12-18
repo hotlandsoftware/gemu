@@ -2,6 +2,7 @@
  * Three 32-entry BDL engines: PCM input, stereo PCM output, microphone.
  * Capture supplies silence; no host microphone is opened. */
 #include "pci_audio.h"
+#include "gemu/bytes.h"
 #include <string.h>
 
 enum { DCH = 1, CELV = 2, LVBCI = 4, BCIS = 8, FIFOE = 16 };
@@ -97,9 +98,6 @@ void ich_audio_write(PciAudio *s, unsigned off, uint8_t v) {
     }
     update_irq(s);
 }
-static uint32_t le32(const uint8_t *p) {
-    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
 static void finished(IchAudioDma *d) {
     if (d->control & 0x80000000u) d->status |= BCIS;
     d->valid = false;
@@ -116,7 +114,7 @@ static void transfer(PciAudio *s, unsigned engine) {
     for (unsigned skipped = 0; !d->valid && skipped < 32; skipped++) {
         uint8_t desc[8];
         if (!pci_audio_dma_read(s, d->bdbar + d->civ * 8, desc, 8)) goto fault;
-        d->address = le32(desc) & ~3u; d->control = le32(desc + 4);
+        d->address = gemu_get_le32(desc) & ~3u; d->control = gemu_get_le32(desc + 4);
         d->remaining = d->control & 0xffff;
         d->piv = (d->civ + 1) & 31;
         d->valid = true;

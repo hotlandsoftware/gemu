@@ -116,8 +116,6 @@ bool vga_blit_ex(Vga *vg, uint32_t *fb, uint32_t fb_w, uint32_t fb_h,
                  uint32_t *out_h, bool full, uint32_t *y0, uint32_t *y1);
 /* Any plane chunk written since the last vga_blit_ex. */
 bool vga_planes_dirty(const Vga *vg);
-/* Changes exactly when a register the renderer reads changes. */
-uint64_t vga_render_key(const Vga *vg);
 
 /* Monitor output (the device's _mon.c, linked with the monitor). */
 struct GemuMonitor;

@@ -34,8 +34,6 @@ static const NesMapper *find_mapper(unsigned number) {
     return NULL;
 }
 
-bool nes_cart_supported(unsigned mapper) { return find_mapper(mapper) != NULL; }
-
 /* Windows before the board's reset: NROM's layout, CHR straight through. */
 static void default_windows(NesCart *c) {
     for (int i = 0; i < 4; i++)
@@ -177,28 +175,6 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
            name, info.mapper, info.prg_banks, info.chr_banks,
            chr_is_ram ? " (RAM)" : "");
     return true;
-}
-
-bool nes_cart_load(NesCart *c, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "nes: cannot open '%s'\n", path); return false; }
-    uint8_t *buf = NULL;
-    size_t len = 0, cap = 0;
-    for (;;) {
-        if (len == cap) {
-            cap = cap ? cap * 2 : 1u << 20;
-            uint8_t *p = realloc(buf, cap);
-            if (!p) { free(buf); fclose(f); return false; }
-            buf = p;
-        }
-        size_t n = fread(buf + len, 1, cap - len, f);
-        if (n == 0) break;
-        len += n;
-    }
-    fclose(f);
-    bool ok = nes_cart_load_mem(c, buf, len, path);
-    free(buf);
-    return ok;
 }
 
 bool nes_cart_init_vs(NesCart *c, uint8_t *prg32k, uint8_t *chr16k) {

@@ -7,15 +7,14 @@
  * data, after properties ("prop", a type, a size, the value) such as its
  * NAME.
  */
+#include "gemu/util.h"
 #include "zc210_int.h"
+#include "gemu/bytes.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 ZcSysData zc_sys;
-
-static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 
 /* The datafile's object of this type and name: its data, unpacked
  * (to be freed), or NULL */
@@ -23,13 +22,13 @@ static uint8_t *dat_object(const uint8_t *d, size_t n, const char *type, const c
 {
     if (n < 8 || memcmp(d, "ALL.", 4) != 0)
         return NULL;
-    uint32_t count = be32(d + 4);
+    uint32_t count = gemu_get_be32(d + 4);
     size_t pos = 8;
     char cur[64] = "";
     for (uint32_t i = 0; i < count && pos + 12 <= n;) {
         const uint8_t *t = d + pos;
         if (memcmp(t, "prop", 4) == 0) {
-            uint32_t sz = be32(t + 8);
+            uint32_t sz = gemu_get_be32(t + 8);
             if (pos + 12 + sz > n)
                 return NULL;
             if (memcmp(t + 4, "NAME", 4) == 0)
@@ -37,7 +36,7 @@ static uint8_t *dat_object(const uint8_t *d, size_t n, const char *type, const c
             pos += 12 + sz;
             continue;
         }
-        int32_t ds = (int32_t)be32(t + 8);
+        int32_t ds = (int32_t)gemu_get_be32(t + 8);
         size_t sz = ds < 0 ? (size_t)-(int64_t)ds : (size_t)ds;
         pos += 12;
         if (pos + sz > n)
@@ -74,12 +73,12 @@ static void dat_each(const uint8_t *d, size_t n, bool nested, DatEach cb, void *
     size_t pos = nested ? 4 : 8;
     if (n < pos || (!nested && memcmp(d, "ALL.", 4) != 0))
         return;
-    uint32_t count = be32(d + pos - 4);
+    uint32_t count = gemu_get_be32(d + pos - 4);
     char cur[64] = "";
     for (uint32_t i = 0; i < count && pos + 12 <= n;) {
         const uint8_t *t = d + pos;
         if (memcmp(t, "prop", 4) == 0) {
-            uint32_t sz = be32(t + 8);
+            uint32_t sz = gemu_get_be32(t + 8);
             if (pos + 12 + sz > n)
                 return;
             if (memcmp(t + 4, "NAME", 4) == 0)
@@ -87,7 +86,7 @@ static void dat_each(const uint8_t *d, size_t n, bool nested, DatEach cb, void *
             pos += 12 + sz;
             continue;
         }
-        int32_t ds = (int32_t)be32(t + 8);
+        int32_t ds = (int32_t)gemu_get_be32(t + 8);
         size_t sz = ds < 0 ? (size_t)-(int64_t)ds : (size_t)ds, len = 0;
         pos += 12;
         if (pos + sz > n)
@@ -124,7 +123,7 @@ uint8_t *zc_allegro_midi_to_smf(const uint8_t *d, size_t n, size_t *smf_len, siz
     for (int t = 0; t < 32; t++) {
         if (p + 4 > n)
             return NULL;
-        uint32_t len = be32(d + p);
+        uint32_t len = gemu_get_be32(d + p);
         if (len > n - p - 4)
             return NULL;
         if (len) {
@@ -144,7 +143,7 @@ uint8_t *zc_allegro_midi_to_smf(const uint8_t *d, size_t n, size_t *smf_len, siz
     w += 14;
     p = 2;
     for (int t = 0; t < 32; t++) {
-        uint32_t len = be32(d + p);
+        uint32_t len = gemu_get_be32(d + p);
         if (len) {
             memcpy(w, "MTrk", 4);
             memcpy(w + 4, d + p, 4);
@@ -167,11 +166,11 @@ static bool sfx_one(void *ud, const char *type, const char *name, int index, uin
     (void)ud; (void)name; (void)keep;
     if (strcmp(type, "SAMP") != 0 || index <= 0 || index >= SFX_COUNT || n < 8)
         return true;
-    int bits = (int16_t)be16(f);
+    int bits = (int16_t)gemu_get_be16(f);
     bool stereo = bits < 0;
     if (stereo)
         bits = -bits;
-    uint32_t freq = be16(f + 2), len = be32(f + 4);
+    uint32_t freq = gemu_get_be16(f + 2), len = gemu_get_be32(f + 4);
     size_t ch = stereo ? 2 : 1, bytes = bits == 16 ? 2 : 1;
     if ((bits != 8 && bits != 16) || freq == 0 || len > (n - 8) / (ch * bytes))
         return true;
@@ -239,18 +238,18 @@ static bool read_font(const uint8_t *f, size_t n)
 {
     if (n < 4)
         return false;
-    int ranges = be16(f + 2);
+    int ranges = gemu_get_be16(f + 2);
     size_t p = 4;
     for (int r = 0; r < ranges; r++) {
         if (p + 9 > n)
             return false;
         bool mono = f[p] != 0;
-        uint32_t first = be32(f + p + 1), last = be32(f + p + 5);
+        uint32_t first = gemu_get_be32(f + p + 1), last = gemu_get_be32(f + p + 5);
         p += 9;
         for (uint32_t ch = first; ch <= last; ch++) {
             if (p + 4 > n)
                 return false;
-            int w = be16(f + p), h = be16(f + p + 2);
+            int w = gemu_get_be16(f + p), h = gemu_get_be16(f + p + 2);
             p += 4;
             size_t sz = mono ? (size_t)((w + 7) / 8) * h : (size_t)w * h;
             if (p + sz > n)
@@ -276,18 +275,10 @@ static uint8_t *read_dat(const char *dir, const char *qst, const char *file, siz
     char path[4096];
     const char *dirs[3] = { dir, NULL, "." };
     char qdir[4096] = "";
-    if (qst) {
-        snprintf(qdir, sizeof qdir, "%s", qst);
-        char *s = strrchr(qdir, '/');
-#ifdef _WIN32
-        char *b = strrchr(qdir, '\\');
-        if (!s || (b && b > s))
-            s = b;
-#endif
-        if (s) {
-            *s = 0;
-            dirs[1] = qdir;
-        }
+    size_t qdir_len = qst ? (size_t)(gemu_path_base(qst) - qst) : 0;
+    if (qdir_len) {
+        snprintf(qdir, sizeof qdir, "%.*s", (int)(qdir_len - 1), qst);
+        dirs[1] = qdir;
     }
     for (int i = 0; i < 3; i++) {
         if (!dirs[i])

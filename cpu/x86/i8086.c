@@ -426,11 +426,6 @@ static void deliver_interrupt(X86Cpu *c, uint8_t vec) {
     c->cs = new_cs;
 }
 
-void x86_request_irq(X86Cpu *c, uint8_t vector) {
-    c->irq_pending = true;
-    c->irq_vector = vector;
-}
-
 /* ── Jcc condition table (0x70-0x7F order: O,NO,B,AE,E,NE,BE,A,S,NS,P,NP,L,GE,LE,G) */
 
 static bool cond_true(const X86Cpu *c, unsigned cc) {

@@ -721,35 +721,15 @@ static GemuMediaResult apple1_tape_change(void *ud, const char *arg,
         return GEMU_MEDIA_ERR;
     }
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        snprintf(err, err_len, "cannot open '%s': %s", path, strerror(errno));
-        return GEMU_MEDIA_ERR;
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        snprintf(err, err_len, "cannot seek '%s'", path);
-        return GEMU_MEDIA_ERR;
-    }
-    long sz = ftell(fp);
-    if (sz <= 0) {
-        fclose(fp);
-        snprintf(err, err_len, "empty tape '%s'", path);
-        return GEMU_MEDIA_ERR;
-    }
-    rewind(fp);
-
-    uint8_t *buf = malloc((size_t)sz);
+    size_t sz;
+    uint8_t *buf = gemu_read_file(path, &sz);
     if (!buf) {
-        fclose(fp);
-        snprintf(err, err_len, "out of memory reading '%s'", path);
+        snprintf(err, err_len, "cannot read '%s': %s", path, strerror(errno));
         return GEMU_MEDIA_ERR;
     }
-    size_t got = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    if (got != (size_t)sz) {
+    if (!sz) {
         free(buf);
-        snprintf(err, err_len, "read error on '%s'", path);
+        snprintf(err, err_len, "empty tape '%s'", path);
         return GEMU_MEDIA_ERR;
     }
 

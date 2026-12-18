@@ -31,8 +31,6 @@
 
 static void rca_studio2_reset(RcaStudio2State *s, const RcaConfig *cfg);
 
-#define STUDIO2_FRAME_HZ       60u
-
 /* 300 Hz beeper as used in MAME's Studio II driver */
 #define STUDIO2_BEEP_HZ  300u
 

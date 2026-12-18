@@ -481,31 +481,6 @@ void vga_touch_all(Vga *vg) {
     memset(vg->plane_dirty, 0xFF, sizeof vg->plane_dirty);
 }
 
-/* A hash of every register the renderer reads: mode and window (GC5/6), cell
- * width, character map and chain-4 (SEQ1/3/4), misc, the CRTC and attribute
- * files with the attribute index (its Palette Address Source bit blanks), the
- * DAC and the font flag. The write-path registers of the graphics controller
- * and the map mask are left out: a planar driver reprograms them around every
- * store. */
-uint64_t vga_render_key(const Vga *vg) {
-    uint64_t h = UINT64_C(1469598103934665603);
-#define KEY_BYTES(p, n) do { \
-        const uint8_t *b_ = (const uint8_t *)(p); \
-        for (size_t i_ = 0; i_ < (n); i_++) { \
-            h = (h ^ b_[i_]) * UINT64_C(1099511628211); \
-        } \
-    } while (0)
-    const uint8_t regs[] = { vg->gc[5], vg->gc[6], vg->seq[1], vg->seq[3],
-                             vg->seq[4], vg->misc, vg->attr_idx,
-                             (uint8_t)vg->font_uploaded };
-    KEY_BYTES(regs, sizeof regs);
-    KEY_BYTES(vg->crtc, sizeof vg->crtc);
-    KEY_BYTES(vg->attr, sizeof vg->attr);
-    KEY_BYTES(vg->dac, sizeof vg->dac);
-#undef KEY_BYTES
-    return h;
-}
-
 bool vga_planes_dirty(const Vga *vg) {
     for (size_t i = 0; i < VGA_PLANE_DIRTY_WORDS; i++) {
         if (vg->plane_dirty[i]) {

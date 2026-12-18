@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "romdb.h"
+#include "gemu/crc32.h"
 #include "gemu/sha256.h"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -21,14 +22,12 @@ static const RomDbEntry rom_db[] = {
 static bool file_crc32(const char *path, uint32_t *crc_out) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    uint32_t crc = 0xFFFFFFFFu;
-    int c;
-    while ((c = fgetc(f)) != EOF) {
-        crc ^= (uint8_t)c;
-        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
+    uint8_t buf[4096];
+    uint32_t crc = 0;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) crc = gemu_crc32(crc, buf, n);
     fclose(f);
-    *crc_out = ~crc;
+    *crc_out = crc;
     return true;
 }
 
@@ -205,10 +204,14 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
             }
         }
         uint32_t crc;
+        bool have_crc = false;   /* read once, for the first entry it could match */
         for (int j = 0; !e && rom_db[j].sha256; j++) {
-            if (!rom_db[j].sha256[0] && rom_db[j].size == (uint64_t)st.st_size &&
-                strcmp(rom_db[j].machine, machine) == 0 && file_crc32(path, &crc) &&
-                crc == rom_db[j].crc32)
+            if (rom_db[j].sha256[0] || rom_db[j].size != (uint64_t)st.st_size ||
+                strcmp(rom_db[j].machine, machine) != 0)
+                continue;
+            if (!have_crc && !(have_crc = file_crc32(path, &crc)))
+                break;
+            if (crc == rom_db[j].crc32)
                 e = &rom_db[j];
         }
         if (!e) {

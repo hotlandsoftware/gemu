@@ -421,7 +421,6 @@ SDL_Renderer *gemu_video_sdl_get_renderer(const GemuVideoSdl *v) {
 }
 
 int gemu_video_sdl_width(const GemuVideoSdl *v)  { return v ? v->width : 0; }
-int gemu_video_sdl_height(const GemuVideoSdl *v) { return v ? v->height : 0; }
 
 /* Displayed picture height for a picture width, honouring the aspect. */
 int gemu_video_sdl_shown_height(const GemuVideoSdl *v, int w) {

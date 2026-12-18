@@ -44,5 +44,4 @@ typedef enum {
 } GemuMos6502End;
 
 GemuExecutor  *gemu_mos6502_exec(GemuDevice *d, uint64_t hz, const GemuMos6502Hooks *h);
-GemuExecutor  *gemu_mos6502_executor(GemuDevice *d);
 GemuMos6502End gemu_mos6502_ended(GemuDevice *d);

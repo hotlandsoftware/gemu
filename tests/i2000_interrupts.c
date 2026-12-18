@@ -2,6 +2,7 @@
  * Run: python3 tools/ia64/run_i2000_interrupt_test.py
  * Include the machine to exercise its static device polling without a UI. */
 #include "../hardware/machine/ia64/machine_i2000.c"
+#undef NDEBUG   /* the checks are assert()s, some with the call under test inside */
 #include <assert.h>
 
 static unsigned checks;

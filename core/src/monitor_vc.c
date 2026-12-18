@@ -87,8 +87,6 @@ uint64_t gemu_monitor_vc_end(void) {
 
 static void echo(const char *s) { gemu_monitor_vc_write(s, strlen(s), false); }
 
-uint64_t gemu_monitor_vc_serial(void) { return gemu_monitor_vc_end(); }
-
 uint64_t gemu_monitor_vc_unasked(void) {
     pthread_mutex_lock(&vc_lock);
     uint64_t u = unasked;

@@ -88,25 +88,6 @@ static void emit(TiaSound *t) {
     }
 }
 
-void tia_sound_clock(TiaSound *t) {
-    for (int i = 0; i < 2; i++) t->sum[i] += (t->ch[i].pulse_counter & 0x01u) * t->ch[i].audv;
-    t->sum_n++;
-    switch (++t->counter) {
-    case 10: case 82:
-        channel_phase0(&t->ch[0]);
-        channel_phase0(&t->ch[1]);
-        break;
-    case 38: case 150:
-        channel_phase1(&t->ch[0]);
-        channel_phase1(&t->ch[1]);
-        emit(t);
-        break;
-    case 228:
-        t->counter = 0;
-        break;
-    }
-}
-
 void tia_sound_run(TiaSound *t, uint32_t n) {
     while (n) {
         uint32_t c = t->counter;
@@ -134,11 +115,6 @@ void tia_sound_run(TiaSound *t, uint32_t n) {
             break;
         }
     }
-}
-
-void tia_sound_flush(TiaSound *t) {
-    if (t->dev && t->buf_n) gemu_audio_queue(t->dev, t->buf, (size_t)t->buf_n);
-    t->buf_n = 0;
 }
 
 uint32_t tia_sound_queued(const TiaSound *t) {

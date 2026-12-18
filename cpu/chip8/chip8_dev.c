@@ -15,7 +15,6 @@ typedef struct {
 } Cpu;
 
 Chip8State *gemu_chip8(GemuDevice *d) { return &((Cpu *)d->priv)->c8; }
-GemuChip8End gemu_chip8_ended(GemuDevice *d) { return ((Cpu *)d->priv)->ended; }
 
 void gemu_chip8_set_stop_before(GemuDevice *d, bool (*fn)(void *ud), void *ud) {
     Cpu *c = d->priv;

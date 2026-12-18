@@ -161,4 +161,3 @@ void    rp2c02_run(Rp2c02 *ppu, uint32_t n);
  * something outside it without a register access - setting VBlank (and
  * NMI), ending the frame, or calling irq_scanline - or fewer. */
 uint32_t rp2c02_ticks_to_event(const Rp2c02 *ppu);
-void    rp2c02_oam_dma(Rp2c02 *ppu, const uint8_t *page);

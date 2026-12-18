@@ -65,5 +65,4 @@ void smf_render(SmfPlayer *p, const SmfSong *s, MidiSynth *syn, float *out, int 
  * position, without sounding any notes. */
 void smf_restore(SmfPlayer *p, const SmfSong *s, MidiSynth *syn);
 
-uint32_t smf_tick(const SmfPlayer *p);
 bool     smf_playing(const SmfPlayer *p);   /* false once a non-looping song ended */

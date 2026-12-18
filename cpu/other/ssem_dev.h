@@ -30,4 +30,3 @@ GemuExecutor *gemu_ssem_exec(GemuDevice *d, uint64_t hz);
 void          gemu_ssem_set_running(GemuDevice *d, bool run);
 bool          gemu_ssem_running(GemuDevice *d);
 void          gemu_ssem_set_stop_before(GemuDevice *d, bool (*fn)(void *ud), void *ud);
-GemuSsemEnd   gemu_ssem_ended(GemuDevice *d);

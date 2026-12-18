@@ -532,14 +532,6 @@ void netplay_ready(Netplay *np) {
     pthread_mutex_unlock(&np->lock);
 }
 
-bool netplay_in_game(Netplay *np) {
-    if (!np) return false;
-    pthread_mutex_lock(&np->lock);
-    bool in = np->info.state == NETPLAY_STARTING || np->info.state == NETPLAY_PLAYING;
-    pthread_mutex_unlock(&np->lock);
-    return in;
-}
-
 int netplay_frame(Netplay *np, const uint8_t *local, uint8_t *all, int *players) {
     if (!np) return -1;
     pthread_mutex_lock(&np->lock);

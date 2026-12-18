@@ -1,4 +1,6 @@
 #include "gemu/screendump.h"
+#include "gemu/bytes.h"
+#include "gemu/crc32.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,22 +25,6 @@ static bool gemu_screendump_ppm(const char *path, const uint8_t *rgb, int w, int
 
 /* ── PNG (uncompressed deflate, no external dependencies) ────────────────── */
 
-/* CRC32 (IEEE 802.3 / PNG) */
-static const uint32_t *crc32_tbl(void) {
-    static uint32_t tbl[256];
-    static bool     done = false;
-    if (!done) {
-        for (unsigned n = 0; n < 256; n++) {
-            uint32_t c = n;
-            for (int k = 0; k < 8; k++)
-                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            tbl[n] = c;
-        }
-        done = true;
-    }
-    return tbl;
-}
-
 /* Adler-32 (zlib checksum) */
 static uint32_t adler32(const uint8_t *d, size_t n) {
     uint32_t s1 = 1, s2 = 0;
@@ -49,24 +35,17 @@ static uint32_t adler32(const uint8_t *d, size_t n) {
     return (s2 << 16) | s1;
 }
 
-static void w32be(uint8_t *b, uint32_t v) {
-    b[0]=(uint8_t)(v>>24); b[1]=(uint8_t)(v>>16);
-    b[2]=(uint8_t)(v>>8);  b[3]=(uint8_t)v;
-}
-
 static void png_chunk(FILE *f, const char type[4],
                       const uint8_t *data, uint32_t len) {
     uint8_t tmp[4];
-    const uint32_t *t = crc32_tbl();
 
-    w32be(tmp, len);  fwrite(tmp,  1, 4, f);
+    gemu_put_be32(tmp, len);  fwrite(tmp,  1, 4, f);
     fwrite(type, 1, 4, f);
     if (len) fwrite(data, 1, len, f);
 
-    uint32_t c = 0xFFFFFFFFu;
-    for (int i = 0; i < 4; i++) c = t[(c ^ (uint8_t)type[i]) & 0xFF] ^ (c >> 8);
-    for (uint32_t i = 0; i < len; i++) c = t[(c ^ data[i]) & 0xFF] ^ (c >> 8);
-    w32be(tmp, c ^ 0xFFFFFFFFu); fwrite(tmp, 1, 4, f);
+    /* the chunk's CRC covers its type and data */
+    gemu_put_be32(tmp, gemu_crc32(gemu_crc32(0, type, 4), data, len));
+    fwrite(tmp, 1, 4, f);
 }
 
 static bool gemu_screendump_png(const char *path, const uint8_t *rgb, int w, int h) {
@@ -80,8 +59,8 @@ static bool gemu_screendump_png(const char *path, const uint8_t *rgb, int w, int
     /* IHDR */
     {
         uint8_t ihdr[13];
-        w32be(ihdr+0, (uint32_t)w);
-        w32be(ihdr+4, (uint32_t)h);
+        gemu_put_be32(ihdr+0, (uint32_t)w);
+        gemu_put_be32(ihdr+4, (uint32_t)h);
         ihdr[8]=8; ihdr[9]=2; ihdr[10]=0; ihdr[11]=0; ihdr[12]=0;
         png_chunk(f, "IHDR", ihdr, 13);
     }
@@ -123,7 +102,7 @@ static bool gemu_screendump_png(const char *path, const uint8_t *rgb, int w, int
     }
 
     uint8_t cksum[4];
-    w32be(cksum, adler32(raw, raw_size));
+    gemu_put_be32(cksum, adler32(raw, raw_size));
     memcpy(zlib + zi, cksum, 4);
     zi += 4;
 

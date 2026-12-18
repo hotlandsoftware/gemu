@@ -43,9 +43,6 @@ typedef struct {
 } MdaDevice;
 
 void    mda_reset(MdaDevice *m);
-/* Parse "phosphor=green|amber|white" style options (from -vga mda,...).
- * Returns false and fills err for an unknown option or value. */
-bool    mda_set_options(MdaDevice *m, const char *opts, char *err, size_t err_len);
 uint8_t mda_io_read(MdaDevice *m, uint16_t port);
 void    mda_io_write(MdaDevice *m, uint16_t port, uint8_t val);
 uint8_t mda_mem_read(const MdaDevice *m, uint32_t addr);  /* addr relative to B0000 */
@@ -67,10 +64,6 @@ void    mda_palette(MdaPhosphor p, uint32_t pal[3]);
 
 /* ── Shared with MDA-compatible cards (hercules.c) ───────────────────────── */
 
-/* "phosphor=green|amber|white" for the card named `card` (in messages). */
-bool    mda_parse_options(const char *card, const char *opts, MdaPhosphor *phosphor,
-                          char *err, size_t err_len);
-void    mda_phosphor_colors(MdaPhosphor p, uint32_t *normal, uint32_t *bright);
 /* Draw 80x25 MDA text - attributes, blink, cursor, the 9th column - into a
  * 720x350 picture of colour numbers (as mda_render_px()), from vram (cells
  * at (start + n) * 2, wrapped by vram_mask), the 6845's registers and the

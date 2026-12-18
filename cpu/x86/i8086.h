@@ -48,9 +48,8 @@ typedef struct X86Cpu {
 
     bool halted;
 
-    /* Set by x86_request_irq(); consumed at the top of the next x86_step()
-     * once IF allows it. Software INT/exceptions bypass this and deliver
-     * immediately via the same internal path. */
+    /* Nothing sets these any more (interrupts arrive through intr_pending /
+     * intr_ack); kept because save states carry them. */
     bool    irq_pending;
     uint8_t irq_vector;
 
@@ -100,11 +99,6 @@ void x86_reset(X86Cpu *cpu);
  * tables (including effective-address time and the 8088's extra 4 cycles
  * per word memory access, but not prefetch-queue or wait-state effects). */
 unsigned x86_step(X86Cpu *cpu);
-
-/* Raises a maskable interrupt request; delivered once IF is set, at an
- * instruction boundary. Call once per PIC INTR assertion (level-triggered
- * callers should keep calling until the PIC sees INTA). */
-void x86_request_irq(X86Cpu *cpu, uint8_t vector);
 
 /* Physical address helper, exposed so devices/monitor code can resolve a
  * segment:offset pair without duplicating the wraparound rule. */

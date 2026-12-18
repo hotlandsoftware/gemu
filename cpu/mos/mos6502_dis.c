@@ -47,10 +47,6 @@ static const struct { const char *mn; uint8_t mode; } ops[256] = {
 
 static const uint8_t mode_len[] = { 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2 };
 
-int mos6502_insn_len(uint8_t opcode) {
-    return mode_len[ops[opcode].mode];
-}
-
 /* How an instruction touches its operand address. */
 static int access_of(const char *mn) {
     static const char *const writes[] = {

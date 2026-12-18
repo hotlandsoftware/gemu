@@ -14,50 +14,16 @@
 #define MDA_BLACK   0xFF000000u
 
 /* Normal and intense colours per monitor phosphor. */
-static const struct { const char *name; uint32_t normal, bright; } phosphors[] = {
-    [MDA_PHOSPHOR_GREEN] = { "green", 0xFF18B030u, 0xFF70FF80u },
-    [MDA_PHOSPHOR_AMBER] = { "amber", 0xFFC07800u, 0xFFFFB000u },
-    [MDA_PHOSPHOR_WHITE] = { "white", 0xFFA8A8B4u, 0xFFF4F4FFu },
+static const struct { uint32_t normal, bright; } phosphors[] = {
+    [MDA_PHOSPHOR_GREEN] = { 0xFF18B030u, 0xFF70FF80u },
+    [MDA_PHOSPHOR_AMBER] = { 0xFFC07800u, 0xFFFFB000u },
+    [MDA_PHOSPHOR_WHITE] = { 0xFFA8A8B4u, 0xFFF4F4FFu },
 };
 
 void mda_reset(MdaDevice *m) {
     MdaPhosphor phosphor = m->phosphor;
     memset(m, 0, sizeof *m);
     m->phosphor = phosphor;
-}
-
-void mda_phosphor_colors(MdaPhosphor p, uint32_t *normal, uint32_t *bright) {
-    *normal = phosphors[p].normal;
-    *bright = phosphors[p].bright;
-}
-
-bool mda_parse_options(const char *card, const char *opts, MdaPhosphor *phosphor,
-                       char *err, size_t err_len) {
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s", opts ? opts : "");
-    for (char *o = buf; o && *o; ) {
-        char *next = strchr(o, ',');
-        if (next) *next++ = '\0';
-        char *val = strchr(o, '=');
-        if (val) *val++ = '\0';
-        if (strcmp(o, "phosphor") != 0 || !val) {
-            snprintf(err, err_len, "unknown %s option '%s' (try phosphor=green|amber|white)", card, o);
-            return false;
-        }
-        size_t i;
-        for (i = 0; i < sizeof(phosphors) / sizeof(phosphors[0]) && strcmp(val, phosphors[i].name); i++) {}
-        if (i == sizeof(phosphors) / sizeof(phosphors[0])) {
-            snprintf(err, err_len, "unknown phosphor '%s' (green, amber or white)", val);
-            return false;
-        }
-        *phosphor = (MdaPhosphor)i;
-        o = next;
-    }
-    return true;
-}
-
-bool mda_set_options(MdaDevice *m, const char *opts, char *err, size_t err_len) {
-    return mda_parse_options("mda", opts, &m->phosphor, err, err_len);
 }
 
 uint8_t mda_io_read(MdaDevice *m, uint16_t port) {

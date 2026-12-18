@@ -90,7 +90,7 @@ static int format_hex_line(char *out, size_t out_sz,
                           "%02X%s", bytes[i], (i == 7) ? "  " : " ");
         else
             p += snprintf(p, out_sz - (size_t)(p - out),
-                          "  %s", (i == 7) ? " " : " ");
+                          "  %s", (i == 7) ? "  " : " ");
     }
     /* Remove the trailing space after the last hex byte */
     if (p > out && p[-1] == ' ') p--;
@@ -475,8 +475,9 @@ static void on_write_clicked(GtkButton *btn, gpointer ud) {
     if (!he->has_selection || !he->cur_tab || he->cur_tab->read_only) return;
 
     const char *text = gtk_entry_get_text(GTK_ENTRY(he->value_entry));
-    uint32_t val = (uint32_t)strtoul(text, NULL, 16);
-    if (val > 0xFF) {
+    char *end = NULL;
+    uint32_t val = (uint32_t)strtoul(text, &end, 16);
+    if (end == text || val > 0xFF) {
         gtk_label_set_text(GTK_LABEL(he->status_label), "Invalid hex value");
         return;
     }

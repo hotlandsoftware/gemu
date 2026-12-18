@@ -1,5 +1,6 @@
 /* ROMs in archives: see gemu/archive.h. */
 #include "gemu/archive.h"
+#include "gemu/util.h"
 #include "../third_party/lzma/7z.h"
 #include "../third_party/lzma/7zAlloc.h"
 #include "../third_party/lzma/7zCrc.h"
@@ -354,23 +355,8 @@ int gemu_archive_best(char *const *names, int n, const char *ext) {
 /* ── Reading a ROM ───────────────────────────────────────────────────────── */
 
 static uint8_t *read_plain(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "gemu: cannot open '%s'\n", path); return NULL; }
-    uint8_t *buf = NULL;
-    size_t n = 0, cap = 0;
-    for (;;) {
-        if (n == cap) {
-            cap = cap ? cap * 2 : 1u << 16;
-            uint8_t *p = realloc(buf, cap);
-            if (!p) { free(buf); fclose(f); return NULL; }
-            buf = p;
-        }
-        size_t got = fread(buf + n, 1, cap - n, f);
-        if (!got) break;
-        n += got;
-    }
-    fclose(f);
-    *len = n;
+    uint8_t *buf = gemu_read_file(path, len);
+    if (!buf) fprintf(stderr, "gemu: cannot read '%s'\n", path);
     return buf;
 }
 

@@ -68,6 +68,5 @@ typedef uint8_t     (*Mos6502PeekFn)(void *ud, uint16_t addr);
 typedef const char *(*Mos6502SymFn)(void *ud, uint16_t addr, int access);
 int  mos6502_disasm(Mos6502PeekFn peek, void *ud, uint16_t pc, char *buf, size_t len,
                     Mos6502SymFn sym, void *sym_ud);
-int  mos6502_insn_len(uint8_t opcode);
 /* One-line register dump for the monitor's "info cpu". */
 void mos6502_format_state(const Mos6502 *cpu, char *buf, size_t len);

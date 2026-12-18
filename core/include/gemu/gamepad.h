@@ -60,7 +60,4 @@ bool gemu_gamepad_held(const GemuGamepad *p, GemuPadInput in);
  * call gemu_gamepad_update() first.  The first call only takes the state. */
 bool gemu_gamepad_pressed(GemuGamepad *p, char *buf, size_t len);
 
-/* The pad's name, or NULL with none plugged in. */
-const char *gemu_gamepad_name(const GemuGamepad *p);
-
 #endif

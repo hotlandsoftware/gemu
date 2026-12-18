@@ -616,18 +616,6 @@ void msynth_set_phase(MidiSynth *s, int phase)
     s->mix_pos = phase ? phase : BLOCK;
 }
 
-void msynth_set_polyphony(MidiSynth *s, int n)
-{
-    s->poly = n < 1 ? 1 : n > MAX_POLY ? MAX_POLY : n;
-}
-
-int msynth_active_voices(const MidiSynth *s)
-{
-    int n = 0;
-    for (int i = 0; i < MAX_SLOTS; i++) n += s->v[i].active && !s->v[i].dying;
-    return n;
-}
-
 static void note_off(MidiSynth *s, int ch, int key)
 {
     for (int i = 0; i < MAX_SLOTS; i++) {

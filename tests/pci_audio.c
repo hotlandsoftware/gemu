@@ -1,5 +1,6 @@
 /* Deterministic PCI audio bus/DMA tests. No SDL or ROMs required. */
 #include "audio/pci_audio.h"
+#undef NDEBUG   /* the checks are assert()s, some with the call under test inside */
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>

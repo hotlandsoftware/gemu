@@ -69,6 +69,4 @@ unsigned scsi_target_command(ScsiTarget *t, unsigned lun, const uint8_t *cdb,
 /* Move up to n bytes of the data phase; how many were moved. */
 uint32_t scsi_target_data_in(ScsiTarget *t, uint8_t *buf, uint32_t n);
 uint32_t scsi_target_data_out(ScsiTarget *t, const uint8_t *buf, uint32_t n);
-/* Bytes of the data phase still to move. */
-uint32_t scsi_target_remaining(const ScsiTarget *t);
 uint8_t  scsi_target_status(const ScsiTarget *t);

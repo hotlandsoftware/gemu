@@ -2,15 +2,11 @@
 #include "gemu/dev/scheduler.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
 #  include <direct.h>
 #  define gemu_mkdir(p) _mkdir(p)
 #else
-#  include <time.h>
 #  include <sys/stat.h>
 #  define gemu_mkdir(p) mkdir((p), 0755)
 #endif
@@ -33,12 +29,9 @@ void gemu_config_path(char *out, size_t len, const char *file) {
 }
 
 void gemu_ensure_parent_dir(const char *path) {
+    size_t dir_len = (size_t)(gemu_path_base(path) - path);
+    if (!dir_len) return;
     char dir[512];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *sep = strrchr(dir, '/');
-#ifdef _WIN32
-    char *sep2 = strrchr(dir, '\\');
-    if (sep2 > sep) sep = sep2;
-#endif
-    if (sep) { *sep = '\0'; gemu_mkdir(dir); }
+    snprintf(dir, sizeof(dir), "%.*s", (int)(dir_len - 1), path);
+    gemu_mkdir(dir);
 }

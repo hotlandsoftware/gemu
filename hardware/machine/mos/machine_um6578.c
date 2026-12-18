@@ -1193,30 +1193,18 @@ Um6578State *um6578_create(const MosConfig *cfg) {
         return NULL;
     }
 
-    FILE *f = fopen(rom_path, "rb");
-    if (!f) {
-        fprintf(stderr, "um6578: cannot open '%s'\n", rom_path);
+    size_t sz;
+    if (!(s->rom = gemu_read_file(rom_path, &sz))) {
+        fprintf(stderr, "um6578: cannot read '%s'\n", rom_path);
         free(s);
         return NULL;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
-    if (sz <= 0 || (uint32_t)sz > UM6578_ROM_MAX) {
-        fprintf(stderr, "um6578: '%s' has invalid size %ld\n", rom_path, sz);
-        fclose(f);
-        free(s);
-        return NULL;
-    }
-    s->rom = malloc((size_t)sz);
-    if (!s->rom || fread(s->rom, 1, (size_t)sz, f) != (size_t)sz) {
-        fprintf(stderr, "um6578: read error on '%s'\n", rom_path);
-        fclose(f);
+    if (sz == 0 || sz > UM6578_ROM_MAX) {
+        fprintf(stderr, "um6578: '%s' has invalid size %zu\n", rom_path, sz);
         free(s->rom);
         free(s);
         return NULL;
     }
-    fclose(f);
     s->rom_size = (uint32_t)sz;
 
     ppu_sh6578_init(&s->ppu, UM6578_CPU_HZ, UM6578_REFRESH_HZ, UM6578_LINES_TOTAL, UM6578_VBLANK_LINE);

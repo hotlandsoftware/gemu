@@ -198,12 +198,7 @@ static void np_run_frame(void)
 static void np_game_name(const char *qst, char *out, size_t len)
 {
     char base[256];
-    const char *b = strrchr(qst, '/');
-#ifdef _WIN32
-    const char *b2 = strrchr(qst, '\\');
-    if (b2 > b) b = b2;
-#endif
-    snprintf(base, sizeof base, "%s", b ? b + 1 : qst);
+    snprintf(base, sizeof base, "%s", gemu_path_base(qst));
     char *dot = strrchr(base, '.');
     if (dot && dot != base) *dot = 0;
     uint8_t d[GEMU_SHA256_DIGEST_LEN] = { 0 };
@@ -481,12 +476,7 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
     /* the quest's save files: zclassic-2.10/QUEST.sav in GEMU's directory */
     {
         char path[1024], base[256];
-        const char *b = strrchr(cfg->rom, '/');
-#ifdef _WIN32
-        const char *b2 = strrchr(cfg->rom, '\\');
-        if (b2 > b) b = b2;
-#endif
-        snprintf(base, sizeof base, "%s", b ? b + 1 : cfg->rom);
+        snprintf(base, sizeof base, "%s", gemu_path_base(cfg->rom));
         char *dot = strrchr(base, '.');
         if (dot && dot != base) *dot = 0;
         gemu_config_path(path, sizeof path, "x");

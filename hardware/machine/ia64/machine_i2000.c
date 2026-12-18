@@ -1571,8 +1571,8 @@ static uint64_t i2000_cpu_elapsed(void *ud) {
 }
 
 /* Time passing with no instructions run: a processor in Stop-Grant, and the
- * tests. */
-static void i2000_advance(Ia64I2000State *s, uint64_t ticks) {
+ * tests (tests/i2000_interrupts.c builds this file in). */
+static __attribute__((unused)) void i2000_advance(Ia64I2000State *s, uint64_t ticks) {
     I2000Core *c = s->core;
     c->owed += ticks;
     c->owed_only = true;
@@ -1585,14 +1585,6 @@ static void i2000_advance(Ia64I2000State *s, uint64_t ticks) {
 static void i2000_quiet(Ia64I2000State *s, GemuTimer *t, GemuTime d) {
     (void)s;
     gemu_timer_start(t, d, 0, 0);
-}
-
-static void i2000_quiet_clear(Ia64I2000State *s) {
-    I2000Core *c = s->core;
-    gemu_timer_stop(c->rtc_quiet);
-    gemu_timer_stop(c->sci_quiet);
-    gemu_timer_stop(c->kbd_quiet);
-    gemu_timer_stop(c->mouse_quiet);
 }
 
 static bool i2000_lines_create(Ia64I2000State *s, const Ia64Config *cfg) {
@@ -2405,8 +2397,9 @@ static void i2000_nvram_save(Ia64I2000State *s) {
     }
     if (f && fclose(f) != 0)
         ok = false;
-    if (!ok || rename(tmp, s->nvram_path) != 0) {
+    if (!ok)
         remove(tmp);
+    if (!ok || !gemu_replace_file(tmp, s->nvram_path)) {
         fprintf(stderr, "i2000: cannot save NVRAM '%s'\n", s->nvram_path);
         return;
     }
@@ -4425,7 +4418,6 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
     static uint64_t dirty_mark, seen[16];
     static unsigned n_seen;
     static uint64_t skips;
-    static bool last_idle;
     if (enabled < 0) {
         const char *e = getenv("GEMU_IDLE_SKIP");
         enabled = e && strcmp(e, "0") != 0;
@@ -4445,7 +4437,6 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
     if (dirty != dirty_mark || cpu->ext_pending_count || cpu->timer_pending) {
         dirty_mark = dirty;
         n_seen = 0;
-        last_idle = false;
         return;
     }
     uint64_t h = merced_state_hash(cpu);
@@ -4456,7 +4447,6 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
         return;
     }
     n_seen = 0;
-    last_idle = true;
     if (!enabled) return;
     /* The interval timer must be armed, unmasked and still ahead. */
     uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = merced_get_itc(cpu);

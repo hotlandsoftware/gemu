@@ -30,8 +30,6 @@ bool     gemu_monitor_vc_active(void);
 size_t   gemu_monitor_vc_read(uint64_t *pos, char *buf, size_t len);
 /* How much has been printed so far (the *pos that reads nothing new). */
 uint64_t gemu_monitor_vc_end(void);
-/* Bumps whenever there is more to read (cheap to poll). */
-uint64_t gemu_monitor_vc_serial(void);
 /* Output printed while no command was running (a breakpoint hit, the
  * machine stopping): bumps then, so a window can come up for it. */
 uint64_t gemu_monitor_vc_unasked(void);

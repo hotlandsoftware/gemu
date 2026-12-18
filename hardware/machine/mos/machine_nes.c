@@ -33,11 +33,7 @@
 #include <string.h>
 #include <inttypes.h>
 #include <math.h>
-#ifdef _WIN32
-#  define strncasecmp _strnicmp
-#else
-#  include <strings.h>
-#endif
+#include <strings.h>
 
 #define VS_DEBUG(s, ...) do { \
     if ((s)->cfg->is_arcade && nes_vs_debug_enabled()) { \
@@ -232,7 +228,6 @@ static void nes_maps_sync(NesState *s);
 static GemuSpace *nes_space_ppu(const NesState *s);
 static void nes_lines_irq(NesState *s, bool apu, bool cart);
 static void nes_lines_nmi(NesState *s);
-static void nes_lines_resync(NesState *s);
 static GemuMachine *nes_machine(const NesState *s);
 static void nes_sound_drain(NesState *s);
 static void nes_exec_clock(NesState *s, uint32_t hz);
@@ -1984,12 +1979,6 @@ static uint64_t nes_exec_elapsed(void *ud) {
 }
 
 /* After the raw snapshot put the CPU's pins behind the lines' backs. */
-static void nes_lines_resync(NesState *s) {
-    if (!s->core) return;
-    nes_update_irq(s);
-    s->cpu.irq = gemu_line_in_level(s->core->cpu_irq);
-    nes_gg_changed(s);
-}
 
 static NesState *nes_of(GemuDevice *d) { return *(NesState **)d->priv; }
 

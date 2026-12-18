@@ -36,8 +36,6 @@ InputMenu *input_menu_create(SDL_Renderer *renderer,
 
 void input_menu_destroy(InputMenu *menu);
 
-/* Toggle the menu open/closed.  Returns true if now open. */
-bool input_menu_toggle(InputMenu *menu);
 /* Open straight onto the key/controller binding page (Input > Configure). */
 void input_menu_open_input(InputMenu *menu);
 /* The binding pages (one per input device) and opening one directly, for

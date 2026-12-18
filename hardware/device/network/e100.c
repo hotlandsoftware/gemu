@@ -16,6 +16,8 @@
  * Behaviour that is not modelled is named once on stderr (unimpl), never
  * silently accepted. */
 #include "e100.h"
+#include "gemu/bytes.h"
+#include "gemu/crc32.h"
 #include "bus/pci.h"
 
 #include <stdarg.h>
@@ -176,27 +178,6 @@ static struct {
 
 /* ---- helpers -------------------------------------------------------------- */
 
-static uint16_t get_le16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] | p[1] << 8);
-}
-
-static uint32_t get_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static void put_le16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static void put_le32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
-
 static bool dma_ok(const E100 *n)
 {
     /* PCI COMMAND bit 2: no bus master cycles without it (DS 8.1.2). */
@@ -250,27 +231,27 @@ static uint16_t rd16(E100 *n, uint32_t a)
 {
     uint8_t b[2];
     dma_rd(n, a, b, 2);
-    return get_le16(b);
+    return gemu_get_le16(b);
 }
 
 static uint32_t rd32(E100 *n, uint32_t a)
 {
     uint8_t b[4];
     dma_rd(n, a, b, 4);
-    return get_le32(b);
+    return gemu_get_le32(b);
 }
 
 static void wr16(E100 *n, uint32_t a, uint16_t v)
 {
     uint8_t b[2];
-    put_le16(b, v);
+    gemu_put_le16(b, v);
     dma_wr(n, a, b, 2);
 }
 
 static void wr32(E100 *n, uint32_t a, uint32_t v)
 {
     uint8_t b[4];
-    put_le32(b, v);
+    gemu_put_le32(b, v);
     dma_wr(n, a, b, 4);
 }
 
@@ -278,12 +259,7 @@ static void wr32(E100 *n, uint32_t a, uint32_t v)
  * significant byte first. */
 static uint32_t fcs32(const uint8_t *p, uint32_t len)
 {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < len; i++) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; k++) { crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u))); }
-    }
-    return ~crc;
+    return gemu_crc32(0, p, len);
 }
 
 /* Multicast hash (SDM 6.4.2.4): the address is run through the transmit CRC
@@ -775,21 +751,21 @@ static void write_dump(E100 *n, uint32_t a)
     memset(b, 0, sizeof b);
     memcpy(b + 24, n->cfgb + 8, 14);     /* configure bytes 8..21 */
     memcpy(b + 39, n->ia, 6);
-    put_le16(b + 45, n->last_tx_status);
-    put_le32(b + 47, n->last_tx_fcs);    /* FCS bytes in wire order */
-    put_le32(b + 51, n->last_rx_fcs);
-    put_le16(b + 61, n->last_rx_status);
+    gemu_put_le16(b + 45, n->last_tx_status);
+    gemu_put_le32(b + 47, n->last_tx_fcs);    /* FCS bytes in wire order */
+    gemu_put_le32(b + 51, n->last_rx_fcs);
+    gemu_put_le16(b + 61, n->last_rx_status);
     memcpy(b + 63, n->hash, 8);
     b[74] = 0xFC;                        /* "1 1 1 1 1 1 X X" */
     b[75] = (uint8_t)(n->last_rx_len >> 8);
     b[76] = (uint8_t)n->last_rx_len;
-    for (unsigned k = 0; k < 16; k++) { put_le32(b + 4 * (38 + k), n->sc[15 - k]); }
-    put_le32(b + 4 * 66, n->port_last);
-    put_le32(b + 4 * 67, n->gp);
+    for (unsigned k = 0; k < 16; k++) { gemu_put_le32(b + 4 * (38 + k), n->sc[15 - k]); }
+    gemu_put_le32(b + 4 * 66, n->port_last);
+    gemu_put_le32(b + 4 * 67, n->gp);
     const uint32_t scb = (uint32_t)(cu_status(n) << 6 | n->rus << 2) | (uint32_t)n->stat << 8 |
                          (uint32_t)n->ictl << 24;
-    put_le32(b + 4 * 68, scb);
-    put_le32(b + 4 * 69, scb);
+    gemu_put_le32(b + 4 * 68, scb);
+    gemu_put_le32(b + 4 * 69, scb);
     dma_wr(n, a, b, sizeof b);
     unimpl("dump-internals", "register dump: FEXT, DMA and micromachine registers "
            "(SDM Tables 50/51) are written as zero");
@@ -946,7 +922,7 @@ static bool tx_frame(E100 *n, const uint8_t *d, uint32_t len, bool nc)
         /* CRC supplied by software as the last four bytes (SDM Figure 19, NC). */
         if (fl < 16) { return false; }
         fl -= 4;
-        fcs = get_le32(f + fl);
+        fcs = gemu_get_le32(f + fl);
     } else {
         if ((n->cfgb[18] & 0x02) && fl < 60) {
             /* Pad to 64 bytes with the CRC. SDM 6.4.2.5.3 gives 7Eh, the
@@ -1015,8 +991,8 @@ static int cb_transmit(E100 *n, uint32_t a, uint32_t w0, uint16_t *st)
                                                : arr + 8 * (ext ? k - 2 : k);
             uint8_t tbd[8];
             dma_rd(n, ta, tbd, sizeof tbd);
-            const uint32_t ba = get_le32(tbd);
-            const uint32_t sz = get_le32(tbd + 4);
+            const uint32_t ba = gemu_get_le32(tbd);
+            const uint32_t sz = gemu_get_le32(tbd + 4);
             if (dyn && ba == 0) {
                 /* Not-valid pointer: re-read the TBD later (SDM 6.4.2.5.1). */
                 return CB_STALL;
@@ -1112,7 +1088,7 @@ static void cu_run(E100 *n, unsigned budget)
         const uint32_t a = n->cu_cb;
         uint8_t hdr[8];
         dma_rd(n, a, hdr, sizeof hdr);
-        const uint32_t w0 = get_le32(hdr), link = get_le32(hdr + 4);
+        const uint32_t w0 = gemu_get_le32(hdr), link = gemu_get_le32(hdr + 4);
         uint16_t st = 0;
         if (exec_cb(n, a, w0, &st) == CB_STALL) { return; }
         wr16(n, a, (uint16_t)(st | CBS_C));
@@ -1159,7 +1135,7 @@ static void hpq_run(E100 *n, unsigned budget)
         const uint32_t a = n->hpq_cb;
         uint8_t hdr[8];
         dma_rd(n, a, hdr, sizeof hdr);
-        const uint32_t w0 = get_le32(hdr), link = get_le32(hdr + 4);
+        const uint32_t w0 = gemu_get_le32(hdr), link = gemu_get_le32(hdr + 4);
         uint16_t st = 0;
         n->in_hpq = true;
         const int r = exec_cb(n, a, w0, &st);
@@ -1198,9 +1174,9 @@ static int rx_deliver(E100 *n)
     const uint32_t a = n->ru_rfd;
     uint8_t hdr[16];
     dma_rd(n, a, hdr, sizeof hdr);
-    const uint32_t w0 = get_le32(hdr);
-    const uint32_t link = get_le32(hdr + 4);
-    const uint32_t size = (get_le32(hdr + 12) >> 16) & 0x3FFFu;
+    const uint32_t w0 = gemu_get_le32(hdr);
+    const uint32_t link = gemu_get_le32(hdr + 4);
+    const uint32_t size = (gemu_get_le32(hdr + 12) >> 16) & 0x3FFFu;
     const bool flex = (w0 & RFD_SF) != 0;
     if ((w0 & RFD_H) && n->hds) {
         unimpl("rfd-header", "header RFD (H=1 after Load HDS) treated as a plain RFD");
@@ -1226,7 +1202,7 @@ static int rx_deliver(E100 *n)
     memcpy(post, frame, plen);
     uint32_t total = plen;
     const uint32_t fcs = fcs32(frame, flen);
-    if (crc_xfer) { put_le32(post + total, fcs); total += 4; }
+    if (crc_xfer) { gemu_put_le32(post + total, fcs); total += 4; }
     if (n->cfgb[9] & 0x01) {
         /* 82559 TCP/UDP checksum word (SDM 6.4.3.4.1): 16-bit little-endian
          * words after the 14-byte MAC header, end-around carry, odd byte
@@ -1236,7 +1212,7 @@ static int rx_deliver(E100 *n)
             sum += (uint32_t)post[i] | (i + 1 < plen ? (uint32_t)post[i + 1] << 8 : 0);
             sum = (sum & 0xFFFFu) + (sum >> 16);
         }
-        put_le16(post + total, (uint16_t)sum);
+        gemu_put_le16(post + total, (uint16_t)sum);
         total += 2;
     }
     uint32_t count = total < size ? total : size;   /* into the RFD's own data area */
@@ -1245,22 +1221,22 @@ static int rx_deliver(E100 *n)
      * EOF 15 | link | buffer address | size (13:0), EL 15.  The RBD the next
      * frame starts with is handed on in the next RFD's RBD address, so the
      * chain position needs no state of its own. */
-    uint32_t rbd = get_le32(hdr + 8), used[64], nused = 0, last_rbd = 0;
+    uint32_t rbd = gemu_get_le32(hdr + 8), used[64], nused = 0, last_rbd = 0;
     uint16_t last_count = 0;
     uint32_t placed = count;
     while (flex && placed < total && rbd != 0xFFFFFFFFu && nused < 64) {
         uint8_t d[16];
         dma_rd(n, rbd, d, sizeof d);
-        const uint32_t cap = get_le32(d + 12) & 0x3FFFu;
-        if (cap == 0 || (get_le32(d) & 0x4000u)) { break; }  /* none, or still in use */
+        const uint32_t cap = gemu_get_le32(d + 12) & 0x3FFFu;
+        if (cap == 0 || (gemu_get_le32(d) & 0x4000u)) { break; }  /* none, or still in use */
         const uint32_t len = total - placed < cap ? total - placed : cap;
-        dma_wr(n, get_le32(d + 8), post + placed, len);
+        dma_wr(n, gemu_get_le32(d + 8), post + placed, len);
         placed += len;
         last_rbd = rbd;
         last_count = (uint16_t)(len | 0x4000u);
         wr16(n, rbd, last_count);
         used[nused++] = rbd;
-        rbd = (get_le32(d + 12) & 0x8000u) ? 0xFFFFFFFFu : get_le32(d + 4);
+        rbd = (gemu_get_le32(d + 12) & 0x8000u) ? 0xFFFFFFFFu : gemu_get_le32(d + 4);
     }
     if (nused) { wr16(n, last_rbd, (uint16_t)(last_count | 0x8000u)); }
     const bool rbd_short = flex && placed < total;
@@ -1893,8 +1869,8 @@ static void bar_write(E100 *n, unsigned idx, uint32_t val)
     const uint32_t size = bar_size(idx);
     if (!size) { return; }
     uint8_t *p = n->pci + PCI_BAR0 + 4 * idx;
-    const uint32_t type = get_le32(p) & (idx == 1 ? 0x3u : 0xFu);   /* I/O flag, or memory type */
-    put_le32(p, (val & ~(size - 1u)) | type);
+    const uint32_t type = gemu_get_le32(p) & (idx == 1 ? 0x3u : 0xFu);   /* I/O flag, or memory type */
+    gemu_put_le32(p, (val & ~(size - 1u)) | type);
 }
 
 /* Expansion ROM base (DS 8.1.9.4): bit 0 enables the decoder, bits 10:1 are
@@ -1903,7 +1879,7 @@ static void bar_write(E100 *n, unsigned idx, uint32_t val)
 static void rom_write(E100 *n, uint32_t val)
 {
     if (!n->rom_bar) { return; }
-    put_le32(n->pci + PCI_ROM,
+    gemu_put_le32(n->pci + PCI_ROM,
              (val & ~(E100_FLASH_BAR_SIZE - 1u) & 0xFFFFF800u) | (val & 1u));
 }
 
@@ -1938,12 +1914,12 @@ static void set_pstate(E100 *n, uint8_t ps)
          * the PCI configuration registers reset; not the EEPROM, the PHY
          * configuration or PME context (DS 4.1.1). */
         soft_reset(n);
-        put_le16(n->pci + PCI_COMMAND, 0);
+        gemu_put_le16(n->pci + PCI_COMMAND, 0);
         n->pci[PCI_CLS] = 0;
         n->pci[PCI_LATENCY] = 0;
         memset(n->pci + PCI_BAR0, 0, 4 * NBAR);
         n->pci[PCI_BAR0 + 4] = 1;        /* BAR1 is an I/O BAR */
-        put_le32(n->pci + PCI_ROM, 0);
+        gemu_put_le32(n->pci + PCI_ROM, 0);
     }
     phy_power_eval(n);
 }
@@ -1988,7 +1964,7 @@ void e100_cfg_write(E100 *n, unsigned reg, unsigned len, uint32_t val)
     if (!len || len > 4 || reg + len > 256 || (reg & 3u) + len > 4) { return; }
     if ((reg >= PCI_BAR0 && reg < PCI_BAR0 + 4 * NBAR) || (reg >= PCI_ROM && reg < PCI_ROM + 4)) {
         const unsigned base = reg & ~3u;
-        uint32_t cur = get_le32(n->pci + base);
+        uint32_t cur = gemu_get_le32(n->pci + base);
         for (unsigned i = 0; i < len; i++) {
             const unsigned sh = 8u * (reg - base + i);
             cur = (cur & ~(0xFFu << sh)) | (((val >> (8 * i)) & 0xFFu) << sh);
@@ -2029,13 +2005,13 @@ static void pci_poweron(E100 *n)
     n->rom_bar = sig && !(wa & 0x0800);
     uint8_t *c = n->pci;
     memset(c, 0, sizeof n->pci);
-    put_le16(c, E100_VENDOR_ID);
-    put_le16(c + 0x02, did);
-    put_le16(c + PCI_STATUS, 0x0290);    /* fast back-to-back, capabilities list, DEVSEL medium (DS 8.1.3) */
+    gemu_put_le16(c, E100_VENDOR_ID);
+    gemu_put_le16(c + 0x02, did);
+    gemu_put_le16(c + PCI_STATUS, 0x0290);    /* fast back-to-back, capabilities list, DEVSEL medium (DS 8.1.3) */
     c[0x08] = rev;
     c[0x0B] = 0x02;                      /* class: network, Ethernet */
-    put_le16(c + PCI_SUBVENDOR, ssvid);
-    put_le16(c + PCI_SUBDEVICE, ssid);
+    gemu_put_le16(c + PCI_SUBVENDOR, ssvid);
+    gemu_put_le16(c + PCI_SUBDEVICE, ssid);
     c[PCI_BAR0 + 4] = 1;                 /* BAR1 is an I/O BAR */
     c[PCI_CAP_PTR] = PM_CAP;             /* hard-wired on the 82559 (SDM 4.1.14) */
     c[PCI_INTPIN] = 0x01;                /* INTA# */
@@ -2052,17 +2028,17 @@ static bool valid_len(unsigned len)
 
 static uint32_t command(const E100 *n)
 {
-    return get_le16(n->pci + PCI_COMMAND);
+    return gemu_get_le16(n->pci + PCI_COMMAND);
 }
 
 static uint64_t mem_bar_base(const E100 *n, unsigned idx)
 {
-    return get_le32(n->pci + PCI_BAR0 + 4 * idx) & ~(uint32_t)0xF;
+    return gemu_get_le32(n->pci + PCI_BAR0 + 4 * idx) & ~(uint32_t)0xF;
 }
 
 bool e100_rom_range(const E100 *n, uint64_t *base, uint64_t *size)
 {
-    const uint32_t raw = get_le32(n->pci + PCI_ROM);
+    const uint32_t raw = gemu_get_le32(n->pci + PCI_ROM);
     if (!(command(n) & CMD_MEM) || !n->rom_bar || !(raw & 1u) || !(raw & 0xFFFFF800u)) {
         return false;
     }
@@ -2130,7 +2106,7 @@ bool e100_io_access(E100 *n, bool write, uint16_t port, unsigned len, uint64_t *
 {
     if (!valid_len(len) || !(command(n) & CMD_IO) || n->pstate != 0) { return false; }
     /* An I/O BAR's low two bits are type, not address (PCI 2.3 6.2.5.1). */
-    const uint32_t io = get_le32(n->pci + PCI_BAR0 + 4) & ~3u;
+    const uint32_t io = gemu_get_le32(n->pci + PCI_BAR0 + 4) & ~3u;
     if (!io || port < io || port >= io + E100_CSR_IO_SIZE) { return false; }
     csr_access(n, write, port - io, len, val);
     return true;
@@ -2144,7 +2120,7 @@ bool e100_io_access(E100 *n, bool write, uint16_t port, unsigned len, uint64_t *
  * is ALTRST#-only (DS 9.1.11): kept. */
 void e100_reset(E100 *n)
 {
-    for (unsigned i = 0; i < 3; i++) { put_le16(n->ee_ia + 2 * i, n->ee[i]); }
+    for (unsigned i = 0; i < 3; i++) { gemu_put_le16(n->ee_ia + 2 * i, n->ee[i]); }
     n->ee_id = n->ee[0x0A];
     pci_poweron(n);
     n->pstate = 0;
@@ -2170,7 +2146,7 @@ static void eeprom_build(E100 *n, const E100Config *c)
     uint8_t mac[6];
     memcpy(mac, c->mac, 6);
     if (!(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) { memcpy(mac, default_mac, 6); }
-    for (unsigned i = 0; i < 3; i++) { n->ee[i] = get_le16(mac + 2 * i); }
+    for (unsigned i = 0; i < 3; i++) { n->ee[i] = gemu_get_le16(mac + 2 * i); }
     n->ee[3] = 0x0003;                   /* MC10, MC100 "set this bit to 1" (AP 2.3.1) */
     n->ee[5] = 0x0201;                   /* controller type 02 (82559), RJ-45 (AP 2.4.1-2) */
     n->ee[6] = 0x4701;                   /* PHY device record (AP 2.4.3) */
@@ -2243,7 +2219,7 @@ static unsigned pci_windows_op(const void *d, PciWindow *w)
         w[k++] = (PciWindow){ false, flash, flash_size };
     }
     if (e100_rom_range(n, &rom, &rom_size)) { w[k++] = (PciWindow){ false, rom, rom_size }; }
-    const uint32_t io = get_le32(n->pci + PCI_BAR0 + 4) & ~3u;
+    const uint32_t io = gemu_get_le32(n->pci + PCI_BAR0 + 4) & ~3u;
     if ((command(n) & CMD_IO) && io) { w[k++] = (PciWindow){ true, io, E100_CSR_IO_SIZE }; }
     return k;
 }

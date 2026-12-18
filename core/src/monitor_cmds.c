@@ -25,12 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#  define strcasecmp   _stricmp
-#  define strncasecmp  _strnicmp
-#else
-#  include <strings.h>
-#endif
+#include <strings.h>
 
 typedef GemuMonCmd (*MonBuiltin)(GemuMonitor *mon, const char *args);
 

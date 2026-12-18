@@ -96,7 +96,6 @@ typedef struct Lsi53c895a {
 void lsi53c895a_init(Lsi53c895a *s, const LsiWiring *w);
 /* PCI reset (RST#): registers and BARs; the wiring and targets stay. */
 void lsi53c895a_reset(Lsi53c895a *s);
-void lsi53c895a_rebind(Lsi53c895a *s, const LsiWiring *w);
 /* Program BARs as firmware would: I/O, registers, SCRIPTS RAM (0 leaves a
  * BAR unassigned), and enable I/O, memory and bus mastering. */
 void lsi53c895a_assign(Lsi53c895a *s, uint32_t io, uint32_t mmio, uint32_t ram,

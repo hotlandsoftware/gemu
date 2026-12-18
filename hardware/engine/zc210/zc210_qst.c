@@ -12,6 +12,7 @@
  *  - the quest: an ID string, then sections - a 4-character tag, a
  *    version, a size and that much data (qst.cpp, loadquest).
  */
+#include "gemu/util.h"
 #include "zc210_qst.h"
 #include "zc210_defs.h"
 #include <stdarg.h>
@@ -708,22 +709,11 @@ static bool read_sections(Rd *r, ZcQuest *q, const char *path, char *err, size_t
 
 static uint8_t *read_file(const char *path, size_t *n)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return NULL;
-    uint8_t *p = NULL;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long len = ftell(f);
-        if (len > 0 && fseek(f, 0, SEEK_SET) == 0 && (p = malloc((size_t)len))) {
-            if (fread(p, 1, (size_t)len, f) != (size_t)len) {
-                free(p);
-                p = NULL;
-            } else {
-                *n = (size_t)len;
-            }
-        }
+    uint8_t *p = gemu_read_file(path, n);
+    if (p && !*n) {         /* an empty file is no quest */
+        free(p);
+        p = NULL;
     }
-    fclose(f);
     return p;
 }
 

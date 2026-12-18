@@ -617,7 +617,6 @@ void apu2a03_reset(Apu2a03 *a) {
     a->dmc_enabled = dmc_enabled;
     a->frame_irq_enabled = frame_irq_enabled;
     a->noise.lfsr = 1;
-    for (int i = 0; i < 8; i++) a->dmc.bits_rem = 8;
     a->dmc.bits_rem = 8;
     a->dmc.buf_empty = true;
     a->dmc.silence   = true;

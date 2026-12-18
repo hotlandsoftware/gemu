@@ -15,7 +15,6 @@ typedef struct {
 } Cpu;
 
 Ssem *gemu_ssem(GemuDevice *d) { return &((Cpu *)d->priv)->m; }
-GemuSsemEnd gemu_ssem_ended(GemuDevice *d) { return ((Cpu *)d->priv)->ended; }
 void gemu_ssem_set_running(GemuDevice *d, bool run) { ((Cpu *)d->priv)->running = run; }
 bool gemu_ssem_running(GemuDevice *d) { return ((Cpu *)d->priv)->running; }
 

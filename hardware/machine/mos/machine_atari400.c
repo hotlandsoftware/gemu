@@ -445,25 +445,22 @@ static bool a400_mon_write(void *ud, uint64_t addr, uint8_t val) {
 /* ── ROM / cartridge loading ────────────────────────────────────────────── */
 
 static bool a400_load_file_at(Atari400State *s, const char *path, uint32_t addr) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "atari400: cannot open '%s'\n", path);
+    size_t sz;
+    uint8_t *data = gemu_read_file(path, &sz);
+    if (!data) {
+        fprintf(stderr, "atari400: cannot read '%s'\n", path);
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
-    bool ok = false;
-    if (addr >= 0xD800u && addr + sz <= 0x10000u) {
-        ok = fread(s->os_rom + (addr - 0xD800u), 1, (size_t)sz, f) == (size_t)sz;
-    } else if (addr + sz <= ATARI400_RAM_MAX) {
-        ok = fread(s->ram + addr, 1, (size_t)sz, f) == (size_t)sz;
-    } else {
+    uint8_t *dst = NULL;
+    if (addr >= 0xD800u && addr <= 0x10000u && sz <= 0x10000u - addr)
+        dst = s->os_rom + (addr - 0xD800u);
+    else if (addr <= ATARI400_RAM_MAX && sz <= ATARI400_RAM_MAX - addr)
+        dst = s->ram + addr;
+    else
         fprintf(stderr, "atari400: '%s' does not fit at 0x%04X\n", path, addr);
-    }
-    fclose(f);
-    if (!ok) fprintf(stderr, "atari400: failed to load '%s'\n", path);
-    return ok;
+    if (dst) memcpy(dst, data, sz);
+    free(data);
+    return dst != NULL;
 }
 
 static uint32_t a400_installed_ram_size(const Atari400State *s) {

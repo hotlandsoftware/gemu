@@ -12,10 +12,6 @@ void hercules_reset(HerculesDevice *h) {
     h->phosphor = phosphor;
 }
 
-bool hercules_set_options(HerculesDevice *h, const char *opts, char *err, size_t err_len) {
-    return mda_parse_options("hercules", opts, &h->phosphor, err, err_len);
-}
-
 /* The mode bits configuration allows: graphics and page need bit 0. */
 static uint8_t mode(const HerculesDevice *h) {
     return (h->config & 0x01) ? h->mode_ctrl : (uint8_t)(h->mode_ctrl & ~0x82);
@@ -115,11 +111,6 @@ uint32_t hercules_clocks_to_frame(const HerculesDevice *h, uint32_t cpu_hz) {
     uint64_t need = (frame_dots - h->dots) * cpu_hz - h->dot_frac;   /* x DOT_HZ */
     uint64_t c = (need + DOT_HZ - 1) / DOT_HZ;
     return c > UINT32_MAX ? UINT32_MAX : (uint32_t)c;
-}
-
-uint32_t hercules_clocks_per_frame(const HerculesDevice *h, uint32_t cpu_hz) {
-    Timing t = timing(h);
-    return (uint32_t)((uint64_t)t.line_dots * t.lines * cpu_hz / DOT_HZ);
 }
 
 /* 720x348: each character row's scan lines from the four banks of the

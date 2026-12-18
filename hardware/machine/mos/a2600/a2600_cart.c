@@ -3,6 +3,7 @@
  * the DPC / Supercharger details follow Stella's CartDetector, CartDPC and
  * CartAR, which in turn follow the hardware documentation of each board.
  */
+#include "gemu/util.h"
 #include "a2600_cart.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -223,23 +224,14 @@ static void build_ar_bios(uint8_t *rom) {
 /* ── Loading ─────────────────────────────────────────────────────────────── */
 
 bool a26_cart_load(A2600Cart *c, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "atari2600: cannot open cartridge '%s'\n", path); return false; }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    rewind(f);
-    if (size <= 0 || size > 512 * 1024) {
-        fprintf(stderr, "atari2600: '%s': unsupported cartridge size %ld\n", path, size);
-        fclose(f);
+    size_t size;
+    uint8_t *rom = gemu_read_file(path, &size);
+    if (!rom) { fprintf(stderr, "atari2600: cannot read cartridge '%s'\n", path); return false; }
+    if (size == 0 || size > 512 * 1024) {
+        fprintf(stderr, "atari2600: '%s': unsupported cartridge size %zu\n", path, size);
+        free(rom);
         return false;
     }
-    uint8_t *rom = malloc((size_t)size);
-    if (!rom || fread(rom, 1, (size_t)size, f) != (size_t)size) {
-        fprintf(stderr, "atari2600: read error on '%s'\n", path);
-        free(rom); fclose(f);
-        return false;
-    }
-    fclose(f);
     /* An Atari 8-bit disk image run as cartridge code plays the TIA's
      * noise at full volume; say what it is instead. */
     if (size >= 16 && rom[0] == 0x96 && rom[1] == 0x02) {

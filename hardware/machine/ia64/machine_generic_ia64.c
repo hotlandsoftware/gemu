@@ -299,12 +299,11 @@ static void generic_nvram_commit(Ia64GenericState *s) {
     f = fopen(tmp, "wb");
     bool ok = f && fwrite(file, 1, len, f) == len;
     if (f && fclose(f) != 0) ok = false;
-    if (ok && rename(tmp, s->nvram_path) != 0) {
-        remove(s->nvram_path);                  /* Windows won't rename over a file */
-        ok = rename(tmp, s->nvram_path) == 0;
-    }
-    if (!ok) {
+    if (!ok)
         remove(tmp);
+    else
+        ok = gemu_replace_file(tmp, s->nvram_path);
+    if (!ok) {
         if (!s->nvram_warned)
             fprintf(stderr, "gemu: failed to save NVRAM '%s'\n", s->nvram_path);
         s->nvram_warned = true;

@@ -31,4 +31,3 @@ typedef enum {
 
 GemuExecutor *gemu_chip8_exec(GemuDevice *d, uint64_t hz);
 void          gemu_chip8_set_stop_before(GemuDevice *d, bool (*fn)(void *ud), void *ud);
-GemuChip8End  gemu_chip8_ended(GemuDevice *d);

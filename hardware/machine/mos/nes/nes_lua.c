@@ -1,6 +1,7 @@
 #include "nes_lua.h"
 #include "input_menu.h"   /* gemu_font_glyph() - shared 6x8 bitmap font */
 #include "gemu/sha256.h"  /* rom.gethash() - SHA-256, not real FCEUX MD5 (see below) */
+#include "gemu/archive.h"
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -8,11 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#ifdef _WIN32
-#  define strcasecmp _stricmp
-#else
-#  include <strings.h>
-#endif
+#include <strings.h>
 
 #define NES_LUA_MEM_HOOK_MAX 64
 
@@ -747,25 +744,14 @@ NesLua *nes_lua_create(const char *path, const NesLuaBus *bus) {
     lua->gui_ref    = LUA_NOREF;
     lua->exit_ref   = LUA_NOREF;
 
-    if (bus->rom_path) {
-        FILE *rf = fopen(bus->rom_path, "rb");
-        if (rf) {
-            fseek(rf, 0, SEEK_END);
-            lua->rom_size = ftell(rf);
-            rewind(rf);
-            if (lua->rom_size > 0) {
-                lua->rom_data = malloc((size_t)lua->rom_size);
-                if (lua->rom_data && fread(lua->rom_data, 1, (size_t)lua->rom_size, rf) != (size_t)lua->rom_size) {
-                    free(lua->rom_data);
-                    lua->rom_data = NULL;
-                }
-            }
-            fclose(rf);
-        }
+    if (bus->rom_path) {   /* a .nes, or the "archive#member" it came from */
+        size_t len;
+        lua->rom_data = gemu_archive_read(bus->rom_path, ".nes", &len, NULL, 0);
+        lua->rom_size = lua->rom_data ? (long)len : 0;
     }
 
     lua->L = luaL_newstate();
-    if (!lua->L) { free(lua); return NULL; }
+    if (!lua->L) { free(lua->rom_data); free(lua); return NULL; }
     luaL_openlibs(lua->L);
     add_script_dir_to_package_path(lua->L, path);
     register_api(lua->L, lua);

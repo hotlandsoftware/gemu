@@ -46,8 +46,6 @@ typedef struct {
 } HerculesDevice;
 
 void    hercules_reset(HerculesDevice *h);
-/* "phosphor=green|amber|white" (from -vga hercules,...). */
-bool    hercules_set_options(HerculesDevice *h, const char *opts, char *err, size_t err_len);
 uint8_t hercules_io_read(HerculesDevice *h, uint16_t port);     /* 3B0h-3BFh */
 void    hercules_io_write(HerculesDevice *h, uint16_t port, uint8_t val);
 /* Display memory, addr relative to B0000h.  The second page (8000h-FFFFh)
@@ -61,8 +59,6 @@ bool     hercules_tick(HerculesDevice *h, uint32_t clocks, uint32_t cpu_hz);
 /* The clocks hercules_tick() needs to start the next frame (0: the next
  * tick does). */
 uint32_t hercules_clocks_to_frame(const HerculesDevice *h, uint32_t cpu_hz);
-/* CPU clocks per frame in the current mode, for pacing. */
-uint32_t hercules_clocks_per_frame(const HerculesDevice *h, uint32_t cpu_hz);
 
 /* Render into a 720x350 ARGB framebuffer (font: the MDA's 9x14 ROM). */
 void    hercules_render(const HerculesDevice *h, uint32_t *argb, const uint8_t *font8x14);

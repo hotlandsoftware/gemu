@@ -21,11 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#  define strcasecmp _stricmp
-#  define strncasecmp _strnicmp
-#else
-#  include <strings.h>
+#ifndef _WIN32
 #  include <sys/stat.h>
 #endif
 
@@ -54,28 +50,17 @@ static const GemuActionDef fiveclown_actions[FIVECLOWN_NUM_ACTIONS] = {
 /* ── ROM loading helper ─────────────────────────────────────────────────── */
 
 static uint8_t *load_file(const char *path, size_t expect_size) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "5clown: cannot open '%s': %s\n", path, strerror(errno));
+    size_t len;
+    uint8_t *buf = gemu_read_file(path, &len);
+    if (!buf) {
+        fprintf(stderr, "5clown: cannot read '%s': %s\n", path, strerror(errno));
         return NULL;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
-    if (sz < 0 || (size_t)sz != expect_size) {
-        fprintf(stderr, "5clown: '%s' is %ld bytes, expected %zu\n", path, sz, expect_size);
-        fclose(f);
-        return NULL;
-    }
-    uint8_t *buf = malloc(expect_size);
-    if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, expect_size, f) != expect_size) {
-        fprintf(stderr, "5clown: read error on '%s'\n", path);
+    if (len != expect_size) {
+        fprintf(stderr, "5clown: '%s' is %zu bytes, expected %zu\n", path, len, expect_size);
         free(buf);
-        fclose(f);
         return NULL;
     }
-    fclose(f);
     return buf;
 }
 

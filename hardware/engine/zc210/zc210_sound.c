@@ -9,6 +9,7 @@
  * a load the sequencer puts the channels back as they were (smf_restore)
  * and the notes start again with the next ones.
  */
+#include "gemu/util.h"
 #include "zc210_int.h"
 #include "sf2.h"
 #include "midisynth.h"
@@ -365,14 +366,9 @@ static Sf2Bank *find_sf2(const char *given, const char *dir, const char *qst, ch
         return b;
     }
     char qdir[4096] = ".";
-    if (qst) {
-        snprintf(qdir, sizeof qdir, "%s", qst);
-        char *sl = strrchr(qdir, '/');
-        if (sl)
-            *sl = 0;
-        else
-            snprintf(qdir, sizeof qdir, ".");
-    }
+    size_t qdir_len = qst ? (size_t)(gemu_path_base(qst) - qst) : 0;
+    if (qdir_len)   /* the quest's directory, '\' too on Windows */
+        snprintf(qdir, sizeof qdir, "%.*s", (int)(qdir_len - 1), qst);
     const char *dirs[3] = { dir, qdir, "." };
     for (int i = 0; i < 3; i++) {
         if (!dirs[i])

@@ -1240,17 +1240,6 @@ void input_menu_open_page(InputMenu *m, int page) {
     m->selected = 0;
 }
 
-bool input_menu_toggle(InputMenu *m) {
-    if (m->page != MENU_CLOSED) {
-        m->page = MENU_CLOSED;
-        return false;
-    }
-    build_main_menu(m);
-    m->page     = MENU_MAIN;
-    m->selected = 0;
-    return true;
-}
-
 static bool binding_matches_controller(const InputBinding *binding,
                                        const SDL_Event *ev) {
     if (ev->type != SDL_CONTROLLERBUTTONDOWN &&

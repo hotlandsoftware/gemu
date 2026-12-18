@@ -23,6 +23,7 @@
  * A register whose behaviour is not modelled is named the first time it is
  * accessed (r128_unimpl), never silently stored. */
 #include "rage128_internal.h"
+#include "gemu/bytes.h"
 #include "bus/pci.h"
 
 #include <stdarg.h>
@@ -79,26 +80,6 @@ void r128_unimpl(const char *key, const char *fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     fprintf(stderr, "rage128: unimplemented: %s\n", msg);
-}
-
-static uint16_t get_le16(const uint8_t *p) {
-    return (uint16_t)(p[0] | p[1] << 8);
-}
-
-static uint32_t get_le32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static void put_le16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static void put_le32(uint8_t *p, uint32_t v) {
-    for (unsigned i = 0; i < 4; i++) {
-        p[i] = (uint8_t)(v >> (8 * i));
-    }
 }
 
 static const Rage128RegInfo *reg_info(uint32_t off) {
@@ -326,7 +307,7 @@ static uint32_t scan_rgb(const Rage128 *r, uint32_t x, uint32_t y) {
         return (uint32_t)r->palette[s[0]][0] << 16 | (uint32_t)r->palette[s[0]][1] << 8 |
                r->palette[s[0]][2];
     case 3: {
-        const uint16_t p = get_le16(s);
+        const uint16_t p = gemu_get_le16(s);
         rr = (p >> 10) & 31u;
         gg = (p >> 5) & 31u;
         bb = p & 31u;
@@ -336,7 +317,7 @@ static uint32_t scan_rgb(const Rage128 *r, uint32_t x, uint32_t y) {
         break;
     }
     case 4: {
-        const uint16_t p = get_le16(s);
+        const uint16_t p = gemu_get_le16(s);
         rr = (p >> 11) & 31u;
         gg = (p >> 5) & 63u;
         bb = p & 31u;
@@ -523,7 +504,7 @@ static uint32_t fb_access(Rage128 *r, uint32_t off, unsigned size, bool write, u
 /* ---- register file ---------------------------------------------------------- */
 
 static uint32_t cfg_mirror(const Rage128 *r, uint32_t off) {
-    return get_le32(r->cfg + (off & 0xFCu));
+    return gemu_get_le32(r->cfg + (off & 0xFCu));
 }
 
 static uint32_t reg_read32(Rage128 *r, uint32_t off) {
@@ -874,16 +855,16 @@ enum { CMD_IO = 0x1u, CMD_MEM = 0x2u };
 enum { LEGACY_MEM_BASE = 0xA0000u, LEGACY_MEM_SIZE = 0x20000u };
 
 static uint32_t command(const Rage128 *r) {
-    return get_le16(r->cfg + 0x04);
+    return gemu_get_le16(r->cfg + 0x04);
 }
 
 /* Address of memory BAR `idx` (0 = FB, 2 = registers), 0 when not placed. */
 static uint64_t mem_bar_base(const Rage128 *r, unsigned idx) {
-    return get_le32(r->cfg + 0x10 + 4 * idx) & ~(uint32_t)0xF;
+    return gemu_get_le32(r->cfg + 0x10 + 4 * idx) & ~(uint32_t)0xF;
 }
 
 static uint32_t rom_bar_raw(const Rage128 *r) {
-    return get_le32(r->cfg + 0x30);
+    return gemu_get_le32(r->cfg + 0x30);
 }
 
 static bool rom_present(const Rage128 *r) {
@@ -953,7 +934,7 @@ bool rage128_io_access(Rage128 *r, bool write, uint16_t port, unsigned len, uint
         return false;
     }
     /* An I/O BAR's low two bits are type, not address (PCI 2.3 6.2.5.1). */
-    const uint32_t io = get_le32(r->cfg + 0x14) & ~3u;
+    const uint32_t io = gemu_get_le32(r->cfg + 0x14) & ~3u;
     if (io && port >= io && port < io + RAGE128_IO_BAR_SIZE) {
         reg_bar(r, write, port - io, len, false, val);
         return true;
@@ -976,10 +957,10 @@ enum { CFG_ROM = 0x30 };
 static void cfg_poweron(Rage128 *r) {
     uint8_t *c = r->cfg;
     memset(c, 0, sizeof r->cfg);
-    put_le16(c + 0x00, RAGE128_VENDOR_ID);
-    put_le16(c + 0x02, r->device_id);
+    gemu_put_le16(c + 0x00, RAGE128_VENDOR_ID);
+    gemu_put_le16(c + 0x02, r->device_id);
     c[0x04] = 0x80;  /* COMMAND */
-    put_le16(c + 0x06, 0x02B0);  /* STATUS */
+    gemu_put_le16(c + 0x06, 0x02B0);  /* STATUS */
     c[0x08] = r->revision;
     c[0x0B] = 0x03;  /* class: display */
     c[0x10] = 0x08;  /* MEM_BASE: prefetchable memory */
@@ -992,7 +973,7 @@ static void cfg_poweron(Rage128 *r) {
      * is zero. */
     static const uint32_t caps[4] = { 0x00105C02u, 0x1F000203u, 0x00000200u, 0x06010001u };
     for (unsigned i = 0; i < 4; i++) {
-        put_le32(c + 0x50 + 4 * i, caps[i]);
+        gemu_put_le32(c + 0x50 + 4 * i, caps[i]);
     }
 }
 
@@ -1018,8 +999,8 @@ static void bar_write(Rage128 *r, unsigned idx, uint32_t val) {
         return;
     }
     uint8_t *p = &r->cfg[0x10 + idx * 4];
-    const uint32_t type = get_le32(p) & (idx == 1 ? 0x3u : 0xFu);
-    put_le32(p, (val & ~(size - 1u)) | type);
+    const uint32_t type = gemu_get_le32(p) & (idx == 1 ? 0x3u : 0xFu);
+    gemu_put_le32(p, (val & ~(size - 1u)) | type);
 }
 
 /* Expansion ROM base: bit 0 enables the decoder, bits 10:1 are reserved, the
@@ -1029,7 +1010,7 @@ static void rom_write(Rage128 *r, uint32_t val) {
     if (!rom_present(r)) {
         return;
     }
-    put_le32(r->cfg + CFG_ROM,
+    gemu_put_le32(r->cfg + CFG_ROM,
              (val & ~(RAGE128_ROM_BAR_SIZE - 1u) & 0xFFFFF800u) | (val & 1u));
 }
 
@@ -1056,14 +1037,14 @@ static void hdr_write(Rage128 *r, unsigned reg, unsigned len, uint32_t val) {
 static void cfg_device_write(Rage128 *r, unsigned reg, unsigned len, uint32_t val) {
     const unsigned dw = reg & ~3u, sh = 8 * (reg & 3u);
     const uint32_t m = (len >= 4 ? 0xFFFFFFFFu : ((1u << (8 * len)) - 1)) << sh;
-    const uint32_t nv = (get_le32(r->cfg + dw) & ~m) | ((val << sh) & m);
+    const uint32_t nv = (gemu_get_le32(r->cfg + dw) & ~m) | ((val << sh) & m);
     switch (dw) {
     case 0x4C:  /* ADAPTER_ID_W */
-        put_le32(r->cfg + 0x2C, nv);
+        gemu_put_le32(r->cfg + 0x2C, nv);
         break;
     case 0x58:  /* AGP_COMMAND */
     case 0x60:  /* PMCSR */
-        put_le32(r->cfg + dw, nv);
+        gemu_put_le32(r->cfg + dw, nv);
         break;
     default: {
         char key[24];
@@ -1104,7 +1085,7 @@ void rage128_cfg_write(Rage128 *r, unsigned reg, unsigned len, uint32_t val) {
         if (reg + len > base + 4) {
             return;  /* straddles two registers */
         }
-        uint32_t cur = get_le32(r->cfg + base);
+        uint32_t cur = gemu_get_le32(r->cfg + base);
         for (unsigned i = 0; i < len; i++) {
             const unsigned sh = 8u * (reg - base + i);
             cur = (cur & ~(0xFFu << sh)) | (((val >> (8 * i)) & 0xFFu) << sh);
@@ -1264,7 +1245,7 @@ static unsigned pci_windows_op(const void *d, PciWindow *w) {
     if (rage128_rom_range(r, &rom, &rom_size))
         w[n++] = (PciWindow){ false, rom, rom_size };
     if (command(r) & CMD_IO) {
-        const uint32_t io = get_le32(r->cfg + 0x14) & ~3u;
+        const uint32_t io = gemu_get_le32(r->cfg + 0x14) & ~3u;
         if (io)
             w[n++] = (PciWindow){ true, io, RAGE128_IO_BAR_SIZE };
         w[n++] = (PciWindow){ true, 0x3B0, 0x30 };

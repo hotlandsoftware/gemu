@@ -1,3 +1,4 @@
+#include "gemu/util.h"
 #include "storage/tape.h"
 #include <stdlib.h>
 #include <string.h>
@@ -41,30 +42,18 @@ bool vip_tape_load(VipTape *t, const char *path, uint16_t load_addr,
                    uint64_t start_cycle)
 {
     /* Read program data */
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "gemu-rca tape: cannot open '%s'\n", path);
+    size_t fsize;
+    uint8_t *prog = gemu_read_file(path, &fsize);
+    if (!prog) {
+        fprintf(stderr, "gemu-rca tape: cannot read '%s'\n", path);
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsize <= 0 || fsize > 65536) {
-        fprintf(stderr, "gemu-rca tape: file '%s' empty or too large (%ld bytes)\n",
+    if (fsize == 0 || fsize > 65536) {
+        fprintf(stderr, "gemu-rca tape: file '%s' empty or too large (%zu bytes)\n",
                 path, fsize);
-        fclose(f);
-        return false;
-    }
-
-    uint8_t *prog = malloc((size_t)fsize);
-    if (!prog) { fclose(f); return false; }
-    if ((long)fread(prog, 1, (size_t)fsize, f) != fsize) {
-        fprintf(stderr, "gemu-rca tape: read error on '%s'\n", path);
         free(prog);
-        fclose(f);
         return false;
     }
-    fclose(f);
 
     /* Build bit stream */
     uint8_t *bits = NULL;
@@ -86,7 +75,7 @@ bool vip_tape_load(VipTape *t, const char *path, uint16_t load_addr,
 
     /* Data bytes */
     uint8_t cksum = 0;
-    for (long i = 0; i < fsize; i++) {
+    for (size_t i = 0; i < fsize; i++) {
         if (!bits_push_byte(&bits, &n, &cap, prog[i])) goto oom;
         cksum ^= prog[i];
     }
@@ -111,7 +100,7 @@ bool vip_tape_load(VipTape *t, const char *path, uint16_t load_addr,
     t->playing      = true;
     snprintf(t->path, VIP_TAPE_PATH_MAX, "%s", path);
 
-    printf("gemu-rca tape: loaded '%s'  addr=0x%04X  %ld bytes  %zu bits\n",
+    printf("gemu-rca tape: loaded '%s'  addr=0x%04X  %zu bytes  %zu bits\n",
            path, load_addr, fsize, n);
     return true;
 

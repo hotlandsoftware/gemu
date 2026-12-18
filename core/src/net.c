@@ -581,8 +581,6 @@ bool gemu_net_parse_device(const char *spec) {
     return opts_leftover(&o, 0, what);
 }
 
-bool gemu_net_requested(void) { return any_requested; }
-
 /* ── Frame paths (net_lock held) ─────────────────────────────────────────── */
 
 #ifdef NET_HOST_IO
@@ -675,8 +673,6 @@ static void backend_deliver(Backend *b, const uint8_t *f, size_t len) {
         if (nic_store[i].hub == b->hub) nic_enqueue(&nic_store[i], f, len);
 }
 
-const char *gemu_nic_model(const GemuNic *n) { return n->model; }
-const char *gemu_nic_name(const GemuNic *n)  { return n->name; }
 void gemu_nic_mac(const GemuNic *n, uint8_t mac[6]) { memcpy(mac, n->mac, 6); }
 bool gemu_nic_link_up(const GemuNic *n) { return !n->link_down; }
 

@@ -35,7 +35,6 @@ void gemu_video_sdl_set_top_margin(GemuVideoSdl *v, int (*fn)(int out_h));
 void gemu_video_sdl_show_alt(GemuVideoSdl *v, const uint32_t *argb, int w, int h, int k);
 SDL_Renderer *gemu_video_sdl_get_renderer(const GemuVideoSdl *v);
 int  gemu_video_sdl_width(const GemuVideoSdl *v);
-int  gemu_video_sdl_height(const GemuVideoSdl *v);
 int  gemu_video_sdl_shown_height(const GemuVideoSdl *v, int w);
 /* Draw the last frame again, with the overlay (menus), at the window's
  * current size - for when the machine isn't producing frames. */

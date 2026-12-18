@@ -2,6 +2,7 @@
  * Run: ninja check-nes_core */
 #include "../hardware/machine/mos/machine_nes.c"
 #include "test_env.h"
+#undef NDEBUG   /* the checks are assert()s, some with the call under test inside */
 #include <assert.h>
 
 static unsigned checks;

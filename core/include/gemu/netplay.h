@@ -151,7 +151,6 @@ void     netplay_last_settings(char *user, size_t user_len, int *conn);
 /* True once when a game starts: our player number and the player count. */
 bool netplay_take_start(Netplay *np, int *player, int *players);
 void netplay_ready(Netplay *np);          /* the machine is in its starting state */
-bool netplay_in_game(Netplay *np);        /* STARTING or PLAYING */
 
 /* local: this player's NETPLAY_INPUT_BYTES for the next frame (taken once
  * per frame, however often this is called while waiting).  On 1, all[]

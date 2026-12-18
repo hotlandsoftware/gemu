@@ -260,7 +260,6 @@ typedef struct NesCart {
 /* Load an iNES file / image.  The cartridge must be empty (zeroed, or
  * after nes_cart_free); wiring set beforehand is kept.  Messages go to
  * stderr; the loaded cartridge is described on stdout. */
-bool nes_cart_load(NesCart *c, const char *path);
 bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *name);
 /* The VS. System's board: 32 KB PRG, two 8 KB CHR banks picked by OUT2
  * (chr NULL: 8 KB CHR RAM), PRG-RAM.  Takes the buffers. */
@@ -269,7 +268,6 @@ bool nes_cart_init_vs(NesCart *c, uint8_t *prg32k, uint8_t *chr16k);
 bool nes_cart_init_chr_ram(NesCart *c);
 /* Free the image; the slot is empty (reads open bus).  Wiring is kept. */
 void nes_cart_free(NesCart *c);
-bool nes_cart_supported(unsigned mapper);
 
 /* Reset the board's registers (the console's reset line; PRG-RAM kept,
  * but for the trainer, which is put back). */

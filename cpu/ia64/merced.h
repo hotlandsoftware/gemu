@@ -411,7 +411,6 @@ typedef enum {
     MERCED_ACCEL_JIT = 1,
 } MercedAccel;
 MercedAccel merced_set_accel(Merced *m, MercedAccel accel);
-MercedAccel merced_get_accel(const Merced *m);
 
 /* Plain RAM the JIT may load from and store to directly, bypassing the bus
  * callbacks.  `page` returns the host address of the 4 KiB physical page
@@ -428,8 +427,8 @@ void merced_direct_ram_changed(Merced *m);
 /* Execute one instruction slot. On anything but MERCED_OK, halt_msg
  * describes why and the CPU is stopped at the offending IP. */
 MercedStatus merced_step(Merced *m);
-MercedStatus merced_run(Merced *m, unsigned max_slots, unsigned *executed);
-/* merced_run() through a fast path for ordinary execution (see merced.c).
+/* Run up to max_slots slots through a fast path for ordinary execution
+ * (see merced.c).
  * It also stops after the current slot on merced_request_exit(), or once
  * (ip & stop_mask) == stop_value when stop_mask isn't 0. */
 MercedStatus merced_run_fast(Merced *m, unsigned max_slots, unsigned *executed,
@@ -493,10 +492,6 @@ void merced_ack_external(Merced *m, uint8_t vector);
  * interruption registers aren't stacked: a second delivery would overwrite
  * the first's return frame). */
 bool merced_in_external_interrupt(const Merced *m);
-
-/* Force cr.tpr directly - EXPERIMENTAL hook for the i2000 ATA controller,
- * see the call site in machine_i2000.c for why. */
-void merced_set_tpr(Merced *m, uint64_t tpr);
 
 /* Full register dump for the monitor. */
 void merced_dump_state(const Merced *m, char *buf, size_t len);

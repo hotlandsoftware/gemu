@@ -6,6 +6,7 @@
  * follow one another on a single connection, so there is no request queue,
  * no disconnection and no reselection. */
 #include "storage/lsi53c895a.h"
+#include "gemu/bytes.h"
 #include "bus/pci.h"
 
 #include <inttypes.h>
@@ -98,8 +99,6 @@ static uint16_t cfg16(const Lsi53c895a *s, unsigned r) {
 static uint32_t cfg32(const Lsi53c895a *s, unsigned r) {
     return (uint32_t)cfg16(s, r) | ((uint32_t)cfg16(s, r + 2) << 16);
 }
-static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put32(uint8_t *p, uint32_t v) { put16(p, (uint16_t)v); put16(p + 2, (uint16_t)(v >> 16)); }
 
 static uint32_t io_base(const Lsi53c895a *s)   { return cfg32(s, 0x10) & ~(LSI_IO_SIZE - 1u); }
 static uint32_t mmio_base(const Lsi53c895a *s) { return cfg32(s, 0x14) & ~(LSI_MMIO_SIZE - 1u); }
@@ -1033,15 +1032,15 @@ static void soft_reset(Lsi53c895a *s) {
 
 void lsi53c895a_reset(Lsi53c895a *s) {
     memset(s->pci, 0, sizeof(s->pci));
-    put16(s->pci + 0x00, LSI_VENDOR_ID);
-    put16(s->pci + 0x02, LSI_DEVICE_ID);
-    put16(s->pci + 0x06, 0x0200);               /* DEVSEL medium */
+    gemu_put_le16(s->pci + 0x00, LSI_VENDOR_ID);
+    gemu_put_le16(s->pci + 0x02, LSI_DEVICE_ID);
+    gemu_put_le16(s->pci + 0x06, 0x0200);               /* DEVSEL medium */
     s->pci[0x08] = 0x00;                        /* revision */
     s->pci[0x0b] = 0x01;                        /* mass storage: SCSI */
     s->pci[0x0d] = 0xFF;                        /* latency timer */
-    put32(s->pci + 0x10, 0x00000001);           /* BAR0: I/O */
-    put16(s->pci + 0x2c, LSI_VENDOR_ID);        /* subsystem */
-    put16(s->pci + 0x2e, 0x1000);
+    gemu_put_le32(s->pci + 0x10, 0x00000001);           /* BAR0: I/O */
+    gemu_put_le16(s->pci + 0x2c, LSI_VENDOR_ID);        /* subsystem */
+    gemu_put_le16(s->pci + 0x2e, 0x1000);
     s->pci[0x3d] = 0x01;                        /* INTA# */
     s->pci[0x3e] = 0x11;                        /* MIN_GNT */
     s->pci[0x3f] = 0x40;                        /* MAX_LAT */
@@ -1055,17 +1054,13 @@ void lsi53c895a_init(Lsi53c895a *s, const LsiWiring *w) {
     lsi53c895a_reset(s);
 }
 
-void lsi53c895a_rebind(Lsi53c895a *s, const LsiWiring *w) {
-    s->wiring = *w;
-}
-
 void lsi53c895a_assign(Lsi53c895a *s, uint32_t io, uint32_t mmio, uint32_t ram,
                        uint8_t irq_line) {
-    if (io) put32(s->pci + 0x10, (io & ~(LSI_IO_SIZE - 1u)) | 1u);
-    if (mmio) put32(s->pci + 0x14, mmio & ~(LSI_MMIO_SIZE - 1u));
-    if (ram) put32(s->pci + 0x18, ram & ~(LSI_RAM_SIZE - 1u));
+    if (io) gemu_put_le32(s->pci + 0x10, (io & ~(LSI_IO_SIZE - 1u)) | 1u);
+    if (mmio) gemu_put_le32(s->pci + 0x14, mmio & ~(LSI_MMIO_SIZE - 1u));
+    if (ram) gemu_put_le32(s->pci + 0x18, ram & ~(LSI_RAM_SIZE - 1u));
     s->pci[0x3c] = irq_line;
-    put16(s->pci + 0x04, (uint16_t)(cfg16(s, 4) | CMD_IO | CMD_MEM | CMD_MASTER));
+    gemu_put_le16(s->pci + 0x04, (uint16_t)(cfg16(s, 4) | CMD_IO | CMD_MEM | CMD_MASTER));
 }
 
 /* ── PCI function ──────────────────────────────────────────────────────── */

@@ -1,5 +1,6 @@
 /* DLS Level 1 banks - see dls.h. */
 #include "dls.h"
+#include "gemu/bytes.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -18,11 +19,6 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...) {
     va_end(ap);
 }
 
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
 /* ── RIFF ────────────────────────────────────────────────────────────────── */
 
 typedef struct { const uint8_t *p; uint32_t n; } Ck;   /* a chunk's data */
@@ -32,7 +28,7 @@ typedef struct { const uint8_t *p; uint32_t n; } Ck;   /* a chunk's data */
 static bool next_ck(const uint8_t *p, uint32_t n, uint32_t *at, char id[5], char type[5], Ck *c) {
     if (*at + 8 > n) return false;
     const uint8_t *h = p + *at;
-    uint32_t sz = rd32(h + 4);
+    uint32_t sz = gemu_get_le32(h + 4);
     if (sz > n - *at - 8) sz = n - *at - 8;
     memcpy(id, h, 4); id[4] = 0;
     type[0] = 0;
@@ -94,12 +90,12 @@ enum {
 
 static void art_read(Art *a, Ck c) {
     if (c.n < 8) return;
-    uint32_t cb = rd32(c.p), n = rd32(c.p + 4);
+    uint32_t cb = gemu_get_le32(c.p), n = gemu_get_le32(c.p + 4);
     if (cb > c.n) return;
     for (uint32_t i = 0; i < n && cb + 12 * (i + 1) <= c.n; i++) {
         const uint8_t *k = c.p + cb + 12 * i;
-        uint16_t src = rd16(k), ctl = rd16(k + 2), dst = rd16(k + 4);
-        int32_t scale = (int32_t)rd32(k + 8);
+        uint16_t src = gemu_get_le16(k), ctl = gemu_get_le16(k + 2), dst = gemu_get_le16(k + 4);
+        int32_t scale = (int32_t)gemu_get_le32(k + 8);
         float v = (float)scale / 65536.0f;
         if (src == SRC_NONE && ctl == SRC_NONE) {
             switch (dst) {
@@ -158,17 +154,17 @@ static void wsmp_read(Ck c, Wsmp *w) {
     memset(w, 0, sizeof *w);
     w->unity = 60;
     if (c.n < 20) return;
-    uint32_t cb = rd32(c.p);
-    w->unity = rd16(c.p + 4) & 127;
-    w->fine = (float)(int16_t)rd16(c.p + 6);
-    w->atten = -(float)(int32_t)rd32(c.p + 8) / 65536.0f;
-    uint32_t loops = rd32(c.p + 16);
+    uint32_t cb = gemu_get_le32(c.p);
+    w->unity = gemu_get_le16(c.p + 4) & 127;
+    w->fine = (float)(int16_t)gemu_get_le16(c.p + 6);
+    w->atten = -(float)(int32_t)gemu_get_le32(c.p + 8) / 65536.0f;
+    uint32_t loops = gemu_get_le32(c.p + 16);
     if (loops && cb + 16 <= c.n) {
         const uint8_t *l = c.p + cb;
         w->loop = true;
-        w->loop_release = rd32(l + 4) == 1;
-        w->loop_start = rd32(l + 8);
-        w->loop_len = rd32(l + 12);
+        w->loop_release = gemu_get_le32(l + 4) == 1;
+        w->loop_start = gemu_get_le32(l + 8);
+        w->loop_len = gemu_get_le32(l + 12);
     }
 }
 
@@ -187,7 +183,7 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
         seterr(err, errlen, "not a DLS file");
         return NULL;
     }
-    uint32_t body = rd32(d + 4);
+    uint32_t body = gemu_get_le32(d + 4);
     if (body > size - 8) body = (uint32_t)(size - 8);
     Ck top = { d + 12, body - 4 }, lins, wvpl, ptbl;
     if (!find_ck(top, "lins", &lins) || !find_ck(top, "wvpl", &wvpl) || !find_ck(top, "ptbl", &ptbl)) {
@@ -196,8 +192,8 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
     }
 
     /* the pool table: offsets of the waves from the start of wvpl's data */
-    if (ptbl.n < 8 || rd32(ptbl.p) > ptbl.n) { seterr(err, errlen, "bad ptbl"); return NULL; }
-    uint32_t ncues = rd32(ptbl.p + 4), cb = rd32(ptbl.p);
+    if (ptbl.n < 8 || gemu_get_le32(ptbl.p) > ptbl.n) { seterr(err, errlen, "bad ptbl"); return NULL; }
+    uint32_t ncues = gemu_get_le32(ptbl.p + 4), cb = gemu_get_le32(ptbl.p);
     if (ncues > (ptbl.n - cb) / 4) ncues = (ptbl.n - cb) / 4;
     Wave *waves = calloc(ncues ? ncues : 1, sizeof *waves);
     if (!waves) { seterr(err, errlen, "out of memory"); return NULL; }
@@ -207,18 +203,18 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
     struct { Ck data; int bits; } *src = calloc(ncues ? ncues : 1, sizeof *src);
     if (!src) { free(waves); seterr(err, errlen, "out of memory"); return NULL; }
     for (uint32_t i = 0; i < ncues; i++) {
-        uint32_t off = rd32(ptbl.p + cb + 4 * i);
+        uint32_t off = gemu_get_le32(ptbl.p + cb + 4 * i);
         if (off + 12 > wvpl.n) continue;
         uint32_t at = off;
         char id[5], type[5];
         Ck wave, fmt, dat;
         if (!next_ck(wvpl.p, wvpl.n, &at, id, type, &wave) || strcmp(type, "wave")) continue;
         if (!find_ck(wave, "fmt ", &fmt) || !find_ck(wave, "data", &dat) || fmt.n < 16) continue;
-        uint16_t tag = rd16(fmt.p), chans = rd16(fmt.p + 2), bits = rd16(fmt.p + 14);
+        uint16_t tag = gemu_get_le16(fmt.p), chans = gemu_get_le16(fmt.p + 2), bits = gemu_get_le16(fmt.p + 14);
         if (tag != 1 || chans < 1 || (bits != 8 && bits != 16)) continue;   /* PCM only */
         uint32_t frame = chans * bits / 8;
         waves[i].len = dat.n / frame;
-        waves[i].rate = rd32(fmt.p + 4);
+        waves[i].rate = gemu_get_le32(fmt.p + 4);
         if (!find_ck(wave, "wsmp", &waves[i].wsmp)) waves[i].wsmp.n = 0;
         src[i].data = dat;
         src[i].bits = bits | chans << 8;
@@ -242,7 +238,7 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
         const uint8_t *p = src[i].data.p;
         waves[i].start = at;
         for (uint32_t k = 0; k < waves[i].len; k++, p += chans * bits / 8)
-            s[at++] = bits == 16 ? (int16_t)rd16(p) : (int16_t)((p[0] - 128) << 8);
+            s[at++] = bits == 16 ? (int16_t)gemu_get_le16(p) : (int16_t)((p[0] - 128) << 8);
     }
     free(src);
 
@@ -273,7 +269,7 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
         if (strcmp(type, "ins ")) continue;
         Ck insh, lrgn, info, inam;
         if (!find_ck(c, "insh", &insh) || insh.n < 12 || !find_ck(c, "lrgn", &lrgn)) continue;
-        uint32_t bank = rd32(insh.p + 4), prog = rd32(insh.p + 8) & 127;
+        uint32_t bank = gemu_get_le32(insh.p + 4), prog = gemu_get_le32(insh.p + 8) & 127;
         Sf2Preset *pr = &b->presets[b->npresets];
         pr->bank = (bank & 0x80000000u) ? 128 : (uint16_t)((bank >> 8) & 127);
         pr->program = (uint16_t)prog;
@@ -294,7 +290,7 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
             Ck rgnh, wlnk, wsmpc;
             if (!find_ck(r, "rgnh", &rgnh) || rgnh.n < 12 || !find_ck(r, "wlnk", &wlnk) || wlnk.n < 12)
                 continue;
-            uint32_t wi = rd32(wlnk.p + 8);
+            uint32_t wi = gemu_get_le32(wlnk.p + 8);
             if (wi >= ncues || !waves[wi].len) continue;
             const Wave *w = &waves[wi];
             Wsmp ws;
@@ -304,12 +300,12 @@ Sf2Bank *dls_load_mem(const void *data, size_t size, char *err, size_t errlen) {
 
             Sf2Zone *z = &b->zones[b->nzones];
             memset(z, 0, sizeof *z);
-            int klo = rd16(rgnh.p), khi = rd16(rgnh.p + 2), vlo = rd16(rgnh.p + 4), vhi = rd16(rgnh.p + 6);
+            int klo = gemu_get_le16(rgnh.p), khi = gemu_get_le16(rgnh.p + 2), vlo = gemu_get_le16(rgnh.p + 4), vhi = gemu_get_le16(rgnh.p + 6);
             z->lokey = (uint8_t)(klo > 127 ? 127 : klo); z->hikey = (uint8_t)(khi > 127 ? 127 : khi);
             z->lovel = (uint8_t)(vlo > 127 ? 127 : vlo); z->hivel = (uint8_t)(vhi > 127 ? 127 : vhi);
             if (z->hivel == 0) z->hivel = 127;   /* DLS 1 files leave it 0 at times */
             z->fixed_key = z->fixed_vel = -1;
-            z->exclusive_class = rd16(rgnh.p + 10);
+            z->exclusive_class = gemu_get_le16(rgnh.p + 10);
             z->start = w->start;
             z->end = w->start + w->len;
             z->loop_start = z->start; z->loop_end = z->end;

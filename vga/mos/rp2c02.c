@@ -328,14 +328,6 @@ static uint8_t oam_store(uint8_t addr, uint8_t val) {
     return (addr & 3u) == 2u ? (uint8_t)(val & 0xE3u) : val;
 }
 
-/* The DMA writes through OAMDATA: 256 bytes starting at OAMADDR. */
-void rp2c02_oam_dma(Rp2c02 *ppu, const uint8_t *page) {
-    for (int i = 0; i < 256; i++) {
-        uint8_t a = (uint8_t)(ppu->oamaddr + i);
-        ppu->oam[a] = oam_store(a, page[i]);
-    }
-}
-
 static bool rendering_enabled(const Rp2c02 *ppu) {
     return (ppu->ppumask & (PPUMASK_SHOW_BG | PPUMASK_SHOW_SPR)) != 0;
 }

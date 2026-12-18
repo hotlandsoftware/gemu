@@ -1,6 +1,7 @@
 #ifndef _WIN32
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#include "gemu/util.h"
 #include "chip8.h"
 #include "chip8_dev.h"
 #include "gemu/dev/device.h"
@@ -101,15 +102,10 @@ static size_t chip8_load_rom(uint8_t *mem, const char *path, char *errbuf, size_
 {
     if (path_ends_8o(path)) {
         /* Read source text */
-        FILE *fp = fopen(path, "rb");
-        if (!fp) { snprintf(errbuf, ebsz, "cannot open '%s'", path); return 0; }
-        fseek(fp, 0, SEEK_END); long fsz = ftell(fp); rewind(fp);
-        if (fsz <= 0) { fclose(fp); snprintf(errbuf, ebsz, "empty file"); return 0; }
-        char *src = malloc((size_t)fsz + 1);
-        if (!src) { fclose(fp); snprintf(errbuf, ebsz, "OOM"); return 0; }
-        if (fread(src, 1, (size_t)fsz, fp) != (size_t)fsz)
-            { free(src); fclose(fp); snprintf(errbuf, ebsz, "read error"); return 0; }
-        src[fsz] = '\0'; fclose(fp);
+        size_t fsz;
+        char *src = (char *)gemu_read_file(path, &fsz);   /* NUL-terminated */
+        if (!src) { snprintf(errbuf, ebsz, "cannot read '%s'", path); return 0; }
+        if (!fsz) { free(src); snprintf(errbuf, ebsz, "empty file"); return 0; }
 
         int max = CHIP8_MEM_SIZE - CHIP8_ROM_BASE;
         int n = octo_compile(src, mem + CHIP8_ROM_BASE, max, errbuf, (int)ebsz);

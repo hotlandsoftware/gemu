@@ -610,10 +610,6 @@ bool merced_external_pending(const Merced *m, uint8_t vector) {
     return ext_pending_test(m, vector);
 }
 
-void merced_set_tpr(Merced *m, uint64_t tpr) {
-    m->cr[CR_TPR] = tpr;
-}
-
 /* An external interrupt is eligible only when its priority class exceeds
  * cr.tpr.mic.  NT represents IRQL in the high nibble of the vector and
  * writes that value directly to CR.TPR; ignoring it permits a clock vector
@@ -3690,10 +3686,6 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
           (ps >= 16 && ps <= 28 && !(ps & 1))))
         return VHPT_MISS;
 
-    /* Only the implemented VA bits (MERCED_IMPL_VA_BITS) enter the hash,
-     * as on Merced: the unimplemented ones are copies of the top one. */
-    uint64_t payload = va & MERCED_IMPL_VA_MASK;
-    uint64_t hpn = payload >> ps;
     uint32_t rid = (uint32_t)((rr >> 8) & 0xFFFFFFull);
 
     if (long_format && size < 5)
@@ -4057,12 +4049,6 @@ static MercedStatus rse_load(Merced *m, uint64_t loadrs_bytes) {
 #define PAL_NO_INFO      ((uint64_t)-6)
 #define PAL_BEYOND_MAX   ((uint64_t)-8)
 #define PAL_NEXT_HIGHER  UINT64_C(1)
-
-/* Merced predates PAL_PREFETCH_VIS, PAL_LOGICAL_TO_PHYSICAL,
- * PAL_CACHE_SHARED_INFO and PAL_BRAND_INFO (SDM 245318-002 §11.8), so those
- * report NOT_IMPLEMENTED rather than inventing multi-core/brand answers a
- * single-thread Itanium cannot back up. */
-#define PAL_HAS_POST_MERCED 0
 
 /* Page sizes itr/itc can insert, and the extra 4 GiB size ptr can purge. */
 #define PAL_INSERTABLE_PS_MASK                                            \
@@ -4596,9 +4582,9 @@ static MercedStatus pal_dispatch(Merced *m) {
         r9 = tr_valid;
         break;
     }
-#if PAL_HAS_POST_MERCED
-    /* Placeholder: 0x29/0x2A/0x2B/0x112 would go here on a later part. */
-#endif
+    /* Merced predates these four (SDM 245318-002 §11.8), so they report
+     * NOT_IMPLEMENTED rather than inventing multi-core/brand answers a
+     * single-thread Itanium cannot back up. */
     case 0x29:                                  /* PAL_PREFETCH_VIS */
     case 0x2A:                                  /* PAL_LOGICAL_TO_PHYSICAL */
     case 0x2B:                                  /* PAL_CACHE_SHARED_INFO */
@@ -8490,21 +8476,6 @@ MercedStatus merced_run_fast(Merced *m, unsigned max_slots, unsigned *executed,
                              uint64_t stop_mask, uint64_t stop_value) {
     return merced_run_fast_range(m, max_slots, executed, stop_mask, stop_value,
                                  0, 0);
-}
-
-MercedStatus merced_run(Merced *m, unsigned max_slots, unsigned *executed) {
-    unsigned n = 0;
-    MercedStatus st = MERCED_OK;
-
-    while (n < max_slots) {
-        st = merced_step(m);
-        n++;
-        if (st != MERCED_OK)
-            break;
-    }
-    if (executed)
-        *executed = n;
-    return st;
 }
 
 /* ── Debug dump ──────────────────────────────────────────────────────────── */

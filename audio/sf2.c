@@ -6,6 +6,8 @@
  * rather than failing the whole bank where that is possible.
  */
 #include "sf2.h"
+#include "gemu/bytes.h"
+#include "gemu/util.h"
 #include "dls.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -54,18 +56,12 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...)
     va_end(ap);
 }
 
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
 /* Find sub-chunk `id` inside [p, p+n) (a chunk list). */
 static int find_chunk(const uint8_t *p, size_t n, const char *id, Chunk *out)
 {
     size_t off = 0;
     while (off + 8 <= n) {
-        uint32_t sz = rd32(p + off + 4);
+        uint32_t sz = gemu_get_le32(p + off + 4);
         size_t avail = n - off - 8;
         if (sz > avail) sz = (uint32_t)avail;          /* truncated: clamp */
         if (!memcmp(p + off, id, 4)) {
@@ -83,7 +79,7 @@ static int find_list(const uint8_t *p, size_t n, const char *type, Chunk *out)
 {
     size_t off = 0;
     while (off + 8 <= n) {
-        uint32_t sz = rd32(p + off + 4);
+        uint32_t sz = gemu_get_le32(p + off + 4);
         size_t avail = n - off - 8;
         if (sz > avail) sz = (uint32_t)avail;
         if (!memcmp(p + off, "LIST", 4) && sz >= 4 && !memcmp(p + off + 8, type, 4)) {
@@ -142,8 +138,8 @@ static int32_t parse_gens(const Chunk *gen, uint32_t first, uint32_t last,
     if (last > ngen) last = ngen;
     for (uint32_t i = first; i < last; i++) {
         const uint8_t *r = gen->p + i * 4;
-        uint16_t oper = rd16(r);
-        uint16_t amt = rd16(r + 2);
+        uint16_t oper = gemu_get_le16(r);
+        uint16_t amt = gemu_get_le16(r + 2);
         if (oper >= G_COUNT) continue;
         if (oper == G_KEYRANGE || oper == G_VELRANGE) {
             int lo = amt & 0xff, hi = amt >> 8;
@@ -194,12 +190,12 @@ static int zv_push(ZoneVec *v, const Sf2Zone *z)
 static int make_zone(Sf2Zone *z, const int32_t *g, const uint8_t *shdr,
                      uint32_t nsamples, int klo, int khi, int vlo, int vhi)
 {
-    uint32_t s_start = rd32(shdr + 20), s_end = rd32(shdr + 24);
-    uint32_t s_ls = rd32(shdr + 28), s_le = rd32(shdr + 32);
-    uint32_t s_rate = rd32(shdr + 36);
+    uint32_t s_start = gemu_get_le32(shdr + 20), s_end = gemu_get_le32(shdr + 24);
+    uint32_t s_ls = gemu_get_le32(shdr + 28), s_le = gemu_get_le32(shdr + 32);
+    uint32_t s_rate = gemu_get_le32(shdr + 36);
     uint8_t  s_pitch = shdr[40];
     int8_t   s_corr = (int8_t)shdr[41];
-    uint16_t s_type = rd16(shdr + 46);
+    uint16_t s_type = gemu_get_le16(shdr + 46);
 
     if (s_type & 0x8000) return 0;                /* ROM sample */
     memset(z, 0, sizeof *z);
@@ -290,7 +286,7 @@ Sf2Bank *sf2_load_mem(const void *data, size_t n, char *err, size_t errlen)
         seterr(err, errlen, "not a SoundFont 2 or DLS file");
         return NULL;
     }
-    size_t body = rd32(d + 4);
+    size_t body = gemu_get_le32(d + 4);
     if (body < 4) { seterr(err, errlen, "bad RIFF size"); return NULL; }
     if (body > n - 8) body = n - 8;
     const uint8_t *p = d + 12;
@@ -333,7 +329,7 @@ Sf2Bank *sf2_load_mem(const void *data, size_t n, char *err, size_t errlen)
     b->presets = calloc(nphdr - 1, sizeof *b->presets);
     if (!b->samples || !b->presets) goto oom;
     for (uint32_t i = 0; i < b->nsamples; i++)
-        b->samples[i] = (int16_t)rd16(smpl.p + i * 2);
+        b->samples[i] = (int16_t)gemu_get_le16(smpl.p + i * 2);
 
     ZoneVec zv = { 0 };
     for (uint32_t pi = 0; pi + 1 < nphdr; pi++) {
@@ -341,15 +337,15 @@ Sf2Bank *sf2_load_mem(const void *data, size_t n, char *err, size_t errlen)
         Sf2Preset *pr = &b->presets[b->npresets];
         memcpy(pr->name, ph, 20);
         pr->name[20] = 0;
-        pr->program = rd16(ph + 20);
-        pr->bank = rd16(ph + 22);
+        pr->program = gemu_get_le16(ph + 20);
+        pr->bank = gemu_get_le16(ph + 22);
         pr->zone_first = zv.n;
-        uint32_t bag0 = rd16(ph + 24), bag1 = rd16(ph + 38 + 24);
+        uint32_t bag0 = gemu_get_le16(ph + 24), bag1 = gemu_get_le16(ph + 38 + 24);
         if (bag1 > npbag - 1) bag1 = npbag - 1;   /* last pbag is terminal */
         GenSet pglobal;
         gen_zero(&pglobal);
         for (uint32_t bi = bag0; bi < bag1; bi++) {
-            uint32_t g0 = rd16(pbag.p + bi * 4), g1 = rd16(pbag.p + (bi + 1) * 4);
+            uint32_t g0 = gemu_get_le16(pbag.p + bi * 4), g1 = gemu_get_le16(pbag.p + (bi + 1) * 4);
             if (g1 > npgen) g1 = npgen;
             GenSet loc;
             gen_zero(&loc);
@@ -365,12 +361,12 @@ Sf2Bank *sf2_load_mem(const void *data, size_t n, char *err, size_t errlen)
             int pvlo = pz.v[G_VELRANGE] & 0xff, pvhi = pz.v[G_VELRANGE] >> 8;
 
             const uint8_t *ih = inst.p + ins * 22;
-            uint32_t ib0 = rd16(ih + 20), ib1 = rd16(ih + 22 + 20);
+            uint32_t ib0 = gemu_get_le16(ih + 20), ib1 = gemu_get_le16(ih + 22 + 20);
             if (ib1 > nibag - 1) ib1 = nibag - 1;
             GenSet iglobal;
             gen_defaults(&iglobal);
             for (uint32_t ii = ib0; ii < ib1; ii++) {
-                uint32_t h0 = rd16(ibag.p + ii * 4), h1 = rd16(ibag.p + (ii + 1) * 4);
+                uint32_t h0 = gemu_get_le16(ibag.p + ii * 4), h1 = gemu_get_le16(ibag.p + (ii + 1) * 4);
                 if (h1 > nigen) h1 = nigen;
                 GenSet il;
                 memset(&il, 0, sizeof il);
@@ -418,20 +414,14 @@ oom:
 
 Sf2Bank *sf2_load_file(const char *path, char *err, size_t errlen)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) { seterr(err, errlen, "cannot open %s", path); return NULL; }
-    long sz = -1;
-    if (!fseek(f, 0, SEEK_END)) sz = ftell(f);
-    if (sz <= 0 || fseek(f, 0, SEEK_SET)) {
-        fclose(f);
+    size_t len;
+    uint8_t *buf = gemu_read_file(path, &len);
+    if (!buf || !len) {
+        free(buf);
         seterr(err, errlen, "cannot read %s", path);
         return NULL;
     }
-    void *buf = malloc((size_t)sz);
-    if (!buf) { fclose(f); seterr(err, errlen, "out of memory"); return NULL; }
-    size_t got = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    Sf2Bank *b = sf2_load_mem(buf, got, err, errlen);
+    Sf2Bank *b = sf2_load_mem(buf, len, err, errlen);
     free(buf);
     return b;
 }

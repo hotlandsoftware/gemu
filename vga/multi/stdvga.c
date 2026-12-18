@@ -1,5 +1,6 @@
 /* QEMU's and Bochs's standard VGA PCI card (Bochs VBE); see stdvga.h. */
 #include "stdvga.h"
+#include "gemu/bytes.h"
 #include "bus/pci.h"
 
 #include <string.h>
@@ -20,16 +21,7 @@
 #define QEXT_SIZE       8u
 #define QEXT_LITTLE_ENDIAN 0x1e1e1e1eu
 
-static uint16_t get_le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t get_le32(const uint8_t *p) {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put_le32(uint8_t *p, uint32_t v) {
-    for (unsigned i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
-}
-
-static uint32_t command(const StdVga *s) { return get_le16(s->cfg + 0x04); }
+static uint32_t command(const StdVga *s) { return gemu_get_le16(s->cfg + 0x04); }
 static bool valid_len(unsigned len) { return len == 1 || len == 2 || len == 4 || len == 8; }
 /* An access of `len` bytes that nothing answers: all ones. */
 static uint64_t ones(unsigned len) { return len >= 8 ? ~UINT64_C(0) : (UINT64_C(1) << (8 * len)) - 1; }
@@ -186,13 +178,13 @@ static bool legacy_io(StdVga *s, bool write, uint16_t port, unsigned len, uint64
 /* ---- memory --------------------------------------------------------------- */
 
 static uint64_t bar_base(const StdVga *s, unsigned idx) {
-    return get_le32(s->cfg + 0x10 + 4 * idx) & ~(uint32_t)0xF;
+    return gemu_get_le32(s->cfg + 0x10 + 4 * idx) & ~(uint32_t)0xF;
 }
 
 static bool rom_present(const StdVga *s) { return s->rom && s->rom_len; }
 
 static bool rom_range(const StdVga *s, uint64_t *base) {
-    const uint32_t raw = get_le32(s->cfg + 0x30);
+    const uint32_t raw = gemu_get_le32(s->cfg + 0x30);
     if (!(command(s) & CMD_MEM) || !rom_present(s) || !(raw & 1u) || !(raw & 0xFFFFF800u))
         return false;
     *base = raw & 0xFFFFF800u;
@@ -328,13 +320,13 @@ static bool io_access(StdVga *s, bool write, uint16_t port, unsigned len, uint64
 static void cfg_poweron(StdVga *s) {
     uint8_t *c = s->cfg;
     memset(c, 0, sizeof s->cfg);
-    put_le16(c + 0x00, STDVGA_VENDOR_ID);
-    put_le16(c + 0x02, STDVGA_DEVICE_ID);
+    gemu_put_le16(c + 0x00, STDVGA_VENDOR_ID);
+    gemu_put_le16(c + 0x02, STDVGA_DEVICE_ID);
     c[0x08] = 0x02;                  /* revision, as QEMU's */
     c[0x0B] = 0x03;                  /* class: VGA-compatible display */
     c[0x10] = 0x08;                  /* BAR0: prefetchable memory */
-    put_le16(c + 0x2C, 0x1AF4);      /* subsystem: QEMU's */
-    put_le16(c + 0x2E, 0x1100);
+    gemu_put_le16(c + 0x2C, 0x1AF4);      /* subsystem: QEMU's */
+    gemu_put_le16(c + 0x2E, 0x1100);
 }
 
 static uint32_t bar_size(const StdVga *s, unsigned idx) {
@@ -348,16 +340,16 @@ static uint32_t bar_size(const StdVga *s, unsigned idx) {
 static void cfg_write(StdVga *s, unsigned reg, unsigned len, uint32_t val) {
     const unsigned dw = reg & ~3u, sh = 8 * (reg & 3u);
     const uint32_t m = (len >= 4 ? 0xFFFFFFFFu : ((1u << (8 * len)) - 1)) << sh;
-    const uint32_t nv = (get_le32(s->cfg + dw) & ~m) | ((val << sh) & m);
+    const uint32_t nv = (gemu_get_le32(s->cfg + dw) & ~m) | ((val << sh) & m);
     if (dw >= 0x10 && dw <= 0x24) {
         const uint32_t size = bar_size(s, (dw - 0x10) / 4);
         if (size)
-            put_le32(s->cfg + dw, (nv & ~(size - 1u)) | (get_le32(s->cfg + dw) & 0xFu));
+            gemu_put_le32(s->cfg + dw, (nv & ~(size - 1u)) | (gemu_get_le32(s->cfg + dw) & 0xFu));
         return;
     }
     if (dw == 0x30) {
         if (rom_present(s))
-            put_le32(s->cfg + 0x30, (nv & ~(STDVGA_ROM_BAR_SIZE - 1u) & 0xFFFFF800u) | (nv & 1u));
+            gemu_put_le32(s->cfg + 0x30, (nv & ~(STDVGA_ROM_BAR_SIZE - 1u) & 0xFFFFF800u) | (nv & 1u));
         return;
     }
     for (unsigned i = 0; i < len; i++) {

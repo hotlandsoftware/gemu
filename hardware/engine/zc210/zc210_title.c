@@ -12,6 +12,7 @@
  * libretro's ZC, a file's written whenever one's registered, copied,
  * deleted or saved.
  */
+#include "gemu/util.h"
 #include "zc210_int.h"
 #include <stdio.h>
 #include <string.h>
@@ -198,15 +199,10 @@ static void write_saves(void)
     if (f) {
         bool ok = fwrite(b.p, 1, b.n, f) == b.n;
         ok = fclose(f) == 0 && ok;
-        if (ok) {
-#ifdef _WIN32
-            remove(save_path);
-#endif
-            if (rename(tmp, save_path) != 0)
-                remove(tmp);
-        } else {
+        if (ok)
+            gemu_replace_file(tmp, save_path);
+        else
             remove(tmp);
-        }
     }
     free(b.p);
 }

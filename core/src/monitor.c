@@ -27,8 +27,6 @@
 #  define STDIN_FILENO 0
 #  define STDOUT_FILENO 1
 #  define STDERR_FILENO 2
-#  define strcasecmp   _stricmp
-#  define strncasecmp  _strnicmp
 #  define INVALID_SOCK   INVALID_SOCKET
 #  define sock_close(s)  closesocket(s)
 #  ifndef MSG_NOSIGNAL
@@ -683,10 +681,6 @@ void gemu_monitor_pause(GemuMonitor *mon) {
     pthread_mutex_lock(&mon->lock);
     mon->paused = true;
     pthread_mutex_unlock(&mon->lock);
-}
-
-void gemu_monitor_enqueue_reset(GemuMonitor *mon) {
-    if (mon) enqueue_entry(mon, MON_ENTRY_CMD, GEMU_MON_RESET, NULL, false);
 }
 
 void gemu_monitor_enqueue_quit(GemuMonitor *mon) {

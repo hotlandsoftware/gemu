@@ -1,5 +1,6 @@
 /* PCI expansion ROM helpers (see pci_rom.h). */
 #include "pci_rom.h"
+#include "gemu/util.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -7,26 +8,8 @@
 #include <string.h>
 
 uint8_t *pci_rom_load(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f || fseek(f, 0, SEEK_END) != 0) {
-        if (f) {
-            fclose(f);
-        }
-        return NULL;
-    }
-    long size = ftell(f);
-    if (size <= 0 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    uint8_t *rom = malloc((size_t)size);
-    if (!rom || fread(rom, 1, (size_t)size, f) != (size_t)size) {
-        free(rom);
-        fclose(f);
-        return NULL;
-    }
-    fclose(f);
-    *len = (size_t)size;
+    uint8_t *rom = gemu_read_file(path, len);
+    if (rom && !*len) { free(rom); return NULL; }   /* an empty file is no ROM */
     return rom;
 }
 

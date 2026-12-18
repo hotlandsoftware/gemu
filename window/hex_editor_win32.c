@@ -86,7 +86,7 @@ static int format_hex_line(char *out, size_t out_sz,
                          "%02X%s", bytes[i], (i == 7) ? "  " : " ");
         else
             p += snprintf(p, out_sz - (size_t)(p - out),
-                         "  %s", (i == 7) ? " " : " ");
+                         "  %s", (i == 7) ? "  " : " ");
     }
     if (p > out && p[-1] == ' ') p--;
     p += snprintf(p, out_sz - (size_t)(p - out), " ");

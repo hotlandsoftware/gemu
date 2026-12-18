@@ -17,7 +17,6 @@ typedef struct {
 } Cpu;
 
 Mos6502 *gemu_mos6502(GemuDevice *d) { return &((Cpu *)d->priv)->cpu; }
-GemuExecutor *gemu_mos6502_executor(GemuDevice *d) { return ((Cpu *)d->priv)->exec; }
 GemuMos6502End gemu_mos6502_ended(GemuDevice *d) { return ((Cpu *)d->priv)->ended; }
 
 static void nmi_in(void *ud, int idx, bool level) {
