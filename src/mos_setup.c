@@ -696,24 +696,12 @@ int mos_setup(int argc, char *argv[]) {
     cfg.display_scale = args.display_scale;
     cfg.no_shutdown   = args.no_shutdown;
 
-    if ((cfg.machine == MOS_MACHINE_APPLE1 ||
-         cfg.machine == MOS_MACHINE_NES ||
-         cfg.machine == MOS_MACHINE_KIM1 ||
-         cfg.machine == MOS_MACHINE_5CLOWN ||
-         cfg.machine == MOS_MACHINE_MAGICFLY ||
-         cfg.machine == MOS_MACHINE_UM6578 ||
-         cfg.machine == MOS_MACHINE_ATARI400 ||
-         cfg.machine == MOS_MACHINE_ATARI2600)
-        && !args.vnc_addr && !args.display_explicit) {
-#ifdef GEMU_GTK
-        bool um6578_mouse = cfg.machine == MOS_MACHINE_UM6578 &&
-                            cfg.n_ports > 0 &&
-                            cfg.ports[0] == NES_DEVICE_MOUSE;
-        cfg.display_type = um6578_mouse ? gemu_display_default_window() : GEMU_DISPLAY_GTK;
-#else
+    /* (the default display is gemu_args_parse()'s: GTK in a GTK build) -
+     * but the UM6578's mouse wants the platform window */
+    if (cfg.machine == MOS_MACHINE_UM6578 && cfg.n_ports > 0 &&
+        cfg.ports[0] == NES_DEVICE_MOUSE &&
+        cfg.display_type == GEMU_DISPLAY_GTK && !args.display_explicit)
         cfg.display_type = gemu_display_default_window();
-#endif
-    }
 
     if (cfg.machine == MOS_MACHINE_NES) {
         if (!cfg.devices_none && cfg.n_ports == 0) {

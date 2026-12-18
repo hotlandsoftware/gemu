@@ -98,9 +98,11 @@ bool gemu_args_parse(int argc, char **argv,
                      const GemuArgsDef *def, GemuArgs *out,
                      int *rem_argc, char **rem_argv);
 
-/* The window a machine opens when -display doesn't name one: the native
- * Win32 one on Windows (SDL's only with -display sdl), SDL's elsewhere.
- * gemu_args_parse() already gives it in place of a default of SDL. */
+/* The platform's own window: the native Win32 one on Windows (SDL's only
+ * with -display sdl), macOS's on macOS, SDL's elsewhere.  It's the default
+ * display - but GTK is, in a GTK build, where the family takes it - and
+ * where GTK's can't open.  gemu_args_parse() gives the default in place of
+ * a default of SDL. */
 GemuDisplayType gemu_display_default_window(void);
 
 /*

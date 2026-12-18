@@ -2,6 +2,7 @@
 #include "gemu_display_priv.h"
 #include "gemu/video.h"
 #include "gemu/gtk_menu.h"
+#include "gemu/sdl_dll.h"
 #include <gtk/gtk.h>
 #include <gdk/gdk.h>
 #include <SDL2/SDL.h>
@@ -559,6 +560,11 @@ static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
 }
 
 /* ── Create ──────────────────────────────────────────────────────────────── */
+
+bool gemu_display_gtk_available(void) {
+    /* (gtk_init_check() is what GTK's window calls first anyway) */
+    return !gemu_gtk_dll_missing(true) && gtk_init_check(NULL, NULL);
+}
 
 GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     char initial_title[200];

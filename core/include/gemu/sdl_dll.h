@@ -6,6 +6,10 @@
  * the native window (-display win32) and plays audio with waveOut.  With
  * `tell`, the first call that finds it missing also says so, in a message
  * box; the display choice asks that way, audio quietly.
+ *
+ * GTK builds for Windows load GTK's DLLs on first use too (GEMU_DELAY_GTK):
+ * gemu_gtk_dll_missing() is true when one won't load, and gemu then opens
+ * the native window in place of -display gtk.  Both: core/src/win32_delayload.c.
  */
 #include <stdbool.h>
 
@@ -13,4 +17,10 @@
 bool gemu_sdl_dll_missing(bool tell);
 #else
 static inline bool gemu_sdl_dll_missing(bool tell) { (void)tell; return false; }
+#endif
+
+#ifdef GEMU_DELAY_GTK
+bool gemu_gtk_dll_missing(bool tell);
+#else
+static inline bool gemu_gtk_dll_missing(bool tell) { (void)tell; return false; }
 #endif

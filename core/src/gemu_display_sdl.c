@@ -1,5 +1,6 @@
 #include "gemu_display_priv.h"
 #include "gemu/video.h"
+#include "gemu/sdl_dll.h"
 #include <SDL2/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1129,6 +1130,13 @@ static GemuDisplay *sdl_create(const GemuDisplayConfig *cfg, bool native_bar) {
 
 GemuDisplay *gemu_display_sdl_create(const GemuDisplayConfig *cfg) {
     return sdl_create(cfg, false);
+}
+
+bool gemu_display_sdl_available(void) {
+    if (gemu_sdl_dll_missing(true)) return false;            /* Windows: SDL2.dll */
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) return false;  /* no display server */
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return true;
 }
 
 #ifdef __APPLE__

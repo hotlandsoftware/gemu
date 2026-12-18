@@ -62,7 +62,10 @@ Run `./bin/gemu -M ?` for the full sorted list. Key entries:
 - `-tape [ADDR:]FILE` - load cassette tape (KIM-1, COSMAC VIP)
 - `-fda FILE` / `-drive file=FILE` - floppy image (5150 diskette, Famicom Disk System, Atari 810)
 - `-m SIZE` - RAM size (e.g. `32K`, `1M`)
-- `-display TYPE` - sdl | gtk | curses | none (also win32 on Windows, mac on macOS: the defaults there)
+- `-display TYPE` - sdl | gtk | curses | none (also win32 on Windows, mac on macOS).  Default:
+  gtk in a GTK build (where the family has it), else win32/mac/sdl.  A window that can't
+  open (toolkit missing, no display server) falls back to the platform's, then none
+  (`gemu_args_parse()`), so machines only see the display in use.
 - `-scale N` - window scale factor
 
 ---

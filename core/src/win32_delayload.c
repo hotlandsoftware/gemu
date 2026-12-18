@@ -7,6 +7,12 @@
  * (SDL_Init, SDL_GetTicks, ...) get the stand-ins below, through the
  * delay-load helper's failure hook.
  *
+ * GTK builds load GTK's DLLs on first use the same way (GEMU_DELAY_GTK;
+ * configure lists them in build/delayload/gtk_dlls.inc).
+ * gemu_gtk_dll_missing() says whether they load; if not, -display gtk
+ * becomes the native window (gemu_args_parse()) and the Machine Manager
+ * doesn't open.  Nothing calls GTK before asking, so there are no stand-ins.
+ *
  * The 32-bit builds load ws2_32.dll (Winsock 2) on first use as well
  * (GEMU_DELAY_WS2): Windows 95 has it only with the Winsock 2 update.
  * Without it, wsock32.dll (Winsock 1.1, in every 95) is used in its place:
@@ -38,44 +44,60 @@ static void report(const char *msg, const char *detail, UINT icon) {
     MessageBoxA(NULL, msg, "GEMU", MB_OK | icon);
 }
 
+#if defined(GEMU_DELAY_SDL) || defined(GEMU_DELAY_GTK)
+/* Whether a toolkit's DLLs load: tried once, whichever thread asks first
+ * (InitOnce* would need Vista), and kept loaded - the delay-load helper
+ * finds them there. */
+typedef struct {
+    const char *const *dlls;
+    size_t             n;
+    const char        *what;      /* "SDL", "GTK": for the message */
+    volatile LONG      state;     /* 0 not yet, 1 probing, 2 done */
+    const char        *missing;   /* the first that wouldn't load, or NULL */
+    DWORD              error;
+    volatile LONG      told;
+} DllProbe;
+
+static bool dlls_missing(DllProbe *p, bool tell) {
+    if (p->state != 2) {
+        if (InterlockedCompareExchange(&p->state, 1, 0) != 0) {
+            while (p->state != 2) Sleep(0);
+        } else {
+            for (size_t i = 0; i < p->n && !p->missing; i++)
+                if (!LoadLibraryA(p->dlls[i])) {
+                    p->missing = p->dlls[i];
+                    p->error = GetLastError();
+                }
+            InterlockedExchange(&p->state, 2);
+        }
+    }
+    if (p->missing && tell && !InterlockedExchange(&p->told, 1)) {
+        char msg[64], detail[200];   /* which: for stderr only */
+        snprintf(msg, sizeof(msg), "%s could not be loaded!", p->what);
+        snprintf(detail, sizeof(detail), " (%s, error %lu)", p->missing, (unsigned long)p->error);
+        report(msg, detail, MB_ICONWARNING);
+    }
+    return p->missing != NULL;
+}
+#endif
+
+#ifdef GEMU_DELAY_GTK
+static const char *const gtk_dlls[] = {
+#include "delayload/gtk_dlls.inc"
+};
+static DllProbe gtk_probe = { gtk_dlls, sizeof(gtk_dlls) / sizeof(gtk_dlls[0]), "GTK" };
+
+bool gemu_gtk_dll_missing(bool tell) { return dlls_missing(&gtk_probe, tell); }
+#endif
+
 #ifdef GEMU_DELAY_SDL
 #include <SDL2/SDL.h>
 #include "gemu/video_win32.h"
 
-static volatile LONG probe_state;   /* 0 not yet, 1 probing, 2 done */
-static const char *missing_dll;     /* the first that wouldn't load, or NULL */
-static DWORD missing_error;
-static volatile LONG told;
+static const char *const sdl_dlls[] = { "SDL2.dll", "SDL2_ttf.dll" };
+static DllProbe sdl_probe = { sdl_dlls, sizeof(sdl_dlls) / sizeof(sdl_dlls[0]), "SDL" };
 
-/* Once, whichever thread asks first (InitOnce* would need Vista) */
-static void probe(void) {
-    if (probe_state == 2) return;
-    if (InterlockedCompareExchange(&probe_state, 1, 0) != 0) {
-        while (probe_state != 2) Sleep(0);
-        return;
-    }
-    static const char *const dlls[] = { "SDL2.dll", "SDL2_ttf.dll" };
-    for (size_t i = 0; i < sizeof(dlls) / sizeof(dlls[0]); i++) {
-        /* kept loaded: the delay-load helper finds it there */
-        if (!LoadLibraryA(dlls[i])) {
-            missing_dll = dlls[i];
-            missing_error = GetLastError();
-            break;
-        }
-    }
-    InterlockedExchange(&probe_state, 2);
-}
-
-bool gemu_sdl_dll_missing(bool tell) {
-    probe();
-    if (missing_dll && tell && !InterlockedExchange(&told, 1)) {
-        char detail[200];   /* which, for stderr only */
-        snprintf(detail, sizeof(detail), " (%s, error %lu)",
-                 missing_dll, (unsigned long)missing_error);
-        report("SDL could not be loaded!", detail, MB_ICONWARNING);
-    }
-    return missing_dll != NULL;
-}
+bool gemu_sdl_dll_missing(bool tell) { return dlls_missing(&sdl_probe, tell); }
 
 /* ── Stand-ins: SDL without SDL2.dll ─────────────────────────────────────── */
 
@@ -171,7 +193,12 @@ static const struct { const char *name; void (*fn)(void); } standins[] = {
 #undef S
 };
 
+/* SDL2_image.dll gives only the SDL window's icon: without it, no icon */
+static SDL_Surface *img_load(const char *file) { (void)file; return NULL; }
+
 static FARPROC standin(const char *dll, const char *fn) {
+    if (fn && _stricmp(dll, "SDL2_image.dll") == 0)
+        return strcmp(fn, "IMG_Load") == 0 ? (FARPROC)(void (*)(void))img_load : NULL;
     if (!fn || !gemu_sdl_dll_missing(false) ||
         (_stricmp(dll, "SDL2.dll") != 0 && _stricmp(dll, "SDL2_ttf.dll") != 0))
         return NULL;
@@ -269,7 +296,7 @@ static FARPROC WINAPI delay_load_failed(unsigned notify, PDelayLoadInfo info) {
     DWORD error = info ? info->dwLastError : 0;
     if (notify == dliFailGetProc && info && info->hmodCur == GetModuleHandleW(NULL)) {
         notify = dliFailLoadLib;              /* missing, and no stand-in for this one */
-        error = missing_error;
+        error = sdl_probe.error;
     }
 #else
     DWORD error = info ? info->dwLastError : 0;

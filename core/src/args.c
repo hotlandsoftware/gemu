@@ -4,7 +4,6 @@
 #include "gemu/gemu_display.h"
 #include "gemu/vnc.h"
 #include "gemu/drive.h"
-#include "gemu/sdl_dll.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,14 +22,14 @@ typedef struct { GemuDisplayType type; const char *name; const char *desc; } Dis
 
 static const DispEntry display_table[] = {
     { GEMU_DISPLAY_SDL,    "sdl",    "SDL2 windowed display (hardware-accelerated)" },
-    { GEMU_DISPLAY_GTK,    "gtk",    "GTK3 windowed display with menu bar" },
+    { GEMU_DISPLAY_GTK,    "gtk",    "GTK3 windowed display" },
     { GEMU_DISPLAY_CURSES, "curses", "ncurses terminal (half-block Unicode characters)" },
-    { GEMU_DISPLAY_NONE,   "none",   "Headless - no display output (pair with -vnc)" },
+    { GEMU_DISPLAY_NONE,   "none",   "Headless (no display)" },
 #ifdef _WIN32
-    { GEMU_DISPLAY_WIN32,  "win32",  "Native Win32 window with menu bar (the default)" },
+    { GEMU_DISPLAY_WIN32,  "win32",  "Native Win32 window" },
 #endif
 #ifdef __APPLE__
-    { GEMU_DISPLAY_MAC,    "mac",    "SDL2 window with macOS integrations (the default)" },
+    { GEMU_DISPLAY_MAC,    "mac",    "SDL2 window with macOS integrations" },
 #endif
 };
 #define N_DISPLAYS (int)(sizeof(display_table) / sizeof(display_table[0]))
@@ -300,14 +299,57 @@ static void list_devices(const char *kind, const GemuDevDesc *devs, int n) {
     gemu_print_table(heading, devs, n);
 }
 
-static void list_displays(unsigned mask) {
-    /* Build a temporary table of only the supported entries */
-    GemuDevDesc tmp[N_DISPLAYS];
-    int n = 0;
-    for (int i = 0; i < N_DISPLAYS; i++)
-        if (mask & GEMU_DISP_F(display_table[i].type))
-            tmp[n++] = (GemuDevDesc){ display_table[i].name, display_table[i].desc };
+/* The display a machine gets without -display: GTK in a GTK build (where
+ * the family takes it), else the platform's own window. */
+static GemuDisplayType default_display(unsigned mask) {
+#ifdef GEMU_GTK
+    if (mask & GEMU_DISP_F(GEMU_DISPLAY_GTK)) return GEMU_DISPLAY_GTK;
+#endif
+    return gemu_display_default_window();
+}
 
+static const char *display_name(GemuDisplayType type) {
+    for (int i = 0; i < N_DISPLAYS; i++)
+        if (display_table[i].type == type) return display_table[i].name;
+    return "?";
+}
+
+/* The display to use for `type`: itself if its window can open here, else
+ * - GTK or SDL missing, or no display server - the platform's own window
+ * (it goes wherever SDL's does, display_mask()), else none, said on stderr.
+ * Machines only ever see the one that works, so their tool windows (hex
+ * editor, Game Genie) match it. */
+static GemuDisplayType usable_display(GemuDisplayType type) {
+    while (!gemu_display_available(type)) {
+        GemuDisplayType next = GEMU_DISPLAY_NONE;
+        if (type == GEMU_DISPLAY_GTK)
+            next = gemu_display_default_window();
+#ifdef _WIN32
+        else if (type == GEMU_DISPLAY_SDL)
+            next = GEMU_DISPLAY_WIN32;
+#endif
+        fprintf(stderr, "gemu: the %s display can't be opened here; using %s\n",
+                display_name(type), next == GEMU_DISPLAY_NONE ? "no display" : display_name(next));
+        type = next;
+    }
+    return type;
+}
+
+static void list_displays(unsigned mask) {
+    /* the supported entries, the default one marked */
+    GemuDevDesc tmp[N_DISPLAYS];
+    static char marked[128];
+    GemuDisplayType dflt = default_display(mask);
+    int n = 0;
+    for (int i = 0; i < N_DISPLAYS; i++) {
+        if (!(mask & GEMU_DISP_F(display_table[i].type))) continue;
+        const char *desc = display_table[i].desc;
+        if (display_table[i].type == dflt) {
+            snprintf(marked, sizeof marked, "%s (default)", desc);
+            desc = marked;
+        }
+        tmp[n++] = (GemuDevDesc){ display_table[i].name, desc };
+    }
     gemu_print_table("Available display backends", tmp, n);
 }
 
@@ -746,12 +788,9 @@ bool gemu_args_parse(int argc, char **argv,
         out->display_type = GEMU_DISPLAY_NONE;
 
     if (out->display_type == GEMU_DISPLAY_SDL && !out->display_explicit)
-        out->display_type = gemu_display_default_window();
+        out->display_type = default_display(display_mask(def->display_mask));
 
-    /* -display sdl without SDL2.dll: the native window in its place (it
-     * goes wherever SDL's does, display_mask()) */
-    if (out->display_type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
-        out->display_type = GEMU_DISPLAY_WIN32;
+    out->display_type = usable_display(out->display_type);
 
     /* -display curses owns the terminal: its keys come from stdin and its
      * picture fills the screen, so a monitor there would take keystrokes

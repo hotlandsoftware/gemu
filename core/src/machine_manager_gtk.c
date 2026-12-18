@@ -34,6 +34,7 @@
 #include "gemu/args.h"
 #include "gemu/gemu.h"
 #include "gemu/util.h"
+#include "gemu/sdl_dll.h"
 #include "gemu/sha256.h"
 #include "gemu/screendump.h"
 #include <glib/gstdio.h>
@@ -3421,7 +3422,7 @@ bool gemu_machine_manager_run(const char *prog) {
     /* GTK would otherwise switch the C library to the user's locale for the
      * whole run, and with it how every machine parses "1.5" */
     gtk_disable_setlocale();
-    if (!gtk_init_check(NULL, NULL)) return false;
+    if (gemu_gtk_dll_missing(true) || !gtk_init_check(NULL, NULL)) return false;
 
     Manager mg = { .prog = prog,
                    .vms = g_ptr_array_new_with_free_func((GDestroyNotify)vm_free),

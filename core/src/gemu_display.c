@@ -350,6 +350,24 @@ static GemuDisplay *create_backend(GemuDisplayType type,
 /* The backend for `type`, plus VNC when -vnc was given (QEMU-style: VNC
  * works with every machine and display, and -display none -vnc gives a
  * VNC-only display).  NULL for -display none without VNC. */
+bool gemu_display_available(GemuDisplayType type) {
+    switch (type) {
+    case GEMU_DISPLAY_SDL:
+#ifdef __APPLE__
+    case GEMU_DISPLAY_MAC:       /* SDL's window, with the macOS menu bar */
+#endif
+        return gemu_display_sdl_available();
+    case GEMU_DISPLAY_GTK:
+#ifdef GEMU_GTK
+        return gemu_display_gtk_available();
+#else
+        return false;
+#endif
+    default:
+        return true;
+    }
+}
+
 GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg) {
     if (type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))

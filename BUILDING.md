@@ -35,6 +35,8 @@ python configure && ninja
 ```
 `mingw-w64-x86_64-SDL2_ttf`, `mingw-w64-x86_64-SDL2_image`, `mingw-w64-x86_64-libzip`, `mingw-w64-x86_64-gtk3` and `mingw-w64-x86_64-libepoxy` are optional, for VT100/window-icon/`-rom FILE.zip`/GTK support.
 
+SDL's and GTK's DLLs are loaded on first use: gemu starts without them, says which is missing, and opens the native Win32 window instead (`libepoxy-0.dll` is the exception: a GTK build needs it beside gemu.exe).
+
 The 64-bit executable requires Windows XP Professional x64 Edition RTM or higher.
 
 From Linux, `tools/build-windows.sh` cross-compiles with MinGW-w64 and makes the zips the nightly builds have:

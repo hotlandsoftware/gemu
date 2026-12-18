@@ -12,9 +12,9 @@ Options:
   --enable-gtk         build GTK3 UI (default: no)
   --disable-sdl        do not link SDL2 (rarely useful)
   --disable-ttf        skip SDL2_ttf
-  --no-delay-load-sdl  Windows: import SDL2.dll and SDL2_ttf.dll as usual, so
-                       gemu.exe won't start without them (default: they're
-                       loaded on first use)
+  --no-delay-load-sdl  Windows: import SDL2.dll and SDL2_ttf.dll (and GTK's
+                       DLLs) as usual, so gemu.exe won't start without them
+                       (default: they're loaded on first use)
   --disable-crypto     skip OpenSSL
   --nosse-runtime=DIR  the mingw-w64 runtime and winpthreads (static) built
                        without SSE in DIR, for --enable-crtdll, and the
@@ -539,15 +539,17 @@ def die(msg):
     sys.exit(1)
 
 def delay_load(ld_parts, names, out_dir, cross, cc):
-    """Windows: link the DLLs `names` (SDL2, SDL2_ttf) delay-loaded - each
+    """Windows: link the DLLs `names` (SDL2, SDL2_ttf; GTK's) delay-loaded - each
     is loaded on its first call, not when gemu.exe starts, so gemu.exe
     starts without it (-display win32 needs none; core/src/win32_delayload.c
     says what's missing if a call needs it).  Each -lNAME's functions (from
     its import library) go into a .def; with GNU ld, dlltool -y makes a
     delay-import library of it, and lld (llvm-mingw) is given an import
     library of its own dlltool's (it can't delay the GNU-style one SDL's
-    package has) and --delayload.  Returns the new ld_parts and the names
-    done."""
+    package has) and --delayload.  The DLL is the one the import library
+    names (dlltool -I: libgtk-3.dll.a is libgtk-3-0.dll), and only its
+    functions go in - data can't be delay-loaded.  Returns the new ld_parts
+    and {name: DLL} for the names done."""
     lld = '--delayload' in (run([cc, '-Wl,--help']) or '')
     nm = f'{cross}-nm' if cross else 'nm'
     dlltool = f'{cross}-dlltool' if cross else 'dlltool'
@@ -556,15 +558,19 @@ def delay_load(ld_parts, names, out_dir, cross, cc):
         return ld_parts, []
     dirs = [p[2:] for p in ld_parts if p.startswith('-L')]
     x86_32 = re.match(r'i[3-6]86-', run([cc, '-dumpmachine']) or '') is not None
-    done = []
+    done = {}
     for name in names:
         if f'-l{name}' not in ld_parts:
             continue
         implib = next((os.path.join(d, f'lib{name}.dll.a') for d in dirs
                        if os.path.isfile(os.path.join(d, f'lib{name}.dll.a'))), None)
         syms = run([nm, '-g', implib]) if implib else None
-        funcs = sorted({line.split()[-1][len('__imp_'):] for line in (syms or '').splitlines()
-                        if ' I __imp_' in line})
+        imps = {line.split()[-1][len('__imp_'):] for line in (syms or '').splitlines()
+                if ' I __imp_' in line}
+        thunks = {line.split()[-1] for line in (syms or '').splitlines() if ' T ' in line}
+        funcs = sorted(imps & thunks)    # (a data export has no thunk)
+        dll = ((run([dlltool, '-I', implib]) if implib else None) or '').strip() \
+              or f'{name}.dll'
         if x86_32:   # 32-bit x86 C names carry a '_' that a .def leaves off
             funcs = [f[1:] if f.startswith('_') else f for f in funcs]
         if not funcs:
@@ -574,19 +580,30 @@ def delay_load(ld_parts, names, out_dir, cross, cc):
         deffile = os.path.join(out_dir, f'{name}.def')
         delaylib = os.path.join(out_dir, f'lib{name}.delay.a')
         with open(deffile, 'w') as f:
-            f.write(f'LIBRARY {name}.dll\nEXPORTS\n' + ''.join(f'  {s}\n' for s in funcs))
+            # (quoted when it has more dots than ".dll", as libglib-2.0-0.dll
+            # does: unquoted, dlltool makes an empty library of it)
+            lib = f'"{dll}"' if dll.count('.') > 1 else dll
+            f.write(f'LIBRARY {lib}\nEXPORTS\n' + ''.join(f'  {s}\n' for s in funcs))
         try:
-            subprocess.run([dlltool, '-d', deffile, '-D', f'{name}.dll',
+            subprocess.run([dlltool, '-d', deffile, '-D', dll,
                             '-l' if lld else '-y', delaylib],
                            check=True, stderr=subprocess.DEVNULL)
         except (subprocess.CalledProcessError, FileNotFoundError):
-            print(f'  ({dlltool} failed - {name}.dll linked as usual)')
+            print(f'  ({dlltool} failed - {dll} linked as usual)')
             continue
         ld_parts = [delaylib if p == f'-l{name}' else p for p in ld_parts]
         if lld:
-            ld_parts.append(f'-Wl,--delayload={name}.dll')
-        done.append(name)
+            ld_parts.append(f'-Wl,--delayload={dll}')
+        done[name] = dll
     return ld_parts, done
+
+# GTK's libraries (pkg-config gtk+-3.0) a Windows GTK build loads on first
+# use, so it starts - and falls back to -display win32 - without them.  The
+# system DLLs, zlib (libzip has it too) and libepoxy (its GL calls are
+# exported as variables, which can't be delay-loaded) are linked as usual.
+GTK_DELAY_LIBS = ['gtk-3', 'gdk-3', 'pangocairo-1.0', 'pangowin32-1.0', 'pango-1.0',
+                  'cairo-gobject', 'cairo', 'harfbuzz', 'gdk_pixbuf-2.0', 'atk-1.0',
+                  'gio-2.0', 'gobject-2.0', 'glib-2.0', 'intl']
 
 # ── Data-file generation ───────────────────────────────────────────────────────
 
@@ -1388,15 +1405,27 @@ def main():
             # (user32, pulled in by the existing SDL File-menu code, is).
             ld_parts += ['-lcomctl32', '-lgdi32']
         if args.sdl and not args.static and args.delay_sdl:
-            ld_parts, delayed = delay_load(ld_parts, ['SDL2', 'SDL2_ttf'],
+            ld_parts, delayed = delay_load(ld_parts, ['SDL2', 'SDL2_ttf', 'SDL2_image'],
                                            os.path.join(build_dir, 'delayload'), args.cross,
                                            args.cc)
-            check(f'delay-loading {" and ".join(n + ".dll" for n in delayed) or "SDL DLLs"}',
+            check(f'delay-loading {" and ".join(delayed.values()) or "SDL DLLs"}',
                   bool(delayed))
             if 'SDL2' in delayed:
                 # without SDL2.dll, gemu says so and opens -display win32
                 # (core/src/win32_delayload.c)
                 unified_cflags += ' -DGEMU_DELAY_SDL'
+        if want_gtk and not args.static and args.delay_sdl:
+            # GTK's DLLs too: without them gemu says so and opens the
+            # native window in place of -display gtk
+            # (core/src/win32_delayload.c checks build/delayload/gtk_dlls.inc's)
+            ld_parts, delayed = delay_load(ld_parts, GTK_DELAY_LIBS,
+                                           os.path.join(build_dir, 'delayload'), args.cross,
+                                           args.cc)
+            if check('delay-loading GTK\'s DLLs', 'gtk-3' in delayed):
+                with open(os.path.join(build_dir, 'delayload', 'gtk_dlls.inc'), 'w') as f:
+                    f.write('/* generated by configure: GTK\'s DLLs, loaded on first use */\n'
+                            + ''.join(f'"{d}",\n' for d in delayed.values()))
+                unified_cflags += ' -DGEMU_DELAY_GTK'
         # 32-bit: ws2_32.dll (Winsock 2) loaded on first use too - Windows
         # 95 has it only with the Winsock 2 update; without it the hook in
         # core/src/win32_delayload.c gives wsock32.dll (Winsock 1.1, which

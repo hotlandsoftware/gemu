@@ -130,6 +130,11 @@ GemuDisplayType gemu_display_type(const GemuDisplay *d);
  * Machines that skip display work when headless should test this rather
  * than comparing against GEMU_DISPLAY_NONE. */
 bool         gemu_display_wanted(GemuDisplayType type);
+/* Whether a `type` window can open here: its toolkit loads and starts (on
+ * Linux, a display server answers).  True for displays that need nothing
+ * (none, curses, the native Win32 window).  gemu_args_parse() asks, and
+ * falls back, before a machine sees the display. */
+bool         gemu_display_available(GemuDisplayType type);
 void         gemu_display_destroy(GemuDisplay *d);
 
 /* ── Per-frame I/O ───────────────────────────────────────────────────────── */
