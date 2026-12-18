@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 
 /* ── Interrupts and timer ────────────────────────────────────────────────── */
 
@@ -332,7 +333,7 @@ static bool generic_board_state(Z80GenericState *s, GemuDevice *d) {
 static uint64_t generic_insns(const Z80GenericState *s) { return gemu_z80_insns(s->core->cpu); }
 
 static void generic_end_run(Z80GenericState *s, bool done) {
-    if (s->core) gemu_z80_end_run(s->core->cpu, done ? GEMU_Z80_DONE : GEMU_Z80_STOPPED);
+    if (s->core) gemu_z80_end_run(s->core->cpu, done ? GEMU_CPU_DONE : GEMU_CPU_STOPPED);
 }
 static bool hook_stop_before(void *ud) {
     Z80GenericState *s = ud;
@@ -347,7 +348,7 @@ static bool hook_step_done(void *ud) {
  * breakpoints are set; the program's end and watchpoints end a run from
  * inside the instruction. */
 static void generic_set_hooks(Z80GenericState *s) {
-    GemuZ80Hooks h = { .ud = s };
+    GemuCpuHooks h = { .ud = s };
     if (s->step_to) h.done = hook_step_done;
     else if (gemu_monitor_has_exec_breakpoints(s->monitor)) h.stop_before = hook_stop_before;
     gemu_z80_set_hooks(s->core->cpu, &h);
@@ -455,47 +456,38 @@ static void generic_step(Z80GenericState *s, uint32_t n) {
     s->step_to = 0;
 }
 
-void z80_generic_run(Z80GenericState *s, const Z80Config *cfg) {
-    gemu_monitor_start(s->monitor);
-    bool throttle = !cfg->cpm_path;
-    GemuMachine *m = s->core->machine;
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) {
+    Z80GenericState *s = ud;
+    load_all(s, s->cfg);
+    generic_reset(s, s->cfg);
+}
 
-    bool quit = false;
-    while (!quit) {
+static void run_step(void *ud, uint32_t n) { generic_step(ud, n); }
+
+void z80_generic_run(Z80GenericState *s, const Z80Config *cfg) {
+    const GemuRunLoop l = {
+        .machine = s->core->machine, .monitor = s->monitor, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 1000u / GENERIC_FRAME_HZ,
+        .reset = run_reset, .step = run_step,
+    };
+    bool throttle = !cfg->cpm_path;   /* a CP/M program runs flat out */
+    gemu_monitor_start(s->monitor);
+    for (;;) {
+        bool quit = false;
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
             if (ev.type == SDL_QUIT) quit = true;
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                load_all(s, cfg);
-                generic_reset(s, cfg);
-            } else if (cmd == GEMU_MON_STEP) {
-                generic_step(s, gemu_monitor_step_count(s->monitor));
-            }
-        }
-        if (quit) break;
+        if (quit || !gemu_run_monitor(&l)) break;
 
         bool paused = gemu_monitor_is_paused(s->monitor);
         if (!paused) generic_frame(s);
         if (s->exit_requested) {
             s->exit_requested = false;
-            if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-            else quit = true;
+            if (!cfg->no_shutdown) break;
+            gemu_monitor_shutdown_or_pause(s->monitor, true);
         }
-
-        /* Pace to the machine's time (a CP/M program runs flat out);
-         * paused, a frame's delay. */
-        if (paused) {
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(1000u / GENERIC_FRAME_HZ);
-        } else if (throttle) {
-            gemu_machine_pace(m, 0);
-        }
+        if (paused || throttle) gemu_run_pace(&l, paused);
     }
 
     printf("gemu-z80: %llu T-states, %llu instructions\n",

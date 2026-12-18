@@ -60,7 +60,7 @@ int main(void) {
     cpu->io_in = io_in;
     gemu_cdp1861_set_dma(v, dma_out, NULL);
     gemu_cdp1802_set_dma_target(c, dma_out, NULL);
-    static const GemuCdp1802Hooks hooks = { .stop_before = stop_before, .cycle = cycle };
+    static const GemuCpuHooks hooks = { .stop_before = stop_before, .step = cycle };
     CHECK(gemu_cdp1802_exec(c, 220000, &hooks));
     gemu_mixer_set_output(m, 44100, 1, capture, NULL);
     CHECK(gemu_machine_start(m));
@@ -98,13 +98,13 @@ int main(void) {
         gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(220000, frame));
     CHECK(cpu->cycle_count - c0 == 10 * frame);
     CHECK(gemu_machine_time(m) - t0 == 10 * gemu_clocks(220000, frame));
-    CHECK(gemu_cdp1802_ended(c) == GEMU_CDP1802_BUDGET);
+    CHECK(gemu_cdp1802_ended(c) == GEMU_CPU_BUDGET);
     CHECK(vdc->display_on && dma_bytes > 0 && cpu->P == 3);
 
     /* a breakpoint stops at the instruction's fetch */
     bp = 0x0086;
     gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(220000, 100000));
-    CHECK(gemu_cdp1802_ended(c) == GEMU_CDP1802_STOPPED && cpu->R[cpu->P] == 0x0086 &&
+    CHECK(gemu_cdp1802_ended(c) == GEMU_CPU_STOPPED && cpu->R[cpu->P] == 0x0086 &&
           cpu->state == CDP1802_S_FETCH);
     bp = 0xFFFF;
 

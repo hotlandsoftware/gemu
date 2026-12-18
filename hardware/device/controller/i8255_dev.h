@@ -1,18 +1,49 @@
 #pragma once
-/* The 5150's 8255 PPI as a core device (type "i8255-pc"): see i8255.h for
- * how the motherboard wires it.
+/*
+ * The IBM 5150's 8255 PPI as a core device (type "i8255-pc"): the plain
+ * chip (ppi8255.h) and what the motherboard puts on its pins - ports
+ * 0x60-0x63.
  *
- * Options: sw1, sw2 - the DIP switch blocks.  Lines: outputs pb0-pb7 (port
- * B: timer 2 gate, speaker data, ... keyboard clock and clear), inputs pc4
- * (cassette data) and pc5 (timer 2's output).  Ports: gemu_i8255_io, four
- * bytes, ud = the device.  The keyboard interface puts a scan code in with
- * gemu_i8255_set_kbd(). */
-#include "controller/i8255.h"
+ * Port A (in):  keyboard scan code, or DIP switch block SW1 when PB7 is set.
+ * Port B (out): PB0 timer 2 gate, PB1 speaker data, PB2 selects what port C
+ *               bits 0-3 show, PB3 cassette motor off, PB4/PB5 disable
+ *               parity / I/O channel check, PB6 low holds the keyboard clock
+ *               low (keyboard reset), PB7 clears the keyboard and selects SW1.
+ * Port C (in):  PC0-3 SW2 switches 1-4 (PB2 set) or switch 5 on PC0 (PB2
+ *               clear); PC4 cassette data in; PC5 timer 2 output; PC6 I/O
+ *               channel check; PC7 RAM parity check.  With the cassette
+ *               motor off, PC4 reads back timer 2 (the cassette wrap).
+ *
+ * The 5150 BIOS programs A-in/B-out/C-in (control 99h); reset leaves the
+ * chip in that configuration too, so port B drives the board from power
+ * on.  A mode write clears the outputs, as the chip does.  The keyboard
+ * handshake driven by PB6/PB7 is the machine's job; it reads port B after
+ * writes (i8255_pc_port_b()).
+ *
+ * Options: sw1, sw2 - the DIP switch blocks.  Lines: outputs pb0-pb7,
+ * inputs pc4 (cassette data) and pc5 (timer 2's output).  Ports:
+ * gemu_i8255_io, four bytes, ud = the device.  The keyboard interface puts
+ * a scan code in with gemu_i8255_set_kbd().
+ */
+#include "controller/ppi8255.h"
 #include "gemu/dev/device.h"
+#include "gemu/dev/line.h"
 #include "gemu/dev/space.h"
+
+typedef struct {
+    Ppi8255   chip;
+    uint8_t   sw1;           /* SW1: floppy/8087/planar RAM/video/drives */
+    uint8_t   sw2;           /* SW2: expansion RAM size in 32K blocks (bits 0-4) */
+    uint8_t   kb_data;       /* keyboard shift register */
+    bool      timer2_out;    /* PIT channel 2 output -> PC5 */
+    bool      cassette_in;   /* cassette data -> PC4 */
+    GemuLine *pb[8];
+} I8255Pc;
 
 extern const GemuDeviceType gemu_i8255_type;
 extern const GemuHandlers   gemu_i8255_io;
 
-I8255 *gemu_i8255(GemuDevice *d);
-void   gemu_i8255_set_kbd(GemuDevice *d, uint8_t scan);
+I8255Pc *gemu_i8255(GemuDevice *d);
+void     gemu_i8255_set_kbd(GemuDevice *d, uint8_t scan);
+/* Port B's output latch. */
+static inline uint8_t i8255_pc_port_b(const I8255Pc *p) { return p->chip.out[1]; }

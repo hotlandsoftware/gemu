@@ -107,7 +107,6 @@ typedef struct GtkBackendS {
     const GemuActionDef *action_defs;
     int                  n_actions;
     const char          *ini_section;
-    GemuInputSet         inputs;     /* the Input menu's pages */
     GemuPadBindings      pad;        /* the game controller's bindings */
 } GtkBackend;
 
@@ -285,7 +284,6 @@ static void gtk_do_destroy(GemuDisplay *d) {
         free(b->heads[i].fb);
     }
     gemu_video_gtk_destroy(b->video);
-    gemu_input_set_free(&b->inputs);
     gemu_pad_bindings_free(&b->pad);
     free(b);
     d->backend = NULL;
@@ -480,27 +478,17 @@ static void gtk_ui_choose_item(GemuDisplay *d, const char *title, const char *pr
 }
 
 /* Input > (device): its keys, in a dialog; the machine waits meanwhile */
-static int gtk_ui_input_pages(GemuDisplay *d) {
-    GtkBackend *b = d->backend;
-    return gemu_input_page_count(&b->inputs);
-}
-
-static void gtk_ui_input_page_label(GemuDisplay *d, int page, char *buf, size_t len) {
-    GtkBackend *b = d->backend;
-    gemu_input_page_label(&b->inputs, page, buf, len);
-}
-
 static void gtk_ui_input_config(GemuDisplay *d, int page) {
     GtkBackend *b = d->backend;
     d->held = 0;
-    gemu_input_dialog_gtk(gtk_parent(d), &b->inputs, page);
+    gemu_input_dialog_gtk(gtk_parent(d), &d->inputs, page);
     build_bindings(b);
     d->held = 0;
 }
 
 static void gtk_do_reset_input_bindings(GemuDisplay *d) {
     GtkBackend *b = d->backend;
-    gemu_input_reset(&b->inputs);
+    gemu_input_reset(&d->inputs);
     build_bindings(b);
     d->held = 0;
 }
@@ -522,15 +510,6 @@ static void gtk_do_set_geometry(GemuDisplay *d, int w, int h, int aspect_w, int 
     gemu_video_gtk_set_geometry(b->video, w, h, aspect_w, aspect_h);
 }
 
-/* The Input menu's pages, when the machine has any bindings to change */
-static void gtk_offer_input_ui(GemuDisplay *d, GtkBackend *b) {
-    bool any = gemu_input_page_count(&b->inputs) > 0;
-    d->ui_input_pages      = any ? gtk_ui_input_pages : NULL;
-    d->ui_input_page_label = any ? gtk_ui_input_page_label : NULL;
-    d->ui_input_config     = any ? gtk_ui_input_config : NULL;
-    d->do_reset_input_bindings = any ? gtk_do_reset_input_bindings : NULL;
-}
-
 /* gemu_display_set_input(): a device was plugged in or out */
 static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
     GtkBackend *b = d->backend;
@@ -538,9 +517,7 @@ static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
     b->n_actions   = cfg->n_actions;
     b->ini_section = cfg->ini_section;
     build_bindings(b);
-    gemu_input_set_free(&b->inputs);
-    gemu_input_set_init(&b->inputs, cfg);
-    gtk_offer_input_ui(d, b);
+    gemu_display_input_ui(d, cfg, gtk_ui_input_config, gtk_do_reset_input_bindings);
 }
 
 /* ── Create ──────────────────────────────────────────────────────────────── */
@@ -576,7 +553,6 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     if (!b->video) { free(b); return NULL; }
 
     build_bindings(b);
-    gemu_input_set_init(&b->inputs, cfg);
 
     GemuDisplay *d = calloc(1, sizeof(*d));
     if (!d) { gtk_do_destroy(&(GemuDisplay){ .backend = b }); return NULL; }
@@ -594,7 +570,7 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_item = gtk_ui_choose_item;
     d->ui_get_scale   = gtk_ui_get_scale;
     d->ui_set_scale   = gtk_ui_set_scale;
-    gtk_offer_input_ui(d, b);
+    gemu_display_input_ui(d, cfg, gtk_ui_input_config, gtk_do_reset_input_bindings);
     d->do_set_input = gtk_do_set_input;
     d->do_set_geometry = gtk_do_set_geometry;
     d->do_detach_head  = gtk_do_detach_head;

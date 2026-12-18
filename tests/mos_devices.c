@@ -55,7 +55,7 @@ int main(void) {
     CHECK(strobe && gemu_line_connect(strobe, pia, "ca1", 0));
     CHECK(gemu_line_connect(gemu_line_find_out(pia, "irqa"), c, "irq", 0));
     CHECK(gemu_line_connect(gemu_line_find_out(riot, "irq"), c, "irq", 0));
-    static const GemuMos6502Hooks hooks = { .insn = insn, .done = done };
+    static const GemuCpuHooks hooks = { .step = insn, .done = done };
     CHECK(gemu_mos6502_exec(c, 1000000, &hooks));
     CHECK(gemu_machine_start(m));
 
@@ -71,14 +71,14 @@ int main(void) {
     /* the executor: 8,000 cycles of machine time run 1,000 loops */
     GemuTime t0 = gemu_machine_time(m);
     gemu_machine_run_until(m, t0 + gemu_clocks(1000000, 8000));
-    CHECK(gemu_mos6502_ended(c) == GEMU_MOS6502_BUDGET);
+    CHECK(gemu_mos6502_ended(c) == GEMU_CPU_BUDGET);
     CHECK(cpu->cycle_count - c0 >= 8000 && cpu->cycle_count - c0 < 8010);
     CHECK(ram[0x10] == (uint8_t)(insns / 2));
     /* done stops the run, and the machine, after that instruction */
     stop_at = insns + 7;
     GemuTime t1 = gemu_machine_time(m);
     gemu_machine_run_until(m, t1 + gemu_clocks(1000000, 100000));
-    CHECK(gemu_mos6502_ended(c) == GEMU_MOS6502_DONE && insns == stop_at);
+    CHECK(gemu_mos6502_ended(c) == GEMU_CPU_DONE && insns == stop_at);
     CHECK(gemu_machine_time(m) < t1 + gemu_clocks(1000000, 100));
     stop_at = 0;
 

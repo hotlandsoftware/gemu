@@ -40,6 +40,7 @@
 #include <strings.h>
 #include <time.h>
 #include "gemu/dev/option.h"
+#include "gemu/run.h"
 
 #define VDP_HZ     (10738635.0 / 2.0)   /* pixel clock */
 #define VCK_HZ     4000.0               /* 384 kHz resonator / 96 */
@@ -769,7 +770,7 @@ static void sound_sync(LagondaState *s) {
 }
 
 static void lag_watch_hit(LagondaState *s) {
-    if (s->core) gemu_z80_end_run(s->core->cpu, GEMU_Z80_STOPPED);
+    if (s->core) gemu_z80_end_run(s->core->cpu, GEMU_CPU_STOPPED);
 }
 
 static uint8_t lag_in(void *ud, uint16_t port) {
@@ -841,7 +842,7 @@ static bool hook_done(void *ud) {
 /* The hooks for a run: the instruction and its clocked parts, the frame's
  * end (or a step's), and breakpoints only while some are set. */
 static void lag_set_hooks(LagondaState *s) {
-    GemuZ80Hooks h = { .insn = lag_insn, .done = hook_done, .ud = s };
+    GemuCpuHooks h = { .step = lag_insn, .done = hook_done, .ud = s };
     if (!s->step_to && gemu_monitor_has_exec_breakpoints(s->monitor)) h.stop_before = hook_stop_before;
     gemu_z80_set_hooks(s->core->cpu, &h);
 }
@@ -1025,48 +1026,26 @@ static void lagonda_step(LagondaState *s, uint32_t n) {
     s->step_to = 0;
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { power_on(ud); }
+static void run_step(void *ud, uint32_t n) { lagonda_step(ud, n); }
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    LagondaState *s = ud;
+    s->held = held;
+    if (paused) handle_input(s, 1.0 / 59.94);   /* (running: the frame reads it) */
+}
+
+static void run_frame(void *ud) { lagonda_frame(ud); }
+static void run_present(void *ud, bool paused) { (void)paused; present(ud); }
+
 void lagonda_run(LagondaState *s, const Z80Config *cfg) {
-    gemu_monitor_start(s->monitor);
-    GemuMachine *m = s->core->machine;
-    bool quit = false;
-    while (!quit) {
-        s->held = 0;
-        if (s->display) {
-            s->held = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                power_on(s);
-            }
-        }
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                power_on(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                lagonda_step(s, gemu_monitor_step_count(s->monitor));
-            }
-        }
-        if (quit) break;
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (s->display) gemu_display_set_paused(s->display, paused);
-
-        if (!paused) lagonda_frame(s);
-        else handle_input(s, 1.0 / 59.94);
-        present(s);
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(m, 0);
-        } else {
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(17);
-        }
-    }
-    gemu_monitor_stop(s->monitor);
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 17,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
     printf("lagonda: %llu T-states, %llu instructions\n",
            (unsigned long long)s->cpu->cycles, (unsigned long long)lag_insns(s));
 }

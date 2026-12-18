@@ -236,6 +236,10 @@ int main(void) {
     CHECK(line(pc.pit, "out2") && (in(&pc, 0x62) & 0x20));   /* PC5 = timer 2 */
     DESCRIBES(pc.ppi, "SW1 41  SW2 15");
     DESCRIBES(pc.ppi, "timer 2 gate 1");
+    DESCRIBES(pc.ppi, "control 99");
+    out(&pc, 0x63, 0x99);                           /* a mode write clears port B */
+    CHECK(in(&pc, 0x61) == 0 && !line(pc.ppi, "pb0") && !gemu_i8253(pc.pit)->ch[2].gate);
+    CHECK((in(&pc, 0x62) & 0x20) && in(&pc, 0x63) == 0xFF);    /* C still reads its pins */
 
     /* ── DMA: channel 2, two bytes to 01000h ── */
     out(&pc, 0x0C, 0);                              /* clear the flip-flop */

@@ -48,7 +48,7 @@ int main(void) {
     CHECK((io = gemu_space_new(m, "io", 8, 8, GEMU_LITTLE_ENDIAN)));
     CHECK(gemu_space_map(io, 0x00, 4, &gemu_ppi8255_bus, ppi, 0, 0));
     CHECK(gemu_space_map(io, 0x80, 2, &gemu_tms9918_io, vdp, 0, 0));
-    static const GemuZ80Hooks hooks = { .insn = insn, .done = done };
+    static const GemuCpuHooks hooks = { .step = insn, .done = done };
     CHECK(gemu_z80_exec(c, 4000000, &hooks));
     CHECK(gemu_machine_start(m));
 
@@ -65,14 +65,14 @@ int main(void) {
     /* the executor: 23,000 T-states run 1,000 loops */
     GemuTime t0 = gemu_machine_time(m);
     gemu_machine_run_until(m, t0 + gemu_clocks(4000000, 23000));
-    CHECK(gemu_z80_ended(c) == GEMU_Z80_BUDGET);
+    CHECK(gemu_z80_ended(c) == GEMU_CPU_BUDGET);
     CHECK(cpu->cycles - t0c >= 23000 && cpu->cycles - t0c < 23012);
     CHECK(ram[0x100] == (uint8_t)1000);
     /* done stops the run, and the machine, after that instruction */
     stop_at = insns + 5;
     GemuTime t1 = gemu_machine_time(m);
     gemu_machine_run_until(m, t1 + gemu_clocks(4000000, 100000));
-    CHECK(gemu_z80_ended(c) == GEMU_Z80_DONE && insns == stop_at);
+    CHECK(gemu_z80_ended(c) == GEMU_CPU_DONE && insns == stop_at);
     CHECK(gemu_machine_time(m) < t1 + gemu_clocks(4000000, 100));
     stop_at = 0;
     /* /INT at IM 1: the routine runs (RST 38h) */

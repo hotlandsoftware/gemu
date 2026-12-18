@@ -24,10 +24,5 @@ extern const GemuDeviceType gemu_chip8_type;
 
 Chip8State *gemu_chip8(GemuDevice *d);
 
-typedef enum {
-    GEMU_CHIP8_BUDGET,    /* ran its budget (or idled in a key wait) */
-    GEMU_CHIP8_STOPPED,   /* stop_before */
-} GemuChip8End;
-
 GemuExecutor *gemu_chip8_exec(GemuDevice *d, uint64_t hz);
 void          gemu_chip8_set_stop_before(GemuDevice *d, bool (*fn)(void *ud), void *ud);

@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 
 #define FB_W ZC210_W
 #define FB_H ZC210_H
@@ -578,42 +579,28 @@ void engine_zc210_destroy(Zc210State *s)
     free(s);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { Zc210State *s = ud; gemu_machine_reset(s->machine, GEMU_RESET_HARD); }
+static void run_step(void *ud, uint32_t n) { Zc210State *s = ud; (void)n; engine_frame(s->e); }
+
 void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
 {
+    const GemuRunLoop l = {
+        .machine = s->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .close_ignored_with_no_shutdown = true,
+        .idle_ms = 1000 / 60, .reset = run_reset, .step = run_step,
+    };
     gemu_monitor_start(s->monitor);
-    bool running = true;
-    while (running) {
-        uint32_t actions = 0;
+    for (;;) {
+        uint32_t actions;
+        if (!gemu_run_display(&l, &actions)) break;
         if (s->display) {
-            actions = gemu_display_poll(s->display);
             uint32_t c;
             while ((c = gemu_display_pop_raw_key(s->display)) != 0)
                 if (s->e->nkeys < (int)(sizeof s->e->keys / sizeof s->e->keys[0]))
                     s->e->keys[s->e->nkeys++] = c;
-            if (gemu_display_should_quit(s->display)) {
-                if (cfg->no_shutdown)
-                    actions = 0;
-                else
-                    running = false;
-            }
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_machine_reset(s->machine, GEMU_RESET_HARD);
-                gemu_display_clear_flags(s->display);
-            }
         }
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { running = false; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                gemu_machine_reset(s->machine, GEMU_RESET_HARD);
-            } else if (cmd == GEMU_MON_STEP) {
-                engine_frame(s->e);
-            }
-        }
-        if (!running)
-            break;
+        if (!gemu_run_monitor(&l)) break;
         bool paused = gemu_monitor_is_paused(s->monitor);
         /* netplay: everyone's buttons for this frame, or wait for them
          * (paused: everyone waits) */
@@ -636,11 +623,8 @@ void engine_zc210_run(Zc210State *s, const EngineConfig *cfg)
         } else if (!paused && s->audio) {
             while (gemu_audio_queued(s->audio) > AUDIO_QUEUE_MAX)
                 gemu_sleep_ms(1);
-        } else if (!paused) {
-            gemu_machine_pace(s->machine, 0);
         } else {
-            gemu_machine_pace_reset(s->machine);
-            gemu_sleep_ms(1000 / 60);
+            gemu_run_pace(&l, paused);
         }
     }
     gemu_monitor_stop(s->monitor);

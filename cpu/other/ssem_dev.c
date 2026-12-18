@@ -11,7 +11,6 @@ typedef struct {
     bool        (*stop_before)(void *ud);
     void         *stop_ud;
     uint64_t      ran;
-    GemuSsemEnd   ended;
 } Cpu;
 
 Ssem *gemu_ssem(GemuDevice *d) { return &((Cpu *)d->priv)->m; }
@@ -53,11 +52,9 @@ static uint64_t exec_run(void *ud, uint64_t budget) {
     Cpu *c = d->priv;
     (void)budget;
     uint64_t limit = gemu_executor_budget(c->exec), n = 0;
-    c->ended = GEMU_SSEM_BUDGET;
     c->ran = 0;
     while (c->running && !c->m.stopped && n < limit) {
         if (c->stop_before && c->stop_before(c->stop_ud)) {
-            c->ended = GEMU_SSEM_STOPPED;
             gemu_machine_stop(d->machine);
             return n;
         }

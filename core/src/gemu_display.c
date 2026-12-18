@@ -135,6 +135,23 @@ void gemu_input_set_init(GemuInputSet *s, const GemuDisplayConfig *cfg) {
     }
 }
 
+static int input_pages(GemuDisplay *d) { return gemu_input_page_count(&d->inputs); }
+static void input_page_label(GemuDisplay *d, int page, char *buf, size_t len) {
+    gemu_input_page_label(&d->inputs, page, buf, len);
+}
+
+void gemu_display_input_ui(GemuDisplay *d, const GemuDisplayConfig *cfg,
+                           void (*config)(GemuDisplay *, int page),
+                           void (*reset)(GemuDisplay *)) {
+    gemu_input_set_free(&d->inputs);
+    gemu_input_set_init(&d->inputs, cfg);
+    bool any = gemu_input_page_count(&d->inputs) > 0;
+    d->ui_input_pages      = any ? input_pages : NULL;
+    d->ui_input_page_label = any ? input_page_label : NULL;
+    d->ui_input_config     = any ? config : NULL;
+    d->do_reset_input_bindings = any ? reset : NULL;
+}
+
 void gemu_input_set_free(GemuInputSet *s) {
     free(s->pages);
     *s = (GemuInputSet){ 0 };
@@ -407,6 +424,7 @@ void gemu_display_destroy(GemuDisplay *d) {
     if (!d) return;
     gemu_display_vnc_detach(d);
     d->do_destroy(d);
+    gemu_input_set_free(&d->inputs);
     free(d->skip_argb);
     free(d);
 }

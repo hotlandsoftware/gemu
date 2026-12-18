@@ -21,6 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include "gemu/run.h"
 #if defined(_WIN32)
 #  include <windows.h>
 #endif
@@ -484,7 +485,7 @@ static bool pecom_core_build(RcaPecom32State *s) {
         cdp1869_set_char_stride(s->vis, 16u);        /* 16 scan lines / char */
         cdp1869_set_block_cpu_access(s->vis, true);  /* block during active display */
     }
-    GemuCdp1802Hooks h = { .stop_before = pecom_stop_before, .cycle = pecom_hook_cycle,
+    GemuCpuHooks h = { .stop_before = pecom_stop_before, .step = pecom_hook_cycle,
                            .stop_after = pecom_stop_after, .ud = s };
     ok = inited && pecom_bus_build(s) && gemu_cdp1802_exec(c->cpu, PECOM_MCYCLE_HZ, &h) &&
          (c->screen = gemu_screen_new(c->board, "screen")) &&
@@ -747,6 +748,34 @@ static void pecom_present(RcaPecom32State *s, GemuDisplay *display) {
     if (display) gemu_display_render(display, b->pix, b->width, b->height);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+typedef struct {
+    RcaPecom32State *s;
+    const RcaConfig *cfg;
+    GemuDisplay     *display;
+} RunCtx;
+
+static void run_reset(void *ud) { RunCtx *r = ud; rca_pecom32_reset(r->s, r->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    RunCtx *r = ud;
+    gemu_cdp1802_step_insns(r->s->cpu, n, pecom_hook_cycle, r->s);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    RunCtx *r = ud;
+    (void)held; (void)paused;
+    if (r->display) pecom_poll_keys(r->s, r->display);
+}
+
+static void run_frame(void *ud) { RunCtx *r = ud; pecom_frame(r->s); }   /* the cpu device's executor */
+
+static void run_present(void *ud, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    pecom_present(r->s, r->display);   /* (paused: shows monitor steps) */
+}
+
 void rca_pecom32_run(RcaPecom32State *s, const RcaConfig *cfg) {
     GemuDisplay *display = NULL;
     if (gemu_display_wanted(cfg->display_type)) {
@@ -770,58 +799,17 @@ void rca_pecom32_run(RcaPecom32State *s, const RcaConfig *cfg) {
                                         display);
     }
 
-    /* PAL 50 Hz */
-    const unsigned frame_ms = 1000u / PECOM32_FRAME_HZ;
-
-    gemu_monitor_start(s->monitor);
-
-    bool quit = false;
-    while (!quit) {
-        if (display) {
-            gemu_display_poll(display);
-            if (gemu_display_should_quit(display)) break;
-            if (gemu_display_reset_requested(display)) {
-                gemu_display_clear_flags(display);
-                rca_pecom32_reset(s, cfg);
-            }
-            pecom_poll_keys(s, display);
-        }
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)  { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else quit = true; }
-            else if (cmd == GEMU_MON_RESET) rca_pecom32_reset(s, cfg);
-            else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                for (uint32_t k = 0; k < n; k++) {
-                    /* cdp1802_step advances one machine cycle; run until an
-                     * instruction completes (bounded, in case of IDL). */
-                    uint64_t start = s->cpu->insn_count;
-                    for (int i = 0; i < 1024 && s->cpu->insn_count == start; i++)
-                        pecom_cycle(s);
-                }
-            }
-        }
-        if (quit) break;
-        gemu_display_set_paused(display, gemu_monitor_is_paused(s->monitor));
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) pecom_frame(s);   /* the cpu device's executor */
-        pecom_present(s, display);     /* (paused: shows monitor steps) */
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(frame_ms);
-        }
-    }
+    RunCtx r = { s, cfg, display };
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = display, .ud = &r,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = 1000u / PECOM32_FRAME_HZ,   /* PAL 50 Hz */
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 
     printf("gemu-rca: %llu machine cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-
-    gemu_monitor_stop(s->monitor);
     gemu_display_destroy(display);
 }

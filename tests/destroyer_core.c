@@ -92,7 +92,7 @@ void destroyer_core_checks(void) {
     /* a pause stops mid-frame; the next frame call finishes that frame */
     gemu_monitor_pause(s->monitor);
     destroyer_frame(s);
-    CHECK(gemu_cdp1802_ended(s->core->cpu) == GEMU_CDP1802_STOPPED && s->frame_cycle != 0);
+    CHECK(gemu_cdp1802_ended(s->core->cpu) == GEMU_CPU_STOPPED && s->frame_cycle != 0);
     const GemuBitmap *b = gemu_screen_render(s->core->screen);
     CHECK(b->width == CDP1869_VISIBLE_H && b->height == CDP1869_VISIBLE_W);
     /* state: round trip; another Destroyer runs on alike */

@@ -6,6 +6,20 @@
 #define GEMU_DISPLAY_MAX_ACTIONS 32
 #define GEMU_DISPLAY_RAW_QUEUE   16
 
+/* ── Input bindings, for the Input menu of windows without input_menu.c ────
+ * (the native Win32 window and GTK; SDL's is input_menu.c, whose screens
+ * these match): the machine's actions in their pages, each action's key in
+ * gemu.ini's [ini_section] ("A = Z"), as the backends' build_bindings()
+ * read it, and its game controller binding ("A.controller = Controller a",
+ * SDL GameController names) as gemu_pad_bindings_build() reads it. */
+typedef struct {
+    const GemuActionDef *actions;
+    int                  n_actions;
+    const char          *ini_section;
+    GemuInputPage       *pages;       /* malloc'd copy; NULL: one page */
+    int                  n_pages;
+} GemuInputSet;
+
 struct GemuDisplay {
     /* Per-frame input state (written by do_poll, read by public API) */
     uint32_t held;          /* currently-held action bits                    */
@@ -61,6 +75,7 @@ struct GemuDisplay {
     int  (*ui_input_pages)(struct GemuDisplay *);
     void (*ui_input_page_label)(struct GemuDisplay *, int page, char *buf, size_t len);
     void (*ui_input_config)(struct GemuDisplay *, int page);
+    GemuInputSet inputs;    /* their pages, for gemu_display_input_ui() */
 
     /* gemu_display_offer_archive(): the list to show once the window is
      * up, after offer_wait more polls (0: none) */
@@ -178,24 +193,18 @@ bool gemu_ini_read(const char *section, const char *key,
  * of the file stays as it is.  False if it can't be written. */
 bool gemu_ini_write(const char *section, const char *key, const char *value);
 
-/* ── Input bindings, for the Input menu of windows without input_menu.c ────
- * (the native Win32 window and GTK; SDL's is input_menu.c, whose screens
- * these match): the machine's actions in their pages, each action's key in
- * gemu.ini's [ini_section] ("A = Z"), as the backends' build_bindings()
- * read it, and its game controller binding ("A.controller = Controller a",
- * SDL GameController names) as gemu_pad_bindings_build() reads it. */
-typedef struct {
-    const GemuActionDef *actions;
-    int                  n_actions;
-    const char          *ini_section;
-    GemuInputPage       *pages;       /* malloc'd copy; NULL: one page */
-    int                  n_pages;
-} GemuInputSet;
 
 /* From the display config; empty (no pages) when the machine has nothing
  * to rebind.  gemu_input_set_free() frees the copy. */
 void gemu_input_set_init(GemuInputSet *s, const GemuDisplayConfig *cfg);
 void gemu_input_set_free(GemuInputSet *s);
+/* For a window with its own Input dialog (GTK, Win32): (re)build d->inputs
+ * from cfg and offer the Input menu when the machine has bindings to
+ * change - config opens the backend's dialog on a page, reset puts the
+ * default keys back.  gemu_display_destroy() frees d->inputs. */
+void gemu_display_input_ui(struct GemuDisplay *d, const GemuDisplayConfig *cfg,
+                           void (*config)(struct GemuDisplay *, int page),
+                           void (*reset)(struct GemuDisplay *));
 int  gemu_input_page_count(const GemuInputSet *s);
 /* "nes-controller", repeated names numbered: "nes-controller (2)" */
 void gemu_input_page_label(const GemuInputSet *s, int page, char *buf, size_t len);

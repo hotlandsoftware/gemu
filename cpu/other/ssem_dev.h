@@ -21,11 +21,6 @@ extern const GemuDeviceType gemu_ssem_type;
 
 Ssem *gemu_ssem(GemuDevice *d);
 
-typedef enum {
-    GEMU_SSEM_BUDGET,    /* ran (or idled) its budget */
-    GEMU_SSEM_STOPPED,   /* stop_before */
-} GemuSsemEnd;
-
 GemuExecutor *gemu_ssem_exec(GemuDevice *d, uint64_t hz);
 void          gemu_ssem_set_running(GemuDevice *d, bool run);
 bool          gemu_ssem_running(GemuDevice *d);

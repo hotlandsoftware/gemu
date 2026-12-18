@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include "gemu/run.h"
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
@@ -1468,7 +1469,7 @@ static bool kim1_core_build(Kim1State *s) {
         gemu_m6530_set_cycles(c->riot003, kim1_cycles, s);
         gemu_m6530_set_cycles(c->riot002, kim1_cycles, s);
     }
-    GemuMos6502Hooks h = { .stop_before = kim1_stop_before, .insn = kim1_insn,
+    GemuCpuHooks h = { .stop_before = kim1_stop_before, .step = kim1_insn,
                            .stop_after = kim1_stop_after, .ud = s };
     ok = inited && kim1_bus_build(s) &&
          gemu_line_connect(gemu_line_find_out(c->riot003, "irq"), c->cpu, "irq", 0) &&
@@ -1626,23 +1627,39 @@ static void kim1_step_insn(Kim1State *s) {
     gemu_m6530_tick(s->core->riot002);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) {
+    Kim1State *s = ud;
+    mos6502_reset(s->cpu);
+    kim1_reset_rriots(s);
+}
+
+static void run_step(void *ud, uint32_t n) {
+    for (; n; n--)
+        kim1_step_insn(ud);
+}
+
 void kim1_run(Kim1State *s, const MosConfig *cfg) {
+    GemuMachine *m = s->core->machine;
+    const GemuRunLoop l = {
+        .machine = m, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 1000u / KIM1_FRAME_HZ,
+        .reset = run_reset, .step = run_step,
+    };
     gemu_monitor_start(s->monitor);
-
-    bool quit = false;
-    while (!quit) {
-
+    for (;;) {
         /* Serial terminal must poll first: it batch-collects SDL events and
          * pushes non-terminal events back so gemu_display_poll sees them. */
         if (s->serial) {
             s->serial->poll(s->serial->ud);
-            if (s->serial->should_quit(s->serial->ud))
-                quit = true;
+            if (s->serial->should_quit(s->serial->ud)) break;
         }
 
         s->keypad_held = 0;
+        uint32_t held;
+        if (!gemu_run_display(&l, &held)) break;
         if (s->display) {
-            uint32_t held = gemu_display_poll(s->display) | kim1_pointer_key(s);
+            held |= kim1_pointer_key(s);
             uint32_t raw_pressed = 0;
             uint32_t cp;
             while ((cp = gemu_display_pop_raw_key(s->display)) != 0)
@@ -1656,58 +1673,26 @@ void kim1_run(Kim1State *s, const MosConfig *cfg) {
             s->keypad_held = held;
             kim1_queue_keypress(s, (held & ~s->keypad_prev) | raw_pressed);
             s->keypad_prev = held;
-            if (gemu_display_should_quit(s->display))
-                quit = true;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                mos6502_reset(s->cpu);
-                kim1_reset_rriots(s);
-            }
         }
 
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)   { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET) {
-                mos6502_reset(s->cpu);
-                kim1_reset_rriots(s);
-            }
-            else if (cmd == GEMU_MON_STEP) {
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    kim1_step_insn(s);
-            }
-        }
-        if (quit) break;
-        gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor));
-
+        if (!gemu_run_monitor(&l)) break;
         bool paused = gemu_monitor_is_paused(s->monitor);
-        GemuMachine *m = s->core->machine;
+        gemu_display_set_paused(s->display, paused);
+
         if (!paused) {   /* 1/60 s of machine time (the cpu device's executor) */
             gemu_machine_run_until(m, gemu_machine_time(m) + GEMU_SEC(1) / KIM1_FRAME_HZ);
             gemu_screen_frame_begin(s->core->screen);
         }
-
-
         if (s->display && s->display_dirty) {
             s->display_dirty = false;
             kim1_present(s);
         }
-
         hex_editor_refresh(s->hex_editor);
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(m, 0);
-        } else {
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(1000u / KIM1_FRAME_HZ);
-        }
+        gemu_run_pace(&l, paused);
     }
 
     printf("gemu-kim1: %llu cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-
     gemu_monitor_stop(s->monitor);
-    (void)cfg;
 }

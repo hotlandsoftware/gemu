@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "gemu/run.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -390,7 +391,7 @@ static bool studio2_core_build(RcaStudio2State *s) {
         gemu_cdp1802_set_dma_target(c->cpu, studio2_dma_out, s);
         s->vdc->lines_total = cfg->tv_mode == RCA_TV_PAL ? CDP1861_PAL_LINES_TOTAL : CDP1861_LINES_TOTAL;
     }
-    GemuCdp1802Hooks h = { .stop_before = studio2_stop_before, .cycle = studio2_hook_cycle,
+    GemuCpuHooks h = { .stop_before = studio2_stop_before, .step = studio2_hook_cycle,
                            .stop_after = studio2_stop_after, .ud = s };
     ok = inited && studio2_bus_build(s) && gemu_cdp1802_exec(c->cpu, STUDIO2_MCYCLE_HZ, &h) &&
          (c->screen = gemu_screen_new(c->board, "screen")) &&
@@ -547,6 +548,43 @@ static void studio2_update_ef(RcaStudio2State *s) {
 
 /* ── Main loop ───────────────────────────────────────────────────────────── */
 
+/* The run loop's hooks (gemu/run.h). */
+typedef struct {
+    RcaStudio2State *s;
+    const RcaConfig *cfg;
+    GemuDisplay     *display;
+} RunCtx;
+
+static void run_reset(void *ud) { RunCtx *r = ud; rca_studio2_reset(r->s, r->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    RunCtx *r = ud;
+    gemu_cdp1802_step_insns(r->s->cpu, n, studio2_hook_cycle, r->s);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    if (held & GEMU_ACTION(20)) run_reset(r);   /* F3 = RESET */
+    for (int i = 0; i < 10; i++) {
+        r->s->keys_a[i] = (held >> i) & 1;
+        r->s->keys_b[i] = (held >> (i + 10)) & 1;
+    }
+    studio2_update_ef(r->s);
+}
+
+static void run_frame(void *ud) { RunCtx *r = ud; studio2_frame(r->s); }   /* the cpu device's executor */
+
+static void run_present(void *ud, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    if (r->s->draw_flag) {
+        r->s->draw_flag = false;
+        const GemuBitmap *b = gemu_screen_render(r->s->core->screen);
+        gemu_display_render(r->display, b->pix, b->width, b->height);
+    }
+}
+
 void rca_studio2_run(RcaStudio2State *s, const RcaConfig *cfg) {
     GemuDisplay *display = gemu_display_create(cfg->display_type,
         &(GemuDisplayConfig){
@@ -564,72 +602,18 @@ void rca_studio2_run(RcaStudio2State *s, const RcaConfig *cfg) {
         return;
     }
     gemu_monitor_set_input_reset_cb(s->monitor, gemu_display_reset_input_bindings_ud, display);
-    gemu_monitor_start(s->monitor);
 
-    const unsigned frame_ms = (s->vdc->lines_total == CDP1861_PAL_LINES_TOTAL) ? 20u : 16u;
-    bool quit = false;
-
-    while (!quit) {
-        bool reset = false;
-
-        /* Input */
-        uint32_t held = gemu_display_poll(display);
-        if (gemu_display_should_quit(display)) break;
-        if (gemu_display_reset_requested(display)) {
-            gemu_display_clear_flags(display);
-            reset = true;
-        }
-        if (held & GEMU_ACTION(20)) reset = true; /* F3 = RESET */
-
-        for (int i = 0; i < 10; i++) {
-            s->keys_a[i] = (held >> i) & 1;
-            s->keys_b[i] = (held >> (i + 10)) & 1;
-        }
-        studio2_update_ef(s);
-
-        /* Monitor commands */
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT)  { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else quit = true; }
-            else if (cmd == GEMU_MON_RESET) reset = true;
-            else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                for (uint32_t k = 0; k < n; k++) {
-                    /* cdp1802_step advances one machine cycle; run until an
-                     * instruction completes (bounded, in case of IDL). */
-                    uint64_t start = s->cpu->insn_count;
-                    for (int i = 0; i < 1024 && s->cpu->insn_count == start; i++)
-                        studio2_cycle(s);
-                }
-            }
-        }
-        if (quit) continue;
-
-        if (reset) { rca_studio2_reset(s, cfg); continue; }
-        gemu_display_set_paused(display, gemu_monitor_is_paused(s->monitor));
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) studio2_frame(s);   /* the cpu device's executor */
-
-        /* Render */
-        if (s->draw_flag) {
-            s->draw_flag = false;
-            const GemuBitmap *b = gemu_screen_render(s->core->screen);
-            gemu_display_render(display, b->pix, b->width, b->height);
-        }
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(frame_ms);
-        }
-    }
+    RunCtx r = { s, cfg, display };
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = display, .ud = &r,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = (s->vdc->lines_total == CDP1861_PAL_LINES_TOTAL) ? 20u : 16u,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 
     printf("gemu-rca: %llu machine cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-    gemu_monitor_stop(s->monitor);
     gemu_display_destroy(display);
 }

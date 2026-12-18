@@ -139,7 +139,7 @@ void z80gen_core_checks(void) {
     uint8_t ints = s->mem[0x8000];
     generic_step(s, 2000);
     CHECK(generic_insns(s) == n + 2000 && s->mem[0x8000] != ints);
-    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_Z80_DONE);
+    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_CPU_DONE);
     z80_generic_destroy(t);
     z80_generic_destroy(s);
 }

@@ -15,8 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include "gemu/run.h"
 
-static inline void chip8_sleep_frame(void) { gemu_sleep_ns(1000000000u / CHIP8_TIMER_HZ); }
 
 static const uint8_t chip8_font[CHIP8_FONT_BYTES] = {
     0xF0, 0x90, 0x90, 0x90, 0xF0, /* 0 */
@@ -286,6 +286,34 @@ static void chip8_present(Chip8Machine *s, GemuDisplay *display) {
     gemu_display_render(display, b->pix, b->width, b->height);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+typedef struct {
+    Chip8Machine      *s;
+    const Chip8Config *cfg;
+    GemuDisplay       *display;
+    uint32_t           pressed;   /* keys gone down this frame, for Fx0A */
+} RunCtx;
+
+static void run_reset(void *ud) { RunCtx *r = ud; chip8_machine_reset(r->s, r->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    RunCtx *r = ud;
+    for (uint32_t i = 0; i < n; i++) chip8_exec_single(r->s->cpu);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    r->pressed = 0;
+    if (r->display) {
+        chip8_set_keys(r->s, held);
+        if (r->s->cpu->wait_key) r->pressed = gemu_display_last_pressed(r->display);
+    }
+}
+
+static void run_frame(void *ud) { RunCtx *r = ud; chip8_frame(r->s, r->pressed); }
+static void run_present(void *ud, bool paused) { RunCtx *r = ud; (void)paused; chip8_present(r->s, r->display); }
+
 void chip8_machine_run(Chip8Machine *s, const Chip8Config *cfg) {
     /* Headless (-display none without -vnc): no window and no keypad, e.g.
      * a silent bench; with -vnc, gemu_display_create() returns a headless
@@ -310,51 +338,17 @@ void chip8_machine_run(Chip8Machine *s, const Chip8Config *cfg) {
         }
         gemu_monitor_set_input_reset_cb(s->monitor, gemu_display_reset_input_bindings_ud, display);
     }
-    gemu_monitor_start(s->monitor);
-
-    while (true) {
-        uint32_t pressed = 0;
-        if (display) {
-            uint32_t held = gemu_display_poll(display);
-            if (gemu_display_should_quit(display)) break;
-            if (gemu_display_reset_requested(display)) {
-                chip8_machine_reset(s, cfg);
-                gemu_display_clear_flags(display);
-            }
-            chip8_set_keys(s, held);
-            if (s->cpu->wait_key) pressed = gemu_display_last_pressed(display);
-        }
-
-        bool quit = false;
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)  { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET) chip8_machine_reset(s, cfg);
-            else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                for (uint32_t i = 0; i < n; i++) chip8_exec_single(s->cpu);
-            }
-        }
-        if (quit) break;
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        gemu_display_set_paused(display, paused);
-
-        if (!paused) chip8_frame(s, pressed);
-        chip8_present(s, display);
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->machine);
-            chip8_sleep_frame();
-        }
-    }
+    RunCtx r = { s, cfg, display, 0 };
+    gemu_run(&(GemuRunLoop){
+        .machine = s->machine, .monitor = s->monitor, .display = display, .ud = &r,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 1000u / CHIP8_TIMER_HZ,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 
     printf("gemu-chip8: %llu instructions executed, %llu TB hits, %llu misses\n",
            (unsigned long long)s->cpu->insn_count,
            (unsigned long long)s->cpu->tb_hits,
            (unsigned long long)s->cpu->tb_misses);
-    gemu_monitor_stop(s->monitor);
     gemu_display_destroy(display);
 }

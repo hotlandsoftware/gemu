@@ -56,7 +56,7 @@ CORE_SRC = [
     'core/third_party/cjson/cJSON.c',
     'core/src/archive.c',            # ROMs in .7z (LZMA_SRC) and .zip
     'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
-    'core/src/sha256.c', 'core/src/crc32.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c', 'core/src/util_file.c', 'core/src/sock.c',
+    'core/src/sha256.c', 'core/src/crc32.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c', 'core/src/util_file.c', 'core/src/sock.c', 'core/src/run.c',
     'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
     'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c', 'core/src/gamepad.c',
     'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
@@ -228,6 +228,8 @@ FAMILY_SRC = {
         'hardware/device/controller/m6530_state.c',
         'hardware/machine/mos/machine_magicfly.c',
         'hardware/machine/mos/machine_um6578.c',
+        'hardware/device/input/ps2_mouse.c',
+        'hardware/device/input/ps2_state.c',
         'hardware/machine/mos/machine_atari400.c',
         'hardware/machine/mos/machine_atari2600.c', 'hardware/machine/mos/a2600/a2600_cart.c',
         'hardware/machine/mos/a2600/a2600_debug.c', 'hardware/machine/mos/a2600/a2600_bus.c',
@@ -265,7 +267,7 @@ FAMILY_SRC = {
     'x86': [
         'cpu/x86/i8086.c',
         'hardware/device/controller/i8237.c', 'hardware/device/controller/i8259.c', 'hardware/device/storage/upd765.c',
-        'hardware/device/timer/i8253.c', 'hardware/device/controller/i8255.c', 'hardware/device/storage/ibm_hdc.c',
+        'hardware/device/timer/i8253.c', 'hardware/device/controller/ppi8255.c', 'hardware/device/storage/ibm_hdc.c',
         'hardware/device/serial/ins8250.c', 'hardware/device/input/msmouse.c',
         # the same chips as core devices (stage D1), the display adapters (D4)
         'vga/x86/pc_video_dev.c', 'hardware/device/audio/pc_speaker.c',
@@ -440,7 +442,7 @@ TESTS = [
              'hardware/device/controller/i8237.c', 'hardware/device/controller/i8237_dev.c',
              'hardware/device/controller/i8259.c', 'hardware/device/controller/i8259_dev.c',
              'hardware/device/timer/i8253.c', 'hardware/device/timer/i8253_dev.c',
-             'hardware/device/controller/i8255.c', 'hardware/device/controller/i8255_dev.c',
+             'hardware/device/controller/ppi8255.c', 'hardware/device/controller/i8255_dev.c',
              'hardware/device/storage/upd765.c', 'hardware/device/storage/upd765_dev.c',
              'hardware/device/storage/ibm_hdc.c', 'hardware/device/storage/ibm_hdc_dev.c',
              'hardware/device/serial/ins8250.c', 'hardware/device/serial/ins8250_dev.c',

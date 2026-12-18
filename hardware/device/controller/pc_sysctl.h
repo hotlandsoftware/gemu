@@ -11,7 +11,7 @@
  *   80h  the POST code: firmware writes its progress here; the last value
  *        is kept for a diagnostic display.
  *
- * The 5150's port 61h is its 8255's port B instead (controller/i8255.h).
+ * The 5150's port 61h is its 8255's port B instead (controller/i8255_dev.h).
  */
 #include "timer/i8253.h"
 #include <stdbool.h>

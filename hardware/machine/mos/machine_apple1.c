@@ -15,6 +15,7 @@
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
 #include "gemu/util.h"
+#include "gemu/run.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -989,7 +990,7 @@ static bool apple1_core_build(Apple1State *s) {
         s->cpu->mem_write = apple1_write;
         s->cpu->mem_ud = s;
     }
-    GemuMos6502Hooks h = { .stop_before = apple1_stop_before, .insn = apple1_insn,
+    GemuCpuHooks h = { .stop_before = apple1_stop_before, .step = apple1_insn,
                            .stop_after = apple1_stop_after, .ud = s };
     ok = inited && apple1_bus_build(s) && gemu_mos6502_exec(c->cpu, APPLE1_HZ, &h) &&
          (c->screen = gemu_screen_new(c->board, "screen")) &&
@@ -1174,8 +1175,20 @@ void apple1_destroy(Apple1State *s) {
     free(s);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { apple1_reset_machine(ud); }
+
+static void run_step(void *ud, uint32_t n) {
+    for (; n; n--)
+        apple1_insn(ud);
+}
+
 void apple1_run(Apple1State *s, const MosConfig *cfg) {
-    (void)cfg;
+    const GemuRunLoop l = {
+        .machine = s->core->machine, .monitor = s->monitor, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 1000u / APPLE1_FPS,
+        .reset = run_reset, .step = run_step,
+    };
     gemu_monitor_start(s->monitor);
 
     bool quit = false;
@@ -1187,19 +1200,8 @@ void apple1_run(Apple1State *s, const MosConfig *cfg) {
             quit = true;
         if (s->quit_requested)
             quit = true;
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                apple1_reset_machine(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    apple1_insn(s);
-            }
-        }
+        if (!gemu_run_monitor(&l))
+            quit = true;
 
         bool paused = gemu_monitor_is_paused(s->monitor);
         apple1_display_set_paused(s->display, paused);
@@ -1217,14 +1219,10 @@ void apple1_run(Apple1State *s, const MosConfig *cfg) {
 
         /* Pace to the machine's time; with the CPU idle (paused, or the
          * built-in monitor in charge), a frame's delay. */
-        if (!paused && !s->native_monitor) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(1000u / APPLE1_FPS);
-        }
+        gemu_run_pace(&l, paused || s->native_monitor);
     }
 
     printf("apple1: %llu cpu cycles\n",
            (unsigned long long)s->cpu->cycle_count);
+    gemu_monitor_stop(s->monitor);
 }

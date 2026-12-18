@@ -30,6 +30,8 @@ typedef struct Ps2Mouse {
 void    ps2_mouse_init(Ps2Mouse *m);
 void    ps2_mouse_command(Ps2Mouse *m, uint8_t cmd);
 bool    ps2_mouse_has_data(const Ps2Mouse *m);
+/* Drop the bytes queued and not read yet. */
+void    ps2_mouse_clear_output(Ps2Mouse *m);
 uint8_t ps2_mouse_read(Ps2Mouse *m);
 
 /* Queue one movement packet.  dx/dy are PS/2 counts (positive y is up),

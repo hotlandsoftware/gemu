@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <signal.h>
 #include <time.h>
+#include "gemu/run.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -345,12 +346,6 @@ static void vip_cycle(RcaVipState *s) {
     cdp1802_step(cpu);
 }
 
-static void vip_step_instruction(RcaVipState *s) {
-    uint64_t start = s->cpu->insn_count;
-    for (int i = 0; i < 1024 && s->cpu->insn_count == start; i++)
-        vip_cycle(s);
-}
-
 static GemuMediaResult vip_media_change_tape(void *ud, const char *arg,
                                              char *err, size_t err_len) {
     RcaVipState *s = ud;
@@ -431,18 +426,8 @@ static void vip_input_cfg(const RcaConfig *cfg, GemuDisplayConfig *in) {
     in->n_pages     = keypad ? 2 : 1;
 }
 
-static void vip_poll_display(RcaVipState *s, const RcaConfig *cfg,
-                             GemuDisplay *display, bool *quit) {
-    uint32_t held = gemu_display_poll(display);
-    if (gemu_display_should_quit(display)) {
-        *quit = true;
-        return;
-    }
-    if (gemu_display_reset_requested(display)) {
-        gemu_display_clear_flags(display);
-        rca_vip_reset(s, cfg);
-    }
-
+/* The window's keys (held: its actions). */
+static void vip_input(RcaVipState *s, const RcaConfig *cfg, GemuDisplay *display, uint32_t held) {
     s->ef2_down = (held >> 16) & 1;
 
     /* VP-601 ASCII keyboard: drain raw key queue */
@@ -639,7 +624,7 @@ static bool vip_core_build(RcaVipState *s) {
             gemu_cdp1802_set_dma_target(c->cpu, vip_dma_out, s);
         }
     }
-    GemuCdp1802Hooks h = { .stop_before = vip_stop_before, .cycle = vip_hook_cycle,
+    GemuCpuHooks h = { .stop_before = vip_stop_before, .step = vip_hook_cycle,
                            .stop_after = vip_stop_after, .ud = s };
     ok = inited && (c->bus = gemu_space_new(c->machine, "program", 16, 8, GEMU_BIG_ENDIAN)) &&
          gemu_space_map_ram(c->bus, 0, VIP_MEM_SIZE, s->mem, 0, 0) &&
@@ -849,6 +834,33 @@ static void vip_sockets_register(RcaVipState *s) {
     gemu_monitor_register_input_port(s->monitor, &socket);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+typedef struct {
+    RcaVipState     *s;
+    const RcaConfig *cfg;
+} RunCtx;
+
+static void run_reset(void *ud) { RunCtx *r = ud; rca_vip_reset(r->s, r->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    RunCtx *r = ud;
+    gemu_cdp1802_step_insns(r->s->cpu, n, vip_hook_cycle, r->s);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    if (r->s->display) vip_input(r->s, r->cfg, r->s->display, held);
+}
+
+static void run_frame(void *ud) { RunCtx *r = ud; vip_frame(r->s); }   /* the cpu device's executor */
+
+static void run_present(void *ud, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    vip_present(r->s, r->cfg, r->s->display);   /* (paused: shows monitor steps) */
+}
+
 void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
     vip_install_crash_handlers(s);
 
@@ -882,50 +894,19 @@ void rca_machine_run(RcaVipState *s, const RcaConfig *cfg) {
     }
     s->display = display;
     vip_sockets_register(s);
-    gemu_monitor_start(s->monitor);
 
-    const bool is_pal = (cfg->vga == RCA_VGA_CDP1869);
-    const unsigned frame_ms = is_pal ? 20u : 16u;
-    GemuMachine *m = s->core->machine;
-    bool quit = false;
-
-    while (!quit) {
-        /* ── Input ── */
-        if (display) {
-            vip_poll_display(s, cfg, display, &quit);
-            if (quit) break;
-        }
-
-        /* Monitor */
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)  { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET) rca_vip_reset(s, cfg);
-            else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                for (uint32_t i = 0; i < n; i++) vip_step_instruction(s);
-            }
-        }
-        if (quit) break;
-        gemu_display_set_paused(display, gemu_monitor_is_paused(s->monitor));
-
-        if (gemu_monitor_is_paused(s->monitor)) {
-            vip_present(s, cfg, display);   /* show monitor steps */
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(frame_ms);
-            continue;
-        }
-
-        /* ── One frame (the cpu device's executor), paced to its time ── */
-        vip_frame(s);
-        vip_present(s, cfg, display);
-        gemu_machine_pace(m, 0);
-    }
+    RunCtx r = { s, cfg };
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = display, .ud = &r,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = (cfg->vga == RCA_VGA_CDP1869) ? 20u : 16u,   /* PAL : NTSC */
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 
     printf("gemu-rca: %llu machine cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-    gemu_monitor_stop(s->monitor);
     s->display = NULL;
     gemu_display_destroy(display);
 }

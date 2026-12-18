@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 
 /* ── Input action table ─────────────────────────────────────────────────── */
 
@@ -1362,81 +1363,64 @@ static void a400_pick_frame_kind(Atari400State *s, const MosConfig *cfg) {
     s->antic.no_argb = indexed;
 }
 
-void atari400_run(Atari400State *s, const MosConfig *cfg) {
-    gemu_monitor_start(s->monitor);
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { a400_reset(ud); }
 
-    bool quit = false;
-    while (!quit) {
-        if (s->display) {
-            s->held_actions = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                a400_reset(s);
-            }
-            uint32_t cp;
-            while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
-                if (!s->cfg->generic_keyboard) continue;
-                a400_queue_char(s, cp);
-            }
-            if (s->cfg->generic_keyboard)
-                a400_poll_cursor_keys(s);
-            if (s->cfg->generic_keyboard &&
-                (gemu_display_last_pressed(s->display) & GEMU_ACTION(A400_ACT_BREAK)))
+static void run_step(void *ud, uint32_t n) {
+    Atari400State *s = ud;
+    a400_fast_refresh(s);
+    for (; n; n--)
+        a400_insn(s);
+    antic_render_frame(&s->antic);   /* the window follows stepping */
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    Atari400State *s = ud;
+    (void)paused;
+    s->held_actions = held;
+    if (s->display) {
+        uint32_t cp;
+        while ((cp = gemu_display_pop_raw_key(s->display)) != 0)
+            if (s->cfg->generic_keyboard) a400_queue_char(s, cp);
+        if (s->cfg->generic_keyboard) {
+            a400_poll_cursor_keys(s);
+            if (gemu_display_last_pressed(s->display) & GEMU_ACTION(A400_ACT_BREAK))
                 pokey_break_key(&s->pokey);
         }
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                a400_reset(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                a400_fast_refresh(s);
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    a400_insn(s);
-                antic_render_frame(&s->antic);   /* the window follows stepping */
-            }
-        }
-        if (quit) break;
-        if (s->display)
-            gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor));
-
-        a400_key_pump(s);
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        a400_pick_frame_kind(s, cfg);
-        if (!paused) {
-            a400_run_frame(s);
-            if (s->core->stopped)
-                antic_render_frame(&s->antic);   /* the window shows where it stopped */
-        }
-
-        if (s->display) {
-            if (cfg->display_type == GEMU_DISPLAY_CURSES)
-                a400_render_curses_text(s);
-            else if (s->antic.no_argb)
-                gemu_display_render_indexed(s->display, s->antic.pixels, antic_palette_rgb, 0xFFu,
-                                            ANTIC_FB_W, ANTIC_FB_H);
-            else {
-                const GemuBitmap *b = gemu_screen_render(a400_screen(s));
-                gemu_display_render(s->display, b->pix, b->width, b->height);
-            }
-        }
-
-        /* Pace to the machine's time (the CPU's cycles at its clock);
-         * after a pause, start over. */
-        if (paused) {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(16);
-        } else {
-            gemu_machine_pace(s->core->machine, 0);
-        }
     }
+    a400_key_pump(s);
+    a400_pick_frame_kind(s, s->cfg);
+}
 
-    gemu_monitor_stop(s->monitor);
+static void run_frame(void *ud) {
+    Atari400State *s = ud;
+    a400_run_frame(s);
+    if (s->core->stopped)
+        antic_render_frame(&s->antic);   /* the window shows where it stopped */
+}
+
+static void run_present(void *ud, bool paused) {
+    Atari400State *s = ud;
+    (void)paused;
+    if (!s->display) return;
+    if (s->cfg->display_type == GEMU_DISPLAY_CURSES)
+        a400_render_curses_text(s);
+    else if (s->antic.no_argb)
+        gemu_display_render_indexed(s->display, s->antic.pixels, antic_palette_rgb, 0xFFu,
+                                    ANTIC_FB_W, ANTIC_FB_H);
+    else {
+        const GemuBitmap *b = gemu_screen_render(a400_screen(s));
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+}
+
+void atari400_run(Atari400State *s, const MosConfig *cfg) {
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 16,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
     printf("atari400: %llu frames, %llu cpu cycles\n",
            (unsigned long long)s->frame, (unsigned long long)s->cpu.cycle_count);
 }

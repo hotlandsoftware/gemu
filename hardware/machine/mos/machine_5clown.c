@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 #ifndef _WIN32
 #  include <sys/stat.h>
 #endif
@@ -556,9 +557,9 @@ static bool fiveclown_core_build(FiveClownState *s) {
         s->audiocpu->mem_write = audio_write;
         s->audiocpu->mem_ud = s;
     }
-    GemuMos6502Hooks mh = { .stop_before = fiveclown_stop_before, .stop_after = fiveclown_stop_after,
+    GemuCpuHooks mh = { .stop_before = fiveclown_stop_before, .stop_after = fiveclown_stop_after,
                             .ud = s };
-    GemuMos6502Hooks ah = { .insn = fiveclown_audio_insn, .ud = s };
+    GemuCpuHooks ah = { .step = fiveclown_audio_insn, .ud = s };
     ok = inited && fiveclown_bus_build(s) &&
          gemu_mos6502_exec(c->cpu, FIVECLOWN_CPU_HZ, &mh) &&
          gemu_mos6502_exec(c->audiocpu, FIVECLOWN_CPU_HZ, &ah) &&
@@ -757,65 +758,49 @@ void fiveclown_destroy(FiveClownState *s) {
 
 /* ── Run loop ────────────────────────────────────────────────────────────── */
 
-void fiveclown_run(FiveClownState *s, const MosConfig *cfg) {
-    gemu_monitor_start(s->monitor);
-
-    bool quit = false;
-    while (!quit) {
-        uint32_t held = 0;
-        if (s->display) {
-            held = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                fiveclown_nvram_save(s);
-                mos6502_reset(s->cpu);
-                mos6502_reset(s->audiocpu);
-            }
-        }
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                fiveclown_nvram_save(s);
-                mos6502_reset(s->cpu);
-                mos6502_reset(s->audiocpu);
-            } else if (cmd == GEMU_MON_STEP) {
-                /* Steps the main CPU; the sound CPU only runs with the machine. */
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    mos6502_step(s->cpu);
-                fiveclown_render(s);   /* the window follows stepping */
-            }
-        }
-        if (quit) break;
-        if (s->display) gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor));
-
-        fiveclown_handle_keys(s, held);
-        if (s->coin_latch > 0) s->coin_latch--;
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) fiveclown_frame(s);
-
-        if (s->display) {
-            const GemuBitmap *b = gemu_screen_render(s->core->screen);
-            gemu_display_render(s->display, b->pix, b->width, b->height);
-        }
-
-        /* Pace to the machine's time (50.08 frames a second); paused, a
-         * frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(20);
-        }
-    }
-
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) {
+    FiveClownState *s = ud;
     fiveclown_nvram_save(s);
-    gemu_monitor_stop(s->monitor);
+    mos6502_reset(s->cpu);
+    mos6502_reset(s->audiocpu);
+}
+
+static void run_step(void *ud, uint32_t n) {
+    FiveClownState *s = ud;
+    /* Steps the main CPU; the sound CPU only runs with the machine. */
+    for (; n; n--)
+        mos6502_step(s->cpu);
+    fiveclown_render(s);   /* the window follows stepping */
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    FiveClownState *s = ud;
+    (void)paused;
+    fiveclown_handle_keys(s, held);
+    if (s->coin_latch > 0) s->coin_latch--;
+}
+
+static void run_frame(void *ud) { fiveclown_frame(ud); }
+
+static void run_present(void *ud, bool paused) {
+    FiveClownState *s = ud;
+    (void)paused;
+    if (s->display) {
+        const GemuBitmap *b = gemu_screen_render(s->core->screen);
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+}
+
+void fiveclown_run(FiveClownState *s, const MosConfig *cfg) {
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = 20,   /* 50.08 frames a second */
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
+    fiveclown_nvram_save(s);
     printf("5clown: %llu frames, %llu cpu cycles (main), %llu cpu cycles (audio)\n",
            (unsigned long long)s->frame, (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->audiocpu->cycle_count);

@@ -50,8 +50,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 
-static void baby_sleep_frame(void) { gemu_sleep_ns(1000000000u / 60); }
 
 #define FB_W 800
 #define FB_H 500
@@ -731,52 +731,35 @@ void other_baby_destroy(BabyState *s) {
     free(s);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { baby_reset(ud); }
+
+static void run_step(void *ud, uint32_t n) {
+    BabyState *s = ud;
+    s->m->stopped = false;
+    for (uint32_t i = 0; i < n && ssem_step(s->m); i++) {}
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    BabyState *s = ud;
+    if (s->display && !paused) handle_input(s, held);
+}
+
+static void run_frame(void *ud) { baby_frame(ud); }
+
+static void run_present(void *ud, bool paused) {
+    BabyState *s = ud;
+    (void)paused;
+    if (s->display) baby_present(s);
+}
+
 void other_baby_run(BabyState *s, const OtherConfig *cfg) {
     baby_render(s);
-    gemu_monitor_start(s->monitor);
-
-    bool running = true;
-    while (running) {
-        if (s->display) {
-            uint32_t actions = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display) && !cfg->no_shutdown)
-                running = false;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                baby_reset(s);
-            }
-            if (!gemu_monitor_is_paused(s->monitor))
-                handle_input(s, actions);
-        }
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { running = false; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                baby_reset(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                s->m->stopped = false;
-                for (uint32_t i = 0; i < n && ssem_step(s->m); i++) {}
-            }
-        }
-        if (!running) break;
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) baby_frame(s);
-        if (s->display) {
-            gemu_display_set_paused(s->display, paused);
-            baby_present(s);
-        }
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->machine);
-            baby_sleep_frame();
-        }
-    }
-    gemu_monitor_stop(s->monitor);
+    gemu_run(&(GemuRunLoop){
+        .machine = s->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .close_ignored_with_no_shutdown = true,
+        .idle_ms = 1000u / FPS,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 }

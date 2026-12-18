@@ -108,7 +108,7 @@ void lagonda_core_checks(Z80Config *c) {
     GemuTime t0 = gemu_machine_time(s->core->machine);
     uint64_t c0 = s->cpu->cycles;
     for (int i = 0; i < 60; i++) lagonda_frame(s);
-    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_Z80_DONE);
+    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_CPU_DONE);
     double per = (double)(s->cpu->cycles - c0) / 60.0;
     CHECK(per > TMS9918_LINES * s->line_cycles - 20 && per < TMS9918_LINES * s->line_cycles + 20);
     CHECK(gemu_machine_time(s->core->machine) - t0 == gemu_clocks(4000000, s->cpu->cycles - c0));

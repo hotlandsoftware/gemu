@@ -10,13 +10,21 @@ typedef struct {
     void           (*dma_cb)(uint8_t *byte, void *ud);
     void            *dma_ud;
     GemuExecutor    *exec;
-    GemuCdp1802Hooks h;
+    GemuCpuHooks h;
     uint64_t         run_start;
-    GemuCdp1802End   ended;
+    GemuCpuEnd   ended;
 } Cpu;
 
 Cdp1802 *gemu_cdp1802(GemuDevice *d) { return &((Cpu *)d->priv)->cpu; }
-GemuCdp1802End gemu_cdp1802_ended(GemuDevice *d) { return ((Cpu *)d->priv)->ended; }
+void gemu_cdp1802_step_insns(const Cdp1802 *cpu, uint32_t n, void (*cycle)(void *ud), void *ud) {
+    for (; n; n--) {
+        uint64_t start = cpu->insn_count;
+        for (int i = 0; i < 1024 && cpu->insn_count == start; i++)
+            cycle(ud);
+    }
+}
+
+GemuCpuEnd gemu_cdp1802_ended(GemuDevice *d) { return ((Cpu *)d->priv)->ended; }
 
 void gemu_cdp1802_set_dma_target(GemuDevice *d, void (*cb)(uint8_t *byte, void *ud), void *ud) {
     Cpu *c = d->priv;
@@ -58,29 +66,17 @@ const GemuDeviceType gemu_cdp1802_type = {
     .init = cpu_init, .describe = cpu_describe, .post_load = cpu_post_load,
 };
 
+static void plain_step(void *cpu) { cdp1802_step(cpu); }
+static bool at_fetch(const void *cpu) { return ((const Cdp1802 *)cpu)->state == CDP1802_S_FETCH; }
+
 static uint64_t exec_run(void *ud, uint64_t budget) {
     GemuDevice *d = ud;
     Cpu *c = d->priv;
-    const GemuCdp1802Hooks *h = &c->h;
     (void)budget;
-    uint64_t start = c->run_start = c->cpu.cycle_count;
-    c->ended = GEMU_CDP1802_BUDGET;
-    while (c->cpu.cycle_count - start < gemu_executor_budget(c->exec)) {
-        if (c->cpu.state == CDP1802_S_FETCH && h->stop_before && h->stop_before(h->ud)) {
-            c->ended = GEMU_CDP1802_STOPPED;
-            break;
-        }
-        if (h->cycle) h->cycle(h->ud);
-        else cdp1802_step(&c->cpu);
-        if (c->cpu.state == CDP1802_S_FETCH && h->stop_after && h->stop_after(h->ud)) {
-            c->ended = GEMU_CDP1802_STOPPED;
-            break;
-        }
-        if (h->done && h->done(h->ud)) { c->ended = GEMU_CDP1802_DONE; break; }
-    }
-    if (c->ended != GEMU_CDP1802_BUDGET)
-        gemu_machine_stop(d->machine);
-    return c->cpu.cycle_count - start;
+    c->run_start = c->cpu.cycle_count;
+    return gemu_cpu_run(d, &(GemuCpuRun){ .exec = c->exec, .clock = &c->cpu.cycle_count,
+                                          .step = plain_step, .cpu = &c->cpu, .at_insn = at_fetch },
+                        &c->h, &c->ended);
 }
 
 static uint64_t exec_elapsed(void *ud) {
@@ -88,7 +84,7 @@ static uint64_t exec_elapsed(void *ud) {
     return c->cpu.cycle_count - c->run_start;
 }
 
-GemuExecutor *gemu_cdp1802_exec(GemuDevice *d, uint64_t hz, const GemuCdp1802Hooks *h) {
+GemuExecutor *gemu_cdp1802_exec(GemuDevice *d, uint64_t hz, const GemuCpuHooks *h) {
     Cpu *c = d->priv;
     static const GemuExecutorOps ops = { .run = exec_run, .elapsed = exec_elapsed };
     if (h) c->h = *h;

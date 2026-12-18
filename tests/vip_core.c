@@ -147,7 +147,7 @@ void vip_core_checks(void) {
     /* a pause stops a running frame at an instruction's fetch */
     gemu_monitor_pause(s->monitor);
     vip_frame(s);
-    CHECK(gemu_cdp1802_ended(s->core->cpu) == GEMU_CDP1802_STOPPED && s->cpu->state == CDP1802_S_FETCH);
+    CHECK(gemu_cdp1802_ended(s->core->cpu) == GEMU_CPU_STOPPED && s->cpu->state == CDP1802_S_FETCH);
     /* state: round trip; another VIP runs on alike */
     uint8_t *a, *bb;
     size_t na, nb;

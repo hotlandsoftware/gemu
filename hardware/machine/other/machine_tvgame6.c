@@ -15,8 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "gemu/run.h"
 
-static void tvgame6_sleep_frame(void) { gemu_sleep_ns(1000000000u / 60); }
 
 /*
  * No M58815P datasheet or die-shot is publicly known to exist, so this is
@@ -752,57 +752,40 @@ static void tvgame6_frame(MitsuTvGame6State *s) {
     gemu_machine_run_until(s->machine, gemu_timer_expires(s->frame));
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { MitsuTvGame6State *s = ud; tvgame6_reset(s->g); }
+
+static void run_step(void *ud, uint32_t n) {
+    MitsuTvGame6State *s = ud;
+    (void)n;
+    update_game(s->g, 0);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    MitsuTvGame6State *s = ud;
+    if (!s->display && s->g->waiting_serve)
+        held = ACT_SERVE;   /* headless: serve at once */
+    if (!paused) tvgame6_set_actions(s, held);
+}
+
+static void run_frame(void *ud) { tvgame6_frame(ud); }
+
+static void run_present(void *ud, bool paused) {
+    MitsuTvGame6State *s = ud;
+    (void)paused;
+    if (s->display) {
+        const GemuBitmap *b = gemu_screen_render(s->screen);
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+}
+
 void mitsu_tvgame6_run(MitsuTvGame6State *s, const MitsuConfig *cfg) {
     printf("gemu-mitsu: Nintendo Color TV-Game 6 behavioral M58815P model\n");
-    gemu_monitor_start(s->monitor);
-    bool running = true;
-    while (running) {
-        uint32_t actions = 0;
-        if (s->display) {
-            actions = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) {
-                if (cfg->no_shutdown)
-                    actions = 0;
-                else
-                    running = false;
-            }
-            if (gemu_display_reset_requested(s->display)) {
-                tvgame6_reset(s->g);
-                gemu_display_clear_flags(s->display);
-            }
-        } else if (s->g->waiting_serve) {
-            actions = ACT_SERVE;   /* headless: serve at once */
-        }
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { running = false; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                tvgame6_reset(s->g);
-            } else if (cmd == GEMU_MON_STEP) {
-                update_game(s->g, 0);
-            }
-        }
-        if (!running)
-            break;
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) {
-            tvgame6_set_actions(s, actions);
-            tvgame6_frame(s);
-        }
-        if (s->display) {
-            gemu_display_set_paused(s->display, paused);
-            const GemuBitmap *b = gemu_screen_render(s->screen);
-            gemu_display_render(s->display, b->pix, b->width, b->height);
-        }
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->machine);
-            tvgame6_sleep_frame();
-        }
-    }
-    gemu_monitor_stop(s->monitor);
+    gemu_run(&(GemuRunLoop){
+        .machine = s->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .close_ignored_with_no_shutdown = true,
+        .idle_ms = 1000u / 60u,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 }

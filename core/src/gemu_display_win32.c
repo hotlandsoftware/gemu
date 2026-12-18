@@ -72,7 +72,6 @@ typedef struct W32Backend {
     const GemuActionDef *action_defs;
     int                  n_actions;
     const char          *ini_section;
-    GemuInputSet         inputs;     /* the Input menu's pages */
     GemuPadBindings      pad;        /* the game controller's bindings */
 } W32Backend;
 
@@ -404,7 +403,6 @@ static void w32_do_destroy(GemuDisplay *d) {
         gemu_video_win32_destroy(b->heads[i].video);
     gemu_menubar_win32_free(b->menubar);
     gemu_video_win32_destroy(b->video);
-    gemu_input_set_free(&b->inputs);
     gemu_pad_bindings_free(&b->pad);
     free(b);
     d->backend = NULL;
@@ -455,27 +453,17 @@ static void w32_ui_choose_item(GemuDisplay *d, const char *title, const char *pr
 }
 
 /* Input > (device): its keys, in a dialog; the machine waits meanwhile */
-static int w32_ui_input_pages(GemuDisplay *d) {
-    W32Backend *b = d->backend;
-    return gemu_input_page_count(&b->inputs);
-}
-
-static void w32_ui_input_page_label(GemuDisplay *d, int page, char *buf, size_t len) {
-    W32Backend *b = d->backend;
-    gemu_input_page_label(&b->inputs, page, buf, len);
-}
-
 static void w32_ui_input_config(GemuDisplay *d, int page) {
     W32Backend *b = d->backend;
     release_all_keys(b);
-    gemu_input_dialog_win32(gemu_video_win32_window(b->video), &b->inputs, page);
+    gemu_input_dialog_win32(gemu_video_win32_window(b->video), &d->inputs, page);
     build_bindings(b);
     release_all_keys(b);
 }
 
 static void w32_do_reset_input_bindings(GemuDisplay *d) {
     W32Backend *b = d->backend;
-    gemu_input_reset(&b->inputs);
+    gemu_input_reset(&d->inputs);
     build_bindings(b);
 }
 
@@ -489,15 +477,6 @@ static void w32_ui_set_scale(GemuDisplay *d, int scale) {
     gemu_video_win32_set_scale(b->video, scale);
 }
 
-/* The Input menu's pages, when the machine has any bindings to change */
-static void w32_offer_input_ui(GemuDisplay *d, W32Backend *b) {
-    bool any = gemu_input_page_count(&b->inputs) > 0;
-    d->ui_input_pages      = any ? w32_ui_input_pages : NULL;
-    d->ui_input_page_label = any ? w32_ui_input_page_label : NULL;
-    d->ui_input_config     = any ? w32_ui_input_config : NULL;
-    d->do_reset_input_bindings = any ? w32_do_reset_input_bindings : NULL;
-}
-
 /* gemu_display_set_input(): a device was plugged in or out */
 static void w32_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
     W32Backend *b = d->backend;
@@ -505,9 +484,7 @@ static void w32_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
     b->n_actions   = cfg->n_actions;
     b->ini_section = cfg->ini_section;
     build_bindings(b);
-    gemu_input_set_free(&b->inputs);
-    gemu_input_set_init(&b->inputs, cfg);
-    w32_offer_input_ui(d, b);
+    gemu_display_input_ui(d, cfg, w32_ui_input_config, w32_do_reset_input_bindings);
 }
 
 /* ── Create ──────────────────────────────────────────────────────────────── */
@@ -553,7 +530,6 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
     if (!b->video) { free(b); free(d); return NULL; }
 
     build_bindings(b);
-    gemu_input_set_init(&b->inputs, cfg);
 
     d->backend        = b;
     d->do_render      = w32_do_render;
@@ -570,7 +546,7 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_item = w32_ui_choose_item;
     d->ui_get_scale   = w32_ui_get_scale;
     d->ui_set_scale   = w32_ui_set_scale;
-    w32_offer_input_ui(d, b);
+    gemu_display_input_ui(d, cfg, w32_ui_input_config, w32_do_reset_input_bindings);
     d->do_set_input = w32_do_set_input;
     d->do_detach_head  = w32_do_detach_head;
     d->do_present_head = w32_do_present_head;

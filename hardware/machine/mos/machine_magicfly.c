@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 #ifndef _WIN32
 #  include <sys/stat.h>
 #endif
@@ -612,7 +613,7 @@ static bool magicfly_core_build(MagicflyState *s) {
         s->cpu->mem_write = magicfly_write;
         s->cpu->mem_ud = s;
     }
-    GemuMos6502Hooks h = { .stop_before = magicfly_stop_before, .insn = magicfly_insn,
+    GemuCpuHooks h = { .stop_before = magicfly_stop_before, .step = magicfly_insn,
                            .stop_after = magicfly_stop_after, .ud = s };
     ok = inited && magicfly_bus_build(s) && gemu_mos6502_exec(c->cpu, MAGICFLY_CPU_HZ, &h) &&
          (c->vsync = gemu_line_out(c->board, "vsync")) && gemu_line_connect(c->vsync, c->cpu, "nmi", 0) &&
@@ -668,64 +669,47 @@ static void magicfly_step_insn(MagicflyState *s) {
     for (uint64_t i = 0; i < delta; i++) magicfly_dac_tick(s);
 }
 
-void magicfly_run(MagicflyState *s, const MosConfig *cfg) {
-    bool mf = !cfg->is_7mezzo;
-    const char *name = mf ? "magicfly" : "7mezzo";
-    gemu_monitor_start(s->monitor);
-
-    bool quit = false;
-    while (!quit) {
-        uint32_t held = 0;
-        if (s->display) {
-            held = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                magicfly_nvram_save(s);
-                mos6502_reset(s->cpu);
-            }
-        }
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                magicfly_nvram_save(s);
-                mos6502_reset(s->cpu);
-            } else if (cmd == GEMU_MON_STEP) {
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    magicfly_step_insn(s);
-                magicfly_render(s);    /* the window follows stepping */
-            }
-        }
-        if (quit) break;
-        if (s->display) gemu_display_set_paused(s->display, gemu_monitor_is_paused(s->monitor));
-
-        magicfly_handle_keys(s, held);
-        if (s->coin_latch > 0) s->coin_latch--;
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) magicfly_frame(s);
-
-        if (s->display) {
-            const GemuBitmap *b = gemu_screen_render(s->core->screen);
-            gemu_display_render(s->display, b->pix, b->width, b->height);
-        }
-
-        /* Pace to the machine's time (60 frames a second); paused, a
-         * frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(1000u / 60u);
-        }
-    }
-
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) {
+    MagicflyState *s = ud;
     magicfly_nvram_save(s);
-    gemu_monitor_stop(s->monitor);
-    printf("%s: %llu frames, %llu cpu cycles\n",
-           name, (unsigned long long)s->frame, (unsigned long long)s->cpu->cycle_count);
+    mos6502_reset(s->cpu);
+}
+
+static void run_step(void *ud, uint32_t n) {
+    MagicflyState *s = ud;
+    for (; n; n--)
+        magicfly_step_insn(s);
+    magicfly_render(s);    /* the window follows stepping */
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    MagicflyState *s = ud;
+    (void)paused;
+    magicfly_handle_keys(s, held);
+    if (s->coin_latch > 0) s->coin_latch--;
+}
+
+static void run_frame(void *ud) { magicfly_frame(ud); }
+
+static void run_present(void *ud, bool paused) {
+    MagicflyState *s = ud;
+    (void)paused;
+    if (s->display) {
+        const GemuBitmap *b = gemu_screen_render(s->core->screen);
+        gemu_display_render(s->display, b->pix, b->width, b->height);
+    }
+}
+
+void magicfly_run(MagicflyState *s, const MosConfig *cfg) {
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = 1000u / 60u,   /* 60 frames a second */
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
+    magicfly_nvram_save(s);
+    printf("%s: %llu frames, %llu cpu cycles\n", cfg->is_7mezzo ? "7mezzo" : "magicfly",
+           (unsigned long long)s->frame, (unsigned long long)s->cpu->cycle_count);
 }

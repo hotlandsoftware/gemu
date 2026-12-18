@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include "gemu/run.h"
 
 #define IBM5150_BASIC_BASE 0xF6000u
 #define IBM5150_BIOS_BASE  0xFE000u
@@ -295,11 +296,11 @@ static void audio_sink(void *ud, const float *samples, size_t frames) {
 /* ── Keyboard ────────────────────────────────────────────────────────────── */
 
 static bool kb_enabled(const Ibm5150State *s) {
-    return !(s->ppi->port_b & 0x80) && (s->ppi->port_b & 0x40);
+    return !(i8255_pc_port_b(s->ppi) & 0x80) && (i8255_pc_port_b(s->ppi) & 0x40);
 }
 
 static void kb_update_irq(Ibm5150State *s) {
-    gemu_line_set(s->kb_irq, s->kb_full && !(s->ppi->port_b & 0x80));
+    gemu_line_set(s->kb_irq, s->kb_full && !(i8255_pc_port_b(s->ppi) & 0x80));
 }
 
 /* Shift the next byte into the PPI if the keyboard may send one. */
@@ -359,14 +360,15 @@ static const GemuHandlers empty_io = { .r8 = empty_r, .w8 = empty_w, .peek8 = em
 
 /* What follows a write on the board, stacked (shared) after the chip's own
  * handler so it sees the chip already updated: the keyboard clock/clear
- * after port B.  (PB0's gate for PIT channel 2 and PB1's speaker data are
- * lines.) */
+ * after port B changes - written at 61h, or through the control port (a
+ * mode write clears it, a bit set/reset doesn't touch it).  (PB0's gate for
+ * PIT channel 2 and PB1's speaker data are lines.) */
 static void port_b_written(void *ud, uint64_t o, uint8_t v) {
     Ibm5150State *s = ud;
-    (void)o;
+    (void)o; (void)v;
     uint8_t old = s->port_b;
-    s->port_b = v;
-    kb_port_b_changed(s, old, v);
+    s->port_b = i8255_pc_port_b(s->ppi);
+    kb_port_b_changed(s, old, s->port_b);
 }
 static const GemuHandlers ppib_after = { .w8 = port_b_written };
 
@@ -436,10 +438,10 @@ static bool io_build(Ibm5150State *s) {
         gemu_mapping_set_name(mp, r[i].name);
         /* the board's reaction, at the chip's priority, after it */
         if (r[i].h == &gemu_i8255_io) {
-            GemuMapping *after = gemu_space_map(s->io, 0x061, 1, &ppib_after, s, n - i,
+            GemuMapping *after = gemu_space_map(s->io, 0x061, 3, &ppib_after, s, n - i,
                                                 GEMU_MAP_SHARED);
             if (!after) return false;
-            gemu_mapping_set_name(after, "keyboard (after port B)");
+            gemu_mapping_set_name(after, "keyboard (after port B or control)");
         }
     }
     gemu_space_set_unmapped(s->io, 0xFF, io_unmapped_read, io_unmapped_write, s);
@@ -1216,7 +1218,7 @@ static void kbd_reset(GemuDevice *d, GemuResetKind kind) {
     s->kbq_len = 0;
     s->kb_full = false;
     s->kb_reset_at = s->kb_next_at = 0;
-    s->port_b = s->ppi->port_b;
+    s->port_b = i8255_pc_port_b(s->ppi);
     kb_update_irq(s);
 }
 static const GemuDeviceType kbd_type = {
@@ -1573,6 +1575,10 @@ static const char *video_desc(const Ibm5150State *s) {
     return buf;
 }
 
+/* The monitor's commands (gemu/run.h). */
+static void mon_reset(void *ud) { ibm5150_reset(ud); }
+static void mon_step(void *ud, uint32_t n) { run_steps(ud, n); }
+
 void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
     printf("gemu-x86: IBM PC 5150\n"
            "  RAM   : %u KiB\n"
@@ -1600,6 +1606,10 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
                        (s->hdc->jumpers >> (u == 0 ? 2 : 0)) & 3u);
     }
 
+    const GemuRunLoop l = {
+        .monitor = s->monitor, .ud = s, .no_shutdown = cfg->no_shutdown,
+        .reset = mon_reset, .step = mon_step,
+    };
     gemu_monitor_start(s->monitor);
 
     bool running = true;
@@ -1653,20 +1663,7 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
         else if (idle || dead)
             gemu_sleep_ms(1);
 
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            switch (cmd) {
-            case GEMU_MON_QUIT:
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else running = false;
-                break;
-            case GEMU_MON_RESET: ibm5150_reset(s); break;
-            case GEMU_MON_STEP:
-                run_steps(s, gemu_monitor_step_count(s->monitor));
-                break;
-            default: break;
-            }
-        }
+        if (!gemu_run_monitor(&l)) running = false;
     }
     gemu_monitor_stop(s->monitor);
 }

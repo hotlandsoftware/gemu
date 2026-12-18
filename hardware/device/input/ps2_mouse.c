@@ -28,6 +28,10 @@ bool ps2_mouse_has_data(const Ps2Mouse *m) {
     return m->out_pos < m->out_len;
 }
 
+void ps2_mouse_clear_output(Ps2Mouse *m) {
+    m->out_pos = m->out_len = 0;
+}
+
 uint8_t ps2_mouse_read(Ps2Mouse *m) {
     if (m->out_pos >= m->out_len)
         return 0;

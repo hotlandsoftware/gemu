@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gemu/run.h"
 
 #define GENERIC_HZ 1000000u   /* the CPU's clock */
 #define GENERIC_FRAME_HZ 60u  /* host frames: serial polled, monitor served */
@@ -329,9 +330,9 @@ static bool generic_core_build(MosGenericState *s) {
         s->cpu->mem_write = generic_mem_write;
         s->cpu->mem_ud    = s;
     }
-    static const GemuMos6502Hooks hooks = { .stop_before = generic_stop_before, .insn = generic_insn,
+    static const GemuCpuHooks hooks = { .stop_before = generic_stop_before, .step = generic_insn,
                                             .stop_after = generic_stop_after };
-    GemuMos6502Hooks h = hooks;
+    GemuCpuHooks h = hooks;
     h.ud = s;
     ok = inited && generic_bus_build(s) &&
          (c->irq = gemu_line_out(c->board, "irq")) && gemu_line_connect(c->irq, c->cpu, "irq", 0) &&
@@ -439,42 +440,39 @@ void mos_generic_destroy(MosGenericState *s) {
  * machine run for 1/60 s of its time (the cpu device's executor), then
  * paced to real time.  The monitor's step runs instructions directly. */
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { MosGenericState *s = ud; mos_generic_reset(s, s->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    for (; n; n--)
+        generic_insn(ud);
+}
+
 void mos_generic_run(MosGenericState *s, const MosConfig *cfg) {
-    gemu_monitor_start(s->monitor);
     GemuMachine *m = s->core->machine;
-
-    bool quit = false;
-    while (!quit) {
+    const GemuRunLoop l = {
+        .machine = m, .monitor = s->monitor, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 1000u / GENERIC_FRAME_HZ,
+        .reset = run_reset, .step = run_step,
+    };
+    gemu_monitor_start(s->monitor);
+    for (;;) {
+        bool quit = false;
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        while (SDL_PollEvent(&ev))
             if (ev.type == SDL_QUIT) quit = true;
-        }
+        if (quit || !gemu_run_monitor(&l)) break;
 
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)   { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET)  mos_generic_reset(s, cfg);
-            else if (cmd == GEMU_MON_STEP) {
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    generic_insn(s);
-            }
-        }
-        if (quit) break;
-
-        if (!gemu_monitor_is_paused(s->monitor)) {
+        bool paused = gemu_monitor_is_paused(s->monitor);
+        if (!paused) {
             generic_poll_serial(s);
             gemu_machine_run_until(m, gemu_machine_time(m) + GEMU_SEC(1) / GENERIC_FRAME_HZ);
-            gemu_machine_pace(m, 0);
-        } else {
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(1000u / GENERIC_FRAME_HZ);
         }
+        gemu_run_pace(&l, paused);
     }
 
     printf("gemu-6502: %llu cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-
     gemu_monitor_stop(s->monitor);
-    (void)cfg;
 }

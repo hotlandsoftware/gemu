@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     uint64_t c0 = s->cpu->cycles;
     GemuTime t0 = gemu_machine_time(s->core->machine);
     frames(s, 60, 0);
-    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_Z80_DONE);
+    CHECK(gemu_z80_ended(s->core->cpu) == GEMU_CPU_DONE);
     double per = (double)(s->cpu->cycles - c0) / 60.0;
     CHECK(per > 50688 - 24 && per < 50688 + 24);
     /* the machine's time is the CPU's (a T-state is 325.52 ps: within a

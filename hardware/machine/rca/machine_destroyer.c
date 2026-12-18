@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "gemu/run.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -591,7 +592,7 @@ static bool destroyer_core_build(RcaDestroyerState *s) {
     cpu->q_out     = destroyer_q_out;
     cpu->io_ud     = s;
     destroyer_vis_setup(s);
-    GemuCdp1802Hooks h = { .stop_before = destroyer_stop_before, .cycle = destroyer_hook_cycle,
+    GemuCpuHooks h = { .stop_before = destroyer_stop_before, .step = destroyer_hook_cycle,
                            .stop_after = destroyer_stop_after, .ud = s };
     ok = destroyer_bus_build(s) && gemu_cdp1802_exec(c->cpu, DESTROYER_MCYCLE_HZ, &h) &&
          (c->screen = gemu_screen_new(c->board, "screen")) &&
@@ -741,6 +742,40 @@ static void destroyer_present(RcaDestroyerState *s, const RcaConfig *cfg,
     }
 }
 
+/* The run loop's hooks (gemu/run.h). */
+typedef struct {
+    RcaDestroyerState *s;
+    const RcaConfig   *cfg;
+    GemuDisplay       *display;
+} RunCtx;
+
+static void run_reset(void *ud) { RunCtx *r = ud; rca_destroyer_reset(r->s, r->cfg); }
+
+static void run_step(void *ud, uint32_t n) {
+    RunCtx *r = ud;
+    gemu_cdp1802_step_insns(r->s->cpu, n, destroyer_hook_cycle, r->s);
+}
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    if (r->display) {
+        /* A/B are alternate coin keys alongside the 5/6 bindings. */
+        if (gemu_display_is_key_held(r->display, "a")) held |= GEMU_ACTION(6);
+        if (gemu_display_is_key_held(r->display, "b")) held |= GEMU_ACTION(7);
+    }
+    destroyer_apply_held(r->s, held);
+    destroyer_sync_inputs(r->s);
+}
+
+static void run_frame(void *ud) { RunCtx *r = ud; destroyer_frame(r->s); }   /* the cpu device's executor */
+
+static void run_present(void *ud, bool paused) {
+    RunCtx *r = ud;
+    (void)paused;
+    destroyer_present(r->s, r->cfg, r->display);   /* (paused: shows monitor steps) */
+}
+
 void rca_destroyer_run(RcaDestroyerState *s, const RcaConfig *cfg) {
     int fw = (cfg->vga == RCA_VGA_CDP1869) ? DESTROYER_ROTATED_W : CDP1861_DISPLAY_W;
     int fh = (cfg->vga == RCA_VGA_CDP1869) ? DESTROYER_ROTATED_H : CDP1861_DISPLAY_H;
@@ -766,62 +801,18 @@ void rca_destroyer_run(RcaDestroyerState *s, const RcaConfig *cfg) {
                                         gemu_display_reset_input_bindings_ud,
                                         display);
     }
-    gemu_monitor_start(s->monitor);
 
-    const unsigned frame_ms = 1000u / DESTROYER_FRAME_HZ;
-    bool quit = false;
-
-    while (!quit) {
-        /* Input */
-        uint32_t held = 0;
-        if (display) {
-            held = gemu_display_poll(display);
-            if (gemu_display_should_quit(display)) break;
-            if (gemu_display_reset_requested(display)) {
-                gemu_display_clear_flags(display);
-                rca_destroyer_reset(s, cfg);
-            }
-            /* A/B are alternate coin keys alongside the 5/6 bindings. */
-            if (gemu_display_is_key_held(display, "a")) held |= GEMU_ACTION(6);
-            if (gemu_display_is_key_held(display, "b")) held |= GEMU_ACTION(7);
-        }
-        destroyer_apply_held(s, held);
-        destroyer_sync_inputs(s);
-
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET) rca_destroyer_reset(s, cfg);
-            else if (cmd == GEMU_MON_STEP) {
-                uint32_t n = gemu_monitor_step_count(s->monitor);
-                for (uint32_t k = 0; k < n; k++) {
-                    /* a machine cycle at a time to the instruction's end
-                     * (bounded, in case of IDL) */
-                    uint64_t start = s->cpu->insn_count;
-                    for (int i = 0; i < 1024 && s->cpu->insn_count == start; i++)
-                        destroyer_cycle(s);
-                }
-            }
-        }
-        if (quit) break;
-        gemu_display_set_paused(display, gemu_monitor_is_paused(s->monitor));
-
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (!paused) destroyer_frame(s);       /* the cpu device's executor */
-        destroyer_present(s, cfg, display);    /* (paused: shows monitor steps) */
-
-        /* Pace to the machine's time; paused, a frame's delay. */
-        if (!paused) {
-            gemu_machine_pace(s->core->machine, 0);
-        } else {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(frame_ms);
-        }
-    }
+    RunCtx r = { s, cfg, display };
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = display, .ud = &r,
+        .no_shutdown = cfg->no_shutdown,
+        .idle_ms = 1000u / DESTROYER_FRAME_HZ,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
 
     printf("gemu-rca: %llu machine cycles, %llu instructions\n",
            (unsigned long long)s->cpu->cycle_count,
            (unsigned long long)s->cpu->insn_count);
-    gemu_monitor_stop(s->monitor);
     gemu_display_destroy(display);
 }

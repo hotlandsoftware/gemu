@@ -7376,6 +7376,74 @@ static inline bool slot_is_rfi(char unit, uint64_t raw) {
            (bits(raw, 27, 6) == 0x08 || bits(raw, 27, 6) == 0x09);
 }
 
+/* The end of a slot, shared by merced_step() and fast_slot() (so by the
+ * JIT too): the unimplemented-instruction diagnostic, a pending cache-array
+ * MCA, then the retirement accounting (instruction count, PMU, ITC, the
+ * last good bundle, PSR one-shot bits), the single-step/taken-branch/lower-
+ * privilege traps, and the move to the next slot.  st is what the slot's
+ * execution returned; *redirected is set when a branch, fault or trap moved
+ * IP elsewhere. */
+static inline __attribute__((always_inline))
+MercedStatus slot_retire(Merced *m, MercedStatus st, char unit, uint64_t raw,
+                         unsigned slot, unsigned tmpl, int qp, bool is_nop,
+                         uint64_t faults_before, uint64_t psr_before,
+                         uint64_t bundle_va, bool *redirected) {
+    if (st != MERCED_OK) {
+        /* enrich unimpl diagnostics with raw bits */
+        if (st == MERCED_HALT_UNIMPL) {
+            size_t len = strlen(m->halt_msg);
+            snprintf(m->halt_msg + len, sizeof(m->halt_msg) - len,
+                     " [%c-slot %u tmpl %s raw=0x%011" PRIX64 "]",
+                     unit, slot, bundle_units[tmpl], raw);
+        }
+        return st;
+    }
+
+    /* A cache-array error during this instruction's access (merced_cache.c):
+     * the instruction is abandoned and PALE_CHECK entered with IIP on it. */
+    if (__builtin_expect(m->cache.observe, 0) && merced_cache_take_mca(m))
+        deliver_mca(m);
+
+    m->ninsts++;
+    if (__builtin_expect(pmu_count_on, 0) && m->nfaults == faults_before)
+        pmu_retire(m, is_nop, qp, m->slot_stop_after);
+    if (!m->external_itc)
+        itc_advance(m, m->slot_cycles);
+    if (m->nfaults == faults_before)
+        m->last_successful_bundle = bundle_va;
+    if (__builtin_expect((m->psr & PSR_ONE_SHOT) != 0, 0) &&
+        m->nfaults == faults_before && !slot_is_rfi(unit, raw))
+        m->psr &= ~PSR_ONE_SHOT;
+
+    if (__builtin_expect((psr_before & (PSR_LP | PSR_TB | PSR_SS)) != 0, 0) &&
+        m->nfaults == faults_before &&
+        post_slot_trap(m, unit, raw, slot, psr_before, bundle_va,
+                       m->slot_stop_after)) {
+        m->group_start = 1;
+        m->taken = 0;
+        *redirected = true;
+        return MERCED_OK;
+    }
+
+    if (m->taken) {
+        /* A taken branch or a delivered fault/interruption both always
+         * begin a new instruction group at their target, regardless of
+         * the stop bit the source slot did or didn't have. */
+        m->group_start = 1;
+        m->taken = 0;
+        *redirected = true;
+        return MERCED_OK;                     /* branch/fault redirected IP */
+    }
+    m->group_start = m->slot_stop_after;
+
+    /* advance within bundle: X consumes slots 1+2 */
+    if (unit == 'X' || slot == 2)
+        m->ip = bundle_va + 16;
+    else
+        m->ip = bundle_va | (slot + 1);
+    return MERCED_OK;
+}
+
 MercedStatus merced_step(Merced *m) {
     if (m->translation_cache)
         ((MercedTranslationCache *)m->translation_cache)->cur_tb = NULL;
@@ -7926,58 +7994,9 @@ MercedStatus merced_step(Merced *m) {
         st = deliver_fault(m, VEC_GENERAL, 0, 0, false);
     }
 
-    if (st != MERCED_OK) {
-        /* enrich unimpl diagnostics with raw bits */
-        if (st == MERCED_HALT_UNIMPL) {
-            size_t len = strlen(m->halt_msg);
-            snprintf(m->halt_msg + len, sizeof(m->halt_msg) - len,
-                     " [%c-slot %u tmpl %s raw=0x%011" PRIX64 "]",
-                     unit, slot, bundle_units[tmpl], raw);
-        }
-        return st;
-    }
-
-    /* A cache-array error during this instruction's access (merced_cache.c):
-     * the instruction is abandoned and PALE_CHECK entered with IIP on it. */
-    if (__builtin_expect(m->cache.observe, 0) && merced_cache_take_mca(m))
-        deliver_mca(m);
-
-    m->ninsts++;
-    if (__builtin_expect(pmu_count_on, 0) && m->nfaults == faults_before)
-        pmu_retire(m, slot_is_nop(unit, raw), qp, m->slot_stop_after);
-    if (!m->external_itc)
-        itc_advance(m, m->slot_cycles);
-    if (m->nfaults == faults_before)
-        m->last_successful_bundle = bundle_va;
-    if (__builtin_expect((m->psr & PSR_ONE_SHOT) != 0, 0) &&
-        m->nfaults == faults_before && !slot_is_rfi(unit, raw))
-        m->psr &= ~PSR_ONE_SHOT;
-
-    if (__builtin_expect((psr_before & (PSR_LP | PSR_TB | PSR_SS)) != 0, 0) &&
-        m->nfaults == faults_before &&
-        post_slot_trap(m, unit, raw, slot, psr_before, bundle_va,
-                       m->slot_stop_after)) {
-        m->group_start = 1;
-        m->taken = 0;
-        return MERCED_OK;
-    }
-
-    if (m->taken) {
-        /* A taken branch or a delivered fault/interruption both always
-         * begin a new instruction group at their target, regardless of
-         * the stop bit the source slot did or didn't have. */
-        m->group_start = 1;
-        m->taken = 0;
-        return MERCED_OK;                     /* branch/fault redirected IP */
-    }
-    m->group_start = m->slot_stop_after;
-
-    /* advance within bundle: X consumes slots 1+2 */
-    if (unit == 'X' || slot == 2)
-        m->ip = bundle_va + 16;
-    else
-        m->ip = bundle_va | (slot + 1);
-    return MERCED_OK;
+    bool redirected;
+    return slot_retire(m, st, unit, raw, slot, tmpl, qp, slot_is_nop(unit, raw),
+                       faults_before, psr_before, bundle_va, &redirected);
 }
 
 /* Stop the current merced_run_fast() after the slot now executing - for
@@ -8227,55 +8246,10 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
         oof_write_pending = false;
         st = deliver_fault(m, VEC_GENERAL, 0, 0, false);
     }
-    if (st != MERCED_OK) {
-        if (st == MERCED_HALT_UNIMPL) {
-            char unit = kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot];
-            uint64_t raw = kind == SLOT_X ? tb->slots[2] : tb->slots[slot];
-            size_t len = strlen(m->halt_msg);
-            snprintf(m->halt_msg + len, sizeof(m->halt_msg) - len,
-                     " [%c-slot %u tmpl %s raw=0x%011" PRIX64 "]",
-                     unit, slot, bundle_units[tb->tmpl], raw);
-        }
-        return st;
-    }
-
-    if (__builtin_expect(m->cache.observe, 0) && merced_cache_take_mca(m))
-        deliver_mca(m);
-
-    m->ninsts++;
-    if (__builtin_expect(pmu_count_on, 0) && m->nfaults == faults_before)
-        pmu_retire(m, kind == SLOT_NOP, qp, m->slot_stop_after);
-    if (!m->external_itc)
-        itc_advance(m, m->slot_cycles);
-    if (m->nfaults == faults_before)
-        m->last_successful_bundle = bundle_va;
-    if (__builtin_expect((m->psr & PSR_ONE_SHOT) != 0, 0) &&
-        m->nfaults == faults_before &&
-        !slot_is_rfi(kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot],
-                     kind == SLOT_X ? tb->slots[2] : tb->slots[slot]))
-        m->psr &= ~PSR_ONE_SHOT;
-    if (__builtin_expect((psr_before & (PSR_LP | PSR_TB | PSR_SS)) != 0, 0) &&
-        m->nfaults == faults_before &&
-        post_slot_trap(m, kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot],
-                       kind == SLOT_X ? tb->slots[2] : tb->slots[slot], slot,
-                       psr_before, bundle_va, m->slot_stop_after)) {
-        m->group_start = 1;
-        m->taken = 0;
-        *redirected = true;
-        return MERCED_OK;
-    }
-    if (m->taken) {
-        m->group_start = 1;
-        m->taken = 0;
-        *redirected = true;
-        return MERCED_OK;
-    }
-    m->group_start = m->slot_stop_after;
-    if (kind == SLOT_X || slot == 2)
-        m->ip = bundle_va + 16;
-    else
-        m->ip = bundle_va | (slot + 1);
-    return MERCED_OK;
+    char unit = kind == SLOT_X ? 'X' : bundle_units[tb->tmpl][slot];
+    uint64_t raw = kind == SLOT_X ? tb->slots[2] : tb->slots[slot];
+    return slot_retire(m, st, unit, raw, slot, tb->tmpl, qp, kind == SLOT_NOP,
+                       faults_before, psr_before, bundle_va, redirected);
 }
 
 /* The common case of merced_step(), many slots per call.  It handles a slot

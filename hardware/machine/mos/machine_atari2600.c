@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "gemu/run.h"
 
 /* ── Palettes (Stella's standard NTSC / PAL tables) ──────────────────────── */
 
@@ -1012,47 +1013,37 @@ static void a26_frame(Atari2600State *s) {
     build_frame(s);
 }
 
-void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
-    gemu_monitor_start(s->monitor);
-    bool quit = false;
-    while (!quit) {
-        s->held = 0;
-        if (s->display) {
-            s->held = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                a26_power_on(s);
-            }
-        }
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { a26_power_on(ud); }
 
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                a26_power_on(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                a26_fast_refresh(s);
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--) {
-                    a26_bus_step(s);
-                    if (s->tia.frame_ready) a26_end_frame(s);
-                }
-                a26_bus_sync(s);
-                if (s->tia.frame_ready) a26_end_frame(s);
-                /* Show the last whole frame, as a running machine would;
-                 * the loop below presents fb even while paused. */
-                update_window(s);
-                build_frame(s);
-            }
-        }
-        if (quit) break;
+static void run_step(void *ud, uint32_t n) {
+    Atari2600State *s = ud;
+    a26_fast_refresh(s);
+    for (; n; n--) {
+        a26_bus_step(s);
+        if (s->tia.frame_ready) a26_end_frame(s);
+    }
+    a26_bus_sync(s);
+    if (s->tia.frame_ready) a26_end_frame(s);
+    /* Show the last whole frame, as a running machine would; the loop
+     * presents fb even while paused. */
+    update_window(s);
+    build_frame(s);
+}
+
+void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
+    const GemuRunLoop l = {
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 16,
+        .reset = run_reset, .step = run_step,
+    };
+    gemu_monitor_start(s->monitor);
+    for (;;) {
+        if (!gemu_run_display(&l, &s->held) || !gemu_run_monitor(&l)) break;
         bool paused = gemu_monitor_is_paused(s->monitor);
-        if (s->display) gemu_display_set_paused(s->display, paused);
+        gemu_display_set_paused(s->display, paused);
 
         handle_input(s);
-
         a26_debug_poll(s);
 
         if (s->display) a26_pick_frame_kind(s);
@@ -1073,11 +1064,8 @@ void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
          * cycles at the colour clock); after a pause, start over. */
         if (s->tia.sound.dev && !paused) {
             while (tia_sound_queued(&s->tia.sound) > A26_AUDIO_QUEUE_MAX) gemu_sleep_ms(1);
-        } else if (paused) {
-            gemu_machine_pace_reset(s->core->machine);
-            gemu_sleep_ms(16);
         } else {
-            gemu_machine_pace(s->core->machine, 0);
+            gemu_run_pace(&l, paused);
         }
         hex_editor_refresh(s->hex_editor);
     }

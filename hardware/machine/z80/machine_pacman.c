@@ -47,6 +47,7 @@
 #include <string.h>
 #include <strings.h>
 #include "gemu/dev/option.h"
+#include "gemu/run.h"
 
 /* ── Controls ────────────────────────────────────────────────────────────── */
 
@@ -676,7 +677,7 @@ static void sound_sync(PacmanState *s) {
 }
 
 static void pac_watch_hit(PacmanState *s) {
-    if (s->core) gemu_z80_end_run(s->core->cpu, GEMU_Z80_STOPPED);
+    if (s->core) gemu_z80_end_run(s->core->cpu, GEMU_CPU_STOPPED);
 }
 
 static void pac_board_describe(GemuDevice *d, char *buf, size_t len) {
@@ -728,7 +729,7 @@ static bool hook_done(void *ud) {
 }
 
 static void pac_set_hooks(PacmanState *s) {
-    GemuZ80Hooks h = { .insn = pac_insn, .done = hook_done, .ud = s };
+    GemuCpuHooks h = { .step = pac_insn, .done = hook_done, .ud = s };
     if (!s->step_to && gemu_monitor_has_exec_breakpoints(s->monitor)) h.stop_before = hook_stop_before;
     gemu_z80_set_hooks(s->core->cpu, &h);
 }
@@ -864,49 +865,35 @@ static void pacman_step(PacmanState *s, uint32_t n) {
     s->step_to = 0;
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { board_reset(ud); }
+static void run_step(void *ud, uint32_t n) { pacman_step(ud, n); }
+
+static void run_input(void *ud, uint32_t held, bool paused) {
+    PacmanState *s = ud;
+    (void)paused;
+    s->held = held;
+}
+
+static void run_frame(void *ud) {
+    PacmanState *s = ud;
+    pacman_frame(s);
+    if (s->stop_frames && --s->stop_frames == 0) gemu_monitor_pause(s->monitor);
+}
+
+static void run_present(void *ud, bool paused) {
+    PacmanState *s = ud;
+    (void)paused;
+    if (s->display) gemu_display_render(s->display, s->screen_fb, PAC_SCREEN_W, PAC_SCREEN_H);
+}
+
 void pacman_run(PacmanState *s, const Z80Config *cfg) {
-    gemu_monitor_start(s->monitor);
-    GemuMachine *m = s->core->machine;
-    bool quit = false;
-    while (!quit) {
-        s->held = 0;
-        if (s->display) {
-            s->held = gemu_display_poll(s->display);
-            if (gemu_display_should_quit(s->display)) break;
-            if (gemu_display_reset_requested(s->display)) {
-                gemu_display_clear_flags(s->display);
-                board_reset(s);
-            }
-        }
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if (cmd == GEMU_MON_QUIT) {
-                if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true);
-                else { quit = true; break; }
-            } else if (cmd == GEMU_MON_RESET) {
-                board_reset(s);
-            } else if (cmd == GEMU_MON_STEP) {
-                pacman_step(s, gemu_monitor_step_count(s->monitor));
-            }
-        }
-        if (quit) break;
-        bool paused = gemu_monitor_is_paused(s->monitor);
-        if (s->display) gemu_display_set_paused(s->display, paused);
-
-        if (!paused) {
-            pacman_frame(s);
-            if (s->stop_frames && --s->stop_frames == 0) gemu_monitor_pause(s->monitor);
-        }
-        if (s->display) gemu_display_render(s->display, s->screen_fb, PAC_SCREEN_W, PAC_SCREEN_H);
-
-        if (!paused) {
-            gemu_machine_pace(m, 0);
-        } else {
-            gemu_machine_pace_reset(m);
-            gemu_sleep_ms(16);
-        }
-    }
-    gemu_monitor_stop(s->monitor);
+    gemu_run(&(GemuRunLoop){
+        .machine = s->core->machine, .monitor = s->monitor, .display = s->display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .idle_ms = 16,
+        .reset = run_reset, .step = run_step, .input = run_input,
+        .frame = run_frame, .present = run_present,
+    });
     printf("pacman: %llu frames, %llu T-states, %llu instructions\n",
            (unsigned long long)s->frames, (unsigned long long)s->cpu->cycles,
            (unsigned long long)pac_insns(s));

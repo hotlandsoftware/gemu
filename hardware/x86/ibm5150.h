@@ -3,7 +3,7 @@
 #include "controller/i8237.h"
 #include "controller/i8259.h"
 #include "timer/i8253.h"
-#include "controller/i8255.h"
+#include "controller/i8255_dev.h"
 #include "storage/upd765.h"
 #include "storage/ibm_hdc.h"
 #include "serial/ins8250.h"
@@ -67,7 +67,7 @@ typedef struct Ibm5150State {
     I8237     *dma;
     I8259     *pic;
     I8253     *pit;
-    I8255     *ppi;
+    I8255Pc   *ppi;
     uint8_t    sw1, sw2;    /* the DIP switches, worked out from the configuration */
     uint8_t    port_b;      /* port B as last written (the keyboard's edge detection) */
     X86VgaType vga;       /* the primary display adapter (-vga): POST uses it */

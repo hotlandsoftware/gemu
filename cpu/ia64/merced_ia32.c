@@ -2179,8 +2179,10 @@ MercedStatus merced_ia32_step(Merced *m) {
          * update in the translator. */
         return ia32_privileged(&x);                     /* HLT */
     }
-    if (op == 0x90) { /* nop */ }
-    else if (op == 0x9b) {                     /* fwait */
+    switch (op) {
+    case 0x90: /* nop */
+        break;
+    case 0x9b: {                                    /* fwait */
         if (x.locked) {
             uint16_t code;
             if (!intercept_code(&x, x.pc - x.start - 1, &code)) goto fault;
@@ -2188,13 +2190,16 @@ MercedStatus merced_ia32_step(Merced *m) {
         }
         MercedStatus status;
         if (!x87_ready(&x, true, true, &status)) return status;
+        break;
     }
-    else if (op >= 0x91 && op <= 0x97) {
+    case 0x91 ... 0x97: {
         unsigned r=op&7; uint32_t a=xr(&x,0,size), b=xr(&x,r,size);
         setxr(&x,0,size,b); setxr(&x,r,size,a);
+        break;
     }
-    else if ((op & 6) == 4 && (op <= 0x0d || (op >= 0x10 && op <= 0x1d) ||
-             (op >= 0x20 && op <= 0x3d))) {
+    case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x14: case 0x15: case 0x1c:
+    case 0x1d: case 0x24: case 0x25: case 0x2c: case 0x2d: case 0x34: case 0x35:
+    case 0x3c: case 0x3d: {
         unsigned n=(op&1)?size:1; uint32_t imm,a=xr(&x,0,n),v;
         if(!fetch(&x,n,&imm))goto fault;
         unsigned family=op&0x38;
@@ -2207,11 +2212,10 @@ MercedStatus merced_ia32_step(Merced *m) {
         else if(family==0x28||family==0x38){v=a-imm;sub_flags(&x,a,imm,v,n);}
         else {v=a^imm;logic_flags(&x,v,n);}
         if(family!=0x38)setxr(&x,0,n,v);
+        break;
     }
-    else if ((op <= 0x03) || (op >= 0x08 && op <= 0x0b) ||
-             (op >= 0x10 && op <= 0x13) || (op >= 0x18 && op <= 0x1b) ||
-             (op >= 0x20 && op <= 0x23) || (op >= 0x28 && op <= 0x2b) ||
-             (op >= 0x30 && op <= 0x33) || (op >= 0x38 && op <= 0x3b)) {
+    case 0x00 ... 0x03: case 0x08 ... 0x0b: case 0x10 ... 0x13: case 0x18 ... 0x1b:
+    case 0x20 ... 0x23: case 0x28 ... 0x2b: case 0x30 ... 0x33: case 0x38 ... 0x3b: {
         unsigned n = (op & 1) ? size : 1;
         bool reg_dest = (op & 2) != 0;
         if (!fetch(&x,1,&q)) goto fault;
@@ -2232,34 +2236,51 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (reg_dest) setxr(&x,r,n,v);
             else if (!rmwrite(&x,rm,n,v)) goto fault;
         }
+        break;
     }
-    else if (op >= 0xb0 && op <= 0xb7) {
+    case 0xb0 ... 0xb7: {
         if (!fetch(&x, 1, &q)) goto fault;
         setxr(&x, op - 0xb0, 1, q);
-    } else if (op >= 0xb8 && op <= 0xbf) {
+        break;
+    }
+    case 0xb8 ... 0xbf: {
         if (!fetch(&x, size, &q)) goto fault;
         setxr(&x, op - 0xb8, size, q);
-    } else if (op >= 0x50 && op <= 0x57) {
+        break;
+    }
+    case 0x50 ... 0x57: {
         if (!push(&x, size, xr(&x, op - 0x50, size))) goto fault;
-    } else if (op == 0x68 || op == 0x6a) {
+        break;
+    }
+    case 0x68: case 0x6a: {
         if (!fetch(&x,op==0x68?size:1,&q)) goto fault;
         if (op==0x6a) q=(uint32_t)(int32_t)(int8_t)q;
         if (!push(&x,size,q)) goto fault;
-    } else if (op >= 0x58 && op <= 0x5f) {
+        break;
+    }
+    case 0x58 ... 0x5f: {
         if (!pop(&x, size, &q)) goto fault;
         setxr(&x, op - 0x58, size, q);
-    } else if (op >= 0x40 && op <= 0x4f) {
+        break;
+    }
+    case 0x40 ... 0x4f: {
         unsigned r=op&7; uint32_t a=xr(&x,r,size);
         bool sub=op>=0x48; uint32_t v=sub?a-1:a+1;
         setxr(&x,r,size,v); incdec_flags(&x,a,1,v,size,sub);
-    } else if (op == 0x06 || op == 0x0e || op == 0x16 || op == 0x1e) {
+        break;
+    }
+    case 0x06: case 0x0e: case 0x16: case 0x1e: {
         unsigned s = op == 0x06 ? X_ES : op == 0x0e ? X_CS : op == 0x16 ? X_SS : X_DS;
         if (!push(&x, 2, sel(&x, s))) goto fault;
-    } else if (op == 0x07 || op == 0x17 || op == 0x1f) {
+        break;
+    }
+    case 0x07: case 0x17: case 0x1f: {
         unsigned s = op == 0x07 ? X_ES : op == 0x17 ? X_SS : X_DS;
         if (!pop(&x, 2, &q)) goto fault;
         setseg_real(&x, s, q);
-    } else if (op == 0x60 || op == 0x61) {
+        break;
+    }
+    case 0x60: case 0x61: {
         uint32_t oldsp = stack_off(&x), vals[8];
         if (op == 0x60) {
             for (unsigned i=0;i<8;i++) vals[i]=xr(&x,i,size);
@@ -2268,34 +2289,54 @@ MercedStatus merced_ia32_step(Merced *m) {
             for (int i=7;i>=0;i--) if (!pop(&x,size,&vals[i])) goto fault;
             for (unsigned i=0;i<8;i++) if (i!=4) setxr(&x,i,size,vals[i]);
         }
-    } else if (op == 0x9c) {
+        break;
+    }
+    case 0x9c: {
         if (!push(&x, size, eflags(&x))) goto fault;
-    } else if (op == 0x9d) {
+        break;
+    }
+    case 0x9d: {
         if (!pop(&x, size, &q)) goto fault;
         setflags(&x, q);
         sysflag = 2;
-    } else if (op == 0x9e) {                       /* sahf */
+        break;
+    }
+    case 0x9e: {                                    /* sahf */
         uint32_t mask = FL_SF|FL_ZF|FL_AF|FL_PF|FL_CF;
         setflags(&x, (eflags(&x) & ~mask) | (xr(&x, 4, 1) & mask));
-    } else if (op == 0x9f) {                       /* lahf */
+        break;
+    }
+    case 0x9f: {                                    /* lahf */
         uint32_t mask = FL_SF|FL_ZF|FL_AF|FL_PF|FL_CF;
         setxr(&x, 4, 1, (eflags(&x) & mask) | 0x02);
-    } else if (op == 0x98) {                       /* cbw / cwde */
+        break;
+    }
+    case 0x98: {                                    /* cbw / cwde */
         if (size == 2)
             setxr(&x, 0, 2, (uint16_t)(int16_t)(int8_t)xr(&x, 0, 1));
         else
             setxr(&x, 0, 4, (uint32_t)(int32_t)(int16_t)xr(&x, 0, 2));
-    } else if (op == 0x99) {                       /* cwd / cdq */
+        break;
+    }
+    case 0x99: {                                    /* cwd / cdq */
         uint32_t a = xr(&x, 0, size);
         setxr(&x, 2, size,
               size == 2 ? ((a & 0x8000) ? 0xffff : 0)
                         : ((a & 0x80000000u) ? UINT32_MAX : 0));
-    } else if (op == 0xfc) setflags(&x, eflags(&x) & ~FL_DF);
-    else if (op == 0xfd) setflags(&x, eflags(&x) | FL_DF);
-    else if (op >= 0x70 && op <= 0x7f) {
+        break;
+    }
+    case 0xfc:
+        setflags(&x, eflags(&x) & ~FL_DF);
+        break;
+    case 0xfd:
+        setflags(&x, eflags(&x) | FL_DF);
+        break;
+    case 0x70 ... 0x7f: {
         if (!fetch(&x,1,&q)) goto fault;
         if (condition(&x,op&15)) { x.pc=near_target(&x,(int8_t)q); branch=true; }
-    } else if (op >= 0xe0 && op <= 0xe3) {
+        break;
+    }
+    case 0xe0 ... 0xe3: {
         if (!fetch(&x,1,&q)) goto fault;
         unsigned n=x.addr32?4:2; uint32_t count=xr(&x,1,n);
         bool take;
@@ -2307,14 +2348,20 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (take) {
             x.pc=near_target(&x,(int8_t)q); branch=true;
         }
-    } else if (op == 0xeb || op == 0xe9) {
+        break;
+    }
+    case 0xe9: case 0xeb: {
         if (!fetch(&x, op==0xeb?1:size, &q)) goto fault;
         int32_t rel = op==0xeb ? (int8_t)q : size==2 ? (int16_t)q : (int32_t)q;
         x.pc=near_target(&x,rel); branch=true;
-    } else if (op == 0xe8) {
+        break;
+    }
+    case 0xe8: {
         if (!fetch(&x,size,&q) || !push(&x,size,x.pc-sbase(&x,X_CS))) goto fault;
         x.pc=near_target(&x,size==2?(int16_t)q:(int32_t)q); branch=true;
-    } else if (op == 0x9a) {                       /* call ptr16:16/32 */
+        break;
+    }
+    case 0x9a: {                                    /* call ptr16:16/32 */
         uint32_t off, cs;
         if (!fetch(&x,size,&off) || !fetch(&x,2,&cs)) goto fault;
         /* A far return pops the offset first and CS second, so CALL pushes
@@ -2326,11 +2373,15 @@ MercedStatus merced_ia32_step(Merced *m) {
         setseg_real(&x,X_CS,(uint16_t)cs);
         x.pc=sbase(&x,X_CS)+(off&(size==2?UINT16_MAX:UINT32_MAX));
         branch=true;
-    } else if (op == 0xea) {
+        break;
+    }
+    case 0xea: {
         uint32_t off, cs;
         if (!fetch(&x,size,&off) || !fetch(&x,2,&cs)) goto fault;
         setseg_real(&x,X_CS,cs); x.pc=sbase(&x,X_CS)+(off&(size==2?0xffff:UINT32_MAX)); branch=true;
-    } else if (op == 0xc2 || op == 0xc3 || op == 0xca || op == 0xcb) {
+        break;
+    }
+    case 0xc2: case 0xc3: case 0xca: case 0xcb: {
         uint32_t off, cs, cleanup = 0;
         /* Complete instruction fetch before consuming the return address:
          * a split imm16 fetch fault must retry with the original stack. */
@@ -2341,7 +2392,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             set_stack_off(&x, stack_off(&x) + (uint16_t)cleanup);
         }
         x.pc=sbase(&x,X_CS)+(off&(size==2?0xffff:UINT32_MAX)); branch=true;
-    } else if (op == 0xc9) {                       /* leave */
+        break;
+    }
+    case 0xc9: {                                    /* leave */
         unsigned stack_size = ((gr(&x, 26) >> 62) & 1) ? 4 : 2;
         uint32_t frame = xr(&x, 5, stack_size), saved;
         if (!merced_ia32_read_operand(m, sbase(&x, X_SS) + frame, size, &saved))
@@ -2350,7 +2403,9 @@ MercedStatus merced_ia32_step(Merced *m) {
          * operand size controls the pop width and BP/EBP destination. */
         set_stack_off(&x, frame + size);
         setxr(&x, 5, size, saved);
-    } else if (op == 0xc4 || op == 0xc5) {          /* les / lds */
+        break;
+    }
+    case 0xc4: case 0xc5: {                         /* les / lds */
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if(!decode_rm(&x,mr,&rm))goto fault;
         if (rm.is_reg) return ia32_ud(&x);
@@ -2358,7 +2413,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         if(!rb(&x,rm.addr,size,false,&off)||!rb(&x,rm.addr+size,2,false,&seg))goto fault;
         setxr(&x,(mr>>3)&7,size,off);
         setseg_real(&x,op==0xc4?X_ES:X_DS,(uint16_t)seg);
-    } else if (op == 0xcd || op == 0xcc) {           /* int imm8 / int3 */
+        break;
+    }
+    case 0xcc: case 0xcd: {                         /* int imm8 / int3 */
         uint32_t vec = 3;
         if (op == 0xcd && !fetch(&x,1,&vec)) goto fault;
         if (op == 0xcd && vec == 0x10 && x.m->ia32_int10_shim) {
@@ -2379,7 +2436,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             m->ninsts++;
             return merced_ia32_software_interrupt(m, vec, op == 0xcd);
         }
-    } else if (op == 0xcf) {                        /* iret, iretd */
+        break;
+    }
+    case 0xcf: {                                    /* iret, iretd */
         /* Every form of IRET is an IA-32 instruction intercept (SDM Vol. 2,
          * Table 10-5): the firmware's handler emulates it and resumes
          * through rfi, which is also what restores PSR.i. */
@@ -2387,13 +2446,26 @@ MercedStatus merced_ia32_step(Merced *m) {
         uint16_t code;
         if (!intercept_code(&x, prefix_len, &code)) goto fault;
         return merced_ia32_instruction_intercept(m, 0xcf, code);
-    } else if (op == 0xfa) { setflags(&x, eflags(&x) & ~FL_IF); sysflag = 0; }   /* cli */
-    else if (op == 0xfb) { setflags(&x, eflags(&x) | FL_IF); sysflag = 1; }      /* sti */
-    else if (op == 0xf8) setflags(&x, eflags(&x) & ~FL_CF);      /* clc */
-    else if (op == 0xf9) setflags(&x, eflags(&x) | FL_CF);       /* stc */
-    else if (op == 0xf5) setflags(&x, eflags(&x) ^ FL_CF);       /* cmc */
-    else if (op == 0xe4 || op == 0xe5 || op == 0xe6 || op == 0xe7 ||
-             op == 0xec || op == 0xed || op == 0xee || op == 0xef) {
+        break;
+    }
+    case 0xfa:                                      /* cli */
+        setflags(&x, eflags(&x) & ~FL_IF);
+        sysflag = 0;
+        break;
+    case 0xfb:                                      /* sti */
+        setflags(&x, eflags(&x) | FL_IF);
+        sysflag = 1;
+        break;
+    case 0xf8:
+        setflags(&x, eflags(&x) & ~FL_CF);  /* clc */
+        break;
+    case 0xf9:
+        setflags(&x, eflags(&x) | FL_CF);  /* stc */
+        break;
+    case 0xf5:
+        setflags(&x, eflags(&x) ^ FL_CF);  /* cmc */
+        break;
+    case 0xe4 ... 0xe7: case 0xec ... 0xef: {
         bool out = op == 0xe6 || op == 0xe7 || op == 0xee || op == 0xef;
         unsigned n = (op & 1) ? size : 1;
         uint16_t port;
@@ -2405,13 +2477,17 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!ioread(&x,port,n,&q)) goto fault;
             setxr(&x,0,n,q);
         }
-    } else if (op == 0x84 || op == 0x85) {          /* test r/m, r */
+        break;
+    }
+    case 0x84: case 0x85: {                         /* test r/m, r */
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if (!decode_rm(&x,mr,&rm)) goto fault;
         unsigned n=op==0x84?1:size, reg=(mr>>3)&7; uint32_t a;
         if (!rmread(&x,rm,n,&a)) goto fault;
         logic_flags(&x, a & xr(&x,reg,n), n);
-    } else if (op == 0x86 || op == 0x87) {
+        break;
+    }
+    case 0x86: case 0x87: {
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if (!decode_rm(&x,mr,&rm)) goto fault;
         unsigned n=op==0x86?1:size, reg=(mr>>3)&7; uint32_t a,b;
@@ -2419,20 +2495,25 @@ MercedStatus merced_ia32_step(Merced *m) {
         b=xr(&x,reg,n);
         if(!rmwrite(&x,rm,n,b))goto fault;
         setxr(&x,reg,n,a);
-    } else if (op == 0x8d) {                       /* lea */
+        break;
+    }
+    case 0x8d: {                                    /* lea */
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm;
         if (!decode_rm(&x,mr,&rm)) goto fault;
         if (rm.is_reg) return ia32_ud(&x);
         setxr(&x,(mr>>3)&7,size,rm.off);
-    } else if (op == 0x8f) {
+        break;
+    }
+    case 0x8f: {
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm;
         if (((mr>>3)&7)!=0) return ia32_ud(&x);
         if (!decode_rm(&x,mr,&rm)) goto fault;
         if (!pop(&x,size,&q) || !rmwrite(&x,rm,size,q)) goto fault;
-    } else if (op == 0x88 || op == 0x8a || op == 0x8b || op == 0x89 ||
-               op == 0x8c || op == 0x8e) {
+        break;
+    }
+    case 0x88 ... 0x8c: case 0x8e: {
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if (!decode_rm(&x,mr,&rm)) goto fault;
         unsigned reg=(mr>>3)&7;
@@ -2446,7 +2527,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!rmread(&x, rm, 2, &q)) goto fault;
             setseg_real(&x, reg, q);
         }
-    } else if (op == 0x69 || op == 0x6b) {           /* imul r, r/m, imm */
+        break;
+    }
+    case 0x69: case 0x6b: {                         /* imul r, r/m, imm */
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if(!decode_rm(&x,mr,&rm)) goto fault;
         unsigned reg=(mr>>3)&7;
@@ -2463,14 +2546,18 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (full != sv) f |= FL_CF|FL_OF;
         setflags(&x, f);
         setxr(&x, reg, size, v);
-    } else if (op >= 0xa0 && op <= 0xa3) {
+        break;
+    }
+    case 0xa0 ... 0xa3: {
         uint32_t off; if(!fetch(&x,x.addr32?4:2,&off))goto fault;
         unsigned seg=x.seg_override>=0?(unsigned)x.seg_override:X_DS;
         uint32_t addr=sbase(&x,seg)+(x.addr32?off:(uint16_t)off);
         unsigned n=(op&1)?size:1;
         if(op<0xa2){if(!rb(&x,addr,n,false,&q))goto fault;setxr(&x,0,n,q);}
         else if(!wb(&x,addr,n,xr(&x,0,n)))goto fault;
-    } else if (op == 0x27) {                        /* daa */
+        break;
+    }
+    case 0x27: {                                    /* daa */
         uint32_t f = eflags(&x), al = xr(&x, 0, 1), old_al = al;
         bool old_cf = f & FL_CF, af, cf;
         if ((al & 0xf) > 9 || (f & FL_AF)) { al = (al + 6) & 0xff; af = true; }
@@ -2485,7 +2572,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (!__builtin_parity(al)) f |= FL_PF;
         setflags(&x, f);
         setxr(&x, 0, 1, al);
-    } else if (op == 0x37 || op == 0x3f) {          /* aaa / aas */
+        break;
+    }
+    case 0x37: case 0x3f: {                         /* aaa / aas */
         uint32_t f = eflags(&x), ax = xr(&x, 0, 2);
         if ((ax & 0xf) > 9 || (f & FL_AF)) {
             /* AX +/- 106h: AL +/- 6 with the carry or borrow into AH, and
@@ -2495,7 +2584,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         } else f &= ~(FL_AF | FL_CF);               /* SF ZF PF OF undefined */
         setflags(&x, f);
         setxr(&x, 0, 2, ax & 0xff0f);
-    } else if (op == 0xd4 || op == 0xd5) {          /* aam / aad imm8 */
+        break;
+    }
+    case 0xd4: case 0xd5: {                         /* aam / aad imm8 */
         uint32_t imm;
         if (!fetch(&x, 1, &imm)) goto fault;
         uint32_t al = xr(&x, 0, 1), ah = xr(&x, 4, 1);
@@ -2513,9 +2604,13 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!__builtin_parity(al)) f |= FL_PF;
             setflags(&x, f);
         }
-    } else if (op == 0xd6) {                        /* salc (undocumented) */
+        break;
+    }
+    case 0xd6: {                                    /* salc (undocumented) */
         setxr(&x, 0, 1, (eflags(&x) & FL_CF) ? 0xff : 0);
-    } else if (op == 0x62) {                        /* bound r, m */
+        break;
+    }
+    case 0x62: {                                    /* bound r, m */
         if (!fetch(&x, 1, &q)) goto fault;
         uint8_t mr = q; RM rm;
         if (!decode_rm(&x, mr, &rm)) goto fault;
@@ -2530,7 +2625,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!real_vector(&x, 5)) goto fault;
             branch = true;
         }
-    } else if (op == 0x63) {                        /* arpl r/m16, r16 */
+        break;
+    }
+    case 0x63: {                                    /* arpl r/m16, r16 */
         if (!pmode(&x) || v86(&x)) return ia32_ud(&x);
         if (!fetch(&x, 1, &q)) goto fault;
         uint8_t mr = q; RM rm;
@@ -2542,7 +2639,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!rmwrite(&x, rm, 2, (dst & ~3u) | (src & 3))) goto fault;
             setflags(&x, eflags(&x) | FL_ZF);
         } else setflags(&x, eflags(&x) & ~FL_ZF);
-    } else if (op == 0xc8) {                        /* enter imm16, imm8 */
+        break;
+    }
+    case 0xc8: {                                    /* enter imm16, imm8 */
         uint32_t frame_size, level;
         if (!fetch(&x, 2, &frame_size) || !fetch(&x, 1, &level)) goto fault;
         level &= 31;
@@ -2567,18 +2666,24 @@ MercedStatus merced_ia32_step(Merced *m) {
         }
         setxr(&x, 5, ss, frame_temp);
         set_stack_off(&x, stack_off(&x) - frame_size);
-    } else if (op == 0xce) {                        /* into */
+        break;
+    }
+    case 0xce: {                                    /* into */
         if (eflags(&x) & FL_OF) {
             /* #OF is a trap: IIP is the next instruction, as for INT 3. */
             m->ip = x.pc;
             m->ninsts++;
             return merced_ia32_software_interrupt(m, 4, false);
         }
-    } else if (op == 0xf1) {                        /* int1 / icebp */
+        break;
+    }
+    case 0xf1: {                                    /* int1 / icebp */
         m->ip = x.pc;
         m->ninsts++;
         return merced_ia32_software_interrupt(m, 1, false);
-    } else if (op == 0x2f) {                        /* das */
+        break;
+    }
+    case 0x2f: {                                    /* das */
         uint32_t f = eflags(&x);
         uint32_t al = xr(&x, 0, 1);
         uint32_t old_al = al;
@@ -2595,7 +2700,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (!__builtin_parity(al)) f |= FL_PF;
         setflags(&x, f);
         setxr(&x, 0, 1, al);
-    } else if (op == 0xd7) {                       /* xlatb */
+        break;
+    }
+    case 0xd7: {                                    /* xlatb */
         /* AL <- byte ptr DS:[(E)BX + unsigned AL].  Address-size selects
          * BX versus EBX; an explicit segment override replaces DS. */
         unsigned seg = x.seg_override >= 0 ? (unsigned)x.seg_override : X_DS;
@@ -2604,8 +2711,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (!x.addr32) off = (uint16_t)off;
         if (!rb(&x, sbase(&x, seg) + off, 1, false, &q)) goto fault;
         setxr(&x, 0, 1, q);
-    } else if (op == 0xc0 || op == 0xc1 ||
-               op == 0xd0 || op == 0xd1 || op == 0xd2 || op == 0xd3) {
+        break;
+    }
+    case 0xc0: case 0xc1: case 0xd0 ... 0xd3: {
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm; if(!decode_rm(&x,mr,&rm))goto fault;
         unsigned sub=(mr>>3)&7, n=(op&1)?size:1, count;
@@ -2645,14 +2753,18 @@ MercedStatus merced_ia32_step(Merced *m) {
             setflags(&x,f);
             if(!rmwrite(&x,rm,n,v))goto fault;
         }
-    } else if (op == 0xc6 || op == 0xc7) {
+        break;
+    }
+    case 0xc6: case 0xc7: {
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm;
         if (((mr>>3)&7)!=0) return ia32_ud(&x);
         if (!decode_rm(&x,mr,&rm)) goto fault;
         unsigned n=op==0xc6?1:size;
         if (!fetch(&x,n,&q) || !rmwrite(&x,rm,n,q)) goto fault;
-    } else if (op == 0x80 || op == 0x81 || op == 0x82 || op == 0x83) {
+        break;
+    }
+    case 0x80 ... 0x83: {
         /* 82 is the byte form again (#UD only in 64-bit mode). */
         if (!fetch(&x,1,&q)) goto fault;
         uint8_t mr=q; RM rm;
@@ -2675,14 +2787,18 @@ MercedStatus merced_ia32_step(Merced *m) {
         else if(sub==5||sub==7)sub_flags(&x,a,imm,v,n);
         else if(sub==0)add_flags(&x,a,imm,v,n);
         else logic_flags(&x,v,n);
-    } else if (op == 0xa8 || op == 0xa9) {
+        break;
+    }
+    case 0xa8: case 0xa9: {
         /* TEST AL/AX/EAX, imm: update arithmetic flags without storing the
          * result. Legacy IRQ handlers use A8 to test controller status. */
         unsigned n = op == 0xa8 ? 1 : size;
         uint32_t imm;
         if (!fetch(&x, n, &imm)) goto fault;
         logic_flags(&x, xr(&x, 0, n) & imm, n);
-    } else if (op >= 0x6c && op <= 0x6f) {
+        break;
+    }
+    case 0x6c ... 0x6f: {
         /* String port I/O. ATA BIOS code uses REP INSW to consume the
          * 256-word IDENTIFY response; implementing only scalar IN/OUT left
          * DRQ asserted forever even though the device data was ready. */
@@ -2723,7 +2839,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (x.rep)
                 setxr(&x, 1, asize, count);
         }
-    } else if (op == 0xa4 || op == 0xa5) {
+        break;
+    }
+    case 0xa4: case 0xa5: {
         unsigned n = op == 0xa4 ? 1 : size, asize = x.addr32 ? 4 : 2;
         uint32_t count = x.rep ? xr(&x, 1, asize) : 1;
         int step = (eflags(&x) & FL_DF) ? -(int)n : (int)n;
@@ -2738,7 +2856,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!x.rep) break;
             setxr(&x, 1, asize, --count);
         }
-    } else if (op == 0xa6 || op == 0xa7) {        /* cmpsb / cmpsw / cmpsd */
+        break;
+    }
+    case 0xa6: case 0xa7: {                         /* cmpsb / cmpsw / cmpsd */
         if (x.locked) {
             uint16_t code;
             if (!intercept_code(&x, x.pc - x.start - 1, &code)) goto fault;
@@ -2765,7 +2885,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             setxr(&x, 1, asize, --count);
             if ((x.rep == 0xf3) != !!(eflags(&x) & FL_ZF)) break;
         }
-    } else if (op == 0xac || op == 0xad) {
+        break;
+    }
+    case 0xac: case 0xad: {
         unsigned n = op == 0xac ? 1 : size, asize = x.addr32 ? 4 : 2;
         uint32_t count = x.rep ? xr(&x, 1, asize) : 1;
         int step = (eflags(&x) & FL_DF) ? -(int)n : (int)n;
@@ -2778,7 +2900,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!x.rep) break;
             setxr(&x, 1, asize, --count);
         }
-    } else if (op == 0xae || op == 0xaf) {        /* scasb / scasw / scasd */
+        break;
+    }
+    case 0xae: case 0xaf: {                         /* scasb / scasw / scasd */
         unsigned n = op == 0xae ? 1 : size, asize = x.addr32 ? 4 : 2;
         uint32_t count = x.rep ? xr(&x, 1, asize) : 1;
         uint32_t acc = xr(&x, 0, n);
@@ -2800,7 +2924,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             setxr(&x, 1, asize, --count);
             if ((x.rep == 0xf3) != !!(eflags(&x) & FL_ZF)) break;
         }
-    } else if (op == 0xaa || op == 0xab) {
+        break;
+    }
+    case 0xaa: case 0xab: {
         unsigned n = op == 0xaa ? 1 : size, asize = x.addr32 ? 4 : 2;
         uint32_t count = x.rep ? xr(&x, 1, asize) : 1;
         int step = (eflags(&x) & FL_DF) ? -(int)n : (int)n;
@@ -2812,7 +2938,9 @@ MercedStatus merced_ia32_step(Merced *m) {
             if (!x.rep) break;
             setxr(&x, 1, asize, --count);
         }
-    } else if (op >= 0xd8 && op <= 0xdf) {
+        break;
+    }
+    case 0xd8 ... 0xdf: {
         unsigned prefix_len = x.pc - x.start - 1;
         if (!fetch(&x, 1, &q)) goto fault;
         uint8_t mr = q;
@@ -2829,7 +2957,9 @@ MercedStatus merced_ia32_step(Merced *m) {
          * its own waiting instruction. */
         if (!x87_ready(&x, !x87_no_wait(op, mr), false, &status)) return status;
         if (!x87_execute(&x, op, mr, &rm)) goto fault;
-    } else if (op == 0xf6 || op == 0xf7) {
+        break;
+    }
+    case 0xf6: case 0xf7: {
         if(!fetch(&x,1,&q))goto fault;
         uint8_t mr=q;RM rm;if(!decode_rm(&x,mr,&rm))goto fault;
         unsigned sub=(mr>>3)&7,n=op==0xf6?1:size;uint32_t src;
@@ -2888,7 +3018,9 @@ MercedStatus merced_ia32_step(Merced *m) {
                 setxr(&x,n==1?4:2,n==1?1:n,(uint32_t)r);
             }
         }
-    } else if (op == 0xfe || op == 0xff) {
+        break;
+    }
+    case 0xfe: case 0xff: {
         if(!fetch(&x,1,&q))goto fault;
         uint8_t mr=q;RM rm;
         if(!decode_rm(&x,mr,&rm))goto fault;
@@ -2909,7 +3041,9 @@ MercedStatus merced_ia32_step(Merced *m) {
         else if(op==0xff && sub==5 && !rm.is_reg){uint32_t off,cs;if(!rb(&x,rm.addr,size,false,&off)||!rb(&x,rm.addr+size,2,false,&cs))goto fault;
             setseg_real(&x,X_CS,cs);x.pc=sbase(&x,X_CS)+(off&(size==2?0xffff:UINT32_MAX));branch=true;}
         else return ia32_ud(&x);    /* FE /2-/7, FF /7, register far CALL/JMP */
-    } else if (op == 0x0f) {
+        break;
+    }
+    case 0x0f: {
         uint32_t op2;if(!fetch(&x,1,&op2))goto fault;
         if(op2>=0x80 && op2<=0x8f){
             if(!fetch(&x,size,&q))goto fault;
@@ -3308,7 +3442,11 @@ MercedStatus merced_ia32_step(Merced *m) {
             default: return ia32_ud(&x);   /* UD2, UD1, RSM, SYSENTER ... */
             }
         }
-    } else return ia32_ud(&x);
+        break;
+    }
+    default:
+        return ia32_ud(&x);
+    }
 
     if (ia32_ata_trace_left) {
         fprintf(stderr, "merced: IA32-ATA-TRACE from=%08X op=%02X to=%08X"

@@ -11,7 +11,7 @@ typedef struct {
     bool        (*stop_before)(void *ud);
     void         *stop_ud;
     uint64_t      run_start, ran;
-    GemuChip8End  ended;
+    bool          stopped;   /* the last run: stop_before ended it */
 } Cpu;
 
 Chip8State *gemu_chip8(GemuDevice *d) { return &((Cpu *)d->priv)->c8; }
@@ -67,11 +67,11 @@ static uint64_t exec_run(void *ud, uint64_t budget) {
     Chip8State *s = &c->c8;
     (void)budget;
     uint64_t limit = gemu_executor_budget(c->exec), n = 0;
-    c->ended = GEMU_CHIP8_BUDGET;
+    c->stopped = false;
     c->ran = 0;
     if (c->stop_before) {
         while (n < limit && !s->wait_key) {
-            if (c->stop_before(c->stop_ud)) { c->ended = GEMU_CHIP8_STOPPED; break; }
+            if (c->stop_before(c->stop_ud)) { c->stopped = true; break; }
             if (!chip8_exec_one(s)) break;
             n++;
             c->ran = n;
@@ -86,7 +86,7 @@ static uint64_t exec_run(void *ud, uint64_t budget) {
             c->ran = n < limit ? n : limit;
         }
     }
-    if (c->ended == GEMU_CHIP8_STOPPED) {
+    if (c->stopped) {
         gemu_machine_stop(d->machine);
         return n;
     }

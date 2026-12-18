@@ -36,6 +36,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <inttypes.h>
+#include "gemu/run.h"
 #ifdef _WIN32
 #  include <direct.h>
 #else
@@ -1307,38 +1308,31 @@ static void nes_reset_or_np(NesState *s) {
     nes_reset(s);
 }
 
+/* The run loop's hooks (gemu/run.h). */
+static void run_reset(void *ud) { nes_reset_or_np(ud); }
+
+static void run_step(void *ud, uint32_t n) {
+    NesState *s = ud;
+    for (; n; n--)
+        nes_step_insn(s);
+    nes_sync(s);                           /* show the monitor the whole state */
+    nes_present_frame(s, s->cfg, false);   /* and the window */
+}
+
 void nes_run(NesState *s, const MosConfig *cfg) {
+    const GemuRunLoop l = {
+        .monitor = s->monitor, .display = g_display, .ud = s,
+        .no_shutdown = cfg->no_shutdown, .reset = run_reset, .step = run_step,
+    };
     gemu_monitor_start(s->monitor);
 
-    bool quit = false;
-    while (!quit) {
+    for (;;) {
         nes_apply_pins(s);
 
-        /* Poll display: pump events, update held bitmask, check quit/reset */
-        uint32_t held = 0;
-        if (g_display) {
-            held = gemu_display_poll(g_display);
-            if (gemu_display_should_quit(g_display)) break;
-            if (gemu_display_reset_requested(g_display)) {
-                gemu_display_clear_flags(g_display);
-                nes_reset_or_np(s);
-            }
-        }
-        /* Monitor commands */
-        GemuMonCmd cmd;
-        while ((cmd = gemu_monitor_poll(s->monitor)) != GEMU_MON_NONE) {
-            if      (cmd == GEMU_MON_QUIT)   { if (cfg->no_shutdown) gemu_monitor_shutdown_or_pause(s->monitor, true); else { quit = true; break; } }
-            else if (cmd == GEMU_MON_RESET)  nes_reset_or_np(s);
-            else if (cmd == GEMU_MON_STEP) {
-                for (uint32_t n = gemu_monitor_step_count(s->monitor); n; n--)
-                    nes_step_insn(s);
-                nes_sync(s);                                  /* show the monitor the whole state */
-                nes_present_frame(s, cfg, false);              /* and the window */
-            }
-        }
-        if (quit) break;
-        if (g_display)
-            gemu_display_set_paused(g_display, gemu_monitor_is_paused(s->monitor));
+        /* The window (pumps events; quit, reset) and the monitor */
+        uint32_t held;
+        if (!gemu_run_display(&l, &held) || !gemu_run_monitor(&l)) break;
+        gemu_display_set_paused(g_display, gemu_monitor_is_paused(s->monitor));
 
         /* Input: display action bits (includes VNC input) */
         nes_handle_keys(s, held);

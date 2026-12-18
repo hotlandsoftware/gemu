@@ -3,6 +3,7 @@
 #include "mos6502cfg.h"
 #include "ppu_sh6578.h"
 #include "apu2a03.h"
+#include "input/ps2_mouse.h"
 #include "gemu/monitor.h"
 #include "gemu/gemu_display.h"
 #include <SDL2/SDL.h>
@@ -134,9 +135,11 @@ typedef struct Um6578State {
     uint8_t  timer_count;     /* live count, readable via $4036 */
     uint32_t timer_prescale_acc; /* source ticks accumulated toward next decrement */
 
-    /* UM6578 mouse (-device mouse), a PS/2-style byte queue drained via
-     * $4020 (see um6578.h's top-of-file comment for the protocol). Sampled
-     * once per frame, independent of $4016 strobing. */
+    /* UM6578 mouse (-device mouse): a PS/2 mouse (mouse) whose bytes reach
+     * the CPU through $4020's byte queue (see um6578.h's top-of-file comment
+     * for the protocol).  Sampled once per frame, independent of $4016
+     * strobing. */
+    Ps2Mouse mouse;
     int      mouse_px, mouse_py; /* host pointer position as of the last PS/2 sample */
     int      mouse_legacy_px, mouse_legacy_py; /* last $4016 legacy sample */
     bool     mouse_have_pos;
@@ -144,12 +147,7 @@ typedef struct Um6578State {
     bool     mouse_synth_active;
     int      mouse_synth_x, mouse_synth_y;
     bool     mouse_synth_left, mouse_synth_right;
-    bool     mouse_prev_left, mouse_prev_right;
-    bool     mouse_stream_enabled;
-    uint8_t  mouse_param_cmd;
-    uint8_t  mouse_cmd_resp[4];
-    uint8_t  mouse_cmd_resp_len, mouse_cmd_resp_pos;
-    uint8_t  mouse_queue[16];
+    uint8_t  mouse_queue[16];   /* $4020's byte queue */
     uint8_t  mouse_qhead, mouse_qtail;
 
     uint8_t  prev_io;
