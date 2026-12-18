@@ -21,33 +21,7 @@
 #include <cpuid.h>
 #endif
 
-#ifdef HAVE_CHIP8
-int chip8_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_ENGINE
-int engine_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_IA64
-int ia64_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_MITSU
-int mitsu_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_MOS
-int mos_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_OTHER
-int other_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_RCA
-int rca_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_X86
-int x86_setup(int argc, char *argv[]);
-#endif
-#ifdef HAVE_Z80
-int z80_setup(int argc, char *argv[]);
-#endif
+#include "family_setup.h"
 
 typedef int (*SetupFn)(int argc, char *argv[]);
 

@@ -53,11 +53,6 @@ void stepforward(int steps)
     push(T_STEP)->a[0] = steps;
 }
 
-void link_stepforward(int steps)
-{
-    stepforward(steps);
-}
-
 static void walk(int which)
 {
     push(T_WALK)->a[0] = which;
@@ -2997,15 +2992,6 @@ void zc_game_frame(void)
                 push(T_GAME);
         }
     }
-}
-
-/* Is the game scrolling (for Link's modified x, y)? */
-bool zc_scrolling(void)
-{
-    for (int i = 0; i < G.ntask; i++)
-        if (G.task[i].type == T_SCROLL && G.task[i].pc >= 1 && G.task[i].pc <= 4)
-            return true;
-    return false;
 }
 
 /* After loading a state: the scroll buffer, as it was */

@@ -12,7 +12,7 @@ static const uint8_t len_table[32] = {
    192, 24, 72, 26, 16, 28, 32, 30
 };
 
-static const uint16_t noise_period[16] = {
+const uint16_t apu2a03_noise_period[16] = {
     4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068
 };
 
@@ -21,7 +21,7 @@ static const uint16_t dmc_rate[16] = {
     190, 160, 142, 128, 106,  84,  72,  54
 };
 
-static const uint8_t duty_seq[4][8] = {
+const uint8_t apu2a03_duty_seq[4][8] = {
     {0,1,0,0,0,0,0,0},
     {0,1,1,0,0,0,0,0},
     {0,1,1,1,1,0,0,0},
@@ -78,7 +78,7 @@ static float pulse_out(const ApuPulse *p, int ch, bool en, bool sweep_enabled) {
     if (p->timer_period < 8) return 0.0f;
     if (sweep_enabled &&
         sweep_mute(p->timer_period, p->sweep_shift, p->sweep_neg, ch)) return 0.0f;
-    if (!duty_seq[p->duty][p->seq]) return 0.0f;
+    if (!apu2a03_duty_seq[p->duty][p->seq]) return 0.0f;
     return (float)env_volume(p->const_vol, p->vol, p->env_dec);
 }
 
@@ -483,7 +483,7 @@ void apu2a03_write(Apu2a03 *a, uint16_t addr, uint8_t v) {
         break;
     case 0x400E:
         a->noise.mode   = (v >> 7) & 1;
-        a->noise.period = noise_period[v & 0xF];
+        a->noise.period = apu2a03_noise_period[v & 0xF];
         break;
     case 0x400F:
         if (a->ch_en[3]) a->noise.len = len_table[v >> 3];
@@ -576,17 +576,6 @@ void apu2a03_dmc_fill(Apu2a03 *a, uint8_t byte) {
             a->dmc.irq_flag = true;
         }
     }
-}
-
-/* ── SDL audio output ────────────────────────────────────────────────────── */
-
-void apu2a03_flush(Apu2a03 *a) {
-    if (!a->audio_dev || a->frame_n == 0) {
-        a->frame_n = 0;
-        return;
-    }
-    gemu_audio_queue(a->audio_dev, a->frame_buf, a->frame_n);
-    a->frame_n = 0;
 }
 
 /* ── Init / reset / destroy ──────────────────────────────────────────────── */

@@ -596,10 +596,6 @@ static void vip_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     }
 }
 
-static void vip_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool vip_core_build(RcaVipState *s) {
     const RcaConfig *cfg = s->cfg;
     RcaVipCore *c = s->core = calloc(1, sizeof *c);
@@ -657,7 +653,7 @@ static bool vip_core_build(RcaVipState *s) {
         c->cache.space = c->bus;
         gemu_screen_set_update(c->screen, vip_screen_update, s);
         if (c->tone) c->audio = gemu_audio_open("rca-vip", 44100);
-        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? vip_sound_out : NULL, c->audio);
+        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? gemu_audio_sink_mono : NULL, c->audio);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
         fprintf(stderr, "gemu-rca: core machine: %s\n", gemu_machine_error(c->machine)[0]
@@ -733,7 +729,7 @@ RcaVipState *rca_vip_create(const RcaConfig *cfg) {
             rca_vip_destroy(s);
             return NULL;
         }
-        printf("gemu-rca: %zu bytes @ 0x%04X  ← %s\n",
+        printf("gemu-rca: %zu bytes @ 0x%04X  <- %s\n",
                len, cfg->roms[i].addr, cfg->roms[i].path);
         gemu_monitor_register_rom(s->monitor, cfg->roms[i].addr, (uint32_t)len,
                                   cfg->roms[i].path);

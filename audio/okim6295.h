@@ -65,4 +65,3 @@ void    oki6295_write(Okim6295 *o, uint8_t val);
 uint8_t oki6295_read (Okim6295 *o);
 
 void oki6295_tick (Okim6295 *o);  /* call once per tick_clock_hz cycle */
-void oki6295_flush(Okim6295 *o);  /* queue frame samples to SDL; call once per frame */

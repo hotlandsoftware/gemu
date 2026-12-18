@@ -364,7 +364,7 @@ static bool load_roms(MosGenericState *s, const MosConfig *cfg) {
             return false;
         }
         memset(s->rom_map + off, 1, len);
-        printf("gemu-6502: %zu bytes @ 0x%04X  ← %s\n",
+        printf("gemu-6502: %zu bytes @ 0x%04X  <- %s\n",
                len, (unsigned)off, cfg->roms[i].path);
         gemu_monitor_register_rom(s->monitor, off, (uint32_t)len, cfg->roms[i].path);
     }

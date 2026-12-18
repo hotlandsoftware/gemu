@@ -247,17 +247,7 @@ void gemu_video_sdl_destroy(GemuVideoSdl *v) {
  * centered (letterboxed or pillarboxed). */
 static SDL_Rect fit_rect(const GemuVideoSdl *v, int ow, int oh) {
     SDL_Rect r;
-    if ((long)ow * v->aspect_h <= (long)oh * v->aspect_w) {
-        r.w = ow;
-        r.h = (int)((long)ow * v->aspect_h / v->aspect_w);
-    } else {
-        r.h = oh;
-        r.w = (int)((long)oh * v->aspect_w / v->aspect_h);
-    }
-    if (r.w < 1) r.w = 1;
-    if (r.h < 1) r.h = 1;
-    r.x = (ow - r.w) / 2;
-    r.y = (oh - r.h) / 2;
+    gemu_fit_rect(ow, oh, v->aspect_w, v->aspect_h, &r.x, &r.y, &r.w, &r.h);
     return r;
 }
 

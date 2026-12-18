@@ -75,7 +75,7 @@ Run `./bin/gemu -M ?` for the full sorted list. Key entries:
 ```
 cpu/        CPU cores: chip8_cpu.c, mos6502.c, cdp1802.c, octo.c
 vga/        Display chips: rp2c02.c (NES PPU), cdp1861.c, cdp1869.c
-audio/      Sound: apu2a03.c (NES APU), tia_sound.c, okim6295.c, pcspk.c (PC speaker/CDP1802)
+audio/      Sound: apu2a03.c (NES APU), tia_sound.c, okim6295.c; the PC speaker and CDP1802 tone are hardware/device/audio/ (pc_speaker.c, tone.c)
             Chips that produce samples queue them through core/src/audio_out.c
             (gemu_audio_*: ring buffer + SDL callback, fades out on underrun);
             don't call SDL_QueueAudio directly.  apu2a03_run/tia_sound_run run

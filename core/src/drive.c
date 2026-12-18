@@ -2,6 +2,8 @@
  * Block devices: QEMU-compatible -drive parsing, the drive table, and raw
  * image I/O (with snapshot=on copy-on-write in memory).  See gemu/drive.h.
  */
+/* Images bigger than 2 GiB on hosts with a 32-bit off_t (fseeko/ftello). */
+#define _FILE_OFFSET_BITS 64
 #include "gemu/drive.h"
 #include "gemu/monitor.h"
 #include "gemu/dev/state.h"

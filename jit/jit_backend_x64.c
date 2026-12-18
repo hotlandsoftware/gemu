@@ -9,7 +9,7 @@
  *
  * Frame: the prologue pushes RBX, R13 and R14 and reserves 32 bytes,
  * which keeps RSP 16-byte aligned at calls and provides the Win64 shadow
- * space.  Every jit_ret()/jit_reti() jumps to a shared epilogue.
+ * space.  Every jit_reti() jumps to a shared epilogue.
  */
 #include "jit_backend.h"
 #include "jit_x64.h"
@@ -211,11 +211,6 @@ JitFn jit_end(JitBackend *b) {
         x64_patch(x, b->fixups[i].at, target);
     }
     return (JitFn)(void *)b->entry;
-}
-
-void jit_ret(JitBackend *b, JitReg v) {
-    if (R(v) != X64_RAX) x64_mov_rr(&b->buf, X64_RAX, R(v));
-    jit_jmp(b, b->epilogue);
 }
 
 void jit_reti(JitBackend *b, uintptr_t v) {
@@ -465,7 +460,6 @@ void jit_bri(JitBackend *b, JitCond c, JitReg a, int64_t i, unsigned n, JitLabel
     { (void)c; (void)a; (void)i; (void)n; (void)l; NOHOST() }
 void jit_brbit(JitBackend *b, JitReg a, unsigned i, bool s, JitLabel l)
     { (void)a; (void)i; (void)s; (void)l; NOHOST() }
-void jit_ret(JitBackend *b, JitReg v) { (void)v; NOHOST() }
 void jit_brbitr(JitBackend *b, JitReg a, JitReg i, bool s, JitLabel l)
     { (void)a; (void)i; (void)s; (void)l; NOHOST() }
 void jit_bitset(JitBackend *b, JitReg d, JitReg i) { (void)d; (void)i; NOHOST() }

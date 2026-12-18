@@ -103,14 +103,14 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
     long chr_have = data_len - prg_len;
     if (chr_have >= 0 && chr_have < chr_len && chr_have % 0x2000 == 0 &&
         has_vectors(data + data_start + prg_len - 6)) {
-        fprintf(stderr, "nes: header says %u×8KB CHR but the file has %ld; using the file\n",
+        fprintf(stderr, "nes: header says %ux8KB CHR but the file has %ld; using the file\n",
                 info.chr_banks, chr_have / 0x2000);
         info.chr_banks = (uint8_t)(chr_have / 0x2000);
         chr_len = chr_have;
     }
     long prg_have = data_len - chr_len;
     if (prg_have > 0 && prg_have < prg_len && prg_have % 0x4000 == 0) {
-        fprintf(stderr, "nes: header says %u×16KB PRG but the file has %ld; using the file\n",
+        fprintf(stderr, "nes: header says %ux16KB PRG but the file has %ld; using the file\n",
                 info.prg_banks, prg_have / 0x4000);
         info.prg_banks = (uint8_t)(prg_have / 0x4000);
     }
@@ -171,7 +171,7 @@ bool nes_cart_load_mem(NesCart *c, const uint8_t *data, size_t len, const char *
         if (info.mapper == 17) c->boot_pc = table ? 0x7003 : 0x7000;
     }
     default_windows(c);
-    printf("nes: loaded '%s' - mapper %u, %u×16KB PRG, %u×8KB CHR%s\n",
+    printf("nes: loaded '%s' - mapper %u, %ux16KB PRG, %ux8KB CHR%s\n",
            name, info.mapper, info.prg_banks, info.chr_banks,
            chr_is_ram ? " (RAM)" : "");
     return true;

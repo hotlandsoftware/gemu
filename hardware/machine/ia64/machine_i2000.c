@@ -2707,7 +2707,7 @@ static void panel_render(Ia64I2000State *s) {
 
     snprintf(line, sizeof(line),
              "IP %016" PRIX64 ".%u  insts %-12" PRIu64 " faults %" PRIu64,
-             m->ip & ~0xFull, (unsigned)(m->ip & 0xF), m->ninsts, m->nfaults);
+             m->ip & ~(uint64_t)0xF, (unsigned)(m->ip & 0xF), m->ninsts, m->nfaults);
     panel_text(s, 0, 2, C_TEXT, line);
 
     snprintf(line, sizeof(line),
@@ -4403,8 +4403,6 @@ static void i2000_bench_report(void *ud, FILE *f, double per_sec) {
             per_sec / 3.0, s->cpu->ip, ram_h);
 }
 
-/* After a slot (or a run of them): carry out a platform reset the slot
- * requested, or stop on a halt.  Returns false when the slice must end. */
 /* Idle skipping.  Windows idles in a busy loop (KiIdleLoop polls its DPC
  * queue and next thread; HalProcessorIdle only enables interrupts), so a
  * waiting guest burns host time at wall-clock speed.  A run slice that wrote

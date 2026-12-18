@@ -1,5 +1,6 @@
 /* The 2A03's own sounds as a SoundFont - see nes_sf2.h. */
 #include "nes_sf2.h"
+#include "apu2a03.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -19,14 +20,6 @@ const uint8_t nes_sf2_noise_key[2][16] = {
 
 /* bass drum, snare, the toms, crashes */
 const uint8_t nes_sf2_dmc_key[NES_SF2_DMC_KEYS] = { 35, 38, 45, 47, 48, 50, 49, 57 };
-
-/* the APU's tables (apu2a03.c) */
-static const uint8_t duty_seq[4][8] = {
-    {0,1,0,0,0,0,0,0}, {0,1,1,0,0,0,0,0}, {0,1,1,1,1,0,0,0}, {1,0,0,1,1,1,1,1},
-};
-static const uint16_t noise_period[16] = {
-    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068
-};
 
 #define CYCLE  256          /* samples in a pulse or triangle cycle */
 #define RATE   44100u
@@ -100,11 +93,11 @@ Sf2Bank *nes_sf2_bank(double cpu_hz) {
     uint32_t at = 0, pulse_at[4], tri_at;
     for (int d = 0; d < 4; d++) {
         double high = 0;
-        for (int k = 0; k < 8; k++) high += duty_seq[d][k];
+        for (int k = 0; k < 8; k++) high += apu2a03_duty_seq[d][k];
         high /= 8.0;
         pulse_at[d] = at;
         for (int i = 0; i < CYCLE; i++)
-            s[at++] = (int16_t)lrint((duty_seq[d][i * 8 / CYCLE] - high) * AMP);
+            s[at++] = (int16_t)lrint((apu2a03_duty_seq[d][i * 8 / CYCLE] - high) * AMP);
     }
     tri_at = at;
     for (int i = 0; i < CYCLE; i++) {
@@ -152,7 +145,7 @@ Sf2Bank *nes_sf2_bank(double cpu_hz) {
      * the period's tone - the noise, faster for higher notes: its key 81 is
      * period index 1 (what BasicNES makes of it) */
     {
-        Sf2Zone z = zone(long_at, long_n, true, (uint32_t)lrint(cpu_hz / noise_period[1]));
+        Sf2Zone z = zone(long_at, long_n, true, (uint32_t)lrint(cpu_hz / apu2a03_noise_period[1]));
         z.root_key = 81;
         zones[nz] = z;
         pre[np] = (Sf2Preset){ .bank = 0, .program = 127, .zone_first = nz++, .zone_count = 1 };
@@ -169,7 +162,7 @@ Sf2Bank *nes_sf2_bank(double cpu_hz) {
             int key = nes_sf2_noise_key[mode][p];
             if (have[key]) continue;
             have[key] = true;
-            uint32_t rate = (uint32_t)lrint(cpu_hz / noise_period[p]);
+            uint32_t rate = (uint32_t)lrint(cpu_hz / apu2a03_noise_period[p]);
             zones[nz++] = mode ? drum(short_at, short_n, true, rate, key, 0.4)
                                : drum(long_at, long_n, true, rate, key, 0.6);
         }
@@ -188,7 +181,7 @@ Sf2Bank *nes_sf2_bank(double cpu_hz) {
         int key = nes_sf2_dmc_key[i];
         if (have[key]) continue;
         have[key] = true;
-        zones[nz++] = drum(long_at, long_n, true, (uint32_t)lrint(cpu_hz / noise_period[0]),
+        zones[nz++] = drum(long_at, long_n, true, (uint32_t)lrint(cpu_hz / apu2a03_noise_period[0]),
                            key, 1.5);
     }
     pre[np] = (Sf2Preset){ .bank = 128, .program = 0, .zone_first = kit,

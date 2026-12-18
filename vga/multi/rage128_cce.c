@@ -120,7 +120,6 @@ static bool settings(Packet *p) {
     return p->ok;
 }
 
-static int coord(uint32_t v) { return (int)((v & 0x3fff) ^ 0x2000) - 0x2000; }
 static uint32_t xy(int x, int y) { return ((uint32_t)x & 0x3fff) << 16 | ((uint32_t)y & 0x3fff); }
 
 static void bitmap(Packet *p, uint32_t pos, uint32_t size, unsigned words) {
@@ -148,8 +147,8 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
     case 0x91: /* PAINT: top/left and exclusive bottom/right */
         while (p.left && p.ok) {
             uint32_t tl = take(&p), br = take(&p);
-            int x = coord(tl), y = coord(tl >> 16);
-            int w = coord(br) - x, h = coord(br >> 16) - y;
+            int x = r128_s14(tl), y = r128_s14(tl >> 16);
+            int w = r128_s14(br) - x, h = r128_s14(br >> 16) - y;
             if (w > 0 && h > 0) {
                 wr(&p, 0x1438, tl);
                 wr(&p, 0x143c, (uint32_t)h << 16 | (unsigned)w);
@@ -167,8 +166,8 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
         uint32_t last = R(0x16c0) & 0x20u;
         while (p.left && p.ok) {
             uint32_t end = take(&p);
-            int x = coord(start), y = coord(start >> 16);
-            int dx = coord(end) - x, dy = coord(end >> 16) - y;
+            int x = r128_s14(start), y = r128_s14(start >> 16);
+            int dx = r128_s14(end) - x, dy = r128_s14(end >> 16) - y;
             unsigned dir = (dx >= 0 ? 1u : 0u) | (dy >= 0 ? 2u : 0u);
             if (dx < 0) dx = -dx;
             if (dy < 0) dy = -dy;
@@ -195,8 +194,8 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
     case 0x9b: /* BITBLT_MULTI, choose traversal to preserve overlapping pixels */
         while (p.left && p.ok) {
             uint32_t src = take(&p), dst = take(&p), wh = take(&p);
-            int sx = coord(src >> 16), sy = coord(src);
-            int dx = coord(dst >> 16), dy = coord(dst);
+            int sx = r128_s14(src >> 16), sy = r128_s14(src);
+            int dx = r128_s14(dst >> 16), dy = r128_s14(dst);
             unsigned w = (wh >> 16) & 0x3fff, h = wh & 0x3fff, dir = 3;
             if (sx < dx) { sx += w ? w - 1 : 0; dx += w ? w - 1 : 0; dir &= ~1u; }
             if (sy < dy) { sy += h ? h - 1 : 0; dy += h ? h - 1 : 0; dir &= ~2u; }
@@ -231,7 +230,7 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
     case 0x93: { /* SMALL_TEXT */
         setting(&p, 0x15d8);
         uint32_t base = take(&p);
-        int x = coord(base), y = coord(base >> 16);
+        int x = r128_s14(base), y = r128_s14(base >> 16);
         while (p.left && p.ok) {
             uint32_t glyph = take(&p);
             x += (int8_t)glyph;
@@ -249,9 +248,9 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
             uint32_t ht = take(&p);
             while (segments-- && p.ok) {
                 uint32_t ends = take(&p);
-                int x = coord(ends), w = coord(ends >> 16) - x;
+                int x = r128_s14(ends), w = r128_s14(ends >> 16) - x;
                 if (w > 0) {
-                    wr(&p, 0x1594, xy(x, coord(ht)));
+                    wr(&p, 0x1594, xy(x, r128_s14(ht)));
                     wr(&p, 0x1598, (uint32_t)w << 16 | (ht >> 16));
                 }
             }
@@ -262,9 +261,9 @@ static bool packet3(Rage128 *r, unsigned op, const uint32_t *data,
         uint32_t ht = take(&p);
         while (p.left && p.ok) {
             uint32_t ends = take(&p);
-            int x = coord(ends), w = coord(ends >> 16) - x;
+            int x = r128_s14(ends), w = r128_s14(ends >> 16) - x;
             if (w > 0) {
-                wr(&p, 0x1594, xy(x, coord(ht)));
+                wr(&p, 0x1594, xy(x, r128_s14(ht)));
                 wr(&p, 0x1598, (uint32_t)w << 16 | (ht >> 16));
             }
         }

@@ -859,10 +859,6 @@ static void lag_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
                PANEL_W * sizeof(uint32_t));
 }
 
-static void lag_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool lag_core_build(LagondaState *s) {
     LagondaCore *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("lagonda"))) return false;
@@ -986,7 +982,7 @@ LagondaState *lagonda_create(const Z80Config *cfg) {
         if (!s->audio_dev) fprintf(stderr, "lagonda: no audio (continuing silently)\n");
     }
     gemu_mixer_set_output(s->core->machine, LAG_AUDIO_RATE, 1,
-                          s->audio_dev ? lag_sound_out : NULL, s->audio_dev);
+                          s->audio_dev ? gemu_audio_sink_mono : NULL, s->audio_dev);
     return s;
 }
 

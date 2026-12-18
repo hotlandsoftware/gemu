@@ -139,13 +139,7 @@ static void load_saves(const char *qst)
 {
     memset(saves, 0, sizeof saves);
     savecnt = 0;
-    const char *base = qst ? strrchr(qst, '/') : NULL;
-#ifdef _WIN32
-    const char *b2 = qst ? strrchr(qst, '\\') : NULL;
-    if (b2 > base)
-        base = b2;
-#endif
-    snprintf(qst_name, sizeof qst_name, "%s", base ? base + 1 : qst ? qst : "");
+    snprintf(qst_name, sizeof qst_name, "%s", qst ? gemu_path_base(qst) : "");
     if (!save_path[0])
         return;
     FILE *f = fopen(save_path, "rb");

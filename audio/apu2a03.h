@@ -132,4 +132,8 @@ void    apu2a03_run    (Apu2a03 *a, uint64_t to);
  * touching a register - the frame IRQ, or the DMC asking for a DMA - so a
  * machine may leave it unsynced until then.  0 = keep it in step. */
 uint64_t apu2a03_until_event(const Apu2a03 *a);
-void    apu2a03_flush  (Apu2a03 *a);   /* queue frame samples to SDL; call once per frame */
+
+/* The noise channel's periods (CPU cycles, NTSC) and the pulse channels'
+ * duty sequences, for the MIDI renderers (apu_midi.c, nes_sf2.c). */
+extern const uint16_t apu2a03_noise_period[16];
+extern const uint8_t  apu2a03_duty_seq[4][8];

@@ -325,18 +325,8 @@ static void emit_skip_false(OAsm *a, OCond c)
  */
 static void emit_skip_true(OAsm *a, OCond c)
 {
-    switch (c.op) {
-    case 0:
-        if (c.is_reg) emit2(a, 0x5000 | ((uint16_t)c.reg << 8) | ((uint16_t)c.val << 4));
-        else          emit2(a, 0x3000 | ((uint16_t)c.reg << 8) | (uint16_t)(c.val & 0xFF));
-        break;
-    case 1:
-        if (c.is_reg) emit2(a, 0x9000 | ((uint16_t)c.reg << 8) | ((uint16_t)c.val << 4));
-        else          emit2(a, 0x4000 | ((uint16_t)c.reg << 8) | (uint16_t)(c.val & 0xFF));
-        break;
-    case 2: emit2(a, 0xE09E | ((uint16_t)c.reg << 8)); break;
-    case 3: emit2(a, 0xE0A1 | ((uint16_t)c.reg << 8)); break;
-    }
+    c.op ^= 1;      /* the opposite test: == and !=, key and -key */
+    emit_skip_false(a, c);
 }
 
 /* ── macro expansion ─────────────────────────────────────────────────────── */

@@ -15,6 +15,7 @@
 #include "gemu/util.h"
 #include "zc210_qst.h"
 #include "zc210_defs.h"
+#include "gemu/bytes.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -244,10 +245,10 @@ static const uint8_t *rd_take(Rd *r, size_t k)
     return p;
 }
 
-static uint8_t  rd8(Rd *r)  { return *rd_take(r, 1); }
-static uint16_t rd16(Rd *r) { const uint8_t *p = rd_take(r, 2); return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(Rd *r) { const uint8_t *p = rd_take(r, 4); return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
-static uint32_t rd32be(Rd *r) { const uint8_t *p = rd_take(r, 4); return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static uint8_t  rd8(Rd *r)    { return *rd_take(r, 1); }
+static uint16_t rd16(Rd *r)   { return gemu_get_le16(rd_take(r, 2)); }
+static uint32_t rd32(Rd *r)   { return gemu_get_le32(rd_take(r, 4)); }
+static uint32_t rd32be(Rd *r) { return gemu_get_be32(rd_take(r, 4)); }
 static void rd_skip(Rd *r, size_t k) { while (k) { size_t c = k > 512 ? 512 : k; rd_take(r, c); k -= c; } }
 static void rd_str(Rd *r, char *dst, size_t k)   /* k bytes, kept NUL-terminated */
 {

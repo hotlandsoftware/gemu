@@ -25,6 +25,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include "gemu/dev/device.h"
 
 typedef struct GemuStream GemuStream;
@@ -47,3 +48,22 @@ void gemu_mixer_run(GemuMachine *m);
 bool gemu_mixer_wav_start(GemuMachine *m, const char *path);
 bool gemu_mixer_wav_stop(GemuMachine *m);
 bool gemu_mixer_wav_running(const GemuMachine *m);
+
+/* A chip that queues its samples in a buffer as it runs (buf, *count of
+ * them) and hands them over in a stream's update: drop the first take. */
+static inline void gemu_sample_fifo_drop(float *buf, int *count, unsigned take) {
+    unsigned have = (unsigned)*count;
+    if (take > have) take = have;
+    if (take < have) memmove(buf, buf + take, (have - take) * sizeof(float));
+    *count = (int)(have - take);
+}
+
+/* ...or move up to n of them into out, in order, none lost: a short
+ * buffer repeats its last sample, and what's left over waits. */
+static inline void gemu_sample_fifo_take(float *buf, int *count, float *out, unsigned n) {
+    unsigned have = (unsigned)*count, take = n < have ? n : have;
+    memcpy(out, buf, take * sizeof(float));
+    float last = take ? out[take - 1] : (have ? buf[0] : 0.0f);
+    for (unsigned i = take; i < n; i++) out[i] = last;
+    gemu_sample_fifo_drop(buf, count, take);
+}

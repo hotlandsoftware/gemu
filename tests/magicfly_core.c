@@ -65,6 +65,7 @@ static MosConfig cfg_for(bool mezzo) {
 void magicfly_core_checks(void);
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("mf-prg.rom", mos_standin_magicfly_prg, sizeof mos_standin_magicfly_prg);

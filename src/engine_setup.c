@@ -2,6 +2,7 @@
  * gemu-engine: game engines reimplemented as machines - for now Zelda
  * Classic 2.10 (Link walking a quest, on the way to playing them).
  */
+#include "family_setup.h"
 #include "engine.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"

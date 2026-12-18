@@ -771,16 +771,12 @@ static void a26_sound_update(void *ud, float *const *out, unsigned n) {
     ts->buf_n = (int)(have - take);
 }
 
-static void a26_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool a26_sound_build(Atari2600State *s) {
     A26Core *c = s->core;
     if (!(c->sound = gemu_stream_new(c->tia, "sound", 1, TIA_SOUND_RATE, a26_sound_update, s)))
         return false;
     gemu_mixer_set_output(c->machine, TIA_SOUND_RATE, 1,
-                          s->tia.sound.dev ? a26_sound_out : NULL, s->tia.sound.dev);
+                          s->tia.sound.dev ? gemu_audio_sink_mono : NULL, s->tia.sound.dev);
     return true;
 }
 

@@ -15,6 +15,25 @@ static inline bool gemu_display_is_sdl(GemuDisplayType t) {
     return t == GEMU_DISPLAY_SDL || t == GEMU_DISPLAY_MAC;
 }
 
+/* The largest aw:ah rectangle that fits an ow x oh output, centered
+ * (letterboxed or pillarboxed); never smaller than 1 x 1. */
+static inline void gemu_fit_rect(int ow, int oh, int aw, int ah,
+                                 int *x, int *y, int *w, int *h) {
+    if (aw < 1) aw = 1;
+    if (ah < 1) ah = 1;
+    if ((long long)ow * ah <= (long long)oh * aw) {
+        *w = ow;
+        *h = (int)((long long)ow * ah / aw);
+    } else {
+        *h = oh;
+        *w = (int)((long long)oh * aw / ah);
+    }
+    if (*w < 1) *w = 1;
+    if (*h < 1) *h = 1;
+    *x = (ow - *w) / 2;
+    *y = (oh - *h) / 2;
+}
+
 typedef enum {
     GEMU_RENDERER_AUTO,
     GEMU_RENDERER_ACCELERATED,

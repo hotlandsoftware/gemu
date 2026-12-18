@@ -1020,17 +1020,8 @@ static void um6578_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip
 static void um6578_sound_update(void *ud, float *const *out, unsigned n) {
     Um6578State *s = ud;
     Apu2a03 *a = &s->apu;
-    unsigned have = (unsigned)a->frame_n, take = n < have ? n : have;
-    memcpy(out[0], a->frame_buf, take * sizeof(float));
-    float last = take ? out[0][take - 1] : (have ? a->frame_buf[0] : 0.0f);
-    for (unsigned i = take; i < n; i++) out[0][i] = last;
-    if (take < have) memmove(a->frame_buf, a->frame_buf + take, (have - take) * sizeof(float));
-    a->frame_n = (int)(have - take);
+    gemu_sample_fifo_take(a->frame_buf, &a->frame_n, out[0], n);
 }
-static void um6578_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static GemuDevice *um6578_part(Um6578State *s, const GemuDeviceType *t, const char *name, const char *opts) {
     GemuDevice *d = gemu_device_add(s->core->machine, t, name, NULL, opts);
     if (d && t != &gemu_mos6502_type)
@@ -1080,7 +1071,7 @@ static bool um6578_core_build(Um6578State *s) {
     if (ok) {
         gemu_screen_set_update(c->screen, um6578_screen_update, s);
         gemu_mixer_set_output(c->machine, APU2A03_SAMPLE_RATE, 1,
-                              s->apu.audio_dev ? um6578_sound_out : NULL, s->apu.audio_dev);
+                              s->apu.audio_dev ? gemu_audio_sink_mono : NULL, s->apu.audio_dev);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
         fprintf(stderr, "um6578: core machine: %s\n", gemu_machine_error(c->machine)[0]

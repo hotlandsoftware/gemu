@@ -71,11 +71,6 @@ static void unknown_n(const char *key, unsigned n, const char *what) {
     unknown(k, w);
 }
 
-/* Signed 14-bit coordinate fields (RRG: range -8192 to 8191). */
-static int s14(uint32_t v) {
-    return (int)((v & 0x3FFFu) ^ 0x2000u) - 0x2000;
-}
-
 /* Bytes per pixel of a DP_DST_DATATYPE, 0 if not modelled. */
 static unsigned datatype_bpp(unsigned t) {
     switch (t) {
@@ -169,10 +164,10 @@ static bool setup(Rage128 *r, Op *o) {
     o->src_base = R(SRC_OFFSET) & 0x03FFFFF0u;
     o->src_pitch = (R(SRC_PITCH) & 0x3FFu) * 8 * o->bpp;
     o->mask = R(DP_WRITE_MSK);
-    o->sc_l = s14(R(SC_LEFT));
-    o->sc_r = s14(R(SC_RIGHT));
-    o->sc_t = s14(R(SC_TOP));
-    o->sc_b = s14(R(SC_BOTTOM));
+    o->sc_l = r128_s14(R(SC_LEFT));
+    o->sc_r = r128_s14(R(SC_RIGHT));
+    o->sc_t = r128_s14(R(SC_TOP));
+    o->sc_b = r128_s14(R(SC_BOTTOM));
     return true;
 }
 
@@ -307,7 +302,7 @@ bool r128_gui_scale(Rage128 *r, const uint32_t *p, bool apply) {
     if (!setup(r, &o) || (o.dst_type != 3 && o.dst_type != 4 && o.dst_type != 6))
         return false;
     unsigned bpp = datatype_bpp(type), pitch = ((p[5] & 511) * 8) << (p[5] >> 30);
-    int x0 = s14(p[9] >> 16), y0 = s14(p[9]);
+    int x0 = r128_s14(p[9] >> 16), y0 = r128_s14(p[9]);
     unsigned w = p[10] & 0x3fff, h = (p[10] >> 16) & 0x3fff;
     for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) {
         int dx = x0 + (int)x, dy = y0 + (int)y;
@@ -344,8 +339,8 @@ static void rectangle(Rage128 *r, int w, int h) {
     if (!setup(r, &o)) {
         return;
     }
-    const int x0 = s14(R(DST_X));
-    int y = s14(R(DST_Y));
+    const int x0 = r128_s14(R(DST_X));
+    int y = r128_s14(R(DST_Y));
     const int xd = (R(DP_CNTL) & 1u) ? 1 : -1, yd = (R(DP_CNTL) & 2u) ? 1 : -1;
     if (w <= 0 || h <= 0) {
         return;
@@ -365,8 +360,8 @@ static void rectangle(Rage128 *r, int w, int h) {
         unknown_n("src-source-", o.src_source, "DP_SRC_SOURCE");
         return;
     }
-    const int sx0 = s14(R(SRC_X));
-    int sy = s14(R(SRC_Y));
+    const int sx0 = r128_s14(R(SRC_X));
+    int sy = r128_s14(R(SRC_Y));
     for (int j = 0; j < h; j++, y += yd, sy += yd) {
         int x = x0, sx = sx0;
         for (int i = 0; i < w; i++, x += xd, sx += xd) {
@@ -465,7 +460,7 @@ static void line(Rage128 *r, int len) {
         return;
     }
     const uint32_t cntl = R(DP_CNTL);
-    int x = s14(R(DST_X)), y = s14(R(DST_Y));
+    int x = r128_s14(R(DST_X)), y = r128_s14(R(DST_Y));
     int err = (int)(R(DST_BRES_ERR) << 12) >> 12;
     const int inc = (int)(R(DST_BRES_INC) << 12) >> 12;
     const int dec = (int)(R(DST_BRES_DEC) << 12) >> 12;

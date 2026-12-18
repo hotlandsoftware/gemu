@@ -114,7 +114,7 @@ typedef struct MagicflyState {
      * gated tone - the CPU shapes the actual waveform by toggling this bit
      * at high rate, so it needs true sample-accurate zero-order-hold
      * resampling like audio/apu2a03.c and audio/okim6295.c, not the
-     * fixed-frequency-gate model in audio/pcspk.c. Exposed to the user
+     * fixed-frequency-gate model of device/audio/tone.c. Exposed to the user
      * as "-soundhw pcspk" anyway, since it's conceptually the same kind
      * of primitive one-bit speaker. */
     bool   dac_bit;

@@ -25,6 +25,7 @@
  * rate instead of stalling the emulation (and its input polling).
  */
 #include "gemu_display_priv.h"
+#include "gemu/dev/scheduler.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
@@ -86,11 +87,7 @@ typedef struct {
 
 /* ── Small helpers ───────────────────────────────────────────────────────── */
 
-static uint64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
-}
+static uint64_t now_ms(void) { return gemu_host_ns() / 1000000u; }
 
 static void out_reserve(TermBackend *b, size_t extra) {
     if (b->out_len + extra <= b->out_cap) return;
@@ -558,11 +555,9 @@ static void term_build_bindings(TermBackend *b, const GemuDisplayConfig *cfg) {
     b->n_bindings = 0;
     for (int i = 0; i < cfg->n_actions && b->n_bindings < TERM_MAX_BINDINGS; i++) {
         const GemuActionDef *def = &cfg->actions[i];
-        char val[64] = "";
-        bool bound = false;
-        if (cfg->ini_section)
-            bound = gemu_ini_read(cfg->ini_section, def->name, val, sizeof(val));
-        int tk = name_to_token(bound ? val : def->default_key);
+        char val[64];
+        gemu_action_key(cfg->ini_section, def, val, sizeof(val));
+        int tk = name_to_token(val);
         if (!tk) continue;
         b->bindings[b->n_bindings].key = tk;
         b->bindings[b->n_bindings].bit = def->bit;

@@ -14,16 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Debug switches are startup configuration, and the ones below sit on the
- * per-instruction path: one CRT lookup per call site, then a load and a
- * branch (as in merced.c).  Uncached, getenv() was 10% of a cold boot - four
- * lookups per IA-32 instruction while the video BIOS ran. */
-#define getenv(name) (__extension__({                                   \
-    static const char *env_value_;                                          \
-    static bool env_done_;                                                  \
-    if (!env_done_) { env_value_ = (getenv)(name); env_done_ = true; }      \
-    env_value_; }))
+#include "merced_getenv.h"
 
 enum { X_ES, X_CS, X_SS, X_DS, X_FS, X_GS };
 enum { FL_CF = 1u << 0, FL_PF = 1u << 2, FL_AF = 1u << 4,
@@ -1644,42 +1635,12 @@ static void logic_flags(X86 *x, uint32_t v, unsigned size) {
     setflags(x, f);
 }
 
-static void sub_flags(X86 *x, uint32_t a, uint32_t b, uint32_t v,
-                      unsigned size) {
-    uint64_t mask = size == 4 ? UINT32_MAX : (UINT64_C(1) << (size * 8)) - 1;
-    uint32_t sign = 1u << (size * 8 - 1);
-    uint32_t f = eflags(x) & ~(FL_CF|FL_PF|FL_AF|FL_ZF|FL_SF|FL_OF);
-    a &= mask; b &= mask; v &= mask;
-    if (a < b) f |= FL_CF;
-    if ((a ^ b) & (a ^ v) & sign) f |= FL_OF;
-    if ((a ^ b ^ v) & 0x10) f |= FL_AF;
-    if (!v) f |= FL_ZF;
-    if (v & sign) f |= FL_SF;
-    if (!__builtin_parity(v & 0xff)) f |= FL_PF;
-    setflags(x, f);
-}
-
-static void add_flags(X86 *x, uint32_t a, uint32_t b, uint32_t v,
-                      unsigned size) {
-    uint64_t mask = size == 4 ? UINT32_MAX : (UINT64_C(1) << (size * 8)) - 1;
-    uint32_t sign = 1u << (size * 8 - 1);
-    uint32_t f = eflags(x) & ~(FL_CF|FL_PF|FL_AF|FL_ZF|FL_SF|FL_OF);
-    a &= mask; b &= mask; v &= mask;
-    if ((uint64_t)a + b > mask) f |= FL_CF;
-    if (~(a ^ b) & (a ^ v) & sign) f |= FL_OF;
-    if ((a ^ b ^ v) & 0x10) f |= FL_AF;
-    if (!v) f |= FL_ZF;
-    if (v & sign) f |= FL_SF;
-    if (!__builtin_parity(v & 0xff)) f |= FL_PF;
-    setflags(x, f);
-}
-
 /* ADC/SBB fold the incoming carry into the wide sum/difference before
  * comparing against the truncated result, unlike plain ADD/SUB - CF must
- * reflect a+b+cf (or a-b-cf) overflowing, not a+b alone, so this can't
- * reuse add_flags/sub_flags by pre-adding cf into b: that would let the
- * carry get silently masked away for inputs already at the size limit
- * (e.g. 0xFF + 0x00 + CF=1 must set CF, but a+b alone doesn't). */
+ * reflect a+b+cf (or a-b-cf) overflowing, not a+b alone, so cf can't be
+ * pre-added into b: that would let the carry get silently masked away for
+ * inputs already at the size limit (e.g. 0xFF + 0x00 + CF=1 must set CF,
+ * but a+b alone doesn't).  ADD/SUB are these with no carry in. */
 static void adc_flags(X86 *x, uint32_t a, uint32_t b, uint32_t cf_in,
                       uint32_t v, unsigned size) {
     uint64_t mask = size == 4 ? UINT32_MAX : (UINT64_C(1) << (size * 8)) - 1;
@@ -1707,6 +1668,13 @@ static void sbb_flags(X86 *x, uint32_t a, uint32_t b, uint32_t cf_in,
     if (v & sign) f |= FL_SF;
     if (!__builtin_parity(v & 0xff)) f |= FL_PF;
     setflags(x, f);
+}
+
+static void sub_flags(X86 *x, uint32_t a, uint32_t b, uint32_t v, unsigned size) {
+    sbb_flags(x, a, b, 0, v, size);
+}
+static void add_flags(X86 *x, uint32_t a, uint32_t b, uint32_t v, unsigned size) {
+    adc_flags(x, a, b, 0, v, size);
 }
 
 static void incdec_flags(X86 *x, uint32_t a, uint32_t b, uint32_t v,
@@ -2627,10 +2595,6 @@ MercedStatus merced_ia32_step(Merced *m) {
         if (!__builtin_parity(al)) f |= FL_PF;
         setflags(&x, f);
         setxr(&x, 0, 1, al);
-    } else if (op == 0x3c) {
-        if (!fetch(&x,1,&q)) goto fault;
-        uint32_t a=xr(&x,0,1), v=a-(uint8_t)q;
-        sub_flags(&x,a,(uint8_t)q,v,1);
     } else if (op == 0xd7) {                       /* xlatb */
         /* AL <- byte ptr DS:[(E)BX + unsigned AL].  Address-size selects
          * BX versus EBX; an explicit segment override replaces DS. */

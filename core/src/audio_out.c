@@ -148,6 +148,10 @@ void gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n) {
     atomic_store_explicit(&a->w, w, memory_order_release);
 }
 
+void gemu_audio_sink_mono(void *ud, const float *samples, size_t frames) {
+    gemu_audio_queue(ud, samples, frames);
+}
+
 uint32_t gemu_audio_queued(const GemuAudioOut *a) {
     if (!a) return 0;
 #ifdef GEMU_DELAY_SDL

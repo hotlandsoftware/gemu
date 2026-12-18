@@ -11,6 +11,15 @@
 #include <unistd.h>
 #endif
 
+/* Close a written image: false (and say so) if any write failed. */
+static bool finish(FILE *f, const char *path) {
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (ok) printf("screendump: saved '%s'\n", path);
+    else    fprintf(stderr, "screendump: error writing '%s'\n", path);
+    return ok;
+}
+
 /* ── PPM ─────────────────────────────────────────────────────────────────── */
 
 static bool gemu_screendump_ppm(const char *path, const uint8_t *rgb, int w, int h) {
@@ -18,9 +27,7 @@ static bool gemu_screendump_ppm(const char *path, const uint8_t *rgb, int w, int
     if (!f) { fprintf(stderr, "screendump: cannot open '%s'\n", path); return false; }
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     fwrite(rgb, 1, (size_t)w * (size_t)h * 3, f);
-    fclose(f);
-    printf("screendump: saved '%s'\n", path);
-    return true;
+    return finish(f, path);
 }
 
 /* ── PNG (uncompressed deflate, no external dependencies) ────────────────── */
@@ -111,12 +118,8 @@ static bool gemu_screendump_png(const char *path, const uint8_t *rgb, int w, int
 
     free(raw);
     free(zlib);
-    fclose(f);
-    printf("screendump: saved '%s'\n", path);
-    return true;
+    return finish(f, path);
 }
-
-/* ── Dispatcher ──────────────────────────────────────────────────────────── */
 
 /* ── Live preview (see screendump.h) ─────────────────────────────────────── */
 
@@ -185,10 +188,6 @@ bool gemu_preview_due(void) {
     return true;
 }
 
-static void put32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
-
 /* Scale to fit the preview box (averaging the source pixels each covers)
  * and queue it for the writer, replacing one it hasn't sent yet. */
 static bool preview_send(const uint8_t *rgb, int w, int h) {
@@ -203,8 +202,8 @@ static bool preview_send(const uint8_t *rgb, int w, int h) {
     uint8_t *f = malloc(len);
     if (!f) return false;
     memcpy(f, GEMU_PREVIEW_MAGIC, 8);
-    put32(f + 8, (uint32_t)dw);
-    put32(f + 12, (uint32_t)dh);
+    gemu_put_le32(f + 8, (uint32_t)dw);
+    gemu_put_le32(f + 12, (uint32_t)dh);
     uint8_t *o = f + 16;
     for (int y = 0; y < dh; y++) {
         int y0 = (int)((long)y * h / dh), y1 = (int)((long)(y + 1) * h / dh);
@@ -236,10 +235,12 @@ bool gemu_preview_due(void) { return false; }
 static bool preview_send(const uint8_t *rgb, int w, int h) { (void)rgb; (void)w; (void)h; return false; }
 #endif
 
+/* ── Dispatcher ──────────────────────────────────────────────────────────── */
+
 bool gemu_screendump(const char *path, const uint8_t *rgb, int w, int h) {
     if (strcmp(path, GEMU_PREVIEW_PATH) == 0) return preview_send(rgb, w, h);
     const char *dot = strrchr(path, '.');
-    if (dot && strcmp(dot, ".png") == 0)
+    if (dot && strcasecmp(dot, ".png") == 0)
         return gemu_screendump_png(path, rgb, w, h);
     return gemu_screendump_ppm(path, rgb, w, h);
 }

@@ -14,45 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Debug switches are process-startup configuration.  Looking them up through
- * the CRT from instruction/MMU hot paths is especially expensive on MinGW.
- * Cache by the string-literal address: call sites use literals, so the steady
- * state is a couple of pointer operations without hashing the string. */
-typedef struct MercedEnvCacheEntry {
-    const char *name;
-    const char *value;
-} MercedEnvCacheEntry;
-
-static const char *merced_cached_getenv(const char *name) {
-    enum { ENV_CACHE_SIZE = 256 };
-    static MercedEnvCacheEntry cache[ENV_CACHE_SIZE];
-    uintptr_t h = ((uintptr_t)name >> 4) ^ ((uintptr_t)name >> 13);
-    unsigned slot = (unsigned)h & (ENV_CACHE_SIZE - 1);
-
-    for (unsigned probe = 0; probe < ENV_CACHE_SIZE; probe++) {
-        MercedEnvCacheEntry *entry =
-            &cache[(slot + probe) & (ENV_CACHE_SIZE - 1)];
-        if (entry->name == name)
-            return entry->value;
-        if (!entry->name) {
-            entry->value = getenv(name);
-            entry->name = name;
-            return entry->value;
-        }
-    }
-    return getenv(name); /* Defensive fallback; current call-site count < 256. */
-}
-
-/* All getenv uses below describe immutable startup/debug configuration.
- * Keep the spelling at call sites readable while ensuring none can regress
- * into a per-instruction CRT lookup. */
-#define getenv(name) (__extension__({                                   \
-    /* one lookup per call site; after that a load and a branch */          \
-    static const char *env_value_;                                          \
-    static bool env_done_;                                                  \
-    if (!env_done_) { env_value_ = merced_cached_getenv(name); env_done_ = true; } \
-    env_value_; }))
+#include "merced_getenv.h"
 
 /* ── Field helpers ───────────────────────────────────────────────────────── */
 
@@ -670,6 +632,15 @@ static bool interrupt_unmasked(Merced *m, uint8_t vector) {
     if (isv && (vector & 0xF0u) <= (isv & 0xF0u))
         return false;
     return (vector & 0xF0u) > (tpr & 0xF0u);
+}
+
+#define ITV_M (1ull << 16)   /* cr.itv.m: the interval timer's interrupt masked */
+
+/* The interval timer has latched an interrupt that may be taken now. */
+static bool timer_deliverable(Merced *m) {
+    return m->timer_pending && !(m->cr[CR_ITV] & ITV_M) &&
+           interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]) &&
+           (m->psr & PSR_I) && (m->psr & PSR_IC);
 }
 
 /* The highest-priority pending external vector that also clears the
@@ -7515,10 +7486,7 @@ MercedStatus merced_step(Merced *m) {
             m->ninsts++;
             return ist;
         }
-        if (!ami_ivt_handoff && ia32_if && m->timer_pending &&
-            !(m->cr[CR_ITV] & (1ull << 16)) &&
-            interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]) &&
-            (m->psr & PSR_I) && (m->psr & PSR_IC)) {
+        if (!ami_ivt_handoff && ia32_if && timer_deliverable(m)) {
             MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
@@ -7623,10 +7591,7 @@ MercedStatus merced_step(Merced *m) {
      * real hardware: delivery clears psr.i (via deliver_fault below), so
      * this naturally can't re-fire until firmware explicitly re-enables
      * interrupts or acks the timer through a cr.ivr read. */
-    if (!ami_ivt_handoff && m->group_start &&
-        m->timer_pending && !(m->cr[CR_ITV] & (1ull << 16)) &&
-        interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]) &&
-        (m->psr & PSR_I) && (m->psr & PSR_IC)) {
+    if (!ami_ivt_handoff && m->group_start && timer_deliverable(m)) {
         MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
         m->ninsts++;
         return ist;
@@ -8376,10 +8341,7 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
             m->ninsts++;
             return ist;
         }
-        if (!ami_ivt_handoff &&
-            m->timer_pending && !(m->cr[CR_ITV] & (1ull << 16)) &&
-            interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]) &&
-            (m->psr & PSR_I) && (m->psr & PSR_IC)) {
+        if (!ami_ivt_handoff && timer_deliverable(m)) {
             MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
@@ -8547,7 +8509,7 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
     size_t o = 0;
     #define P(...) do { if (o < len) o += (size_t)snprintf(buf + o, len - o, __VA_ARGS__); } while (0)
     P("IP  %016" PRIX64 "  slot %u   ninsts %" PRIu64 "  faults %" PRIu64 "\n",
-      m->ip & ~0xFull, (unsigned)(m->ip & 0xF), m->ninsts, m->nfaults);
+      m->ip & ~(uint64_t)0xF, (unsigned)(m->ip & 0xF), m->ninsts, m->nfaults);
     P("PSR %016" PRIX64 "  ic=%u i=%u it=%u dt=%u rt=%u bn=%u ac=%u\n",
       m->psr,
       (unsigned)((m->psr >> 13) & 1), (unsigned)((m->psr >> 14) & 1),

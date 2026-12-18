@@ -24,6 +24,8 @@ void          gemu_audio_close(GemuAudioOut *a);
 void          gemu_audio_flush(GemuAudioOut *a);
 
 void     gemu_audio_queue(GemuAudioOut *a, const float *samples, size_t n);
+/* A gemu_mixer_set_output() sink for a mono device (ud: the GemuAudioOut). */
+void     gemu_audio_sink_mono(void *ud, const float *samples, size_t frames);
 uint32_t gemu_audio_queued(const GemuAudioOut *a);     /* bytes of float samples waiting */
 uint32_t gemu_audio_underruns(const GemuAudioOut *a);  /* times the ring ran dry while playing */
 uint32_t gemu_audio_underruns_all(void);               /* ...every device's, opened or since closed */

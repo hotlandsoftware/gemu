@@ -93,12 +93,8 @@ enum { MSG_ACTION_COMMAND, MSG_ACTION_DISCONNECT, MSG_ACTION_DOUT,
 #define CMD_MEM    0x0002
 #define CMD_MASTER 0x0004
 
-static uint16_t cfg16(const Lsi53c895a *s, unsigned r) {
-    return (uint16_t)(s->pci[r] | (s->pci[r + 1] << 8));
-}
-static uint32_t cfg32(const Lsi53c895a *s, unsigned r) {
-    return (uint32_t)cfg16(s, r) | ((uint32_t)cfg16(s, r + 2) << 16);
-}
+static uint16_t cfg16(const Lsi53c895a *s, unsigned r) { return gemu_get_le16(s->pci + r); }
+static uint32_t cfg32(const Lsi53c895a *s, unsigned r) { return gemu_get_le32(s->pci + r); }
 
 static uint32_t io_base(const Lsi53c895a *s)   { return cfg32(s, 0x10) & ~(LSI_IO_SIZE - 1u); }
 static uint32_t mmio_base(const Lsi53c895a *s) { return cfg32(s, 0x14) & ~(LSI_MMIO_SIZE - 1u); }
@@ -164,7 +160,7 @@ static void mem_write(Lsi53c895a *s, uint64_t addr, const void *buf, uint32_t le
 static uint32_t read_dword(Lsi53c895a *s, uint64_t addr) {
     uint8_t b[4];
     mem_read(s, addr, b, 4);
-    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return gemu_get_le32(b);
 }
 
 static int32_t sext24(uint32_t v) { return (int32_t)(v << 8) >> 8; }

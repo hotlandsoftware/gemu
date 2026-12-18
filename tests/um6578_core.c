@@ -60,6 +60,7 @@ static MosConfig cfg_for(void) {
 void um6578_core_checks(void);
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("um-rom.rom", mos_standin_um6578, sizeof mos_standin_um6578);

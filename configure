@@ -50,7 +50,7 @@ LZMA_SRC = ['core/third_party/lzma/' + f for f in [
     'LzmaDec.c', 'Ppmd7.c', 'Ppmd7Dec.c']]
 
 CORE_SRC = [
-    'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/win32_file.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'jit/jit_mem.c', 'jit/jit_backend_x64.c', 'core/src/monitor.c',
+    'core/src/memory.c', 'core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev/space.c', 'core/src/dev/space_cache.c', 'core/src/dev/scheduler.c', 'core/src/dev/line.c', 'core/src/dev/option.c', 'core/src/dev/state.c', 'core/src/win32_file.c', 'core/src/dev/screen.c', 'core/src/dev/stream.c', 'core/src/dev/bench.c', 'core/src/tcg.c', 'core/src/monitor.c',
     'core/src/monitor_cmds.c', 'core/src/monitor_dev.c', 'core/src/monitor_qmp.c',
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c', 'core/src/monitor_input.c',
     'core/third_party/cjson/cJSON.c',
@@ -115,6 +115,7 @@ FAMILY_SRC = {
         'cpu/ia64/merced_msr.c',
         'cpu/ia64/merced_ia32.c',
         'cpu/ia64/merced_state.c',
+        'jit/jit_mem.c', 'jit/jit_backend_x64.c',   # only the IA-64 JIT emits host code
         'hardware/machine/ia64/machine_i2000.c',
         'hardware/machine/ia64/machine_generic_ia64.c',
         'hardware/device/audio/pci_audio.c',
@@ -235,7 +236,7 @@ FAMILY_SRC = {
         'hardware/device/controller/m6532.c', 'hardware/device/controller/m6532_state.c',
         'hardware/device/controller/pia6821_state.c',
         'vga/mos/antic.c', 'vga/mos/antic_state.c', 'audio/pokey.c', 'audio/pokey_state.c',
-        'crt/ntsc_decode.c', 'crt/nes_ntsc_encode.c', 'crt/crt_tube.c',
+        'crt/ntsc_decode.c', 'crt/nes_ntsc_encode.c', 'crt/fast_trig.c', 'crt/crt_tube.c',
         'hardware/device/storage/fds.c', 'hardware/device/storage/fds_hle.c',
         'hardware/device/storage/fds_state.c',
         'hardware/device/terminal/vt100.c', 'hardware/romdb.c',
@@ -274,7 +275,7 @@ FAMILY_SRC = {
         'hardware/device/storage/upd765_dev.c', 'hardware/device/timer/i8253_dev.c',
         'hardware/device/controller/i8255_dev.c', 'hardware/device/storage/ibm_hdc_dev.c',
         'hardware/device/serial/ins8250_dev.c',
-        'hardware/machine/x86/machine_ibm5150.c', 'audio/pcspk.c',
+        'hardware/machine/x86/machine_ibm5150.c',
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
         'hardware/romdb.c',
         'src/x86_setup.c',

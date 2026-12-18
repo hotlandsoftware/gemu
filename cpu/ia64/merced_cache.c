@@ -126,7 +126,7 @@ static const uint64_t g_ecc_mask[8] = {
 static uint8_t ecc_of(uint64_t d)
 {
     uint8_t e = 0;
-    for (unsigned i = 0; i < 8; i++) { e |= (uint8_t)((__builtin_popcountll(d & g_ecc_mask[i]) & 1) << i); }
+    for (unsigned i = 0; i < 8; i++) { e |= (uint8_t)(__builtin_parityll(d & g_ecc_mask[i]) << i); }
     return e;
 }
 
@@ -150,8 +150,8 @@ static uint8_t bus_ecc_of(uint64_t pa, uint64_t d)
     const uint32_t a = (uint32_t)((pa >> 19) & 0x1FFFFFFu);
     uint8_t e = 0;
     for (unsigned i = 0; i < 8; i++) {
-        e |= (uint8_t)(((__builtin_popcount(a & g_bus_amask[i]) ^
-                         __builtin_popcountll(d & g_bus_dmask[i])) & 1) << i);
+        e |= (uint8_t)((__builtin_parity(a & g_bus_amask[i]) ^
+                        __builtin_parityll(d & g_bus_dmask[i])) << i);
     }
     return e;
 }
@@ -545,7 +545,7 @@ static bool check_set(Merced *m, MercedCache *mc, uint64_t pa, bool store, unsig
     int bad = -1;
     for (unsigned way = 0; way < MC_L2_WAYS; way++) {
         const MercedL2Way *w = &mc->l2[set][way];
-        if (!way_valid(w) || (bool)(__builtin_popcount(w->tag) & 1) == w->parity) { continue; }
+        if (!way_valid(w) || (bool)__builtin_parity(w->tag) == w->parity) { continue; }
         if (bad < 0 || w->tag_seq > mc->l2[set][bad].tag_seq) { bad = (int)way; }
     }
     if (bad < 0) { return false; }
@@ -761,7 +761,7 @@ static void l2_fill(Merced *m, MercedCache *mc, uint64_t line, const MercedL3Lin
         w->ecc[q] = ecc_of(d);
     }
     w->tag = (uint32_t)((line >> 14) & 0x3FFFFFFFu);
-    w->parity = (__builtin_popcount(w->tag) & 1) != 0;
+    w->parity = __builtin_parity(w->tag) != 0;
     w->tag_lo = w->tag_hi = true;
     w->stword = 3u << 6;            /* clean */
     w->modified = false;
@@ -1163,7 +1163,7 @@ static const uint8_t g_ic_perm[2][64] = {
 
 static bool parity_odd(uint64_t v, unsigned p)
 {
-    return (((unsigned)__builtin_popcountll(v) + p) & 1u) != 0;
+    return ((unsigned)__builtin_parityll(v) ^ (p & 1u)) != 0;
 }
 
 /* A way's validity and origin; keeps nplanted (which gates the model's
@@ -1541,7 +1541,7 @@ static uint8_t byte_parity(uint64_t q)
 {
     uint8_t p = 0;
     for (unsigned b = 0; b < 8; b++) {
-        p |= (uint8_t)((__builtin_popcount((unsigned)(q >> (8u * b)) & 0xFFu) & 1u) << b);
+        p |= (uint8_t)(__builtin_parity((unsigned)(q >> (8u * b)) & 0xFFu) << b);
     }
     return p;
 }
@@ -1649,8 +1649,8 @@ static int l1d_load(Merced *m, MercedCache *mc, uint64_t pa, unsigned size, uint
     for (unsigned way = 0; way < MC_L1D_WAYS; way++) {
         const MercedL1DWay *w = &mc->l1d[set][way];
         if (!l1d_valid(mc, set, way)) { continue; }
-        const uint8_t tp = (uint8_t)((__builtin_popcount(w->tag & 0xFFFFu) & 1u) |
-                                     ((__builtin_popcount(w->tag >> 16) & 1u) << 1));
+        const uint8_t tp = (uint8_t)(__builtin_parity(w->tag & 0xFFFFu) |
+                                     (__builtin_parity(w->tag >> 16) << 1));
         if (w->tag == (uint32_t)(pa >> 12)) {
             hit = w;
             hw = way;
@@ -1675,8 +1675,8 @@ static int l1d_load(Merced *m, MercedCache *mc, uint64_t pa, unsigned size, uint
             const unsigned v = plru_victim(mc->l1d_plru[set]);
             MercedL1DWay *x = &mc->l1d[set][v];
             x->tag = (uint32_t)(pa >> 12);
-            x->tpar = (uint8_t)((__builtin_popcount(x->tag & 0xFFFFu) & 1u) |
-                                ((__builtin_popcount(x->tag >> 16) & 1u) << 1));
+            x->tpar = (uint8_t)(__builtin_parity(x->tag & 0xFFFFu) |
+                                (__builtin_parity(x->tag >> 16) << 1));
             x->planted = false;
             l1d_set_valid(mc, set, v, true);
             l1d_recount(m, mc);

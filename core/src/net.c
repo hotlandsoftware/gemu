@@ -9,6 +9,7 @@
 #endif
 #include "gemu/net.h"
 #include "net_ws.h"
+#include "gemu/dev/scheduler.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -717,11 +718,7 @@ size_t gemu_nic_recv(GemuNic *n, uint8_t *frame, size_t cap) {
 /* ── Backend thread ──────────────────────────────────────────────────────── */
 
 #ifdef NET_HOST_IO
-static int64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
+static int64_t now_ns(void) { return (int64_t)gemu_host_ns(); }
 
 typedef struct { struct pollfd *fds; int n, cap; } PollSet;
 

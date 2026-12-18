@@ -34,12 +34,8 @@ static uint16_t fix_flags(uint16_t f) {
     return (uint16_t)((f | X86_FLAGS_FIXED_ON) & ~X86_FLAGS_FIXED_OFF);
 }
 
-static bool parity8(uint8_t v) {
-    v ^= (uint8_t)(v >> 4);
-    v ^= (uint8_t)(v >> 2);
-    v ^= (uint8_t)(v >> 1);
-    return ((~v) & 1) != 0;
-}
+/* PF: an even number of 1 bits. */
+static bool parity8(uint8_t v) { return !__builtin_parity(v); }
 
 /* ── Bus access ──────────────────────────────────────────────────────────── */
 

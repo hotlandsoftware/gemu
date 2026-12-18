@@ -138,7 +138,7 @@ static const DipDef dips[] = {
 #define N_DIPS (int)(sizeof dips / sizeof *dips)
 #define PAC_DSW1_DEFAULT 0xC9   /* 1 coin 1 credit, 3 lives, bonus at 10000, normal, normal */
 
-static unsigned dip_shift(uint8_t mask) { unsigned sh = 0; while (!((mask >> sh) & 1u)) sh++; return sh; }
+static unsigned dip_shift(uint8_t mask) { return (unsigned)__builtin_ctz(mask); }   /* mask != 0 */
 
 /* ── Sound ───────────────────────────────────────────────────────────────── */
 
@@ -739,10 +739,6 @@ static void pac_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
                PAC_SCREEN_W * sizeof(uint32_t));
 }
 
-static void pac_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool pac_core_build(PacmanState *s) {
     PacmanCore *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new("pacman"))) return false;
@@ -827,7 +823,7 @@ PacmanState *pacman_create(const Z80Config *cfg) {
         if (!s->audio_dev) fprintf(stderr, "pacman: no audio (continuing silently)\n");
     }
     gemu_mixer_set_output(s->core->machine, PAC_AUDIO_RATE, 1,
-                          s->audio_dev ? pac_sound_out : NULL, s->audio_dev);
+                          s->audio_dev ? gemu_audio_sink_mono : NULL, s->audio_dev);
     return s;
 }
 

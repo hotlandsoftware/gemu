@@ -72,8 +72,6 @@ static guint sdl_name_to_gdk(const char *name) {
     return gdk_keyval_from_name(name);
 }
 
-unsigned gemu_gtk_key_from_name(const char *name) { return sdl_name_to_gdk(name); }
-
 void gemu_gtk_key_name(unsigned keyval, char *buf, size_t len) {
     for (size_t i = 0; i < sizeof(sdl_gdk_map)/sizeof(sdl_gdk_map[0]); i++)
         if (sdl_gdk_map[i].gdk == keyval) { snprintf(buf, len, "%s", sdl_gdk_map[i].sdl); return; }
@@ -157,29 +155,8 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
         return TRUE;
     }
 
-    uint32_t bits = keyval_to_bits(b, ev->keyval);
-    if (bits) {
-        if (down) d->held |=  bits;
-        else      d->held &= ~bits;
-
-        /* Raw queue for held printable single-char keys */
-        if (down) {
-            guint32 ucp = gdk_keyval_to_unicode(ev->keyval);
-            if (ucp >= 0x20 && ucp != 0x7f)
-                gemu_display_push_raw(d, ucp);
-            else if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter)
-                gemu_display_push_raw(d, '\r');
-            else if (ev->keyval == GDK_KEY_BackSpace)
-                gemu_display_push_raw(d, '\b');
-            else if (ev->keyval == GDK_KEY_Tab)
-                gemu_display_push_raw(d, '\t');
-            else if (ev->keyval == GDK_KEY_Delete)
-                gemu_display_push_raw(d, 0x7f);
-        }
-        return TRUE;
-    }
-
-    /* Key not in action table - still update raw queue for VP-601 mode */
+    /* The raw queue (VP-601 mode, terminals) gets every typed character,
+     * bound to an action or not. */
     if (down) {
         guint32 ucp = gdk_keyval_to_unicode(ev->keyval);
         if (ucp >= 0x20 && ucp != 0x7f)
@@ -192,6 +169,13 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
             gemu_display_push_raw(d, '\t');
         else if (ev->keyval == GDK_KEY_Delete)
             gemu_display_push_raw(d, 0x7f);
+    }
+
+    uint32_t bits = keyval_to_bits(b, ev->keyval);
+    if (bits) {
+        if (down) d->held |=  bits;
+        else      d->held &= ~bits;
+        return TRUE;
     }
     return FALSE;
 }

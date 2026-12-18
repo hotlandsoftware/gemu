@@ -59,19 +59,9 @@
 #define KIM1_PRESENT_WIDTH   346
 #define KIM1_PRESENT_HEIGHT  640
 
-/* ── 6530 register offsets ──────────────────────────────────────────────── */
+/* ── 6530 (U2) base address ──────────────────────────────────────────────── */
 
 #define KIM1_U2_BASE   0x1700u
-#define KIM1_U3_BASE   0x1740u
-
-#define KIM1_RA        0x00u
-#define KIM1_DDRA      0x01u
-#define KIM1_RB        0x02u
-#define KIM1_DDRB      0x03u
-#define KIM1_TL        0x04u
-#define KIM1_TH        0x05u
-#define KIM1_TW        0x06u
-#define KIM1_TIF       0x07u
 
 /* ── Keypad action bits ──────────────────────────────────────────────────── */
 

@@ -2,6 +2,7 @@
  * gemu-other: machines that aren't a family of their own - for now the
  * Manchester Baby (SSEM, 1948).
  */
+#include "family_setup.h"
 #include "baby.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"

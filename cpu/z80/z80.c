@@ -74,10 +74,8 @@ static uint8_t sz53p[256];   /* S, Z, Y, X and parity of a byte */
 
 static void build_tables(void) {
     for (int i = 0; i < 256; i++) {
-        int bits = 0;
-        for (int b = 0; b < 8; b++) bits += (i >> b) & 1;
         sz53p[i] = (uint8_t)((i & (Z80_SF | Z80_YF | Z80_XF)) | (i == 0 ? Z80_ZF : 0) |
-                             ((bits & 1) ? 0 : Z80_PF));
+                             (__builtin_parity((unsigned)i) ? 0 : Z80_PF));
     }
 }
 

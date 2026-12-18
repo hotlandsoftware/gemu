@@ -18,6 +18,7 @@ static void report(RcaPecom32State *s, int frames) {
 }
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     write_file("pecom.rom", rca_standin_pecom, sizeof rca_standin_pecom);
     RcaConfig c = rca_cfg(RCA_MACHINE_PECOM32, RCA_VGA_CDP1869, "pecom.rom", 0);   /* an offset into the ROM: $8000 */

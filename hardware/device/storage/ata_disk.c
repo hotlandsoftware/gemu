@@ -1,6 +1,7 @@
 /* ATA hard disk: see ata_disk.h. */
 #include "storage/ata_disk.h"
 #include "gemu/drive.h"
+#include "gemu/bytes.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -151,10 +152,7 @@ static void id_string(uint8_t *id, unsigned byte_off, unsigned len, const char *
     }
 }
 
-static void id_word(uint8_t *id, unsigned word, uint16_t v) {
-    id[word * 2] = (uint8_t)v;
-    id[word * 2 + 1] = (uint8_t)(v >> 8);
-}
+static void id_word(uint8_t *id, unsigned word, uint16_t v) { gemu_put_le16(id + word * 2, v); }
 
 /* No DMA is advertised (words 49 bit 8, 63 and 88 clear): there's no
  * bus-master engine behind the disk, so drivers stay on PIO. */

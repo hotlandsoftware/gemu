@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "rca.h"
 #include "vip.h"
 #include "destroyer.h"
@@ -58,10 +59,6 @@ static const GemuDevDesc cpus[] = {
 };
 static const GemuDevDesc vgas[] = {
 #include "generated/vgas_rca.inc"
-};
-static const GemuDevDesc soundhws[] = {
-    {"pcspk", "Standard PC speaker / one-bit loudspeaker"},
-    {"none",  "Disable sound output"},
 };
 static const GemuArgsDef def = {
     .prog         = "gemu",
@@ -139,11 +136,6 @@ static bool parse_rom_arg(RcaConfig *cfg, const char *arg) {
             addr = (uint32_t)cfg->n_roms * 0x0800u;
     }
     return add_rom(cfg, addr, path);
-}
-
-static void soundhw_list_print(void) {
-    gemu_print_table("Available RCA sound hardware", soundhws,
-                     (int)(sizeof soundhws / sizeof *soundhws));
 }
 
 static bool parse_soundhw(const char *name, RcaSoundHwType *out) {
@@ -255,15 +247,7 @@ int rca_setup(int argc, char *argv[]) {
             else { fprintf(stderr, "gemu: unknown mode '%s' (pal|ntsc)\n", v); return 1; }
         } else if (strcmp(rem[i], "-device") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -device requires an argument\n"); return 1; }
-            const char *v = rem[++i];
-            if (strcmp(v, "?") == 0 || strcmp(v, "help") == 0) {
-                static const GemuDevDesc3 devs[] = {
-#include "generated/devices.inc"
-                };
-                gemu_print_table3("Available devices", devs,
-                                  (int)(sizeof devs / sizeof *devs));
-                return 0;
-            }
+            const char *v = rem[++i];   /* (-device ?: src/main.c) */
             if (strcmp(v, "none") == 0) {
                 cfg.keyboard = RCA_KEYBOARD_NONE;
                 continue;
@@ -291,11 +275,7 @@ int rca_setup(int argc, char *argv[]) {
                 fprintf(stderr, "gemu: -soundhw requires an argument\n");
                 return 1;
             }
-            const char *v = rem[++i];
-            if (strcmp(v, "?") == 0 || strcmp(v, "help") == 0) {
-                soundhw_list_print();
-                return 0;
-            }
+            const char *v = rem[++i];   /* (-soundhw ?: src/main.c) */
             if (!parse_soundhw(v, &cfg.sound_hw)) {
                 fprintf(stderr, "gemu: unknown sound hardware '%s' (try -soundhw ?)\n", v);
                 return 1;

@@ -3,7 +3,8 @@
  * (guys.cpp, lines 1-1633), the class table and the virtual dispatchers,
  * and guys.cpp's "misc code" (its last part: adding enemies and items,
  * loading a room's guys and enemies, shops and messages, money and
- * magic, collisions), plus zelda.cpp's GuyX ... GuyCount.
+ * magic, collisions).  zelda.cpp's GuyX ... GuyCount (script accessors)
+ * aren't here: nothing in 2.10's engine calls them.
  *
  * See zc210_spr.h for how the C++ became C.  A plain `enemy` (addenemy's
  * default) has cls EC_MAX: no class, all of enemy's own methods.
@@ -75,7 +76,6 @@ bool ev_animate(ZcSprite *e, int index) { EV_CALL(animate, en_animate, index); }
 void ev_draw(ZcSprite *e, const ZcBmp *b) { EV_VCALL(draw, en_draw, b); }
 void ev_drawshadow(ZcSprite *e, const ZcBmp *b, bool translucent)
 { EV_VCALL(drawshadow, en_drawshadow, b, translucent); }
-void ev_move_xy(ZcSprite *e, zfix dx, zfix dy) { EV_VCALL(move_xy, en_move_xy, dx, dy); }
 void ev_move(ZcSprite *e, zfix s) { EV_VCALL(move, en_move, s); }
 int  ev_takehit(ZcSprite *e, int wpnId, int power, int wpnx, int wpny, int wpnDir)
 { EV_CALL(takehit, en_takehit, wpnId, power, wpnx, wpny, wpnDir); }
@@ -123,13 +123,6 @@ void ev_draw2(ZcSprite *e, const ZcBmp *b)
     const EnClass *c = ecls(e);
     if (c && c->draw2)
         c->draw2(e, b);
-}
-
-void ev_drawcloaked2(ZcSprite *e, const ZcBmp *b)
-{
-    const EnClass *c = ecls(e);
-    if (c && c->drawcloaked2)
-        c->drawcloaked2(e, b);
 }
 
 #undef EV_CALL
@@ -229,16 +222,6 @@ bool isflier(int id)
         return true;
     }
     return false;
-}
-
-bool isfloater(int id)
-{
-    switch (id & 0x0FFF) {
-    case eMANHAN:
-    case eMANHAN2:
-        return true;
-    }
-    return isflier(id);
 }
 
 /**********************************/
@@ -349,14 +332,6 @@ bool en_animate(ZcSprite *e, int index)
 void en_death_sfx(ZcSprite *e)
 {
     sfx(SFX_EDEAD, pan(fx_toi(e->x)));
-}
-
-void en_move_xy(ZcSprite *e, zfix dx, zfix dy)
-{
-    if (!G.watch) {
-        e->x += dx;
-        e->y += dy;
-    }
 }
 
 void en_move(ZcSprite *e, zfix s)
@@ -999,24 +974,6 @@ void en_newdir0(ZcSprite *e)
     ev_newdir3(e, 4, 0, spw_none);
 }
 
-zfix en_distance_left(ZcSprite *e)
-{
-    int a = e->x >> 16;
-    int b = e->y >> 16;
-
-    switch (e->dir) {
-    case UP:
-        return FX(b & 0xF);
-    case DOWN:
-        return FX(16 - (b & 0xF));
-    case LEFT:
-        return FX(a & 0xF);
-    case RIGHT:
-        return FX(16 - (a & 0xF));
-    }
-    return FX(0);
-}
-
 /* int(d / step): a double over a fix is a fix (rounded), then an int (rounded) */
 static inline int steps_in(double d, zfix step)
 {
@@ -1189,11 +1146,6 @@ void en_floater_walk7(ZcSprite *e, int rate, int newclk, zfix ms, zfix ss, int s
         break;
     }
     en_variable_walk_8(e, e->movestatus == 2 ? rate : 0, newclk, spw_floater);
-}
-
-void en_floater_walk3(ZcSprite *e, int rate, int newclk, zfix s)
-{
-    ev_floater_walk7(e, rate, newclk, s, fx_d(0.125), 3, 80, 32);
 }
 
 // Checks if enemy is lined up with Link. If so, returns direction Link is
@@ -1875,16 +1827,6 @@ void addenemy(int x, int y, int id, int clk)
     }
 }
 
-bool checkpos(int id)
-{
-    switch (id) {
-    case eRTEK:
-    case eBTEK:
-        return false;
-    }
-    return true;
-}
-
 bool isjumper(int id)
 {
     switch (id) {
@@ -2252,49 +2194,6 @@ int next_side_pos(void)
     if (G.sle_y == 168)
         dir = UP;
     return dir;
-}
-
-bool can_side_load(int id)
-{
-    switch (id & 0x0FFF) {
-    case eRTEK:
-    case eBTEK:
-    case eRLEV:
-    case eBLEV:
-    case eRAQUAM:
-    case eDODONGO:
-    case eMANHAN:
-    case eGLEEOK1:
-    case eGLEEOK2:
-    case eGLEEOK3:
-    case eGLEEOK4:
-    case eDIG1:
-    case eDIG3:
-    case eRGOHMA:
-    case eBGOHMA:
-    case eRCENT:
-    case eBCENT:
-    case ePATRA1:
-    case ePATRA2:
-    case eGANON:
-    case eLAQUAM:
-    case eMANHAN2:
-    case eCEILINGM:
-    case eFLOORM:
-    case ePATRABS:
-    case ePATRAL2:
-    case ePATRAL3:
-    case eGLEEOK1F:
-    case eGLEEOK2F:
-    case eGLEEOK3F:
-    case eGLEEOK4F:
-    case eDODONGOBS:
-    case eDODONGOF:
-    case eGOHMA3:
-    case eGOHMA4:
-        return false;
-    }
-    return true;
 }
 
 void side_load_enemies(void)
@@ -2997,40 +2896,3 @@ void roaming_item(void)
 /**********************************/
 /*****  zelda.cpp's Guy* ones  ****/
 /**********************************/
-
-zfix GuyX(int j)
-{
-    return list_getX(&G.guys, j);
-}
-
-zfix GuyY(int j)
-{
-    return list_getY(&G.guys, j);
-}
-
-int GuyID(int j)
-{
-    return list_getID(&G.guys, j);
-}
-
-int GuyMisc(int j)
-{
-    return list_getMisc(&G.guys, j);
-}
-
-bool GuySuperman(int j)
-{
-    if ((j >= list_count(&G.guys)) || (j < 0))
-        return true;
-    return list_spr(&G.guys, j)->superman != 0;
-}
-
-int GuyCount(void)
-{
-    return list_count(&G.guys);
-}
-
-void StunGuy(int j)
-{
-    list_spr(&G.guys, j)->stunclk = 160;
-}

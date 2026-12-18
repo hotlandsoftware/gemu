@@ -449,10 +449,6 @@ static void pecom_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip)
                 pecom_palette[s->vis->bitmap[y * CDP1869_VISIBLE_W + x] & 7u];
 }
 
-static void pecom_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool pecom_core_build(RcaPecom32State *s) {
     const RcaConfig *cfg = s->cfg;
     RcaPecomCore *c = s->core = calloc(1, sizeof *c);
@@ -496,7 +492,7 @@ static bool pecom_core_build(RcaPecom32State *s) {
     if (ok) {
         gemu_screen_set_update(c->screen, pecom_screen_update, s);
         if (c->tone) c->audio = gemu_audio_open("pecom", 44100);
-        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? pecom_sound_out : NULL, c->audio);
+        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? gemu_audio_sink_mono : NULL, c->audio);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
         fprintf(stderr, "gemu-rca: pecom32: core machine: %s\n", gemu_machine_error(c->machine)[0]
@@ -562,7 +558,7 @@ RcaPecom32State *rca_pecom32_create(const RcaConfig *cfg) {
         }
         uint32_t end = off + (uint32_t)len;
         if (end > s->rom_size) s->rom_size = end;
-        printf("gemu-rca: %zu bytes @ ROM+0x%04X  ← %s\n",
+        printf("gemu-rca: %zu bytes @ ROM+0x%04X  <- %s\n",
                len, off, cfg->roms[i].path);
         gemu_monitor_register_rom(s->monitor, off, (uint32_t)len, cfg->roms[i].path);
     }

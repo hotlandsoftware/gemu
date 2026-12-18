@@ -585,7 +585,8 @@ void gemu_menubar_about(GemuMenubar *mb, const char *body) {
 /* ── Input ───────────────────────────────────────────────────────────────── */
 
 static bool in_rect(SDL_Rect rc, int x, int y) {
-    return x >= rc.x && x < rc.x + rc.w && y >= rc.y && y < rc.y + rc.h;
+    SDL_Point p = { x, y };
+    return SDL_PointInRect(&p, &rc);
 }
 
 /* Item index at (x, y) in level l, or -1. */

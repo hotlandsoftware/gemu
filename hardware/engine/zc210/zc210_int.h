@@ -409,14 +409,12 @@ bool remove_bosslockblocks(int tmp, bool redraw);
 void hidden_entrance(int tmp, bool refresh, bool high16only);
 bool findentrance(int x, int y, int flag, bool setflag);
 bool hitcombo(int x, int y, int combotype);
-bool hitflag(int x, int y, int flagtype);
 int  nextscr(int dir);
 void bombdoor(int x, int y);
 void setmapflag(int flag);
 void unsetmapflag(int flag);
 bool getmapflag(int flag);
 void setmapflag0(void);          /* setmapflag(): mITEM, or mBELOW in a cave */
-void unsetmapflag0(void);
 bool getmapflag0(void);
 void loadlvlpal(int level);
 void lighting(int funct, int dir);   /* 1: a candle lights a dark room (zc210_game.c) */
@@ -429,18 +427,15 @@ zfix LinkX(void);                /* Link.getX(), Link.x: G.link.x */
 zfix LinkY(void);
 int  LinkDir(void);
 int  LinkLStep(void);
-int  LinkHClk(void);
 zfix LinkModifiedX(void);
 zfix LinkModifiedY(void);
 int  LinkNayrusLoveShieldClk(void);
-int  LinkAction(void);           /* LA_* */
 bool LinkIsSwimming(void);       /* Link.isSwimming() */
 void LinkFreeze(void);           /* Link.Freeze() */
 void LinkUnfreeze(void);
 void LinkBeatLikeLike(void);
 void LinkSetX(int x);
 void LinkSetY(int y);
-bool getClock(void);
 void setClock(bool state);
 void CatchBrang(void);           /* Link.Catch() */
 void getitem(int id);
@@ -467,7 +462,6 @@ void link_checkbosslockblock(void);
 void link_checkitems(void);
 void link_checktouchblk(void);
 void link_fairycircle(void);
-int  link_nextcombo(int cx, int cy, int cdir);
 int  link_nextflag(int cx, int cy, int cdir);
 void link_do_hopping(void);
 void link_do_rafting(void);
@@ -484,25 +478,8 @@ bool CarryLink(void);            /* guys.cpp: the wall master carries him off */
 
 /* (more of zc210_link2.c) */
 void linktile(int *tile, int *flip, int state, int dir, int style);
-int  link_DrunkClock(void);
-zfix link_getXOfs(void);
-zfix link_getYOfs(void);
-void link_setXOfs(int newxofs);
-void link_setYOfs(int newyofs);
-int  link_getHXOfs(void);
-int  link_getHYOfs(void);
-int  link_getHXSz(void);
-int  link_getHYSz(void);
-zfix link_getClimbCoverX(void);
-zfix link_getClimbCoverY(void);
-void link_setClimbCoverX(int new_x);
-void link_setClimbCoverY(int new_y);
-int  link_getClk(void);
-int  link_getPushing(void);
-bool link_isDiving(void);
 bool link_isSwimming(void);
 void link_setDontDraw(bool new_dontdraw);
-void link_setHClk(int newhclk);
 void link_Catch(void);
 void link_check_slash_block(int bx, int by);
 void link_check_wand_block(int bx, int by);
@@ -524,7 +501,6 @@ void link_mode_whistle(void);
 /* ZC's loops that run frames of their own (zc210_game.c): they start a
  * task, which runs once the caller has returned */
 void stepforward(int steps);
-void link_stepforward(int steps);
 void walkdown(void);
 void walkup(void);
 void walkdown2(void);
@@ -627,7 +603,6 @@ void zc_saves_load(const char *qst);
 void zc_to_title(void);
 void zc_play_at(int dmap, int scr);
 void zc_game_frame(void);
-bool zc_scrolling(void);
 void zc_game_post_load(void);
 
 /* the triforce and the like-like and wall master (en2.c) */

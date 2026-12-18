@@ -2,6 +2,7 @@
  * video_win32.c - the Win32 video window (gemu/video_win32.h).
  */
 #include "gemu/video_win32.h"
+#include "gemu/display.h"
 #include "gemu/win32_compat.h"   /* GetAncestor on NT 4 too */
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,14 +73,9 @@ void gemu_win32_utf16(const char *s, wchar_t *out, int n) {
 void gemu_video_win32_picture_rect(const GemuVideoWin32 *v, int *x, int *y, int *w, int *h) {
     RECT c;
     GetClientRect(v->hwnd, &c);
-    int pw = v->width > 0 ? v->width : 1, ph = v->height > 0 ? v->height : 1;
+    int pw = v->width, ph = v->height;
     if (v->aspect_w > 0 && v->aspect_h > 0) { pw = v->aspect_w; ph = v->aspect_h; }
-    int rw = c.right, rh = (int)((long long)c.right * ph / pw);
-    if (rh > c.bottom) { rh = c.bottom; rw = (int)((long long)c.bottom * pw / ph); }
-    *x = (c.right - rw) / 2;
-    *y = (c.bottom - rh) / 2;
-    *w = rw;
-    *h = rh;
+    gemu_fit_rect(c.right, c.bottom, pw, ph, x, y, w, h);
 }
 
 /* GEMU scales frames itself (nearest neighbour) and hands GDI rows that

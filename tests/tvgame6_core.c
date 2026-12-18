@@ -3,12 +3,9 @@
  * smaller paddles.  Volleyball's anti-stall pick comes from the generator
  * the m58815p device keeps in its state, seeded here so every run picks
  * alike.  Run: ninja check-tvgame6_core */
-#ifndef _WIN32
-#  define _POSIX_C_SOURCE 200809L
-#endif
+#include "../hardware/machine/other/machine_tvgame6.c"
 #include <stdint.h>
 #include <stdlib.h>
-#include "../hardware/machine/other/machine_tvgame6.c"
 #include "gemu/sha256.h"
 
 static unsigned checks;

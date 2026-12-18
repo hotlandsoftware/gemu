@@ -220,7 +220,7 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
             continue;
         }
 
-        printf("gemu: romdb matched %s (%s) → %s:0x%04X\n",
+        printf("gemu: romdb matched %s (%s) -> %s:0x%04X\n",
                ent->d_name, e->label, e->region ? e->region : "",
                (unsigned)e->addr);
         if (!fn(path, e->region, e->addr, ud))

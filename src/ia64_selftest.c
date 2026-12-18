@@ -15,6 +15,7 @@
  * Output: one "IA64TEST key=value ..." line, then per-register lines.  Values
  * are hex without a 0x prefix so the driver can parse them uniformly.
  */
+#include "family_setup.h"
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>

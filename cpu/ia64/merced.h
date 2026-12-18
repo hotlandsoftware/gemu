@@ -47,7 +47,6 @@ typedef struct Merced Merced;
  * guess here makes a guest's DTR 20 land on some other slot entirely. */
 #define MERCED_N_ITR      64
 #define MERCED_N_DTR      64
-#define MERCED_N_TR       MERCED_N_DTR   /* legacy alias: the larger file */
 #define MERCED_N_TC       512  /* per side; amortize software VHPT refills */
 #define MERCED_TRACE_HISTORY 512
 /* Instruction history is opt-in because recording it in merced_step() costs

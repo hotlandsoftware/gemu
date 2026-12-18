@@ -113,10 +113,14 @@ int main(void) {
     memset(rom, 0xEA, sizeof rom);
     GemuSpace *prog = gemu_space_new(m, "program", 16, 8, GEMU_LITTLE_ENDIAN);
     GemuSpace *io = gemu_space_new(m, "io", 16, 8, GEMU_LITTLE_ENDIAN);
-    gemu_mapping_set_name(gemu_space_map_ram(prog, 0, sizeof ram, ram, 0, 0), "ram");
-    gemu_mapping_set_name(gemu_space_map_ram(prog, 0xF000, sizeof rom, rom, GEMU_MAP_READONLY, 1), "bios");
     Port vga = { 0 }, fifo = { 0 };
-    gemu_mapping_set_name(gemu_space_map(io, 0x3C0, 0x20, &vga_h, &vga, 0, 0), "vga");
+    GemuMapping *ram_map = gemu_space_map_ram(prog, 0, sizeof ram, ram, 0, 0);
+    GemuMapping *rom_map = gemu_space_map_ram(prog, 0xF000, sizeof rom, rom, GEMU_MAP_READONLY, 1);
+    GemuMapping *vga_map = gemu_space_map(io, 0x3C0, 0x20, &vga_h, &vga, 0, 0);
+    CHECK(ram_map && rom_map && vga_map);
+    gemu_mapping_set_name(ram_map, "ram");
+    gemu_mapping_set_name(rom_map, "bios");
+    gemu_mapping_set_name(vga_map, "vga");
     gemu_space_map(io, 0x60, 1, &fifo_h, &fifo, 0, GEMU_MAP_SHARED);
     gemu_space_mirror(io, 0, 0x10000, 0x3FF);
 

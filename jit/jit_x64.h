@@ -232,16 +232,6 @@ static inline void x64_alu_mr(X64Buf *b, int op, int base, int32_t disp,
                               int src) {
     x64_op_mem(b, 1, (op << 3) | 1, -1, src, base, -1, 1, disp, false);
 }
-/* reg <op>= qword [mem] */
-static inline void x64_alu_rm(X64Buf *b, int op, int dst, int base,
-                              int32_t disp) {
-    x64_op_mem(b, 1, (op << 3) | 3, -1, dst, base, -1, 1, disp, false);
-}
-/* byte [mem] cmp imm8 */
-static inline void x64_cmp8_mi(X64Buf *b, int base, int32_t disp, uint8_t imm) {
-    x64_op_mem(b, 0, 0x80, -1, 7, base, -1, 1, disp, false);
-    x64_b(b, imm);
-}
 
 static inline void x64_not(X64Buf *b, int r) {
     x64_op_rr(b, 1, 0xF7, -1, 2, r, false);
@@ -269,10 +259,6 @@ static inline void x64_imul_rri(X64Buf *b, int dst, int src, int32_t imm) {
 static inline void x64_imul_rr(X64Buf *b, int dst, int src) {
     x64_op_rr(b, 1, 0x0F, 0xAF, dst, src, false);
 }
-/* test r32, r32 */
-static inline void x64_test_rr32(X64Buf *b, int a, int c) {
-    x64_op_rr(b, 0, 0x85, -1, c, a, false);
-}
 /* shr r64, imm8 */
 static inline void x64_shr_ri(X64Buf *b, int r, uint8_t n) {
     x64_op_rr(b, 1, 0xC1, -1, 5, r, false);
@@ -282,16 +268,6 @@ static inline void x64_shr_ri(X64Buf *b, int r, uint8_t n) {
 static inline void x64_sar_ri(X64Buf *b, int r, uint8_t n) {
     x64_op_rr(b, 1, 0xC1, -1, 7, r, false);
     x64_b(b, n);
-}
-/* reg32 <op>= dword [base + index*scale + disp] */
-static inline void x64_alu_rm32(X64Buf *b, int op, int dst, int base,
-                                int index, int scale, int32_t disp) {
-    x64_op_mem(b, 0, (op << 3) | 3, -1, dst, base, index, scale, disp, false);
-}
-/* reg64 <op>= qword [base + index*scale + disp] */
-static inline void x64_alu_rmx(X64Buf *b, int op, int dst, int base,
-                               int index, int scale, int32_t disp) {
-    x64_op_mem(b, 1, (op << 3) | 3, -1, dst, base, index, scale, disp, false);
 }
 /* movzx r32, word [mem] */
 static inline void x64_load16zx(X64Buf *b, int dst, int base, int index,
@@ -309,11 +285,6 @@ static inline void x64_store32(X64Buf *b, int src, int base, int index,
                                int scale, int32_t disp) {
     x64_op_mem(b, 0, 0x89, -1, src, base, index, scale, disp, false);
 }
-/* inc dword [mem] */
-static inline void x64_inc32_m(X64Buf *b, int base, int index, int scale,
-                               int32_t disp) {
-    x64_op_mem(b, 0, 0xFF, -1, 0, base, index, scale, disp, false);
-}
 /* lea dst, [base + index*scale + disp] */
 static inline void x64_lea_x(X64Buf *b, int dst, int base, int index,
                              int scale, int32_t disp) {
@@ -330,22 +301,6 @@ static inline void x64_store32_imm(X64Buf *b, int base, int index, int scale,
                                    int32_t disp, int32_t imm) {
     x64_op_mem(b, 0, 0xC7, -1, 0, base, index, scale, disp, false);
     x64_d(b, (uint32_t)imm);
-}
-
-/* test r8, r8 */
-static inline void x64_test_rr8(X64Buf *b, int a, int c) {
-    x64_op_rr(b, 0, 0x84, -1, c, a, true);
-}
-/* dec qword [mem] */
-static inline void x64_dec_m(X64Buf *b, int base, int32_t disp) {
-    x64_op_mem(b, 1, 0xFF, -1, 1, base, -1, 1, disp, false);
-}
-
-/* bt / bts / btr qword [mem], imm8: 4 = bt, 5 = bts, 6 = btr */
-static inline void x64_bt_mi(X64Buf *b, int which, int base, int32_t disp,
-                             uint8_t bit) {
-    x64_op_mem(b, 1, 0x0F, 0xBA, which, base, -1, 1, disp, false);
-    x64_b(b, bit);
 }
 
 /* setcc r8 */
@@ -393,8 +348,6 @@ static inline void x64_patch(X64Buf *b, size_t at, size_t target) {
     int32_t rel = (int32_t)((int64_t)target - (int64_t)(at + 4));
     memcpy(b->base + at, &rel, 4);
 }
-/* Patch to the current position. */
-static inline void x64_here(X64Buf *b, size_t at) { x64_patch(b, at, x64_pos(b)); }
 
 /* call an absolute address through RAX */
 static inline void x64_call_abs(X64Buf *b, const void *fn) {

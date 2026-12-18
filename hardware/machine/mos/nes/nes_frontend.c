@@ -114,24 +114,24 @@ static const GemuActionDef nes_fc2mic_actions[NES_FC2MIC_N_ACTIONS] = {
  * the rest where they're handy.  Row, column, $4017 bit (1-4), host keys
  * (SDL key names, either one). */
 static const struct { uint8_t row, col, bit; const char *key, *alt; } nes_kb_map[] = {
-    {0,0,1,"F8"},     {0,0,2,"Return"}, {0,0,3,"]"},  {0,0,4,"\\"},          /* F8 RETURN [ ] */
-    {0,1,1,"Right Alt"}, {0,1,2,"Right Shift"}, {0,1,3,"`"}, {0,1,4,"End","Pause"}, /* KANA RSHIFT YEN STOP */
-    {1,0,1,"F7"},     {1,0,2,"["},      {1,0,3,"'"},  {1,0,4,";"},           /* F7 @ : ; */
-    {1,1,1,"PageDown"}, {1,1,2,"/"},    {1,1,3,"-"},  {1,1,4,"="},           /* _ / - ^ */
-    {2,0,1,"F6"}, {2,0,2,"O"}, {2,0,3,"L"}, {2,0,4,"K"},
-    {2,1,1,"."},  {2,1,2,","}, {2,1,3,"P"}, {2,1,4,"0"},
-    {3,0,1,"F5"}, {3,0,2,"I"}, {3,0,3,"U"}, {3,0,4,"J"},
-    {3,1,1,"M"},  {3,1,2,"N"}, {3,1,3,"9"}, {3,1,4,"8"},
-    {4,0,1,"F4"}, {4,0,2,"Y"}, {4,0,3,"G"}, {4,0,4,"H"},
-    {4,1,1,"B"},  {4,1,2,"V"}, {4,1,3,"7"}, {4,1,4,"6"},
-    {5,0,1,"F3"}, {5,0,2,"T"}, {5,0,3,"R"}, {5,0,4,"D"},
-    {5,1,1,"F"},  {5,1,2,"C"}, {5,1,3,"5"}, {5,1,4,"4"},
-    {6,0,1,"F2"}, {6,0,2,"W"}, {6,0,3,"S"}, {6,0,4,"A"},
-    {6,1,1,"X"},  {6,1,2,"Z"}, {6,1,3,"E"}, {6,1,4,"3"},
-    {7,0,1,"F1"}, {7,0,2,"Escape"}, {7,0,3,"Q"}, {7,0,4,"Left Ctrl","Tab"},  /* F1 ESC Q CTR */
-    {7,1,1,"Left Shift"}, {7,1,2,"Left Alt"}, {7,1,3,"1"}, {7,1,4,"2"},     /* LSHIFT GRPH 1 2 */
-    {8,0,1,"Home"}, {8,0,2,"Up"}, {8,0,3,"Right"}, {8,0,4,"Left"},           /* CLR/HOME, cursor */
-    {8,1,1,"Down"}, {8,1,2,"Space"}, {8,1,3,"Backspace","Delete"}, {8,1,4,"Insert"}, /* DEL INS */
+    {0,0,1,"F8",NULL},     {0,0,2,"Return",NULL}, {0,0,3,"]",NULL},  {0,0,4,"\\",NULL},          /* F8 RETURN [ ] */
+    {0,1,1,"Right Alt",NULL}, {0,1,2,"Right Shift",NULL}, {0,1,3,"`",NULL}, {0,1,4,"End","Pause"}, /* KANA RSHIFT YEN STOP */
+    {1,0,1,"F7",NULL},     {1,0,2,"[",NULL},      {1,0,3,"'",NULL},  {1,0,4,";",NULL},           /* F7 @ : ; */
+    {1,1,1,"PageDown",NULL}, {1,1,2,"/",NULL},    {1,1,3,"-",NULL},  {1,1,4,"=",NULL},           /* _ / - ^ */
+    {2,0,1,"F6",NULL}, {2,0,2,"O",NULL}, {2,0,3,"L",NULL}, {2,0,4,"K",NULL},
+    {2,1,1,".",NULL},  {2,1,2,",",NULL}, {2,1,3,"P",NULL}, {2,1,4,"0",NULL},
+    {3,0,1,"F5",NULL}, {3,0,2,"I",NULL}, {3,0,3,"U",NULL}, {3,0,4,"J",NULL},
+    {3,1,1,"M",NULL},  {3,1,2,"N",NULL}, {3,1,3,"9",NULL}, {3,1,4,"8",NULL},
+    {4,0,1,"F4",NULL}, {4,0,2,"Y",NULL}, {4,0,3,"G",NULL}, {4,0,4,"H",NULL},
+    {4,1,1,"B",NULL},  {4,1,2,"V",NULL}, {4,1,3,"7",NULL}, {4,1,4,"6",NULL},
+    {5,0,1,"F3",NULL}, {5,0,2,"T",NULL}, {5,0,3,"R",NULL}, {5,0,4,"D",NULL},
+    {5,1,1,"F",NULL},  {5,1,2,"C",NULL}, {5,1,3,"5",NULL}, {5,1,4,"4",NULL},
+    {6,0,1,"F2",NULL}, {6,0,2,"W",NULL}, {6,0,3,"S",NULL}, {6,0,4,"A",NULL},
+    {6,1,1,"X",NULL},  {6,1,2,"Z",NULL}, {6,1,3,"E",NULL}, {6,1,4,"3",NULL},
+    {7,0,1,"F1",NULL}, {7,0,2,"Escape",NULL}, {7,0,3,"Q",NULL}, {7,0,4,"Left Ctrl","Tab"},  /* F1 ESC Q CTR */
+    {7,1,1,"Left Shift",NULL}, {7,1,2,"Left Alt",NULL}, {7,1,3,"1",NULL}, {7,1,4,"2",NULL},     /* LSHIFT GRPH 1 2 */
+    {8,0,1,"Home",NULL}, {8,0,2,"Up",NULL}, {8,0,3,"Right",NULL}, {8,0,4,"Left",NULL},           /* CLR/HOME, cursor */
+    {8,1,1,"Down",NULL}, {8,1,2,"Space",NULL}, {8,1,3,"Backspace","Delete"}, {8,1,4,"Insert",NULL}, /* DEL INS */
 };
 
 /* The keyboard's keys from the host's, each frame. */
@@ -200,9 +200,6 @@ static const GemuActionDef snes_pad_actions[2][12] = {
 };
 
 /* ── VS. System arcade actions ────────────────────────────────────────────── */
-/* VS wiring: bit 2 is the cabinet Select/Start button, not NES Start (bit 3). */
-#define VS_BTN_START NES_BTN_SELECT
-
 /* Bit layout: 0-7 = P1 VS_UNI_JOYSTICK bits, 8-15 = P2, 16 = Coin1, 17 = Coin2, 18 = Svc */
 #define VS_NES_N_ACTIONS 19
 static const GemuActionDef vs_nes_actions[VS_NES_N_ACTIONS] = {

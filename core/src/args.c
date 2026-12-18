@@ -304,6 +304,8 @@ static void list_devices(const char *kind, const GemuDevDesc *devs, int n) {
 static GemuDisplayType default_display(unsigned mask) {
 #ifdef GEMU_GTK
     if (mask & GEMU_DISP_F(GEMU_DISPLAY_GTK)) return GEMU_DISPLAY_GTK;
+#else
+    (void)mask;
 #endif
     return gemu_display_default_window();
 }

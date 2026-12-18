@@ -104,11 +104,9 @@ static void vnc_build_bindings(struct GemuDisplayVnc *v, const GemuDisplayConfig
     v->n_bindings = 0;
     for (int i = 0; i < cfg->n_actions && v->n_bindings < GEMU_DISPLAY_MAX_ACTIONS; i++) {
         const GemuActionDef *def = &cfg->actions[i];
-        char val[64] = "";
-        const char *name = (cfg->ini_section &&
-                            gemu_ini_read(cfg->ini_section, def->name, val, sizeof(val)))
-                         ? val : def->default_key;
-        SDL_Keycode key = name ? SDL_GetKeyFromName(name) : SDLK_UNKNOWN;
+        char val[64];
+        gemu_action_key(cfg->ini_section, def, val, sizeof(val));
+        SDL_Keycode key = val[0] ? SDL_GetKeyFromName(val) : SDLK_UNKNOWN;
         if (key == SDLK_UNKNOWN) continue;
         v->bindings[v->n_bindings].key = key;
         v->bindings[v->n_bindings].bit = def->bit;

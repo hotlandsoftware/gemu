@@ -85,8 +85,7 @@ void     jit_brbit(JitBackend *b, JitReg a, unsigned bit, bool set,
 void     jit_brbitr(JitBackend *b, JitReg a, JitReg bit, bool set,
                     JitLabel l);
 
-/* Return v from the generated function. */
-void     jit_ret(JitBackend *b, JitReg v);
+/* Return the constant v from the generated function. */
 void     jit_reti(JitBackend *b, uintptr_t v);
 
 /* Continue in the body of another function this backend emitted (a JitFn

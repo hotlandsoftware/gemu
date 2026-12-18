@@ -714,7 +714,6 @@ void setmapflag(int flag)   { *map_flags() |= (uint16_t)flag; }
 void unsetmapflag(int flag) { *map_flags() &= (uint16_t)~flag; }
 bool getmapflag(int flag)   { return (*map_flags() & flag) != 0; }
 void setmapflag0(void)      { setmapflag(G.scr >= 128 ? mBELOW : mITEM); }
-void unsetmapflag0(void)    { unsetmapflag(G.scr >= 128 ? mBELOW : mITEM); }
 bool getmapflag0(void)      { return getmapflag(G.scr >= 128 ? mBELOW : mITEM); }
 
 /* ── Doors ── */
@@ -888,7 +887,7 @@ bool remove_bosslockblocks(int tmp, bool redraw)
     return remove_blocks(tmp, cBOSSLOCKBLOCK, cBOSSLOCKBLOCK2);
 }
 
-bool overheadcombos(const ZcScreen *s)
+static bool overheadcombos(const ZcScreen *s)
 {
     for (int i = 0; i < 176; i++)
         if (combo_of(s, i)->type == cOVERHEAD)
@@ -1007,11 +1006,6 @@ bool findentrance(int x, int y, int flag, bool setflag)
 bool hitcombo(int x, int y, int combotype)
 {
     return COMBOTYPE(x, y) == combotype;
-}
-
-bool hitflag(int x, int y, int flagtype)
-{
-    return MAPFLAG(x, y) == flagtype;
 }
 
 /* A screen as on arriving from ldir: what's been done there before

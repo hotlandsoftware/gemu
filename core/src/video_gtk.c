@@ -167,17 +167,7 @@ static void fit_rect(const GemuVideoGtk *v, int w, int h,
                      int *rx, int *ry, int *rw, int *rh) {
     int aw = v->aspect_w > 0 && v->aspect_h > 0 ? v->aspect_w : v->width;
     int ah = v->aspect_w > 0 && v->aspect_h > 0 ? v->aspect_h : v->height;
-    if ((long)w * ah <= (long)h * aw) {
-        *rw = w;
-        *rh = (int)((long)w * ah / aw);
-    } else {
-        *rh = h;
-        *rw = (int)((long)h * aw / ah);
-    }
-    if (*rw < 1) *rw = 1;
-    if (*rh < 1) *rh = 1;
-    *rx = (w - *rw) / 2;
-    *ry = (h - *rh) / 2;
+    gemu_fit_rect(w, h, aw, ah, rx, ry, rw, rh);
 }
 
 void gemu_video_gtk_picture_rect(GemuVideoGtk *v, int *x, int *y, int *w, int *h) {

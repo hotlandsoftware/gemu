@@ -8,10 +8,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-static inline uint64_t i460gx_size_mask(unsigned size) {
-    return size == 8 ? UINT64_MAX : (UINT64_C(1) << (size * 8)) - 1;
-}
-
 static inline bool i460gx_access_size_valid(unsigned size) {
     return size == 1 || size == 2 || size == 4 || size == 8;
 }

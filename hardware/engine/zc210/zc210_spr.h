@@ -162,7 +162,6 @@ typedef struct {
 /* ── Sprites, and lists of them (zc210_spr.c) ──────────────────────────── */
 
 ZcSprite *spr_new(void);                  /* zeroed, as sprite() makes one */
-void spr_init(ZcSprite *s, zfix x, zfix y, int tile, int cs, int flip, int clk, int yofs);
 void spr_free(ZcSprite *s);
 
 ZcSprite *list_spr(const ZcList *l, int i);                 /* NULL out of range */
@@ -176,17 +175,11 @@ bool list_remove(ZcList *l, ZcSprite *s);                   /* out, not freed */
 bool list_del(ZcList *l, int i);                            /* out and freed */
 void list_clear(ZcList *l);
 bool list_swap(ZcList *l, int a, int b);
-zfix list_getX(const ZcList *l, int j);                     /* 1000000 out of range */
-zfix list_getY(const ZcList *l, int j);
-int  list_getID(const ZcList *l, int j);                    /* -1 */
-int  list_getMisc(const ZcList *l, int j);
 void list_draw(const ZcList *l, const ZcBmp *b, bool lowfirst);
 void list_drawshadow(const ZcList *l, const ZcBmp *b, bool translucent, bool lowfirst);
 void list_draw2(const ZcList *l, const ZcBmp *b, bool lowfirst);
-void list_drawcloaked2(const ZcList *l, const ZcBmp *b, bool lowfirst);
 void list_animate(ZcList *l);
 void list_check_conveyor(ZcList *l);
-int  list_hit(const ZcList *l, ZcSprite *s);
 int  list_hit_rect(const ZcList *l, int x, int y, int xsize, int ysize);
 int  list_idCount_m(const ZcList *l, int id, int mask);
 int  list_idFirst_m(const ZcList *l, int id, int mask);
@@ -215,11 +208,8 @@ bool sp_animate(ZcSprite *s, int index);
 void sp_draw(ZcSprite *s, const ZcBmp *b);
 void sp_drawshadow(ZcSprite *s, const ZcBmp *b, bool translucent);
 void sp_draw2(ZcSprite *s, const ZcBmp *b);
-void sp_drawcloaked2(ZcSprite *s, const ZcBmp *b);
 bool sp_hit(ZcSprite *s, ZcSprite *o);                       /* s->hit(o) */
 bool sp_hit_rect(ZcSprite *s, int tx, int ty, int txsz, int tysz);
-void sp_move_xy(ZcSprite *s, zfix dx, zfix dy);
-void sp_move(ZcSprite *s, zfix step);
 void sp_check_conveyor(ZcSprite *s);
 
 /* the moving block (mblock2, G.mblock2) */
@@ -311,7 +301,6 @@ void eKeeseTrib_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void eVireTrib_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void ePolsVoice_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void eLikeLike_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
-void eShooter_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void eOctorok_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void eMoblin_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
 void eLynel_init(ZcSprite *e, zfix x, zfix y, int id, int clk);
@@ -347,7 +336,6 @@ void en_init(ZcSprite *e, zfix x, zfix y, int id, int clk);  /* enemy::enemy; se
 bool en_Dead(ZcSprite *e, int index);
 bool en_animate(ZcSprite *e, int index);
 void en_death_sfx(ZcSprite *e);
-void en_move_xy(ZcSprite *e, zfix dx, zfix dy);
 void en_move(ZcSprite *e, zfix s);
 void en_leave_item(ZcSprite *e);
 void en_kickbucket(ZcSprite *e);
@@ -371,7 +359,6 @@ bool en_slide(ZcSprite *e);
 bool en_fslide(ZcSprite *e);
 void en_newdir3(ZcSprite *e, int rate, int homing, int special);
 void en_newdir0(ZcSprite *e);
-zfix en_distance_left(ZcSprite *e);
 void en_constant_walk3(ZcSprite *e, int rate, int homing, int special);
 void en_constant_walk0(ZcSprite *e);
 int  en_pos(ZcSprite *e, int x, int y);
@@ -381,7 +368,6 @@ void en_constant_walk_8(ZcSprite *e, int rate, int special);
 void en_variable_walk_8(ZcSprite *e, int rate, int newclk, int special);
 void en_variable_walk_8_7(ZcSprite *e, int rate, int newclk, int special, int dx1, int dy1, int dx2, int dy2);
 void en_floater_walk7(ZcSprite *e, int rate, int newclk, zfix ms, zfix ss, int s, int p, int g);
-void en_floater_walk3(ZcSprite *e, int rate, int newclk, zfix s);
 int  en_lined_up(ZcSprite *e, int range);
 bool en_LinkInRange(ZcSprite *e, int range);
 void en_place_on_axis(ZcSprite *e, bool floater);
@@ -393,9 +379,7 @@ bool ev_animate(ZcSprite *e, int index);
 void ev_draw(ZcSprite *e, const ZcBmp *b);
 void ev_drawshadow(ZcSprite *e, const ZcBmp *b, bool translucent);
 void ev_draw2(ZcSprite *e, const ZcBmp *b);
-void ev_drawcloaked2(ZcSprite *e, const ZcBmp *b);
 void ev_death_sfx(ZcSprite *e);
-void ev_move_xy(ZcSprite *e, zfix dx, zfix dy);
 void ev_move(ZcSprite *e, zfix s);
 void ev_kickbucket(ZcSprite *e);
 int  ev_takehit(ZcSprite *e, int wpnId, int power, int wpnx, int wpny, int wpnDir);
@@ -416,7 +400,6 @@ bool m_walkflag(int x, int y, int special);
 int  link_on_wall(void);
 bool tooclose(int x, int y, int d);
 bool isflier(int id);
-bool isfloater(int id);
 void removearmos(int ax, int ay);
 void getBigTri(void);
 void addEwpn(int x, int y, int id, int type, int power, int dir);
@@ -438,7 +421,6 @@ bool CarryLink(void);
 void movefairy(zfix *x, zfix *y, int misc);
 void killfairy(int misc);
 void addenemy(int x, int y, int id, int clk);
-bool checkpos(int id);
 bool isjumper(int id);
 void addfires(void);
 void loadguys(void);
@@ -450,7 +432,6 @@ bool ok2add(int id);
 void load_default_enemies(void);
 void nsp(void);
 int  next_side_pos(void);
-bool can_side_load(int id);
 void side_load_enemies(void);
 void loadenemies(void);
 void moneysign(void);
@@ -462,13 +443,6 @@ void domagic(void);
 void check_collisions(void);
 void dragging_item(void);
 void roaming_item(void);
-zfix GuyX(int j);
-zfix GuyY(int j);
-int  GuyID(int j);
-int  GuyMisc(int j);
-void StunGuy(int j);
-bool GuySuperman(int j);
-int  GuyCount(void);
 
 /* ── Weapons, items, decorations (zc210_wpn.c) ────────────────────────── */
 
@@ -501,4 +475,3 @@ void dec_draw2(ZcSprite *s, const ZcBmp *b);
 /* zelda.cpp's */
 void addLwpn(int x, int y, int id, int type, int power, int dir);
 void add_grenade(int wx, int wy, int size);
-zfix distance(int x1, int y1, int x2, int y2);

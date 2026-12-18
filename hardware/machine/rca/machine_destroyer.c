@@ -559,10 +559,6 @@ static void destroyer_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *c
                 destroyer_palette[s->rotated_bitmap[y * DESTROYER_ROTATED_W + x]];
 }
 
-static void destroyer_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool destroyer_core_fail(RcaDestroyerCore *c) {
     fprintf(stderr, "gemu-rca: destroyer: core machine: %s\n", gemu_machine_error(c->machine)[0]
             ? gemu_machine_error(c->machine) : "a device couldn't be added");
@@ -603,7 +599,7 @@ static bool destroyer_core_build(RcaDestroyerState *s) {
     if (ok) {
         gemu_screen_set_update(c->screen, destroyer_screen_update, s);
         if (c->tone) c->audio = gemu_audio_open("destroyer", 44100);
-        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? destroyer_sound_out : NULL, c->audio);
+        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? gemu_audio_sink_mono : NULL, c->audio);
     }
     if (!ok || !gemu_machine_start(c->machine))
         return destroyer_core_fail(c);

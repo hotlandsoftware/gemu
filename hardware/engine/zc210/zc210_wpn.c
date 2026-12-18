@@ -2,7 +2,7 @@
  * Zelda Classic 2.10: Link's and the enemies' weapons (weapons.cpp), the
  * items lying about (items.cpp), the decorations -- leaves, clippings,
  * ripples, Nayru's Love's shield (decorations.cpp) -- and zelda.cpp's
- * addLwpn, add_grenade and distance; from reference/zc210-libretro.
+ * addLwpn and add_grenade; from reference/zc210-libretro.
  */
 #include "zc210_int.h"
 #include <stdlib.h>
@@ -36,7 +36,7 @@ static inline bool Right(void) { return btn(ZC210_RIGHT); }
 const uint8_t boomframe[16] = {0, 0, 1, 0, 2, 0, 1, 1, 0, 1, 1, 3, 2, 2, 1, 2};
 const uint8_t bszboomflip[4] = {0, 2, 3, 1};
 
-/* (seekLink's and seekEnemy's: the direction the angle is closest to) */
+/* (seekLink's: the direction the angle is closest to) */
 static void dir_from_angle(ZcSprite *w)
 {
     double angle = w->angle;
@@ -62,28 +62,6 @@ static void seekLink(ZcSprite *w)
 {
     w->angular = true;
     w->angle = zc_atan2(fx_tod(LinkY() - w->y), fx_tod(LinkX() - w->x));
-    dir_from_angle(w);
-}
-
-/* (weapon::seekEnemy: nothing in 2.10 calls it) */
-static __attribute__((unused)) void seekEnemy(ZcSprite *w, int j)
-{
-    w->angular = true;
-    zfix mindistance = FX(1000000);     /* (fix)1000000: itofix overflows, as ZC's did */
-    zfix tempdistance;
-    if ((j == -1) || (j >= GuyCount())) {
-        j = -1;
-        for (int i = 0; i < GuyCount(); i++) {
-            tempdistance = distance(fx_toi(w->x), fx_toi(w->y), fx_toi(GuyX(i)), fx_toi(GuyY(i)));
-            if ((tempdistance < mindistance) && (GuyID(i) >= 10) && !GuySuperman(i)) {
-                mindistance = tempdistance;
-                j = i;
-            }
-        }
-    }
-    if (j == -1)
-        return;
-    w->angle = zc_atan2(fx_tod(GuyY(j) - w->y), fx_tod(GuyX(j) - w->x));
     dir_from_angle(w);
 }
 
@@ -1943,10 +1921,4 @@ void add_grenade(int wx, int wy, int size)
     w = list_spr(&G.Lwpns, list_count(&G.Lwpns) - 1);
     if (w)
         w->clk = 41;
-}
-
-zfix distance(int x1, int y1, int x2, int y2)
-{
-    double dx = x1 - x2, dy = y1 - y2;
-    return fx_d(sqrt(dx * dx + dy * dy));
 }

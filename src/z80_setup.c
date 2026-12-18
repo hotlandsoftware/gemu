@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "machine_z80.h"
 #include "lagonda.h"
 #include "pacman.h"

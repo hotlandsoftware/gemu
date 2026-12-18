@@ -239,11 +239,6 @@ void setuplinktiles(int style)
 
 /* ── LinkClass's little ones ─────────────────────────────────────────────── */
 
-int link_DrunkClock(void)
-{
-    return G.L.drunkclk;
-}
-
 /* called by ALLOFF() */
 void link_resetflags(bool all)
 {
@@ -321,20 +316,8 @@ void LinkBeatLikeLike(void)
 
 zfix LinkX(void) { return G.link.x; }
 zfix LinkY(void) { return G.link.y; }
-zfix link_getXOfs(void) { return G.link.xofs; }
-zfix link_getYOfs(void) { return G.link.yofs; }
-void link_setXOfs(int newxofs) { G.link.xofs = FX(newxofs); }
-void link_setYOfs(int newyofs) { G.link.yofs = FX(newyofs); }
-int  link_getHXOfs(void) { return G.link.hxofs; }
-int  link_getHYOfs(void) { return G.link.hyofs; }
-int  link_getHXSz(void) { return G.link.hxsz; }
-int  link_getHYSz(void) { return G.link.hysz; }
-zfix link_getClimbCoverX(void) { return G.L.climb_cover_x; }
-zfix link_getClimbCoverY(void) { return G.L.climb_cover_y; }
 void LinkSetX(int new_x) { G.link.x = FX(new_x); }
 void LinkSetY(int new_y) { G.link.y = FX(new_y); }
-void link_setClimbCoverX(int new_x) { G.L.climb_cover_x = FX(new_x); }
-void link_setClimbCoverY(int new_y) { G.L.climb_cover_y = FX(new_y); }
 int  LinkLStep(void) { return G.L.lstep; }
 
 zfix LinkModifiedX(void)
@@ -354,8 +337,6 @@ zfix LinkModifiedY(void)
 }
 
 int  LinkDir(void) { return G.link.dir; }
-int  link_getClk(void) { return G.link.clk; }
-int  link_getPushing(void) { return G.L.pushing; }
 
 void link_Catch(void)
 {
@@ -367,14 +348,7 @@ void link_Catch(void)
 }
 
 void CatchBrang(void) { link_Catch(); }
-bool getClock(void) { return G.L.superman; }
 void setClock(bool state) { G.L.superman = state; }
-int  LinkAction(void) { return G.L.action; }
-
-bool link_isDiving(void)
-{
-    return G.L.diveclk > 30;
-}
 
 bool link_isSwimming(void)
 {
@@ -386,8 +360,6 @@ bool link_isSwimming(void)
 bool LinkIsSwimming(void) { return link_isSwimming(); }
 
 void link_setDontDraw(bool new_dontdraw) { G.L.dontdraw = new_dontdraw; }
-void link_setHClk(int newhclk) { G.L.hclk = newhclk; }
-int  LinkHClk(void) { return G.L.hclk; }
 
 void link_init(void)
 {
@@ -2752,11 +2724,6 @@ static int next_at(int cx, int cy, int cdir, bool flag)
     }
 
     return flag ? MAPFLAG(cx, cy) : MAPDATA(cx, cy);
-}
-
-int link_nextcombo(int cx, int cy, int cdir)
-{
-    return next_at(cx, cy, cdir, false);
 }
 
 int link_nextflag(int cx, int cy, int cdir)

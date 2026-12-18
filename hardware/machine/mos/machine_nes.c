@@ -394,8 +394,6 @@ static void nes_sync_all(NesState *s) {
         nes_sync_ppu_to_cpu(s, s->cpu.cycle_count);
 }
 
-static inline uint8_t *nes_page(NesState *s, uint16_t addr, bool write);
-
 /* Before an access the PPU may see or be changed by: everything but work
  * RAM and plain memory (a board's PRG windows) - PPU registers, the 2A03's
  * own (the Zapper looks at the picture), board registers (banking and
@@ -1941,26 +1939,18 @@ GemuScreen *nes_screen(NesState *s) { return s->core ? s->core->screen : NULL; }
 static void nes_sound_update(void *ud, float *const *out, unsigned n) {
     NesState *s = ud;
     Apu2a03 *a = &s->apu;
-    unsigned have = (unsigned)a->frame_n, take = n < have ? n : have;
     if (s->apu_midi.synth) {
+        unsigned have = (unsigned)a->frame_n, take = n < have ? n : have;
         apu_midi_render(&s->apu_midi, out[0], n, take);
+        gemu_sample_fifo_drop(a->frame_buf, &a->frame_n, take);
     } else {
-        memcpy(out[0], a->frame_buf, take * sizeof(float));
-        float last = take ? out[0][take - 1] : (have ? a->frame_buf[0] : 0.0f);
-        for (unsigned i = take; i < n; i++) out[0][i] = last;
+        gemu_sample_fifo_take(a->frame_buf, &a->frame_n, out[0], n);
     }
-    if (take < have)
-        memmove(a->frame_buf, a->frame_buf + take, (have - take) * sizeof(float));
-    a->frame_n = (int)(have - take);
 }
 
 static void nes_sound_drain(NesState *s) {
     if (s->core && s->core->sound) gemu_stream_update(s->core->sound);
     else s->apu.frame_n = 0;
-}
-
-static void nes_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
 }
 
 static bool nes_sound_build(NesState *s) {
@@ -1969,7 +1959,7 @@ static bool nes_sound_build(NesState *s) {
                                      nes_sound_update, s)))
         return false;
     gemu_mixer_set_output(c->machine, APU2A03_SAMPLE_RATE, 1,
-                          s->apu.audio_dev ? nes_sound_out : NULL, s->apu.audio_dev);
+                          s->apu.audio_dev ? gemu_audio_sink_mono : NULL, s->apu.audio_dev);
     return true;
 }
 

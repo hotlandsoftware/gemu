@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "chip8.h"
 #include "gemu/gemu.h"
 #include "gemu/args.h"

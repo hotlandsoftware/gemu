@@ -61,6 +61,7 @@ static MosConfig cfg_for(void) {
 void fiveclown_core_checks(void);   /* the core's own checks (below main) */
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     test_config_here();                     /* the NVRAM file goes here, not ~/.gemu */
     write_file("fc-prg.rom", mos_standin_5clown_prg, sizeof mos_standin_5clown_prg);

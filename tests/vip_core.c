@@ -15,6 +15,7 @@ static void report(RcaVipState *s, int frames) {
 }
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     write_file("vip.rom", rca_standin_vip, sizeof rca_standin_vip);
     RcaConfig c = rca_cfg(RCA_MACHINE_COSMAC_VIP, RCA_VGA_CDP1861, "vip.rom", 0);

@@ -937,6 +937,7 @@ bool gemu_vnc_set_password(GemuVncServer *s, const char *password, char *err, si
         return false;
     }
 #ifndef HAVE_CRYPTO
+    (void)password;
     snprintf(err, err_len, "built without OpenSSL - VNC authentication is unavailable");
     return false;
 #else

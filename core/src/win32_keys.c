@@ -43,16 +43,10 @@ static const struct { SDL_Keycode key; const char *name; } key_names[] = {
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
 
-static int name_eq(const char *a, const char *b) {
-    for (; *a && *b; a++, b++)
-        if (lower((unsigned char)*a) != lower((unsigned char)*b)) return 0;
-    return *a == *b;
-}
-
 int32_t gemu_win32_key_from_name(const char *name) {
     if (!name || !*name) return SDLK_UNKNOWN;
     for (size_t i = 0; i < sizeof key_names / sizeof *key_names; i++)
-        if (name_eq(name, key_names[i].name)) return key_names[i].key;
+        if (!strcasecmp(name, key_names[i].name)) return key_names[i].key;
     /* one printable character: the key that types it (letters lower case) */
     if (!name[1] && (unsigned char)name[0] >= 0x20 && (unsigned char)name[0] < 0x7F)
         return (SDL_Keycode)lower((unsigned char)name[0]);

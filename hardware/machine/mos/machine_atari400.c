@@ -16,6 +16,7 @@
 #include "gemu/dev/screen.h"
 #include "gemu/dev/space.h"
 #include "gemu/util.h"
+#include "gemu/bytes.h"
 #include <inttypes.h>
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -483,8 +484,7 @@ static bool a400_load_cart(Atari400State *s, const char *path) {
     long payload_size = sz;
     if (sz >= 16 && fread(header, 1, sizeof(header), f) == sizeof(header) &&
         memcmp(header, "CART", 4) == 0) {
-        type = ((uint32_t)header[4] << 24) | ((uint32_t)header[5] << 16) |
-               ((uint32_t)header[6] << 8) | header[7];
+        type = gemu_get_be32(header + 4);
         payload_size -= 16;
     } else {
         rewind(f);
@@ -539,10 +539,9 @@ static bool a400_load_atr(Atari400State *s, const char *path) {
         fclose(f);
         return false;
     }
-    uint32_t paragraphs = (uint32_t)h[2] | ((uint32_t)h[3] << 8) |
-                          ((uint32_t)h[6] << 16) | ((uint32_t)h[7] << 24);
+    uint32_t paragraphs = gemu_get_le16(h + 2) | (uint32_t)gemu_get_le16(h + 6) << 16;
     size_t declared_bytes = (size_t)paragraphs * 16u;
-    uint16_t sector_size = (uint16_t)(h[4] | ((uint16_t)h[5] << 8));
+    uint16_t sector_size = gemu_get_le16(h + 4);
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     long file_size = ftell(f);
     if (file_size < 16 || fseek(f, 16, SEEK_SET) != 0) { fclose(f); return false; }

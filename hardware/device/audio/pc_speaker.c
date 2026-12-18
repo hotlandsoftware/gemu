@@ -64,11 +64,8 @@ static bool speaker_init(GemuDevice *d) {
         !(p->timer = gemu_line_in(d, "timer", input, p, 0)) ||
         !(p->data = gemu_line_in(d, "data", input, p, 1)))
         return false;
-    GEMU_STATE_VAR(d, "timer", p->timer_in);
-    GEMU_STATE_VAR(d, "data", p->data_in);
-    GEMU_STATE_VAR(d, "x1", p->x1);
-    GEMU_STATE_VAR(d, "y1", p->y1);
-    return true;
+    return GEMU_STATE_VAR(d, "timer", p->timer_in) && GEMU_STATE_VAR(d, "data", p->data_in) &&
+           GEMU_STATE_VAR(d, "x1", p->x1) && GEMU_STATE_VAR(d, "y1", p->y1);
 }
 
 static void speaker_reset(GemuDevice *d, GemuResetKind kind) {

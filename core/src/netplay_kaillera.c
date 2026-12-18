@@ -20,6 +20,7 @@
  * Okai project (as kept in direlera-rs), checked against EmuLinker-K.
  */
 #include "netplay_priv.h"
+#include "gemu/bytes.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,8 +70,6 @@ static Kai *K(Netplay *np) { return np->proto; }
 
 /* ── Packets ─────────────────────────────────────────────────────────────── */
 
-static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-
 static void send_raw(Netplay *np, const uint8_t *buf, size_t len) {
     Kai *k = K(np);
     sendto(np->sock, (const char *)buf, (int)len, 0, (struct sockaddr *)&k->addr, k->addrlen);
@@ -86,8 +85,8 @@ static void resend(Netplay *np) {
     size_t o = 1;
     int n = 0;
     for (int i = 0; i < k->n_hist; i++, n++) {
-        put16(pkt + o, k->hist[i].seq);
-        put16(pkt + o + 2, k->hist[i].len);
+        gemu_put_le16(pkt + o, k->hist[i].seq);
+        gemu_put_le16(pkt + o + 2, k->hist[i].len);
         memcpy(pkt + o + 4, k->hist[i].msg, k->hist[i].len);
         o += 4 + k->hist[i].len;
     }
@@ -488,8 +487,8 @@ static void receive(Netplay *np, const uint8_t *buf, size_t len) {
     size_t o = 1;
     for (int i = 0; i < count && n < 64; i++) {
         if (o + 4 > len) break;
-        uint16_t seq = (uint16_t)(buf[o] | buf[o + 1] << 8);
-        uint16_t ml = (uint16_t)(buf[o + 2] | buf[o + 3] << 8);
+        uint16_t seq = gemu_get_le16(buf + o);
+        uint16_t ml = gemu_get_le16(buf + o + 2);
         o += 4;
         if (ml < 1 || o + ml > len) break;
         m[n].seq = seq; m[n].msg = buf + o; m[n].len = ml;

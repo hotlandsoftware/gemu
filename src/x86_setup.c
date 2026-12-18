@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "gemu/dev/option.h"
 #include "ibm5150.h"
 #include "romdb.h"

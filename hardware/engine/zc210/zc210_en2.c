@@ -321,12 +321,6 @@ static bool shooter_animate(ZcSprite *e, int index)
     return en_animate(e, index);
 }
 
-void eShooter_init(ZcSprite *e, zfix x, zfix y, int id, int clk)
-{
-    en_init(e, x, y, id, clk);
-    e->cls = EC_SHOOTER;
-}
-
 static void eShooter_draw(ZcSprite *e, const ZcBmp *b)
 {
     en_update_enemy_frame(e);

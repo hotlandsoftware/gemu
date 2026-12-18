@@ -165,8 +165,9 @@ static void list_box(SdlNetplayDialog *d, SDL_Rect L, const char *header, bool f
     }
 }
 
-static bool in_rect_xy(SDL_Rect r, int x, int y) {
-    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+static bool in_rect(SDL_Rect r, int x, int y) {
+    SDL_Point p = { x, y };
+    return SDL_PointInRect(&p, &r);
 }
 
 static uint32_t line_color(const char *s) {
@@ -265,7 +266,7 @@ static void draw_table(SdlNetplayDialog *d, Table *t, int n_rows, CellFn cell, R
  * is under x (-1: none). */
 static int header_hit(const Table *t, int x, int y, int *edge) {
     *edge = -1;
-    if (!in_rect_xy(t->rect, x, y) || y > t->rect.y + ROW_H + 1) return -1;
+    if (!in_rect(t->rect, x, y) || y > t->rect.y + ROW_H + 1) return -1;
     for (int c = 0; c < t->n - 1; c++) {
         int e = col_x(t, c) + t->col[c].w;
         if (x >= e - 4 && x <= e + 3) { *edge = c; return c; }
@@ -277,7 +278,7 @@ static int header_hit(const Table *t, int x, int y, int *edge) {
 
 /* The row under y in t's list (-1: none). */
 static int row_hit(const Table *t, int x, int y) {
-    if (!in_rect_xy(t->rect, x, y) || y < row_y(t, 0)) return -1;
+    if (!in_rect(t->rect, x, y) || y < row_y(t, 0)) return -1;
     int row = (y - row_y(t, 0)) / ROW_H;
     return row < t->rows ? t->top + row : -1;
 }
@@ -598,10 +599,6 @@ static void press(SdlNetplayDialog *d, int b) {
 
 /* ── Events ──────────────────────────────────────────────────────────────── */
 
-static bool in_rect(SDL_Rect r, int x, int y) {
-    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-}
-
 static void type_char(SdlNetplayDialog *d, char ch) {
     if (d->focus < 0 || (unsigned char)ch < 0x20 || (unsigned char)ch > 0x7E) return;
     char *f = d->field[d->focus];
@@ -797,7 +794,7 @@ static int SDLCALL event_watch(void *ud, SDL_Event *ev) {
         if (!lobby(d)) {
             d->tab[T_SERVERS].top -= ev->wheel.y * 3;
         } else if (my < d->games_rect.y + d->games_rect.h) {
-            Table *t = in_rect_xy(d->users_rect, mx, my) ? &d->tab[T_USERS] : &d->tab[T_GAMES];
+            Table *t = in_rect(d->users_rect, mx, my) ? &d->tab[T_USERS] : &d->tab[T_GAMES];
             t->top -= ev->wheel.y * 3;
         } else {
             d->chat_back += ev->wheel.y * 3;

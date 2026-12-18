@@ -507,17 +507,8 @@ static void fiveclown_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *c
 static void fiveclown_sound_update(void *ud, float *const *out, unsigned n) {
     FiveClownState *s = ud;
     Okim6295 *o = &s->oki;
-    unsigned have = (unsigned)o->frame_n, take = n < have ? n : have;
-    memcpy(out[0], o->frame_buf, take * sizeof(float));
-    float last = take ? out[0][take - 1] : (have ? o->frame_buf[0] : 0.0f);
-    for (unsigned i = take; i < n; i++) out[0][i] = last;
-    if (take < have) memmove(o->frame_buf, o->frame_buf + take, (have - take) * sizeof(float));
-    o->frame_n = (int)(have - take);
+    gemu_sample_fifo_take(o->frame_buf, &o->frame_n, out[0], n);
 }
-static void fiveclown_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static GemuDevice *fiveclown_part(FiveClownState *s, const GemuDeviceType *t, const char *name,
                                   const char *opts) {
     GemuDevice *d = gemu_device_add(s->core->machine, t, name, NULL, opts && *opts ? opts : NULL);
@@ -581,7 +572,7 @@ static bool fiveclown_core_build(FiveClownState *s) {
     if (ok) {
         gemu_screen_set_update(c->screen, fiveclown_screen_update, s);
         gemu_mixer_set_output(c->machine, OKIM6295_SAMPLE_RATE, 1,
-                              s->oki.audio_dev ? fiveclown_sound_out : NULL, s->oki.audio_dev);
+                              s->oki.audio_dev ? gemu_audio_sink_mono : NULL, s->oki.audio_dev);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
         fprintf(stderr, "5clown: core machine: %s\n", gemu_machine_error(c->machine)[0]

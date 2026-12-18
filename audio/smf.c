@@ -180,7 +180,7 @@ SmfSong *smf_parse(const void *data, size_t n, char *err, size_t errlen)
     if (d && n >= 20 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "RMID", 4)) {
         size_t o = 12;
         while (o + 8 <= n) {
-            uint32_t sz = (uint32_t)d[o + 4] | d[o + 5] << 8 | d[o + 6] << 16 | (uint32_t)d[o + 7] << 24;
+            uint32_t sz = gemu_get_le32(d + o + 4);
             if (!memcmp(d + o, "data", 4)) {
                 off = o + 8;
                 if (sz < n - off) n = off + sz;
@@ -196,8 +196,8 @@ SmfSong *smf_parse(const void *data, size_t n, char *err, size_t errlen)
     }
     uint32_t hlen = gemu_get_be32(d + off + 4);
     if (hlen < 6 || hlen > n - off - 8) { seterr(err, errlen, "bad MIDI header"); return NULL; }
-    int ntracks = d[off + 10] << 8 | d[off + 11];
-    int div = d[off + 12] << 8 | d[off + 13];
+    int ntracks = gemu_get_be16(d + off + 10);
+    int div = gemu_get_be16(d + off + 12);
     int ppqn, smpte = 0;
     if (div & 0x8000) {
         int fps = 256 - (div >> 8), tpf = div & 0xff;

@@ -23,7 +23,7 @@ static const GemuStateField pulse_fields[] = {
 };
 
 /* Apu2a03, in order, into the channel structs.  Excluded:
- *   frame_buf, frame_n   output samples waiting for apu2a03_flush() to queue
+ *   frame_buf, frame_n   output samples waiting for the machine to take
  *                        them to the host audio device: not machine state
  *                        (a load drops at most one frame's worth of sound)
  *   clock_pps            cycles per output sample: worked out from the CPU

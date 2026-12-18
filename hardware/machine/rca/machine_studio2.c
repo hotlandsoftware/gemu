@@ -353,10 +353,6 @@ static void studio2_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *cli
                 s->vram[y * STUDIO2_DISPLAY_W + x] ? 0xFFFFFFFFu : 0xFF000000u;
 }
 
-static void studio2_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool studio2_core_build(RcaStudio2State *s) {
     const RcaConfig *cfg = s->cfg;
     RcaStudio2Core *c = s->core = calloc(1, sizeof *c);
@@ -402,7 +398,7 @@ static bool studio2_core_build(RcaStudio2State *s) {
     if (ok) {
         gemu_screen_set_update(c->screen, studio2_screen_update, s);
         if (c->tone) c->audio = gemu_audio_open("studio2", 44100);
-        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? studio2_sound_out : NULL, c->audio);
+        gemu_mixer_set_output(c->machine, 44100, 1, c->audio ? gemu_audio_sink_mono : NULL, c->audio);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
         fprintf(stderr, "studio2: core machine: %s\n", gemu_machine_error(c->machine)[0]

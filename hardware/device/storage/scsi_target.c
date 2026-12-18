@@ -181,7 +181,7 @@ static void mode_sense(ScsiTarget *t, const uint8_t *cdb) {
         memset(r + hdr + bd_len + 2, 0, n - hdr - bd_len > 2 ? n - hdr - bd_len - 2 : 0);
     if (ten) {
         gemu_put_be16(r, n - 2);
-        r[2] = t->cdrom ? 0x00 : 0x00;          /* medium type */
+        r[2] = 0x00;                            /* medium type */
         r[3] = dev_spec;
         gemu_put_be16(r + 6, bd_len);
     } else {

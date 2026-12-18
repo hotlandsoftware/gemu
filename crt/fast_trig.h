@@ -21,19 +21,11 @@
 #define NTSC_TRIG_LUT_SIZE (1 << NTSC_TRIG_LUT_BITS)
 #define NTSC_TRIG_LUT_MASK (NTSC_TRIG_LUT_SIZE - 1)
 
-static float ntsc_trig_cos_lut[NTSC_TRIG_LUT_SIZE];
-static float ntsc_trig_sin_lut[NTSC_TRIG_LUT_SIZE];
-static bool  ntsc_trig_lut_ready;
-
-static inline void ntsc_trig_lut_init(void) {
-    if (ntsc_trig_lut_ready) return;
-    for (int i = 0; i < NTSC_TRIG_LUT_SIZE; i++) {
-        double theta = 2.0 * M_PI * i / NTSC_TRIG_LUT_SIZE;
-        ntsc_trig_cos_lut[i] = (float)cos(theta);
-        ntsc_trig_sin_lut[i] = (float)sin(theta);
-    }
-    ntsc_trig_lut_ready = true;
-}
+/* One copy for the encoder and the decoder (fast_trig.c); fill it with
+ * ntsc_trig_lut_init() before the first lookup. */
+extern float ntsc_trig_cos_lut[NTSC_TRIG_LUT_SIZE];
+extern float ntsc_trig_sin_lut[NTSC_TRIG_LUT_SIZE];
+void ntsc_trig_lut_init(void);
 
 static inline float ntsc_cos_frac(double frac) {
     uint32_t idx = (uint32_t)(frac * NTSC_TRIG_LUT_SIZE) & NTSC_TRIG_LUT_MASK;

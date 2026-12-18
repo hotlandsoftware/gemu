@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "tvgame6.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"

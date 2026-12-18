@@ -250,10 +250,9 @@ int  gemu_list_dialog_win32(void *owner_hwnd, const char *title, const char *pro
 #ifdef GEMU_GTK
 /* GTK's (input_dialog_gtk.c), modal over parent (a GtkWindow) */
 bool gemu_input_dialog_gtk(void *parent_window, const GemuInputSet *s, int page);
-/* SDL key names <-> GDK keyvals (gemu_display_gtk.c): the names gemu.ini
+/* GDK keyval -> SDL key name (gemu_display_gtk.c): the names gemu.ini
  * keeps, "Z", "Return", "Left Shift", "Keypad 4", ... */
-unsigned gemu_gtk_key_from_name(const char *name);
-void     gemu_gtk_key_name(unsigned keyval, char *buf, size_t len);
+void gemu_gtk_key_name(unsigned keyval, char *buf, size_t len);
 #endif
 
 /* ── Raw-key FIFO helpers (inline, used by backends) ─────────────────────── */

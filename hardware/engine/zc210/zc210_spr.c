@@ -31,24 +31,6 @@ ZcSprite *spr_new(void)
     return &overflow;
 }
 
-/* sprite::sprite(X, Y, T, CS, F, Clk, Yofs) */
-void spr_init(ZcSprite *s, zfix x, zfix y, int tile, int cs, int flip, int clk, int yofs)
-{
-    s->x = x;
-    s->y = y;
-    s->tile = tile;
-    s->cs = cs;
-    s->flip = flip;
-    s->clk = clk;
-    s->yofs = FX(yofs);
-    s->hxsz = s->hysz = 16;
-    s->hxofs = s->hyofs = 0;
-    s->xofs = 0;
-    s->id = -1;
-    s->dir = DOWN;
-    s->angular = s->canfreeze = false;
-}
-
 void spr_free(ZcSprite *s)
 {
     if (s->used && s->kind == SK_ITEM)
@@ -267,12 +249,6 @@ void sp_draw2(ZcSprite *s, const ZcBmp *b)
         dec_draw2(s, b);
 }
 
-void sp_drawcloaked2(ZcSprite *s, const ZcBmp *b)
-{
-    if (s->kind == SK_ENEMY)
-        ev_drawcloaked2(s, b);
-}
-
 bool sp_hit(ZcSprite *s, ZcSprite *o)
 {
     switch (s->kind) {
@@ -289,22 +265,6 @@ bool sp_hit_rect(ZcSprite *s, int tx, int ty, int txsz, int tysz)
     case SK_WEAPON: return wpn_hit_rect(s, tx, ty, txsz, tysz);
     default:        return spr_hit_rect(s, tx, ty, txsz, tysz);
     }
-}
-
-void sp_move_xy(ZcSprite *s, zfix dx, zfix dy)
-{
-    if (s->kind == SK_ENEMY)
-        ev_move_xy(s, dx, dy);
-    else
-        spr_move_xy(s, dx, dy);
-}
-
-void sp_move(ZcSprite *s, zfix st)
-{
-    if (s->kind == SK_ENEMY)
-        ev_move(s, st);
-    else
-        spr_move(s, st);
 }
 
 void sp_check_conveyor(ZcSprite *s)
@@ -372,26 +332,6 @@ bool list_swap(ZcList *l, int a, int b)
     return true;
 }
 
-zfix list_getX(const ZcList *l, int j)
-{
-    return j < 0 || j >= l->count ? FX(1000000) : G.spr[l->s[j]].x;
-}
-
-zfix list_getY(const ZcList *l, int j)
-{
-    return j < 0 || j >= l->count ? FX(1000000) : G.spr[l->s[j]].y;
-}
-
-int list_getID(const ZcList *l, int j)
-{
-    return j < 0 || j >= l->count ? -1 : G.spr[l->s[j]].id;
-}
-
-int list_getMisc(const ZcList *l, int j)
-{
-    return j < 0 || j >= l->count ? -1 : G.spr[l->s[j]].misc;
-}
-
 void list_draw(const ZcList *l, const ZcBmp *b, bool lowfirst)
 {
     if (lowfirst)
@@ -420,16 +360,6 @@ void list_draw2(const ZcList *l, const ZcBmp *b, bool lowfirst)
     else
         for (int i = l->count - 1; i >= 0; i--)
             sp_draw2(&G.spr[l->s[i]], b);
-}
-
-void list_drawcloaked2(const ZcList *l, const ZcBmp *b, bool lowfirst)
-{
-    if (lowfirst)
-        for (int i = 0; i < l->count; i++)
-            sp_drawcloaked2(&G.spr[l->s[i]], b);
-    else
-        for (int i = l->count - 1; i >= 0; i--)
-            sp_drawcloaked2(&G.spr[l->s[i]], b);
 }
 
 void list_animate(ZcList *l)
@@ -481,14 +411,6 @@ void list_check_conveyor(ZcList *l)
 {
     for (int i = 0; i < l->count; i++)
         sp_check_conveyor(&G.spr[l->s[i]]);
-}
-
-int list_hit(const ZcList *l, ZcSprite *s)
-{
-    for (int i = 0; i < l->count; i++)
-        if (sp_hit(&G.spr[l->s[i]], s))
-            return i;
-    return -1;
 }
 
 int list_hit_rect(const ZcList *l, int x, int y, int xsize, int ysize)

@@ -18,6 +18,7 @@
 #include "gemu_display_priv.h"
 #include "gemu/menu.h"
 #include "gemu/gemu.h"
+#include "gemu/util.h"
 #include "gemu/args.h"
 #include "gemu/archive.h"
 #include "gemu/monitor_vc.h"
@@ -351,9 +352,7 @@ static bool archive_pick(GemuDisplay *d, const char *media_name, const char *arc
         const GemuMediaDevice *dev = media_named(d, media_name);
         sel = gemu_archive_best(names, n, dev ? dev->rom_ext : NULL);
     }
-    const char *base = archive;
-    for (const char *c = archive; *c; c++)
-        if (*c == '/' || *c == '\\') base = c + 1;
+    const char *base = gemu_path_base(archive);
     char prompt[300];
     snprintf(prompt, sizeof(prompt), "%s holds %d files. Load which one?", base, n);
     p->resume = !gemu_monitor_is_paused(d->monitor);
@@ -433,13 +432,6 @@ static bool can_choose_file(void *ud, int i) {
 static bool never(void *ud, int arg) {
     (void)ud; (void)arg;
     return false;
-}
-
-static const char *base_name(const char *path) {
-    const char *b = path;
-    for (const char *p = path; *p; p++)
-        if (*p == '/' || *p == '\\') b = p + 1;
-    return b;
 }
 
 /* ── Input / Help ────────────────────────────────────────────────── */
@@ -559,7 +551,7 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
             const GemuMediaDevice *dev = media(d, i);
             char label[160];
             snprintf(label, sizeof(label), "%s: %s", dev->name,
-                     dev->file[0] ? base_name(dev->file) : "(empty)");
+                     dev->file[0] ? gemu_path_base(dev->file) : "(empty)");
             GemuMenu *sub = gemu_menu_add_submenu(drives, label);
             if (dev->change) {
                 it = gemu_menu_add(sub, GEMU_MENU_ACTION, "Change...", drive_change, d, i);

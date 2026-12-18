@@ -508,7 +508,7 @@ static bool kim1_tape_save_wav(Kim1State *s)
     fseek(fp, riff_pos,  SEEK_SET); kwav_w32(fp, 36 + dsz);
     fclose(fp);
 
-    printf("gemu-kim1: tape SAVE $%04X–$%04X → %s (WAV, %.1fs)\n",
+    printf("gemu-kim1: tape SAVE $%04X-$%04X -> %s (WAV, %.1fs)\n",
            start, end, s->cfg->tape_path, (double)dsz / (KWAV_SRATE*2));
     tape_ok(s);
     return true;
@@ -712,7 +712,7 @@ static bool kim1_tape_load_wav(Kim1State *s, FILE *fp)
         int ch = kwav_read_byte(&d); if (ch<0) goto trunc;
         if (cksum != (uint16_t)(cl|(ch<<8))) { tape_fail(s,"WAV: checksum mismatch"); return false; }
 
-        printf("gemu-kim1: tape LOAD $%04X–$%04X ID=$%02X ← %s (WAV)\n",
+        printf("gemu-kim1: tape LOAD $%04X-$%04X ID=$%02X <- %s (WAV)\n",
                fstart, fend, (uint8_t)r_id, s->cfg->tape_path);
         tape_ok(s);
         return true;
@@ -770,7 +770,7 @@ static void kim1_tape_save(Kim1State *s) {
     fputc(0x04, fp);
     fclose(fp);
 
-    printf("gemu-kim1: tape SAVE $%04X–$%04X ID=$%02X → %s\n",
+    printf("gemu-kim1: tape SAVE $%04X-$%04X ID=$%02X -> %s\n",
            start, end, id, s->cfg->tape_path);
     tape_ok(s);
 }
@@ -841,7 +841,7 @@ static void kim1_tape_load(Kim1State *s) {
 
     if (cksum != file_chk) { tape_fail(s, "checksum mismatch"); return; }
 
-    printf("gemu-kim1: tape LOAD $%04X–$%04X ID=$%02X ← %s\n",
+    printf("gemu-kim1: tape LOAD $%04X-$%04X ID=$%02X <- %s\n",
            file_start, file_end, file_id, s->cfg->tape_path);
     tape_ok(s);
 }
@@ -1565,7 +1565,7 @@ Kim1State *kim1_create(const MosConfig *cfg) {
         s->ext_ram = calloc(1, top - 0x0400u);
         if (s->ext_ram) {
             s->ext_ram_top = top;
-            printf("gemu-kim1: expansion RAM %u KB ($0400–$%04X)\n",
+            printf("gemu-kim1: expansion RAM %u KB ($0400-$%04X)\n",
                    (top - 0x0400u) / 1024u, top - 1u);
         }
     }

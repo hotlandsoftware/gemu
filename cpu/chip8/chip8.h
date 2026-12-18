@@ -23,9 +23,6 @@
 #define CHIP8_DEFAULT_CPF     10   /* classic .ch8 ROMs: ~600 Hz at 60 fps */
 #define CHIP8_DEFAULT_CPF_8O  30   /* Octo .8o ROMs need more cycles/frame */
 
-/* Legacy alias */
-#define CHIP8_DEFAULT_HZ  CHIP8_DEFAULT_CPF
-
 /* ── Decoded instruction types ────────────────────────────────────────────── */
 typedef enum {
     C8_CLS, C8_RET,

@@ -11,16 +11,6 @@
 
 #define GEMU_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
-#ifdef __GNUC__
-#  define GEMU_LIKELY(x)   __builtin_expect(!!(x), 1)
-#  define GEMU_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#  define GEMU_PACKED      __attribute__((packed))
-#else
-#  define GEMU_LIKELY(x)   (x)
-#  define GEMU_UNLIKELY(x) (x)
-#  define GEMU_PACKED
-#endif
-
 /* A printf-style function: argument fmt_idx is the format, checked against
  * the arguments from first_idx on.  On mingw (stdio.h makes it say so) the
  * check follows mingw's own printf, which every Windows build uses (it does

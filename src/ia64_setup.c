@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "i2000.h"
 #include "generic.h"
 #include "romdb.h"
@@ -32,9 +33,6 @@ static const MachineDef machine_defs[] = {
 #include "generated/machine_defaults.inc"
     { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
 };
-
-/* src/ia64_selftest.c - architectural microprogram conformance harness. */
-int ia64_selftest_main(const char *path);
 
 static const GemuDevDesc machines[] = {
 #include "generated/machines_ia64.inc"

@@ -5,7 +5,7 @@
  * mono, 44.1 kHz) is a square wave at the set frequency while the gate is
  * on, silence otherwise.  A change of gate or frequency first brings the
  * stream up to the machine's time, so it lands on the sample it happened at
- * (it replaces audio/pcspk.c, an SDL callback that played whatever the
+ * (it replaced audio/pcspk.c, an SDL callback that played whatever the
  * gate was when it ran).  The level is pcspk's, +-6000 of 32767.
  * Option "freq" (Hz) is the pitch at power-on.
  */

@@ -1,3 +1,4 @@
+#include "family_setup.h"
 #include "gemu/dev/option.h"
 #include "mos6502cfg.h"
 #include "machine_mos.h"
@@ -134,7 +135,7 @@ static const GemuArgsDef def = {
 static uint32_t parse_size(const char *s) {
     uint64_t v;   /* plain number = KiB */
     if (!gemu_parse_size(s, 10, &v) || v == 0 || v > 0x10000u) {
-        fprintf(stderr, "gemu: -m: invalid size '%s' (must be 1–64, with optional K/M suffix)\n", s);
+        fprintf(stderr, "gemu: -m: invalid size '%s' (must be 1-64, with optional K/M suffix)\n", s);
         return 0;
     }
     return (uint32_t)v;
@@ -545,15 +546,6 @@ int mos_setup(int argc, char *argv[]) {
             break;
         }
     }
-    if (cfg.machine_opts && cfg.machine != MOS_MACHINE_NES && cfg.machine != MOS_MACHINE_ATARI2600 &&
-        cfg.machine != MOS_MACHINE_ATARI400 && cfg.machine != MOS_MACHINE_GENERIC &&
-        cfg.machine != MOS_MACHINE_APPLE1 && cfg.machine != MOS_MACHINE_KIM1 &&
-        cfg.machine != MOS_MACHINE_5CLOWN && cfg.machine != MOS_MACHINE_MAGICFLY &&
-        cfg.machine != MOS_MACHINE_UM6578) {
-        /* the machines on the core route their own */
-        fprintf(stderr, "gemu: -M settings (%s) are not supported on this machine\n", cfg.machine_opts);
-        return 1;
-    }
 
     if (args.cpu) {
         if (!parse_cpu(args.cpu, &cfg.cpu)) {
@@ -617,10 +609,10 @@ int mos_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-cg") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -cg requires an argument\n"); return 1; }
             const char *name = rem[++i];
-            if (strcmp(name, "?") == 0) {
+            if (gemu_args_is_help(name)) {
                 gemu_print_table("Available character generators",
                                  chargens, (int)GEMU_ARRAY_LEN(chargens));
-                SDL_Quit(); return 0;
+                return 0;
             }
             if (!parse_cg(name, &cfg.char_gen)) {
                 fprintf(stderr, "gemu: unknown -cg '%s' (use -cg ? to list)\n", name);
@@ -630,12 +622,12 @@ int mos_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-renderer") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -renderer requires an argument\n"); return 1; }
             const char *mode = rem[++i];
-            if (strcmp(mode, "?") == 0) {
+            if (gemu_args_is_help(mode)) {
                 printf("Available SDL renderers:\n");
                 printf("  auto         Try accelerated rendering, fall back to software\n");
                 printf("  software     Force SDL software renderer\n");
                 printf("  accelerated  Require SDL accelerated renderer\n");
-                SDL_Quit(); return 0;
+                return 0;
             }
             if      (strcmp(mode, "auto") == 0)        cfg.display_renderer = GEMU_RENDERER_AUTO;
             else if (strcmp(mode, "software") == 0)    cfg.display_renderer = GEMU_RENDERER_SOFTWARE;
@@ -646,35 +638,11 @@ int mos_setup(int argc, char *argv[]) {
             }
         } else if (strcmp(rem[i], "-device") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -device requires an argument\n"); return 1; }
-            const char *name = rem[++i];
-            if (strcmp(name, "?") == 0) {
-                static const GemuDevDesc3 devs[] = {
-#include "generated/devices.inc"
-                };
-                gemu_print_table3("Available devices", devs,
-                                  (int)(sizeof devs / sizeof *devs));
-                SDL_Quit(); return 0;
-            }
+            const char *name = rem[++i];   /* (-device ?: src/main.c) */
             if (!attach_device(&cfg, &want_vt100, name, false)) return 1;
         } else if (strcmp(rem[i], "-soundhw") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundhw requires an argument\n"); return 1; }
-            const char *hw = rem[++i];
-            if (strcmp(hw, "?") == 0) {
-                printf("Available sound hardware:\n");
-                printf("  2a03               Ricoh 2A03 APU -> SDL audio (default)\n");
-                printf("  2a03,output=midi   Ricoh 2A03 APU -> MIDI output (or the built-in synth):\n"
-                       "                     an instrument per pulse duty cycle, pitch bends,\n"
-                       "                     volume envelopes, DMC drums\n");
-                printf("  2a03,output=midi-mariones  BasicNES's MIDI, as it played: square,\n"
-                       "                     square, recorder, gunshot\n");
-                printf("  none               Disable sound output\n");
-                printf("  ay8910             General Instrument AY-3-8910 PSG (5clown; stub, no synthesis yet)\n");
-                printf("  msm6295            OKI MSM6295 ADPCM (5clown)\n");
-                printf("                     ay8910/msm6295 are composable: -soundhw ay8910,msm6295\n");
-                printf("  pcspk              Primitive 1-bit speaker (magicfly, 7mezzo)\n");
-                printf("  tia                Atari TIA two-channel sound (atari2600)\n");
-                SDL_Quit(); return 0;
-            }
+            const char *hw = rem[++i];     /* (-soundhw ?: src/main.c) */
             if (!parse_soundhw(hw, &cfg.sound, &cfg.sound_hw_mask)) {
                 fprintf(stderr, "gemu: unknown -soundhw '%s' (use -soundhw ? to list)\n", hw);
                 return 1;

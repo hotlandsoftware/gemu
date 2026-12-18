@@ -27,3 +27,8 @@ void r128_reg_write(Rage128 *r, uint32_t off, uint32_t v, uint32_t mask);
 static inline uint32_t r128_vram_bytes(const Rage128 *r) {
     return (uint32_t)r->vga->vram_size;
 }
+
+/* Signed 14-bit coordinate fields (RRG: range -8192 to 8191). */
+static inline int r128_s14(uint32_t v) {
+    return (int)((v & 0x3FFFu) ^ 0x2000u) - 0x2000;
+}

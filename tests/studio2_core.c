@@ -15,6 +15,7 @@ static void report(RcaStudio2State *s, int frames) {
 }
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     write_file("studio2.rom", rca_standin_studio2, sizeof rca_standin_studio2);
     for (int pal = 0; pal < 2; pal++) {

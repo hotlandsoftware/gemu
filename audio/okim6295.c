@@ -125,15 +125,6 @@ void oki6295_tick(Okim6295 *o) {
     }
 }
 
-void oki6295_flush(Okim6295 *o) {
-    if (!o->audio_dev || o->frame_n == 0) {
-        o->frame_n = 0;
-        return;
-    }
-    gemu_audio_queue(o->audio_dev, o->frame_buf, (size_t)o->frame_n);
-    o->frame_n = 0;
-}
-
 /* ── Init / destroy ──────────────────────────────────────────────────────── */
 
 bool oki6295_init(Okim6295 *o, uint32_t tick_clock_hz, uint32_t native_sample_rate_hz,

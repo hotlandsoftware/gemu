@@ -18,6 +18,7 @@ static void report(RcaDestroyerState *s, int frames) {
 }
 
 int main(int argc, char **argv) {
+    (void)argv;
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     write_file("destroyer.rom", rca_standin_destroyer, sizeof rca_standin_destroyer);
     RcaConfig c = rca_cfg(RCA_MACHINE_DESTROYER, RCA_VGA_CDP1869, "destroyer.rom", 0);

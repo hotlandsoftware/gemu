@@ -250,8 +250,6 @@ static bool magicfly_screendump(void *ud, const char *path) {
                                 MAGICFLY_FB_WIDTH, MAGICFLY_FB_HEIGHT);
 }
 
-/* ── NVRAM persistence ───────────────────────────────────────────────────── */
-
 /* ── Monitor ─────────────────────────────────────────────────────────────── */
 
 /* Memory view: NVRAM, video/colour RAM and program ROM.  The CRTC and the
@@ -582,18 +580,8 @@ static void magicfly_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *cl
  * APU stream). */
 static void magicfly_sound_update(void *ud, float *const *out, unsigned n) {
     MagicflyState *s = ud;
-    unsigned have = (unsigned)s->dac_frame_n, take = n < have ? n : have;
-    memcpy(out[0], s->dac_frame_buf, take * sizeof(float));
-    float last = take ? out[0][take - 1] : (have ? s->dac_frame_buf[0] : 0.0f);
-    for (unsigned i = take; i < n; i++) out[0][i] = last;
-    if (take < have)
-        memmove(s->dac_frame_buf, s->dac_frame_buf + take, (have - take) * sizeof(float));
-    s->dac_frame_n = (int)(have - take);
+    gemu_sample_fifo_take(s->dac_frame_buf, &s->dac_frame_n, out[0], n);
 }
-static void magicfly_sound_out(void *ud, const float *samples, size_t frames) {
-    gemu_audio_queue(ud, samples, frames);
-}
-
 static bool magicfly_core_build(MagicflyState *s) {
     MagicflyCore *c = s->core = calloc(1, sizeof *c);
     if (!c || !(c->machine = gemu_machine_new(s->cfg->is_7mezzo ? "7mezzo" : "magicfly")))
@@ -634,7 +622,7 @@ static bool magicfly_core_build(MagicflyState *s) {
          (c->sound = gemu_stream_new(c->board, "sound", 1, 44100, magicfly_sound_update, s));
     if (ok) {
         gemu_screen_set_update(c->screen, magicfly_screen_update, s);
-        gemu_mixer_set_output(c->machine, 44100, 1, s->audio_dev ? magicfly_sound_out : NULL,
+        gemu_mixer_set_output(c->machine, 44100, 1, s->audio_dev ? gemu_audio_sink_mono : NULL,
                               s->audio_dev);
     }
     if (!ok || !gemu_machine_start(c->machine)) {
