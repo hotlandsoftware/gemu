@@ -1,5 +1,8 @@
 #ifndef _WIN32
 #  define _POSIX_C_SOURCE 200809L   /* mkdtemp */
+#  ifdef __APPLE__
+#    define _DARWIN_C_SOURCE        /* macOS declares mkdtemp only in its full namespace */
+#  endif
 #endif
 #include "gemu/util.h"
 #include "gemu/dev/scheduler.h"
