@@ -42,9 +42,7 @@
 #else
 #  include <sys/stat.h>
 #endif
-#ifdef GEMU_GTK
-#  include <gtk/gtk.h>
-#endif
+#include "gemu/module.h"
 
 /* -device crt: decoded output resolution. Matches the NES's native
  * 256x240 exactly -- SDL_RenderSetLogicalSize (core/src/video_sdl.c)
@@ -66,6 +64,18 @@ static bool         g_battery_autosave;   /* user opted in to save SRAM on exit 
 static char         g_sav_path[512];      /* ~/.gemu/<game>.sav or AppData equivalent */
 #ifdef HAVE_ROB
 static RobWindow   *g_rob_window;
+
+/* The R.O.B.'s own window (SDL's, with OpenGL): the "sdl-mos" module's
+ * with --enable-modules on Linux, NULL without it */
+static RobWindow *rob_window_open(bool famicom_skin) {
+    RobWindow *(*create)(const char *, bool) = GEMU_SDL_FN("sdl-mos", rob_window_create);
+    return create ? create("mdl/rob", famicom_skin) : NULL;
+}
+
+static void rob_window_close(void) {
+    if (g_rob_window) GEMU_SDL_FN("sdl-mos", rob_window_destroy)(g_rob_window);
+    g_rob_window = NULL;
+}
 #endif
 #ifdef HAVE_LUA
 static NesLua      *g_lua;          /* -lua FILE: FCEUX-Lua-subset script, NULL if none */
@@ -264,19 +274,18 @@ static void nes_build_fds_sav_path(const char *game, char *out, size_t len) {
     gemu_config_path(out, len, file);
 }
 
-static bool nes_battery_prompt(void) {
+static bool nes_battery_prompt(const NesState *s) {
+    static const char title[] = "Battery-backed Save";
+    static const char question[] = "This game has a battery.\n"
+                                   "Do you want GEMU to save data automatically?";
 #ifdef GEMU_GTK
-    GtkWidget *dlg = gtk_message_dialog_new(
-        NULL, GTK_DIALOG_MODAL,
-        GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
-        "This game has a battery.\n"
-        "Do you want GEMU to save data automatically?");
-    gtk_window_set_title(GTK_WINDOW(dlg), "Battery-backed Save");
-    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
-    gtk_widget_destroy(dlg);
-    while (gtk_events_pending()) gtk_main_iteration_do(FALSE);
-    return resp == GTK_RESPONSE_YES;
+    if (s->cfg->display_type == GEMU_DISPLAY_GTK) {
+        bool (*ask)(const char *, const char *) = GEMU_MODULE_FN("gtk", gemu_gtk_ask_yes_no);
+        if (ask) return ask(title, question);
+    }
 #else
+    (void)s;
+#endif
     SDL_MessageBoxButtonData buttons[] = {
         { SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes" },
         { SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "No"  },
@@ -284,9 +293,8 @@ static bool nes_battery_prompt(void) {
     SDL_MessageBoxData data = {
         .flags       = SDL_MESSAGEBOX_INFORMATION,
         .window      = NULL,
-        .title       = "Battery-backed Save",
-        .message     = "This game has a battery.\n"
-                       "Do you want GEMU to save data automatically?",
+        .title       = title,
+        .message     = question,
         .numbuttons  = 2,
         .buttons     = buttons,
         .colorScheme = NULL,
@@ -294,7 +302,6 @@ static bool nes_battery_prompt(void) {
     int choice = 0;
     SDL_ShowMessageBox(&data, &choice);
     return choice == 1;
-#endif
 }
 
 /* A self-flashing board's save is its PRG image; anything else's, PRG-RAM. */
@@ -372,7 +379,7 @@ static void nes_battery_setup(NesState *s) {
         g_battery_autosave = true;
         nes_sav_load(s);
     } else {
-        g_battery_autosave = nes_battery_prompt();
+        g_battery_autosave = nes_battery_prompt(s);
     }
 }
 
@@ -841,12 +848,10 @@ static bool nes_port_plug(void *ud, int port, const char *driver, char *err, siz
     if (port == NES_PORT2) s->mic_noise = false;
 #ifdef HAVE_ROB
     if (nes_device_is_rob(now) && !nes_device_is_rob(was)) rob_init(&s->rob);
-    if (nes_device_is_rob(was) && !nes_device_is_rob(now) && g_rob_window) {
-        rob_window_destroy(g_rob_window);
-        g_rob_window = NULL;
-    }
+    if (nes_device_is_rob(was) && !nes_device_is_rob(now))
+        rob_window_close();
     if (nes_device_is_rob(now) && !g_rob_window && g_display)
-        g_rob_window = rob_window_create("mdl/rob", now == NES_DEVICE_ROB_FAMICOM);
+        g_rob_window = rob_window_open(now == NES_DEVICE_ROB_FAMICOM);
 #endif
     nes_input_changed(s);
     return true;
@@ -993,30 +998,38 @@ NesState *nes_create(const MosConfig *cfg) {
         /* Debug > Game Genie (a Game Genie plugs into a home console only) */
         if (g_display && !cfg->is_arcade) {
 #ifdef GEMU_GTK
-            if (cfg->display_type == GEMU_DISPLAY_GTK)
-                g_cheat_dialog = cheat_dialog_gtk_create(&g_cheats);
+            if (cfg->display_type == GEMU_DISPLAY_GTK) {
+                CheatDialog *(*create)(NesCheats *) = GEMU_MODULE_FN("gtk-mos", cheat_dialog_gtk_create);
+                if (create) g_cheat_dialog = create(&g_cheats);
+            }
 #endif
 #ifdef _WIN32
             if (gemu_display_type(g_display) == GEMU_DISPLAY_WIN32)
                 g_cheat_dialog = cheat_dialog_win32_create(&g_cheats);
             else
 #endif
-            if (gemu_display_is_sdl(cfg->display_type))
-                g_cheat_dialog = cheat_dialog_sdl_create(&g_cheats);
+            if (gemu_display_is_sdl(cfg->display_type)) {
+                CheatDialog *(*create)(NesCheats *) = GEMU_SDL_FN("sdl-mos", cheat_dialog_sdl_create);
+                if (create) g_cheat_dialog = create(&g_cheats);
+            }
             if (g_cheat_dialog)
                 gemu_display_add_debug_item(g_display, "Game Genie...", nes_cheat_dialog_toggle, s);
             /* Debug > Cartridge Pins (a VS. board has no cartridge connector) */
 #ifdef GEMU_GTK
-            if (cfg->display_type == GEMU_DISPLAY_GTK)
-                g_pin_window = nes_pin_window_gtk_create(&s->pins);
+            if (cfg->display_type == GEMU_DISPLAY_GTK) {
+                NesPinWindow *(*create)(NesPins *) = GEMU_MODULE_FN("gtk-mos", nes_pin_window_gtk_create);
+                if (create) g_pin_window = create(&s->pins);
+            }
 #endif
 #ifdef _WIN32
             if (gemu_display_type(g_display) == GEMU_DISPLAY_WIN32)
                 g_pin_window = nes_pin_window_win32_create(&s->pins);
             else
 #endif
-            if (gemu_display_is_sdl(cfg->display_type))
-                g_pin_window = nes_pin_window_sdl_create(&s->pins);
+            if (gemu_display_is_sdl(cfg->display_type)) {
+                NesPinWindow *(*create)(NesPins *) = GEMU_SDL_FN("sdl-mos", nes_pin_window_sdl_create);
+                if (create) g_pin_window = create(&s->pins);
+            }
             if (g_pin_window)
                 gemu_display_add_debug_item(g_display, "Cartridge Pins...", nes_pin_window_toggle_cb, s);
         }
@@ -1054,8 +1067,7 @@ NesState *nes_create(const MosConfig *cfg) {
 #ifdef HAVE_ROB
     for (int p = 0; p < cfg->n_ports; p++) {
         if (nes_device_is_rob(cfg->ports[p])) {
-            g_rob_window = rob_window_create("mdl/rob",
-                                              cfg->ports[p] == NES_DEVICE_ROB_FAMICOM);
+            g_rob_window = rob_window_open(cfg->ports[p] == NES_DEVICE_ROB_FAMICOM);
             break;
         }
     }
@@ -1106,7 +1118,7 @@ void nes_destroy(NesState *s) {
     if (g_pin_window) { g_pin_window->destroy(g_pin_window); g_pin_window = NULL; }
     nes_core_destroy(s);
 #ifdef HAVE_ROB
-    rob_window_destroy(g_rob_window);  /* must happen before display destroy */
+    rob_window_close();  /* must happen before display destroy */
 #endif
     gemu_display_destroy(g_display);
     free(g_crt_signal);
@@ -1366,12 +1378,10 @@ void nes_run(NesState *s, const MosConfig *cfg) {
                 if (s->rob.btn_b) s->ctrl_state[1] |= NES_BTN_B;
             }
             if (g_rob_window) {
-                if (rob_window_close_requested(g_rob_window)) {
-                    rob_window_destroy(g_rob_window);
-                    g_rob_window = NULL;
-                } else {
-                    rob_window_render(g_rob_window, &s->rob);
-                }
+                if (GEMU_SDL_FN("sdl-mos", rob_window_close_requested)(g_rob_window))
+                    rob_window_close();
+                else
+                    GEMU_SDL_FN("sdl-mos", rob_window_render)(g_rob_window, &s->rob);
             }
 #endif
         }

@@ -522,6 +522,16 @@ static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
 
 /* ── Create ──────────────────────────────────────────────────────────────── */
 
+bool gemu_gtk_ask_yes_no(const char *title, const char *question) {
+    GtkWidget *dlg = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
+                                            GTK_BUTTONS_YES_NO, "%s", question);
+    gtk_window_set_title(GTK_WINDOW(dlg), title);
+    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    while (gtk_events_pending()) gtk_main_iteration_do(FALSE);
+    return resp == GTK_RESPONSE_YES;
+}
+
 bool gemu_display_gtk_available(void) {
     /* (gtk_init_check() is what GTK's window calls first anyway) */
     return !gemu_gtk_dll_missing(true) && gtk_init_check(NULL, NULL);

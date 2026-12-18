@@ -10,6 +10,13 @@ Options:
   --target-list=LIST   comma-separated families to include (default: all)
                        valid families: chip8, engine, ia64, mitsu, mos, other, rca, x86, z80
   --enable-gtk         build GTK3 UI (default: no)
+  --enable-modules     build the GTK UI, (not macOS) the SDL one and
+                       libcaca's terminal as run-time modules
+                       (gemu-module-gtk*.so, -sdl*.so, -curses.so beside the
+                       programs) instead of into them: the programs then
+                       start without GTK, SDL or libcaca installed, and each
+                       works once its module is there (default: no; see
+                       core/include/gemu/module.h)
   --disable-sdl        do not link SDL2 (rarely useful)
   --disable-ttf        skip SDL2_ttf
   --no-delay-load-sdl  Windows: import SDL2.dll and SDL2_ttf.dll (and GTK's
@@ -37,7 +44,7 @@ Options:
                        with PKG_CONFIG_LIBDIR pointing at the target's .pc files
 """
 
-import sys, os, argparse, subprocess, shutil, glob, re
+import sys, os, argparse, subprocess, shutil, glob, re, hashlib
 import xml.etree.ElementTree as ET
 
 # ── Source file lists per family ───────────────────────────────────────────────
@@ -55,18 +62,29 @@ CORE_SRC = [
     'core/src/monitor_block.c', 'core/src/monitor_symbols.c', 'core/src/monitor_input.c',
     'core/third_party/cjson/cJSON.c',
     'core/src/archive.c',            # ROMs in .7z (LZMA_SRC) and .zip
-    'core/src/vnc.c', 'core/src/video_sdl.c', 'core/src/args.c',
-    'core/src/sha256.c', 'core/src/crc32.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c', 'core/src/util_file.c', 'core/src/sock.c', 'core/src/run.c',
-    'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c', 'core/src/netplay_dialog_sdl.c',
-    'core/src/gemu_display.c', 'core/src/gemu_display_sdl.c', 'core/src/gamepad.c',
-    'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
+    'core/src/vnc.c', 'core/src/args.c',
+    'core/src/sha256.c', 'core/src/crc32.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c', 'core/src/util_file.c', 'core/src/sock.c', 'core/src/run.c', 'core/src/module.c',
+    'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c',
+    'core/src/gemu_display.c', 'core/src/gamepad.c',
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
-    'core/src/gemu_menubar_sdl.c', 'core/src/sdl_draw.c', 'core/src/menu.c', 'vga/multi/vgafont16.c',
+    'core/src/menu.c', 'vga/multi/vgafont16.c', 'vga/multi/font6x8.c',
     'core/src/monitor_vc.c', 'core/src/vc_console.c',   # -monitor vc
     'core/src/gemu_cores.c',    # where gemu-core-FAMILY is (the launcher, the Machine Managers)
 ] + LZMA_SRC
 
 CORE_SRC_CACA = ['core/src/gemu_display_caca.c']
+
+# -display sdl: the window, its menu bar, in-window menus and dialogs - the
+# "sdl" module with --enable-modules on Linux and the BSDs, where the
+# programs then call SDL through core/src/sdl_shim.c (CORE_SRC_SDL_SHIM)
+CORE_SRC_SDL = [
+    'core/src/gemu_display_sdl.c', 'core/src/video_sdl.c',
+    'core/src/gemu_menubar_sdl.c', 'core/src/sdl_draw.c',
+    'vga/multi/input_menu.c',   # gemu_display_sdl.c's in-window input menu
+    'core/src/netplay_dialog_sdl.c',
+]
+CORE_SRC_SDL_SHIM = ['core/src/sdl_shim.c',
+                     'core/src/win32_keys.c']   # SDL's key names, without SDL
 
 # Windows: -display win32, the native window and menu bar (no SDL calls)
 CORE_SRC_WIN32 = [
@@ -243,14 +261,12 @@ FAMILY_SRC = {
         'hardware/device/storage/fds_state.c',
         'hardware/device/terminal/vt100.c', 'hardware/romdb.c',
         # Hex editors, chosen by display at run time (hex_editor_select.c):
-        # the native Win32 one is empty off Windows, the SDL one on it; the
-        # GTK one is FAMILY_SRC_GTK's.
+        # the native Win32 one is empty off Windows; the SDL one is
+        # FAMILY_SRC_SDL's, the GTK one FAMILY_SRC_GTK's.
         'window/hex_editor_select.c', 'window/hex_editor_core.c',
         'window/hex_editor_win32.c',
-        'window/hex_editor_sdl.c',
-        'hardware/machine/mos/nes/nes_cheats.c', 'window/cheat_dialog_sdl.c',
+        'hardware/machine/mos/nes/nes_cheats.c',
         'hardware/machine/mos/nes/nes_pins.c', 'window/nes_pin_panel.c',
-        'window/nes_pin_window_sdl.c',
         # -display win32's Game Genie and pin windows (empty off Windows)
         'window/cheat_dialog_win32.c', 'window/nes_pin_window_win32.c',
         'src/mos_setup.c',
@@ -297,6 +313,12 @@ FAMILY_SRC = {
     ],
 }
 
+# a family's SDL tool windows (the "sdl-FAMILY" module, as CORE_SRC_SDL)
+FAMILY_SRC_SDL = {
+    'mos': ['window/hex_editor_sdl.c', 'window/cheat_dialog_sdl.c',
+            'window/nes_pin_window_sdl.c'],
+}
+
 FAMILY_SRC_GTK = {
     'mos': ['window/hex_editor_gtk.c', 'window/cheat_dialog_gtk.c',
             'window/nes_pin_window_gtk.c'],
@@ -316,12 +338,18 @@ FAMILY_SRC_NOMIDI = {
 }
 
 FAMILY_SRC_ROB = {
-    'mos': ['hardware/device/input/rob.c', 'window/rob_view.c', 'window/rob_window.c'],
+    'mos': ['hardware/device/input/rob.c', 'window/rob_view.c'],
 }
 
-# On Windows the R.O.B. window draws with GDI and reads the glTF itself
+# The R.O.B.'s window: SDL's with OpenGL, the model read with assimp (with
+# FAMILY_SRC_SDL: in the "sdl-FAMILY" module) ...
+FAMILY_SRC_ROB_SDL = {
+    'mos': ['window/rob_window.c'],
+}
+
+# ... on Windows drawn with GDI, the glTF read itself
 FAMILY_SRC_ROB_WIN32 = {
-    'mos': ['hardware/device/input/rob.c', 'window/rob_view.c', 'window/rob_window_win32.c'],
+    'mos': ['window/rob_window_win32.c'],
 }
 
 FAMILY_SRC_LUA = {
@@ -528,6 +556,26 @@ def run(cmd):
         return None
 
 PKG_CONFIG = 'pkg-config'   # --cross may point it at the target's libraries
+
+def git_describe():
+    """The source's version for --enable-modules' stamp: git describe, else ''."""
+    try:
+        return subprocess.run(['git', 'describe', '--always', '--dirty'], capture_output=True,
+                              text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
+    except OSError:
+        return ''
+
+def write_if_changed(path, text):
+    """Write path unless it holds text already (what includes it isn't rebuilt)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding='utf-8') as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
 
 def pkg(package, *flags):
     r = run([PKG_CONFIG] + list(flags) + [package])
@@ -1013,6 +1061,8 @@ def main():
     p.add_argument('--target-list', default=','.join(FAMILY_SRC))
     p.add_argument('--enable-gtk',    dest='gtk',  action='store_true',  default=False)
     p.add_argument('--disable-gtk',   dest='gtk',  action='store_false')
+    p.add_argument('--enable-modules',  dest='modules', action='store_true', default=False)
+    p.add_argument('--disable-modules', dest='modules', action='store_false')
     p.add_argument('--enable-sdl',    dest='sdl',  action='store_true',  default=True)
     p.add_argument('--disable-sdl',   dest='sdl',  action='store_false')
     p.add_argument('--enable-ttf',    dest='ttf',  action='store_true',  default=True)
@@ -1170,10 +1220,10 @@ def main():
     have_alsa  = False
     alsa_cflags = []
     alsa_libs   = []
-    if 'mos' in targets and not on_windows and not args.static:
+    if not on_windows and not on_mac and not args.static:
         cf = pkg('alsa', '--cflags', *pkg_flags)
         lf = pkg('alsa', '--libs',   *pkg_flags)
-        if check('ALSA (MIDI out)', lf):
+        if check('ALSA (audio fallback, MIDI out)', lf):
             have_alsa   = True
             alsa_cflags = cf or []
             alsa_libs   = lf + ['-lm']
@@ -1330,8 +1380,17 @@ def main():
                 'third_party/86box/v6.0/src/include', build_dir]
     inc_flags = ' '.join(f'-I{d}' for d in inc_dirs)
 
+    # --enable-modules: the GTK UI, and off macOS the SDL one, as
+    # gemu-module-*.so (core/include/gemu/module.h)
+    use_modules = args.modules and not on_windows and (want_gtk or have_caca or not on_mac)
+    if args.modules and not use_modules:
+        print('  (--enable-modules: only on Linux, the BSDs or (with GTK or libcaca) macOS - ignored)')
+    use_sdl_module = use_modules and not on_mac
+
     defs_list = [f'HAVE_{t.upper()}' for t in targets]
     if want_gtk:   defs_list.append('GEMU_GTK')
+    if use_modules: defs_list.append('GEMU_MODULES')
+    if use_sdl_module: defs_list.append('GEMU_SDL_MODULE')
     if on_windows: defs_list.append('GEMU_NO_CURSES')
     if have_ttf:   defs_list.append('HAVE_TTF')
     if have_alsa:    defs_list.append('HAVE_ALSA')
@@ -1364,22 +1423,34 @@ def main():
         unified_cflags = unified_cflags.replace('-Dmain=SDL_main', '')
         unified_cflags += ' -DSDL_MAIN_HANDLED'
 
-    ld_parts = [base_ldflags] + sdl2_libs + crypto_libs + ['-lm']
-    if have_sdl_image: ld_parts += sdl_image_libs
+    # SDL's libraries and what only the SDL windows use: the "sdl" and
+    # "sdl-FAMILY" modules' with --enable-modules (Linux, the BSDs), where
+    # the programs load libSDL2 (and SDL2_ttf) at run time
+    # (core/src/sdl_shim.c); the tests link them still
+    sdl_ui_libs = sdl2_libs + (sdl_image_libs if have_sdl_image else [])
+    rob_libs = (assimp_libs + gl_libs + ['-lepoxy', '-lm']
+                if have_rob and not on_windows and 'mos' in targets else [])
+    sdl_fam_libs = sdl2_libs + rob_libs
+    mos_ttf_libs = ttf_libs if have_ttf and 'mos' in targets else []
+    sdl_link = not use_sdl_module
+    ld_parts = [base_ldflags] + (sdl2_libs if sdl_link else []) + crypto_libs + ['-lm']
+    if have_sdl_image and sdl_link: ld_parts += sdl_image_libs
     if have_libzip:    ld_parts += libzip_libs
     if have_slirp:     ld_parts += slirp_libs
-    if want_gtk:  ld_parts += gtk_libs + epoxy_libs
-    if have_caca: ld_parts += caca_libs
+    if want_gtk and not use_modules:
+        ld_parts += gtk_libs + epoxy_libs
+    if use_modules and not on_mac:
+        ld_parts += ['-ldl']        # dlopen (in libc itself from glibc 2.34)
+    if have_alsa: ld_parts += alsa_libs   # audio_out.c's fallback; NES MIDI
+    if have_caca:
+        if not use_modules: ld_parts += caca_libs   # else the "curses" module's
     elif have_curses: ld_parts += curses_flags
     if 'mos' in targets:
         if have_ttf:
-            ld_parts += ttf_libs
+            if sdl_link: ld_parts += ttf_libs
         elif not on_windows and have_libutil:
             ld_parts += ['-lutil']
-        if have_alsa:
-            ld_parts += alsa_libs
-        if have_rob and not on_windows:
-            ld_parts += assimp_libs + gl_libs + ['-lepoxy', '-lm']
+        if sdl_link: ld_parts += rob_libs
         if have_lua:
             ld_parts += lua_libs
     if on_mac:
@@ -1441,6 +1512,7 @@ def main():
             unified_cflags += ' -DGEMU_DELAY_WS2'
         ld_parts = [p for p in ld_parts if p != '-lSDL2main']
     ldflags = ' '.join(ld_parts)
+    test_ldflags = ldflags if sdl_link else ' '.join(ld_parts + sdl_ui_libs + mos_ttf_libs + rob_libs)
 
     # ── Collect source files ──────────────────────────────────────────────────
 
@@ -1458,7 +1530,9 @@ def main():
 
         for src in CORE_SRC:
             add(src)
-        if have_caca:
+        for src in CORE_SRC_SDL_SHIM if use_sdl_module else CORE_SRC_SDL:
+            add(src)
+        if have_caca and not use_modules:
             for src in CORE_SRC_CACA:
                 add(src)
         if on_windows:
@@ -1467,14 +1541,17 @@ def main():
         if on_mac:
             for src in CORE_SRC_MAC:
                 add(src)
-        if want_gtk:
+        if want_gtk and not use_modules:
             for src in CORE_SRC_GTK:
                 add(src)
 
         for tname in fams:
             for src in FAMILY_SRC[tname]:
                 add(src)
-            if want_gtk:
+            if not use_sdl_module:
+                for src in FAMILY_SRC_SDL.get(tname, []):
+                    add(src)
+            if want_gtk and not use_modules:
                 for src in FAMILY_SRC_GTK.get(tname, []):
                     add(src)
             if have_alsa:
@@ -1487,8 +1564,11 @@ def main():
                 for src in FAMILY_SRC_NOMIDI.get(tname, []):
                     add(src)
             if have_rob:
-                for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB).get(tname, []):
+                for src in FAMILY_SRC_ROB.get(tname, []):
                     add(src)
+                if on_windows or not use_sdl_module:
+                    for src in (FAMILY_SRC_ROB_WIN32 if on_windows else FAMILY_SRC_ROB_SDL).get(tname, []):
+                        add(src)
             if have_lua:
                 for src in FAMILY_SRC_LUA.get(tname, []):
                     add(src)
@@ -1507,6 +1587,9 @@ def main():
         f'',
         f'CC          = {args.cc}',
         f'CFLAGS_BASE = {base_cflags}',
+        # run-time modules: position-independent, without LTO (their own
+        # calls into the program are the export list's, gemu/module.h)
+        f'CFLAGS_MODULE = {base_cflags.replace(" -flto", "")} -fPIC',
         f'',
         '# Compile a C file; deps tracked via GCC depfile.',
         'rule cc',
@@ -1660,6 +1743,65 @@ def main():
         lines.append(f'  LDFLAGS = {link_flags}')
         return [binary] + out
 
+    # --enable-modules: gemu-module-NAME.so in BINDIR (core/include/gemu/module.h)
+    # - "gtk" (every core's window, menus, dialogs), "gtk-manager" (the
+    # launcher's Machine Manager; macOS has its own, linked in) and
+    # "gtk-FAMILY" (a family's tool windows).  Each carries the build's
+    # stamp (BUILD/generated/module_stamp.h) and calls the program's own
+    # functions: the programs export just those, the list of what the
+    # modules' objects leave undefined (macOS: every global, -export_dynamic,
+    # or LTO would drop the ones only the modules use).
+    module_bins = []
+    if use_modules:
+        stamp_src = f'{orig_args} {git_describe()}'
+        stamp = hashlib.sha256(stamp_src.encode()).hexdigest()[:16]
+        write_if_changed(os.path.join(build_dir, 'generated', 'module_stamp.h'),
+                         '/* generated by configure: the build run-time modules must match */\n'
+                         f'#define GEMU_MODULE_STAMP "{stamp}"\n')
+        gtk_ld = gtk_libs + epoxy_libs
+        mods = {}       # name: (sources, libraries)
+        if want_gtk:
+            mods['gtk'] = ([x for x in CORE_SRC_GTK if x not in MANAGER_SRC], gtk_ld)
+            if not on_mac:
+                mods['gtk-manager'] = (['core/src/machine_manager_gtk.c'], gtk_ld)
+            for fam in targets:
+                if FAMILY_SRC_GTK.get(fam):
+                    mods[f'gtk-{fam}'] = (FAMILY_SRC_GTK[fam], gtk_ld)
+        if have_caca:
+            mods['curses'] = (CORE_SRC_CACA, caca_libs)
+        if use_sdl_module:
+            mods['sdl'] = (CORE_SRC_SDL, sdl_ui_libs)
+            for fam in targets:
+                fsrcs = FAMILY_SRC_SDL.get(fam, []) + (FAMILY_SRC_ROB_SDL.get(fam, []) if have_rob else [])
+                if fsrcs:
+                    mods[f'sdl-{fam}'] = (fsrcs, sdl_fam_libs if fam == 'mos' else sdl2_libs)
+        mod_cflags = unified_cflags.replace('$CFLAGS_BASE', '$CFLAGS_MODULE')
+        lines.append('rule modlink')
+        lines.append(f'  command = $CC -shared -o $out $in $LDFLAGS')
+        lines.append('  description = LINK $out')
+        lines.append('rule modsyms')
+        lines.append("  command = nm -u -P $in | awk '$$2 == \"U\" { print \"  \" $$1 \";\" }' "
+                     "| sort -u > $out.tmp && { echo '{'; cat $out.tmp; echo '};'; } > $out && rm -f $out.tmp")
+        lines.append('  description = EXPORTS $out')
+        mod_objs = []
+        for name, (msrcs, mlibs) in mods.items():
+            objs = [cc(src, f'{build_dir}/module/{src.rsplit(".", 1)[0]}.o', mod_cflags)
+                    for src in msrcs + ['core/src/module_stamp.c']]
+            mod_objs += [o for o in objs if o not in mod_objs]
+            out = f'{bin_dir}/gemu-module-{name}.so'
+            lines.append(f'build {out}: modlink {" ".join(objs)}')
+            lines.append('  LDFLAGS = ' + ' '.join(['-pthread'] + mlibs
+                                                    + (['-undefined dynamic_lookup'] if on_mac else [])))
+            module_bins.append(out)
+        if on_mac:
+            ldflags_exports = '-Wl,-export_dynamic'
+        else:
+            syms = f'{build_dir}/module/exports.list'
+            lines.append(f'build {syms}: modsyms {" ".join(mod_objs)}')
+            ldflags_exports = f'-Wl,--dynamic-list={syms}'
+            res_link += f' | {syms}'
+        lines.append('build modules: phony ' + ' '.join(module_bins))
+
     # a core links the libraries of every family (they're probed once);
     # the ones it doesn't use stay out of its list of needed libraries
     if on_mac:
@@ -1668,6 +1810,8 @@ def main():
         prog_ldflags = ldflags
     else:
         prog_ldflags = f'-Wl,--as-needed {ldflags}'
+    if use_modules:
+        prog_ldflags += f' {ldflags_exports}'
     # a Windows linker writes gemu.exe whatever it is told; name it so, or
     # ninja would relink every time
     main_programs = programs(build_dir, '', prog_ldflags, bin_dir,
@@ -1827,7 +1971,7 @@ def main():
             drop = {main_obj} | {obj_of[s] for s in t.get('replaces', [])}
             objs = [test_obj] + [o for o in all_objs if o not in drop]
         lines.append(f'build {exe}: link {" ".join(objs)}')
-        lines.append(f'  LDFLAGS = {ldflags}')
+        lines.append(f'  LDFLAGS = {test_ldflags}')
         if big_link_pool and t['kind'] != 'device':
             lines.append('  pool = big_link')
         lines.append(f'build test-{name}: phony {exe}')
@@ -1837,6 +1981,7 @@ def main():
     lines.append(f'build check: run_tests {" ".join(test_exes)}')
     lines.append('')
     lines.append(f'default {" ".join(main_programs)} {img_binary}'
+                 + ''.join(f' {m}' for m in module_bins)
                  + (f' {" ".join(crtdll_programs)} {img_crtdll_binary}' if args.crtdll else ''))
     lines.append('')
 
@@ -1865,9 +2010,16 @@ def main():
     print(f'  Window icon: {"yes (gemu.exe resource)" if win_res else "yes (SDL2_image)" if have_sdl_image else "no"}')
     print(f'  -rom *.zip  : {"yes (libzip)" if have_libzip else "no"}')
     print(f'  -netdev user: {"yes (libslirp)" if have_slirp else "no"}')
-    print(f'  GTK 3     : {"yes" if want_gtk else "no"}')
-    print(f'  libcaca   : {"yes (enhanced terminal)" if have_caca else "no"}')
+    print(f'  GTK 3     : {"yes" if want_gtk else "no"}'
+          + (' (as run-time modules)' if want_gtk and use_modules else ''))
+    if use_sdl_module:
+        print('  SDL 2     : as run-time modules (the programs load libSDL2 when it\'s there)')
+    if use_modules:
+        print('  modules   : ' + ', '.join(os.path.basename(m) for m in module_bins))
+    print(f'  libcaca   : {"yes (enhanced terminal" + (", as a run-time module)" if use_modules else ")") if have_caca else "no"}')
     print(f'  ncursesw  : {"yes" if have_curses else ("n/a (libcaca used)" if have_caca else "no")}')
+    if not on_windows and not on_mac:
+        print(f'  ALSA audio: {"yes (when SDL audio fails)" if have_alsa else "no"}')
     if 'mos' in targets:
         if have_winmidi:
             print( '  MIDI out  : yes (WinMM, else the built-in synth)')

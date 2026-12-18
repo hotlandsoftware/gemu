@@ -1,3 +1,4 @@
+#include "gemu/module.h"
 #include "gemu/args.h"
 #include "gemu/net.h"
 #include "gemu/gemu.h"
@@ -303,7 +304,13 @@ static void list_devices(const char *kind, const GemuDevDesc *devs, int n) {
  * the family takes it), else the platform's own window. */
 static GemuDisplayType default_display(unsigned mask) {
 #ifdef GEMU_GTK
-    if (mask & GEMU_DISP_F(GEMU_DISPLAY_GTK)) return GEMU_DISPLAY_GTK;
+    /* (with --enable-modules, only once GTK's module is installed) */
+    if ((mask & GEMU_DISP_F(GEMU_DISPLAY_GTK))
+#  ifdef GEMU_MODULES
+        && gemu_module_load("gtk", false)
+#  endif
+       )
+        return GEMU_DISPLAY_GTK;
 #else
     (void)mask;
 #endif
@@ -319,9 +326,12 @@ static const char *display_name(GemuDisplayType type) {
 /* The display to use for `type`: itself if its window can open here, else
  * - GTK or SDL missing, or no display server - the platform's own window
  * (it goes wherever SDL's does, display_mask()), else none, said on stderr.
- * Machines only ever see the one that works, so their tool windows (hex
- * editor, Game Genie) match it. */
-static GemuDisplayType usable_display(GemuDisplayType type) {
+ * With SDL's window a module (Linux, the BSDs), there's none of the
+ * platform's: after SDL's, GTK's, then the terminal, of those in `mask`
+ * (the machine's).  Machines only ever see the one that works, so their
+ * tool windows (hex editor, Game Genie) match it. */
+static GemuDisplayType usable_display(GemuDisplayType type, unsigned mask) {
+    (void)mask;
     while (!gemu_display_available(type)) {
         GemuDisplayType next = GEMU_DISPLAY_NONE;
         if (type == GEMU_DISPLAY_GTK)
@@ -329,6 +339,13 @@ static GemuDisplayType usable_display(GemuDisplayType type) {
 #ifdef _WIN32
         else if (type == GEMU_DISPLAY_SDL)
             next = GEMU_DISPLAY_WIN32;
+#elif defined(GEMU_SDL_MODULE)
+        else if (type == GEMU_DISPLAY_SDL) {
+            if ((mask & GEMU_DISP_F(GEMU_DISPLAY_GTK)) && gemu_display_available(GEMU_DISPLAY_GTK))
+                next = GEMU_DISPLAY_GTK;
+            else if (mask & GEMU_DISP_F(GEMU_DISPLAY_CURSES))
+                next = GEMU_DISPLAY_CURSES;
+        }
 #endif
         fprintf(stderr, "gemu: the %s display can't be opened here; using %s\n",
                 display_name(type), next == GEMU_DISPLAY_NONE ? "no display" : display_name(next));
@@ -792,7 +809,7 @@ bool gemu_args_parse(int argc, char **argv,
     if (out->display_type == GEMU_DISPLAY_SDL && !out->display_explicit)
         out->display_type = default_display(display_mask(def->display_mask));
 
-    out->display_type = usable_display(out->display_type);
+    out->display_type = usable_display(out->display_type, display_mask(def->display_mask));
 
     /* -display curses owns the terminal: its keys come from stdin and its
      * picture fills the screen, so a monitor there would take keystrokes

@@ -49,6 +49,63 @@ jobs:
           path: gemu-linux-x86_64.tar.gz
           retention-days: 7
 
+  # The same, with the user interfaces as run-time modules (configure
+  # --enable-modules, core/include/gemu/module.h): the programs start
+  # with none of GTK, SDL or libcaca installed, and each display works once
+  # its library is there - gemu-module-gtk*.so (GTK 3), gemu-module-sdl*.so
+  # (SDL2; audio and gamepads use SDL2 too when it's installed, else audio
+  # plays through ALSA), gemu-module-curses.so (libcaca; -display curses
+  # itself needs nothing).  A module that's deleted is just not offered.
+  build-linux-modules:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc make ninja-build python3 \
+            libsdl2-dev libsdl2-ttf-dev libsdl2-image-dev libncurses-dev \
+            libgtk-3-dev libepoxy-dev libcaca-dev libasound2-dev \
+            libassimp-dev libgl-dev
+
+      - name: Configure
+        run: ./configure --enable-gtk --enable-modules --target-list="chip8,mos,rca,ia64,x86,mitsu,other,z80,engine"
+
+      - name: Build
+        run: ninja
+
+      - name: Unit tests
+        run: ninja check
+
+      - name: Programs need no UI library
+        # what the modules are for: only they may name GTK, SDL or libcaca
+        run: |
+          bad=0
+          for f in bin/gemu bin/gemu-img bin/gemu-core-*; do
+            libs=$(readelf -d "$f" | grep NEEDED | grep -oE 'lib(gtk|gdk|SDL2|caca|assimp|GL|epoxy)[^]]*' || true)
+            if [ -n "$libs" ]; then echo "$f needs: $libs"; bad=1; fi
+          done
+          ls bin/gemu-module-*.so
+          exit $bad
+
+      - name: Package
+        # as gemu-linux-x86_64.tar.gz, with the modules beside the programs
+        # (where gemu looks for them first)
+        run: >-
+          tar czf gemu-linux-modules-x86_64.tar.gz -C bin gemu gemu-img
+          $(cd bin && echo gemu-core-* gemu-module-*.so)
+          -C .. mdl/rob/ROB.gltf mdl/rob/ROB.bin
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemu-linux-modules-x86_64
+          path: gemu-linux-modules-x86_64.tar.gz
+          retention-days: 7
+
   # The same build against musl, in Alpine (whose C library it is): for
   # Alpine, Void (musl), Chimera, postmarketOS...  Linked to the system's
   # libraries like the glibc one, so it runs where musl and SDL2 are
@@ -371,7 +428,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686, build-windows-i486-crtdll, build-macos]
+    needs: [build-linux, build-linux-modules, build-linux-musl, build-windows, build-windows-i686, build-windows-i486-crtdll, build-macos]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -379,6 +436,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: gemu-linux-x86_64
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gemu-linux-modules-x86_64
           path: .
 
       - uses: actions/download-artifact@v4
@@ -419,6 +481,7 @@ jobs:
           body: "NIGHTLY BUILD OF GEMU, THIS IS UNSTABLE!"
           files: |
             gemu-linux-x86_64.tar.gz
+            gemu-linux-modules-x86_64.tar.gz
             gemu-linux-musl-x86_64.tar.gz
             gemu-windows-x86_64.zip
             gemu-windows-i686.zip

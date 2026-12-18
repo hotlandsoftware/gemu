@@ -2,7 +2,11 @@
  *
  * One producer (the emulator thread, gemu_audio_queue) and one consumer
  * (SDL's audio callback) share a ring with free-running indices, so
- * neither ever waits for the other. */
+ * neither ever waits for the other.
+ *
+ * Linux with ALSA, when SDL's audio won't start (no SDL module with
+ * --enable-modules, or no SDL audio driver): a thread of our own runs the
+ * same callback and writes what it makes to ALSA's default device. */
 #include "gemu/audio_out.h"
 #include <SDL2/SDL.h>
 #include <stdatomic.h>
@@ -20,6 +24,14 @@
 #define WO(a) ((GemuWaveOut *)(a))
 #endif
 
+#if defined(HAVE_ALSA) && !defined(_WIN32)
+#  define GEMU_AUDIO_ALSA
+#  include <alsa/asoundlib.h>
+#  include <pthread.h>
+#  define ALSA_PERIOD 256          /* frames per write */
+#  define ALSA_LATENCY_US 40000    /* the device's own buffer */
+#endif
+
 #define RING (1u << 15)   /* samples: 0.7 s at 44.1 kHz, far above any run loop's queue */
 
 struct GemuAudioOut {
@@ -34,6 +46,12 @@ struct GemuAudioOut {
     float             gain;            /* the stream's share of the mix: 0 after an underrun, ramping to 1 */
     float             fade, ramp;      /* per-sample decay and ramp step */
     bool              starved;
+#ifdef GEMU_AUDIO_ALSA
+    snd_pcm_t        *pcm;             /* non-NULL: ALSA, not SDL */
+    pthread_t         thread;
+    pthread_mutex_t   lock;            /* the callback's state, as SDL_LockAudioDevice */
+    atomic_bool       stop;
+#endif
 };
 
 static atomic_uint all_underruns;     /* every device's, for GEMU_STATS */
@@ -76,6 +94,55 @@ static void callback(void *ud, Uint8 *stream, int len) {
     atomic_store_explicit(&a->r, r, memory_order_release);
 }
 
+#ifdef GEMU_AUDIO_ALSA
+static void *alsa_thread(void *ud) {
+    GemuAudioOut *a = ud;
+    float buf[ALSA_PERIOD * 2];
+    while (!atomic_load(&a->stop)) {
+        pthread_mutex_lock(&a->lock);
+        callback(a, (Uint8 *)buf, (int)(ALSA_PERIOD * a->channels * sizeof(float)));
+        pthread_mutex_unlock(&a->lock);
+        snd_pcm_sframes_t r = snd_pcm_writei(a->pcm, buf, ALSA_PERIOD);
+        if (r < 0 && snd_pcm_recover(a->pcm, (int)r, 1) < 0)
+            break;
+    }
+    return NULL;
+}
+
+/* ALSA's default device for a (its callback state set), or false. */
+static bool alsa_open(GemuAudioOut *a, const char *who, int rate) {
+    snd_pcm_t *pcm = NULL;
+    int e = snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
+    if (e < 0) pcm = NULL;
+    else e = snd_pcm_set_params(pcm, SND_PCM_FORMAT_FLOAT, SND_PCM_ACCESS_RW_INTERLEAVED,
+                                (unsigned)a->channels, (unsigned)rate, 1, ALSA_LATENCY_US);
+    if (e < 0) {
+        fprintf(stderr, "%s: no audio (SDL: %s; ALSA: %s)\n", who, SDL_GetError(), snd_strerror(e));
+        if (pcm) snd_pcm_close(pcm);
+        return false;
+    }
+    a->pcm = pcm;
+    pthread_mutex_init(&a->lock, NULL);
+    atomic_init(&a->stop, false);
+    if (pthread_create(&a->thread, NULL, alsa_thread, a) != 0) {
+        fprintf(stderr, "%s: no audio (no thread for ALSA)\n", who);
+        pthread_mutex_destroy(&a->lock);
+        snd_pcm_close(pcm);
+        a->pcm = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void alsa_close(GemuAudioOut *a) {
+    atomic_store(&a->stop, true);
+    pthread_join(a->thread, NULL);
+    snd_pcm_drop(a->pcm);
+    snd_pcm_close(a->pcm);
+    pthread_mutex_destroy(&a->lock);
+}
+#endif
+
 GemuAudioOut *gemu_audio_open(const char *who, int rate) {
     return gemu_audio_open_channels(who, rate, 1);
 }
@@ -85,26 +152,35 @@ GemuAudioOut *gemu_audio_open_channels(const char *who, int rate, unsigned chann
 #ifdef GEMU_DELAY_SDL
     if (WAVEOUT()) return (GemuAudioOut *)gemu_waveout_open(who, rate, channels);
 #endif
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
-        fprintf(stderr, "%s: SDL audio init failed: %s\n", who, SDL_GetError());
-        return NULL;
-    }
     GemuAudioOut *a = calloc(1, sizeof(*a));
-    if (!a) { SDL_QuitSubSystem(SDL_INIT_AUDIO); return NULL; }
+    if (!a) return NULL;
     a->channels = channels;
     /* Fade with a ~3 ms time constant; crossfade back in over ~2 ms. */
     a->fade = 1.0f - 1.0f / (0.003f * (float)rate);
     a->ramp = 1.0f / (0.002f * (float)rate);
     a->starved = true;   /* the start isn't an underrun; it ramps in like one */
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+#ifdef GEMU_AUDIO_ALSA
+        if (alsa_open(a, who, rate)) return a;
+#else
+        fprintf(stderr, "%s: SDL audio init failed: %s\n", who, SDL_GetError());
+#endif
+        free(a);
+        return NULL;
+    }
     SDL_AudioSpec want = {
         .freq = rate, .format = AUDIO_F32SYS, .channels = channels, .samples = 512,
         .callback = callback, .userdata = a,
     }, have;
     a->dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (!a->dev) {
-        fprintf(stderr, "%s: SDL_OpenAudioDevice failed: %s\n", who, SDL_GetError());
-        free(a);
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
+#ifdef GEMU_AUDIO_ALSA
+        if (alsa_open(a, who, rate)) return a;
+#else
+        fprintf(stderr, "%s: SDL_OpenAudioDevice failed: %s\n", who, SDL_GetError());
+#endif
+        free(a);
         return NULL;
     }
     SDL_PauseAudioDevice(a->dev, 0);
@@ -116,6 +192,9 @@ void gemu_audio_close(GemuAudioOut *a) {
 #ifdef GEMU_DELAY_SDL
     if (WAVEOUT()) { gemu_waveout_close(WO(a)); return; }
 #endif
+#ifdef GEMU_AUDIO_ALSA
+    if (a->pcm) { alsa_close(a); free(a); return; }
+#endif
     SDL_CloseAudioDevice(a->dev);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     free(a);
@@ -126,11 +205,19 @@ void gemu_audio_flush(GemuAudioOut *a) {
 #ifdef GEMU_DELAY_SDL
     if (WAVEOUT()) { gemu_waveout_flush(WO(a)); return; }
 #endif
+#ifdef GEMU_AUDIO_ALSA
+    if (a->pcm) pthread_mutex_lock(&a->lock);
+    else
+#endif
     SDL_LockAudioDevice(a->dev);
     atomic_store(&a->r, 0);
     atomic_store(&a->w, 0);
     a->last[0] = a->last[1] = a->tail[0] = a->tail[1] = a->gain = 0;
     a->starved = true;
+#ifdef GEMU_AUDIO_ALSA
+    if (a->pcm) pthread_mutex_unlock(&a->lock);
+    else
+#endif
     SDL_UnlockAudioDevice(a->dev);
 }
 

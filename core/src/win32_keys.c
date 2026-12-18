@@ -1,13 +1,20 @@
 /*
  * win32_keys.c - SDL2's key names for SDL's key codes, the keys the Win32
  * window (gemu_display_win32.c) reports: gemu_win32_key_from_name() and
- * gemu_win32_key_name() (gemu/video_win32.h) do what SDL_GetKeyFromName()
+ * gemu_win32_key_name() (gemu/key_names.h) do what SDL_GetKeyFromName()
  * and SDL_GetKeyName() do, so key names in machines' action tables and in
  * gemu.ini mean the same as with SDL, and the window needs no SDL2.dll.
+ * Plain C: --enable-modules builds use it too, for when libSDL2 is missing
+ * (sdl_shim.c).
  */
-#include "gemu/video_win32.h"
+#include "gemu/key_names.h"
 #include <SDL2/SDL.h>        /* SDLK_* only */
 #include <string.h>
+#ifdef _WIN32
+#  include "gemu/video_win32.h"
+#else
+#  include <strings.h>       /* strcasecmp */
+#endif
 
 static const struct { SDL_Keycode key; const char *name; } key_names[] = {
     { SDLK_RETURN, "Return" },        { SDLK_ESCAPE, "Escape" },
@@ -65,6 +72,7 @@ const char *gemu_win32_key_name(int32_t key) {
     return "";
 }
 
+#ifdef _WIN32
 /* ── Windows virtual keys → SDL key codes ────────────────────────────────── */
 
 int32_t gemu_win32_key_from_vk(WPARAM vk, LPARAM lp) {
@@ -121,3 +129,4 @@ int32_t gemu_win32_key_from_vk(WPARAM vk, LPARAM lp) {
     }
     return SDLK_UNKNOWN;
 }
+#endif /* _WIN32 */

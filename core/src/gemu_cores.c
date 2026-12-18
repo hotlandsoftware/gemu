@@ -63,6 +63,16 @@ static char *self_path(void) {
     return NULL;        /* found on PATH: the PATH search below finds the cores too */
 }
 
+char *gemu_self_dir(void) {
+    char *self = self_path();
+    if (!self) return NULL;
+    char *end = self + strlen(self);
+    while (end > self && !is_sep(end[-1])) end--;
+    if (end == self) { free(self); return NULL; }
+    *end = '\0';
+    return self;
+}
+
 /* dir/name if it can be run (malloc'd), else NULL */
 static char *try_in(const char *dir, size_t dlen, const char *name) {
     size_t nlen = strlen(name);

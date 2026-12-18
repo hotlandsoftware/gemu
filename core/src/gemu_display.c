@@ -6,6 +6,7 @@
 #include "gemu/audio_out.h"
 #include "gemu/dev/scheduler.h"
 #include "gemu/monitor_vc.h"
+#include "gemu/module.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -329,8 +330,11 @@ static void stats_init(GemuDisplay *d);
 static GemuDisplay *create_backend(GemuDisplayType type,
                                    const GemuDisplayConfig *cfg) {
     switch (type) {
-    case GEMU_DISPLAY_SDL:
-        return gemu_display_sdl_create(cfg);
+    case GEMU_DISPLAY_SDL: {
+        GemuDisplay *(*create)(const GemuDisplayConfig *) =
+            GEMU_SDL_FN("sdl", gemu_display_sdl_create);
+        return create ? create(cfg) : NULL;
+    }
 #ifdef __APPLE__
     case GEMU_DISPLAY_MAC:
         return gemu_display_mac_create(cfg);
@@ -340,24 +344,33 @@ static GemuDisplay *create_backend(GemuDisplayType type,
         return gemu_display_win32_create(cfg);
 #endif
 #ifdef GEMU_GTK
-    case GEMU_DISPLAY_GTK:
-        return gemu_display_gtk_create(cfg);
+    case GEMU_DISPLAY_GTK: {
+        GemuDisplay *(*create)(const GemuDisplayConfig *) =
+            GEMU_MODULE_FN("gtk", gemu_display_gtk_create);
+        return create ? create(cfg) : NULL;
+    }
 #endif
     case GEMU_DISPLAY_CURSES: {
 #ifndef _WIN32
         /* Default: built-in ANSI truecolor half-block renderer (pixterm
          * style).  GEMU_CURSES=caca selects the legacy libcaca dither, and
-         * text-terminal machines keep their plain selectable-text path. */
+         * text-terminal machines keep their plain selectable-text path
+         * (libcaca's: the "curses" module with --enable-modules). */
         const char *env = getenv("GEMU_CURSES");
         bool want_caca = env && strcmp(env, "caca") == 0;
         if (!cfg->terminal_text && !want_caca)
             return gemu_display_term_create(cfg);
 #endif
 #ifdef HAVE_CACA
-        return gemu_display_caca_create(cfg);
-#else
-        return NULL;
+        GemuDisplay *(*caca)(const GemuDisplayConfig *) =
+            GEMU_MODULE_FN("curses", gemu_display_caca_create);
+        if (caca) return caca(cfg);
 #endif
+#ifndef _WIN32
+        if (!cfg->terminal_text)   /* GEMU_CURSES=caca without libcaca */
+            return gemu_display_term_create(cfg);
+#endif
+        return NULL;
     }
     default:
         return NULL;
@@ -373,10 +386,16 @@ bool gemu_display_available(GemuDisplayType type) {
 #ifdef __APPLE__
     case GEMU_DISPLAY_MAC:       /* SDL's window, with the macOS menu bar */
 #endif
-        return gemu_display_sdl_available();
+    {
+        bool (*available)(void) = GEMU_SDL_FN("sdl", gemu_display_sdl_available);
+        return available && available();
+    }
     case GEMU_DISPLAY_GTK:
 #ifdef GEMU_GTK
-        return gemu_display_gtk_available();
+    {
+        bool (*available)(void) = GEMU_MODULE_FN("gtk", gemu_display_gtk_available);
+        return available && available();
+    }
 #else
         return false;
 #endif
@@ -387,8 +406,10 @@ bool gemu_display_available(GemuDisplayType type) {
 
 GemuDisplay *gemu_display_create(GemuDisplayType type,
                                  const GemuDisplayConfig *cfg) {
+#ifdef _WIN32
     if (type == GEMU_DISPLAY_SDL && gemu_sdl_dll_missing(true))
         type = GEMU_DISPLAY_WIN32;                                 /* SDL2.dll is missing */
+#endif
     GemuDisplay *d = type == GEMU_DISPLAY_NONE ? NULL : create_backend(type, cfg);
     if (d) {
         d->type = type;

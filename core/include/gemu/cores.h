@@ -15,6 +15,9 @@ void gemu_cores_init(const char *argv0);
 
 /* The installed core of family, as a path to run (malloc'd), or NULL. */
 char *gemu_core_path(const char *family);
+/* The folder this program is in, with its trailing separator (malloc'd),
+ * or NULL when that can't be told. */
+char *gemu_self_dir(void);
 
 /* The name a core goes by here, for messages: "gemu-core-mos", or
  * "GCMOS.EXE" beside a crtdll launcher. */

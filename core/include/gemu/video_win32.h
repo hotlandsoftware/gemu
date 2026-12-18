@@ -72,13 +72,7 @@ int  gemu_video_win32_height(const GemuVideoWin32 *v);
  * out[n], always terminated. */
 void gemu_win32_utf16(const char *s, wchar_t *out, int n);
 
-/* SDL2's key names (SDL_GetKeyFromName / SDL_GetKeyName, core/src/win32_keys.c)
- * for the keys the Win32 window reports, with SDL's key codes (SDLK_*), so a
- * key name in a machine's action table or in gemu.ini means the same key in
- * every window, without SDL.  An unknown name gives 0 (SDLK_UNKNOWN); a key
- * without a name gives "". */
-int32_t     gemu_win32_key_from_name(const char *name);
-const char *gemu_win32_key_name(int32_t key);
+#include "gemu/key_names.h"   /* gemu_win32_key_from_name(), gemu_win32_key_name() */
 /* The key a WM_KEYDOWN / WM_KEYUP (wParam, lParam) is for, as an SDL key code;
  * 0 for keys with none. */
 int32_t     gemu_win32_key_from_vk(WPARAM vk, LPARAM lp);

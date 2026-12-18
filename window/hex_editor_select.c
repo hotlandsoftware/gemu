@@ -3,6 +3,7 @@
  * hex_editor.h) behind the one API the machines call.
  */
 #include "hex_editor.h"
+#include "gemu/module.h"
 #include <stdlib.h>
 
 struct HexEditor {
@@ -15,15 +16,24 @@ struct HexEditor {
     void (*set_region)(void *, int, uint8_t *, size_t, bool);
 };
 
+/* An implementation's function: GTK's is in the "gtk-mos" module with
+ * --enable-modules, SDL's in "sdl-mos" (Linux; gemu/module.h); only called
+ * once its create worked. */
+#define HE_FN_gtk(f)   GEMU_MODULE_FN("gtk-mos", f)
+#define HE_FN_win32(f) (&f)
+#define HE_FN_sdl(f)   GEMU_SDL_FN("sdl-mos", f)
+#define HE_FN(prefix, f) HE_FN_##prefix(f)
+
 /* typed wrappers, so no function pointer is called through the wrong type */
 #define WRAP(prefix, Type)                                                                 \
-    static void prefix##_destroy(void *p)          { hex_editor_##prefix##_destroy(p); }    \
-    static void prefix##_show(void *p)             { hex_editor_##prefix##_show(p); }       \
-    static void prefix##_hide(void *p)             { hex_editor_##prefix##_hide(p); }       \
-    static bool prefix##_is_visible(const void *p) { return hex_editor_##prefix##_is_visible(p); } \
-    static void prefix##_refresh(void *p)          { hex_editor_##prefix##_refresh(p); }    \
+    static void prefix##_destroy(void *p)  { HE_FN(prefix, hex_editor_##prefix##_destroy)(p); } \
+    static void prefix##_show(void *p)     { HE_FN(prefix, hex_editor_##prefix##_show)(p); }    \
+    static void prefix##_hide(void *p)     { HE_FN(prefix, hex_editor_##prefix##_hide)(p); }    \
+    static bool prefix##_is_visible(const void *p)                                         \
+        { return HE_FN(prefix, hex_editor_##prefix##_is_visible)(p); }                      \
+    static void prefix##_refresh(void *p)  { HE_FN(prefix, hex_editor_##prefix##_refresh)(p); } \
     static void prefix##_set_region(void *p, int i, uint8_t *d, size_t n, bool ro)          \
-        { hex_editor_##prefix##_set_region(p, i, d, n, ro); }
+        { HE_FN(prefix, hex_editor_##prefix##_set_region)(p, i, d, n, ro); }
 
 #define BIND(he, prefix) do {                                  \
         (he)->destroy = prefix##_destroy; (he)->show = prefix##_show;   \
@@ -46,7 +56,8 @@ HexEditor *hex_editor_create(GemuDisplayType display, const HexRegion *regions, 
     if (!he) return NULL;
 #ifdef GEMU_GTK
     if (display == GEMU_DISPLAY_GTK) {
-        he->impl = hex_editor_gtk_create(regions, n_regions);
+        HexEditorGtk *(*create)(const HexRegion *, int) = HE_FN(gtk, hex_editor_gtk_create);
+        he->impl = create ? create(regions, n_regions) : NULL;
         BIND(he, gtk);
     }
 #endif
@@ -55,7 +66,8 @@ HexEditor *hex_editor_create(GemuDisplayType display, const HexRegion *regions, 
         he->impl = hex_editor_win32_create(regions, n_regions);
         BIND(he, win32);
 #else
-        he->impl = hex_editor_sdl_create(regions, n_regions);
+        HexEditorSdl *(*create)(const HexRegion *, int) = HE_FN(sdl, hex_editor_sdl_create);
+        he->impl = create ? create(regions, n_regions) : NULL;
         BIND(he, sdl);
 #endif
     }

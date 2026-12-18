@@ -327,3 +327,9 @@ void gemu_display_reset_input_bindings_ud(void *d);
  * bindings and the held keys follow.  cfg's tables must stay valid, as at
  * creation. */
 void gemu_display_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg);
+
+#ifdef GEMU_GTK
+/* A yes/no question in a modal GTK message box (gemu_display_gtk.c, in the
+ * "gtk" module with --enable-modules): true for Yes.  For a GTK display. */
+bool gemu_gtk_ask_yes_no(const char *title, const char *question);
+#endif

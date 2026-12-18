@@ -20,6 +20,7 @@
 #if defined(GEMU_GTK) || defined(__APPLE__)
 #include "gemu/machine_manager.h"
 #endif
+#include "gemu/module.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -345,8 +346,15 @@ int main(int argc, char *argv[]) {
         /* No arguments at all: in a graphical session, the Machine Manager
          * (it starts machines in their cores) */
 #if defined(GEMU_GTK) || defined(__APPLE__)
-        if (argc == 1 && gemu_machine_manager_run(prog))
-            return 0;
+        if (argc == 1) {
+#  if defined(GEMU_MODULES) && !defined(__APPLE__)
+            bool (*run)(const char *) = GEMU_MODULE_FN("gtk-manager", gemu_machine_manager_run);
+#  else
+            bool (*run)(const char *) = gemu_machine_manager_run;
+#  endif
+            if (run && run(prog))
+                return 0;
+        }
 #endif
         usage(prog);
         return help ? 0 : 1;

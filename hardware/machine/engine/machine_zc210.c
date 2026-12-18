@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gemu/run.h"
+#include "gemu/module.h"
 
 #define FB_W ZC210_W
 #define FB_H ZC210_H
@@ -544,13 +545,19 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
     if (g_np) {
         gemu_monitor_bind(s->monitor, "netplay", cmd_netplay, s);
 #ifdef GEMU_GTK
-        if (s->display && cfg->display_type == GEMU_DISPLAY_GTK) g_np_dialog = netplay_dialog_gtk_create(g_np);
+        if (s->display && cfg->display_type == GEMU_DISPLAY_GTK) {
+            NetplayDialog *(*create)(Netplay *) = GEMU_MODULE_FN("gtk", netplay_dialog_gtk_create);
+            if (create) g_np_dialog = create(g_np);
+        }
 #endif
 #ifdef _WIN32
         if (gemu_display_type(s->display) == GEMU_DISPLAY_WIN32) g_np_dialog = netplay_dialog_win32_create(g_np);
         else
 #endif
-        if (s->display && gemu_display_is_sdl(cfg->display_type)) g_np_dialog = netplay_dialog_sdl_create(g_np);
+        if (s->display && gemu_display_is_sdl(cfg->display_type)) {
+            NetplayDialog *(*create)(Netplay *) = GEMU_SDL_FN("sdl", netplay_dialog_sdl_create);
+            if (create) g_np_dialog = create(g_np);
+        }
         if (g_np_dialog) {
             gemu_display_add_netplay_item(s->display, "Connect...", np_show, np_offline, s);
             gemu_display_add_netplay_item(s->display, "Lobby...", np_show, np_online, s);
