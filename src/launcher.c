@@ -314,7 +314,7 @@ int main(int argc, char *argv[]) {
     gemu_cores_init(prog);
 
     const char *machine = NULL;
-    bool help = false, dev_list = false, snd_list = false;
+    bool help = false, dev_list = false, snd_list = false, disp_list = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-M") == 0 && i + 1 < argc && !machine)
             machine = argv[i + 1];
@@ -324,6 +324,8 @@ int main(int argc, char *argv[]) {
             dev_list = true;
         else if (i + 1 < argc && !strcmp(argv[i], "-soundhw") && gemu_args_is_help(argv[i + 1]))
             snd_list = true;
+        else if (i + 1 < argc && !strcmp(argv[i], "-display") && gemu_args_is_help(argv[i + 1]))
+            disp_list = true;
     }
     bool machine_list = machine && gemu_args_is_help(machine);
 
@@ -343,6 +345,11 @@ int main(int argc, char *argv[]) {
     if (!machine) {
         if (dev_list) return list_table3("Available devices", devices);
         if (snd_list) return list_table3("Available sound hardware", soundhws);
+        if (disp_list) {
+            gemu_list_displays();
+            printf("\nEach machine takes some of these: gemu -M MACHINE -display ? lists its own.\n");
+            return 0;
+        }
         /* No arguments at all: in a graphical session, the Machine Manager
          * (it starts machines in their cores) */
 #if defined(GEMU_GTK) || defined(__APPLE__)

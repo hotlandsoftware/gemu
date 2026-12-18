@@ -32,6 +32,9 @@ typedef struct {
  */
 void gemu_print_table (const char *heading, const GemuDevDesc  *devs, int n);
 void gemu_print_table3(const char *heading, const GemuDevDesc3 *devs, int n);
+/* Every display backend this build has, marked as `-display ?` marks them
+ * (gemu -display ? without -M) */
+void gemu_list_displays(void);
 /* the general usage text (stderr), for "Usage: PROG -M <machine> ..." */
 void gemu_print_usage(const char *prog);
 /* An option value asking for the list of choices: "?" or "help" (QEMU's

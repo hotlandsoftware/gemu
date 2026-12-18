@@ -354,22 +354,53 @@ static GemuDisplayType usable_display(GemuDisplayType type, unsigned mask) {
     return type;
 }
 
+/* The run-time module a display's window is in (--enable-modules,
+ * gemu/module.h), or NULL: built in. */
+static const char *display_module(GemuDisplayType type) {
+#if defined(GEMU_MODULES) && defined(GEMU_GTK)
+    if (type == GEMU_DISPLAY_GTK) return "gtk";
+#endif
+#ifdef GEMU_SDL_MODULE
+    if (type == GEMU_DISPLAY_SDL) return "sdl";
+#endif
+    (void)type;
+    return NULL;
+}
+
 static void list_displays(unsigned mask) {
-    /* the supported entries, the default one marked */
+    /* the supported entries, the default one marked, and any whose module
+     * isn't installed */
     GemuDevDesc tmp[N_DISPLAYS];
-    static char marked[128];
+    static char marked[N_DISPLAYS][160];
     GemuDisplayType dflt = default_display(mask);
     int n = 0;
     for (int i = 0; i < N_DISPLAYS; i++) {
-        if (!(mask & GEMU_DISP_F(display_table[i].type))) continue;
-        const char *desc = display_table[i].desc;
-        if (display_table[i].type == dflt) {
-            snprintf(marked, sizeof marked, "%s (default)", desc);
-            desc = marked;
-        }
-        tmp[n++] = (GemuDevDesc){ display_table[i].name, desc };
+        GemuDisplayType type = display_table[i].type;
+        if (!(mask & GEMU_DISP_F(type))) continue;
+        const char *module = display_module(type);
+        if (module && !gemu_module_load(module, false))
+            snprintf(marked[n], sizeof marked[n], "%s (not installed: gemu-module-%s.so)",
+                     display_table[i].desc, module);
+        else
+            snprintf(marked[n], sizeof marked[n], "%s%s", display_table[i].desc,
+                     type == dflt ? " (default)" : "");
+        tmp[n] = (GemuDevDesc){ display_table[i].name, marked[n] };
+        n++;
     }
     gemu_print_table("Available display backends", tmp, n);
+}
+
+/* Every display this build has (gemu -display ? without a machine; each
+ * machine takes some of them). */
+void gemu_list_displays(void) {
+    unsigned mask = GEMU_DISP_F(GEMU_DISPLAY_SDL) | GEMU_DISP_F(GEMU_DISPLAY_NONE);
+#ifdef GEMU_GTK
+    mask |= GEMU_DISP_F(GEMU_DISPLAY_GTK);
+#endif
+#ifndef GEMU_NO_CURSES
+    mask |= GEMU_DISP_F(GEMU_DISPLAY_CURSES);
+#endif
+    list_displays(display_mask(mask));
 }
 
 static void print_vnc_help(void) {

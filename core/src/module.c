@@ -45,10 +45,12 @@ static char *find_module(const char *module) {
     if (p) return p;
     char *self = gemu_self_dir();
     if (self) {
-        p = candidate(self, "", module);
+        p = candidate(self, "modules/", module);         /* the release archives, the build */
+        if (!p) p = candidate(self, "", module);
         if (!p) p = candidate(self, "../lib/gemu/", module);
         free(self);
     }
+    if (!p) p = candidate(GEMU_MODULE_INSTALL_DIR, "", module);   /* configure --prefix */
     return p;
 }
 

@@ -12,8 +12,10 @@
  * or sdl falls back to another display), as in a build without it;
  * installing it later turns it on, no rebuild.
  *
- * Looked for in $GEMU_MODULE_DIR, beside the program, then in
- * ../lib/gemu/ from it.  A module carries its build's stamp and is refused
+ * Looked for in $GEMU_MODULE_DIR, in modules/ beside the program (as the
+ * build and the release archives have them), beside it, in ../lib/gemu/
+ * from it, then where configure says they're installed (--moduledir,
+ * default PREFIX/lib/gemu).  A module carries its build's stamp and is refused
  * by any other build: modules use the program's own functions and structs,
  * so they only fit the build they came from.  Loading "gtk-X" loads "gtk"
  * first.
