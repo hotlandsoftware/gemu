@@ -573,8 +573,8 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
     }
 
     /* Input: the ports, then one entry per input device not in one (its
-     * key/controller bindings); no tab at all when the machine has no
-     * remappable input. */
+     * key/controller bindings; "Other: NAME" below the ports); no tab at
+     * all when the machine has no remappable input. */
     int n_inputs = d->ui_input_pages ? d->ui_input_pages(d) : 0;
     int n_ports = gemu_monitor_input_port_count(d->monitor);
     if (n_inputs > 0 || n_ports > 0) {
@@ -587,17 +587,14 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
             page_of_port[i] = port_page(d, i);
             if (page_of_port[i] >= 0 && page_of_port[i] < 128) in_port[page_of_port[i]] = true;
         }
-        int n_rest = 0;
-        for (int i = 0; i < n_inputs; i++)
-            if (i >= 128 || !in_port[i]) n_rest++;
-        if (n_ports > 0) {
-            add_port_menus(d, input, page_of_port);
-            if (n_rest > 0) gemu_menu_add_separator(input);
-        }
+        if (n_ports > 0)
+            add_port_menus(d, input, page_of_port);   /* the "Other: NAME"s follow, no divider */
         for (int i = 0; i < n_inputs; i++) {
             if (i < 128 && in_port[i]) continue;
-            char label[96];
-            d->ui_input_page_label(d, i, label, sizeof(label));
+            char page[96], label[104];
+            d->ui_input_page_label(d, i, page, sizeof(page));
+            /* beside the ports' "Keyboard: keyboard", these as "Other: atari400" */
+            snprintf(label, sizeof(label), "%s%s", n_ports > 0 ? "Other: " : "", page);
             gemu_menu_add(input, GEMU_MENU_ACTION, label, input_config, d, i);
         }
         if (d->do_reset_input_bindings)

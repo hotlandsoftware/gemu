@@ -456,7 +456,7 @@ int mos_setup(int argc, char *argv[]) {
         .machine      = MOS_MACHINE_GENERIC,
         .cpu          = MOS_CPU_6502,
         .vga          = MOS_VGA_NONE,
-        .display_type = GEMU_DISPLAY_NONE,
+        .display_type = GEMU_DISPLAY_SDL,   /* not given: gemu_args_parse()'s default */
         .display_renderer = GEMU_RENDERER_AUTO,
         .display_scale = 0,          /* 0 = 1x unless -scale */
     };
@@ -664,8 +664,10 @@ int mos_setup(int argc, char *argv[]) {
     cfg.display_scale = args.display_scale;
     cfg.no_shutdown   = args.no_shutdown;
 
-    /* (the default display is gemu_args_parse()'s: GTK in a GTK build) -
-     * but the UM6578's mouse wants the platform window */
+    /* The generic machine has no picture: no window unless -display asks
+     * for one.  The UM6578's mouse wants the platform's window, not GTK's. */
+    if (cfg.machine == MOS_MACHINE_GENERIC && !args.display_explicit)
+        cfg.display_type = GEMU_DISPLAY_NONE;
     if (cfg.machine == MOS_MACHINE_UM6578 && cfg.n_ports > 0 &&
         cfg.ports[0] == NES_DEVICE_MOUSE &&
         cfg.display_type == GEMU_DISPLAY_GTK && !args.display_explicit)
