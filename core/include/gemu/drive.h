@@ -118,6 +118,9 @@ const char *gemu_drive_filename(const GemuDrive *d);   /* "" when empty */
 GemuDriveMedia gemu_drive_media(const GemuDrive *d);
 bool        gemu_drive_inserted(const GemuDrive *d);
 bool        gemu_drive_readonly(const GemuDrive *d);
+/* snapshot=on (or -snapshot): writes stay in memory.  Machines that load
+ * their own images (gemu_drive_set_own_images) honour it themselves. */
+bool        gemu_drive_snapshot(const GemuDrive *d);
 uint64_t    gemu_drive_size(const GemuDrive *d);       /* bytes; 0 when empty */
 
 /* Byte-addressed I/O.  false on no media, out-of-range access, a write to

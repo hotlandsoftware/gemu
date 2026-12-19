@@ -4,6 +4,8 @@
 #include "../hardware/machine/mos/machine_atari400.c"
 #include "test_env.h"
 #include "data/atari/standin.h"
+#include "../core/src/gemu_display_priv.h"   /* the menu bar, built for a display */
+#include "gemu/menu.h"
 
 static unsigned checks;
 #define CHECK(expr) do { checks++; if (!(expr)) { \
@@ -31,7 +33,7 @@ static MosConfig cfg_for(bool cart, bool axlon) {
     c.n_roms = 1;
     c.cart_path = cart ? cart_path : NULL;
     c.atari810 = true;
-    c.fda_path = atr_path;
+    c.atari_disk[0].path = atr_path;     /* D1: */
     c.axlon1056 = axlon;
     c.generic_keyboard = true;
     return c;
@@ -57,6 +59,172 @@ static bool same_machine(const Atari400State *a, const Atari400State *b) {
            a->axlon_bank == b->axlon_bank && a->cart_bank == b->cart_bank &&
            (!a->axlon_ram || !memcmp(a->axlon_ram, b->axlon_ram,
                                      (size_t)A400_AXLON_EXT_BANKS * A400_AXLON_BANK_SIZE));
+}
+
+/* One SIO request to the 810s, as the OS's SIO routine is entered: the
+ * device control block, a JSR's return address ($1235) on the stack, PC at
+ * $E459.  The status the trap hands back. */
+static uint8_t sio(Atari400State *s, uint8_t unit, uint8_t cmd, uint16_t buf,
+                   uint16_t count, uint16_t aux) {
+    s->ram[0x0300] = 0x31;                       /* DDEVIC: disk */
+    s->ram[0x0301] = unit;                       /* DUNIT */
+    s->ram[0x0302] = cmd;                        /* DCOMND */
+    s->ram[0x0304] = (uint8_t)buf;   s->ram[0x0305] = (uint8_t)(buf >> 8);
+    s->ram[0x0308] = (uint8_t)count; s->ram[0x0309] = (uint8_t)(count >> 8);
+    s->ram[0x030A] = (uint8_t)aux;   s->ram[0x030B] = (uint8_t)(aux >> 8);
+    s->cpu.SP = 0xFD;
+    s->ram[0x01FE] = 0x34;
+    s->ram[0x01FF] = 0x12;
+    s->cpu.PC = 0xE459;
+    CHECK(a400_sio_trap(s));
+    CHECK(s->cpu.PC == 0x1235);                  /* back to the caller */
+    return s->ram[0x0303];                       /* DSTATS */
+}
+
+/* The submenu of m whose label starts with prefix, or NULL. */
+static const GemuMenu *submenu_of(const GemuMenu *m, const char *prefix) {
+    for (int i = 0; m && i < m->n; i++)
+        if (m->items[i].type == GEMU_MENU_SUBMENU &&
+            !strncmp(m->items[i].label, prefix, strlen(prefix)))
+            return m->items[i].submenu;
+    return NULL;
+}
+
+static bool has_item(const GemuMenu *m, const char *label) {
+    for (int i = 0; m && i < m->n; i++)
+        if (!strcmp(m->items[i].label, label)) return true;
+    return false;
+}
+
+/* A blank single-density ATR of `sectors` 128-byte sectors. */
+static const char *blank_atr(const char *name, unsigned sectors) {
+    size_t bytes = (size_t)sectors * 128u;
+    unsigned char *img = calloc(1, 16 + bytes);
+    CHECK(img);
+    img[0] = 0x96; img[1] = 0x02;
+    img[2] = (unsigned char)(bytes / 16); img[3] = (unsigned char)(bytes / 16 >> 8);
+    img[4] = 128;
+    const char *path = write_file(name, img, 16 + bytes);
+    free(img);
+    return path;
+}
+
+/* Sector `sec` (single density) of the image file, as written back. */
+static void file_sector(const char *path, unsigned sec, uint8_t out[128]) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f && fseek(f, 16 + (long)(sec - 1) * 128, SEEK_SET) == 0 &&
+          fread(out, 1, 128, f) == 128);
+    fclose(f);
+}
+
+/* The 810s: D1: to D8:, sector writes through to the image (not with
+ * snapshot=on, nor to a write-protected disk), status, format. */
+static void drives_checks(void) {
+    const char *blank = blank_atr("core-blank.atr", 10);
+    uint8_t got[128], pat[128];
+    for (int i = 0; i < 128; i++) pat[i] = (uint8_t)(i * 7 + 1);
+
+    MosConfig c = cfg_for(false, false);
+    c.atari_drives = 3;                          /* D1: to D3: */
+    c.atari_disk[1].path = blank;                /* D2: */
+    Atari400State *s = atari400_create(&c);
+    CHECK(s && s->drive[2].present && !s->drive[3].present &&
+          s->drive[0].data && s->drive[1].data && !s->drive[2].data);
+
+    /* status: motor on, not write-protected, single density */
+    CHECK(sio(s, 2, 'S', 0x2000, 4, 0) == 0x01);
+    CHECK(s->ram[0x2000] == 0x10 && s->ram[0x2002] == 0xE0);
+    /* a sector written goes to the file, and reads back */
+    memcpy(s->ram + 0x2000, pat, 128);
+    CHECK(sio(s, 2, 'W', 0x2000, 128, 5) == 0x01);
+    CHECK(sio(s, 2, 'R', 0x3000, 128, 5) == 0x01 && !memcmp(s->ram + 0x3000, pat, 128));
+    file_sector(blank, 5, got);
+    CHECK(!memcmp(got, pat, 128));
+    CHECK(sio(s, 2, 'P', 0x2000, 128, 6) == 0x01);       /* put: the same, unverified */
+    /* errors: no such sector; no disk, as no drive (the OS then boots
+     * the cartridge, BASIC or Memo Pad); no such command */
+    CHECK(sio(s, 2, 'R', 0x3000, 128, 11) == 0x90);
+    CHECK(sio(s, 3, 'R', 0x3000, 128, 1) == 0x8A);
+    CHECK(sio(s, 3, 'S', 0x2000, 4, 0) == 0x8A);
+    CHECK(sio(s, 4, 'S', 0x2000, 4, 0) == 0x8A);
+    CHECK(sio(s, 2, 'X', 0x2000, 128, 1) == 0x8B);
+    /* format: every sector blank, no bad sectors ($FF list) */
+    CHECK(sio(s, 2, '!', 0x2000, 128, 0) == 0x01 && s->ram[0x2000] == 0xFF && s->ram[0x207F] == 0xFF);
+    file_sector(blank, 5, got);
+    CHECK(got[0] == 0 && got[127] == 0);
+    atari400_destroy(s);
+
+    /* write-protected (readonly=on): refused, as the drive refuses it */
+    c.atari_disk[1].readonly = true;
+    s = atari400_create(&c);
+    CHECK(s);
+    CHECK(sio(s, 2, 'S', 0x2000, 4, 0) == 0x01 && (s->ram[0x2000] & 0x08));
+    memcpy(s->ram + 0x2000, pat, 128);
+    CHECK(sio(s, 2, 'W', 0x2000, 128, 5) == 0x90);
+    CHECK(sio(s, 2, '!', 0x2000, 128, 0) == 0x90);
+    atari400_destroy(s);
+
+    /* snapshot=on: written in memory, the file untouched */
+    c.atari_disk[1].readonly = false;
+    c.atari_disk[1].snapshot = true;
+    s = atari400_create(&c);
+    CHECK(s);
+    memcpy(s->ram + 0x2000, pat, 128);
+    CHECK(sio(s, 2, 'W', 0x2000, 128, 5) == 0x01);
+    CHECK(sio(s, 2, 'R', 0x3000, 128, 5) == 0x01 && !memcmp(s->ram + 0x3000, pat, 128));
+    file_sector(blank, 5, got);
+    CHECK(got[0] == 0);
+    atari400_destroy(s);
+
+    /* while it runs: the bays d1-d8, an 810 plugged in and out */
+    c = cfg_for(false, false);
+    s = atari400_create(&c);
+    CHECK(s);
+    int bays = 0, d4 = -1;
+    for (int i = 0; i < gemu_monitor_input_port_count(s->monitor); i++) {
+        const GemuInputPort *p = gemu_monitor_input_port_get(s->monitor, i);
+        if (!p->storage) continue;
+        bays++;
+        if (!strcmp(p->name, "d4")) d4 = i;
+    }
+    CHECK(bays == 8 && d4 >= 0);
+    const GemuInputPort *bay = gemu_monitor_input_port_get(s->monitor, d4);
+    CHECK(!bay->driver[0] && !strcmp(bay->media, "floppy3") && !s->drive[3].present);
+    char err[200];
+    CHECK(a400_floppy_change(&s->drive[3], blank, err, sizeof err) == GEMU_MEDIA_ERR);  /* no drive */
+    gemu_monitor_enqueue_command(s->monitor, "device_add atari810,bus=d4");
+    while (gemu_monitor_poll(s->monitor) != GEMU_MON_NONE) {}
+    CHECK(s->drive[3].present && !strcmp(bay->driver, "atari810"));
+    CHECK(sio(s, 4, 'S', 0x2000, 4, 0) == 0x8A);                /* no disk yet */
+    CHECK(a400_floppy_change(&s->drive[3], blank, err, sizeof err) == GEMU_MEDIA_OK);
+    CHECK(sio(s, 4, 'R', 0x3000, 128, 1) == 0x01);
+    /* the menus: Blocks > Add drive..., the drives' slots (not an empty
+     * bay's) with Remove drive; the bays aren't Input's */
+    GemuDisplay disp = { .monitor = s->monitor };
+    GemuMenu *bar = gemu_display_build_menubar(&disp);
+    const GemuMenu *blocks = submenu_of(bar, "Blocks");
+    CHECK(has_item(blocks, "Add drive..."));
+    CHECK(submenu_of(blocks, "floppy0:") && submenu_of(blocks, "floppy3:") &&
+          !submenu_of(blocks, "floppy1:"));
+    CHECK(has_item(submenu_of(blocks, "floppy3:"), "Remove drive"));
+    CHECK(submenu_of(bar, "Input") && !submenu_of(submenu_of(bar, "Input"), "D1:"));
+    gemu_menu_free(bar);
+    gemu_monitor_enqueue_command(s->monitor, "device_del d4");
+    while (gemu_monitor_poll(s->monitor) != GEMU_MON_NONE) {}
+    CHECK(!s->drive[3].present && !s->drive[3].data && !bay->driver[0]);
+    CHECK(sio(s, 4, 'S', 0x2000, 4, 0) == 0x8A);                /* gone, disk and all */
+    atari400_destroy(s);
+
+    /* the eighth drive is the last */
+    c = cfg_for(false, false);
+    c.atari_drives = MOS_ATARI_MAX_DRIVES;
+    c.atari_disk[7].path = blank;
+    s = atari400_create(&c);
+    CHECK(s && s->drive[7].present && s->drive[7].data);
+    CHECK(sio(s, 8, 'S', 0x2000, 4, 0) == 0x01);
+    CHECK(sio(s, 9, 'S', 0x2000, 4, 0) == 0x8A);
+    atari400_destroy(s);
+    remove(blank);
 }
 
 int main(void) {
@@ -193,6 +361,7 @@ int main(void) {
     atari400_destroy(u);
     atari400_destroy(t);
     atari400_destroy(s);
+    drives_checks();
     remove(os_path);
     remove(cart_path);
     remove(atr_path);

@@ -8,6 +8,7 @@
 #include "gemu/gemu_display.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 /*
  * Atari 400 - 6502 @ 1.79 MHz, ANTIC + GTIA video, POKEY keyboard/sound,
@@ -28,8 +29,12 @@
  *
  * Timing: 262 scanlines x 114 CPU cycles (NTSC); VBI NMI at scanline 248;
  * WSYNC stalls the CPU to the end of the current scanline.
- * An Atari 810 SIO floppy drive is attached by default and may be removed
- * with `-device none` or explicitly attached with `-device atari810`.
+ * An Atari 810 SIO floppy drive (D1:) is attached by default and may be
+ * removed with `-device none`; each `-device atari810` is a drive, up to
+ * eight (D1: to D8:), and a disk given for drive N (-fdb, -drive
+ * if=floppy,index=N) adds the drives up to it.  While it runs, drives
+ * plug into the bays d1-d8 (device_add atari810,bus=d5; Blocks > Add
+ * drive...) and out (device_del d5; Remove drive).
  * `-device axlon1056` adds 1008 KB of Axlon-compatible RAM banked into
  * $4000-$7FFF; writes to $CFC0-$CFFF (conventionally $CFFF), or its
  * $0FC0-$0FFF mirror, select bank 0-63 (bank 0 is base RAM).
@@ -64,6 +69,23 @@ enum {
 #define A400_KEYQ_LEN 64
 
 struct A400Core;
+struct Atari400State;
+
+/* An Atari 810 (D1: to D8:): its disk, an ATR image held in memory.  Sector
+ * writes go to the image's file as they happen - not with snapshot=on, nor
+ * to a write-protected disk, which refuses them as the drive does. */
+typedef struct {
+    struct Atari400State *s;  /* the machine (its media slot's callbacks) */
+    int       unit;           /* 1-8: D1: to D8: */
+    bool      present;        /* an 810 in this bay (-device atari810, device_add) */
+    uint8_t  *data;           /* ATR payload (the 16-byte header stripped); NULL: no disk */
+    size_t    size;
+    uint16_t  sector_size;    /* 128, or 256 (double density) */
+    uint32_t  sectors;
+    FILE     *file;           /* the image, to write sectors back to; NULL: they aren't */
+    bool      readonly;       /* write-protected: readonly=on, or a file that can't be written */
+    bool      snapshot;       /* snapshot=on: writes stay in memory */
+} A400Drive;
 
 typedef struct Atari400State {
     struct A400Core *core;  /* the core machine (stage T) */
@@ -86,10 +108,7 @@ typedef struct Atari400State {
     uint8_t *axlon_ram;     /* banks 1-63; bank 0 is ram[$4000-$7FFF] */
     uint8_t  axlon_bank;
 
-    uint8_t  *disk_data;    /* ATR payload (the 16-byte header is stripped) */
-    size_t    disk_size;
-    uint16_t  disk_sector_size;
-    uint32_t  disk_sectors;
+    A400Drive drive[MOS_ATARI_MAX_DRIVES];   /* the bays D1: to D8: and their 810s */
 
     bool     wsync;         /* WSYNC written; stall to end of scanline */
     int      line;          /* the beam: scanline, 0..lines_total-1 */

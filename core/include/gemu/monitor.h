@@ -147,12 +147,13 @@ bool         gemu_monitor_register_media(GemuMonitor *mon,
 /* The monitor's own copy of a registered device (its file[] is what
  * info block shows), or NULL. */
 GemuMediaDevice *gemu_monitor_find_media(GemuMonitor *mon, const char *name);
-/* ── Input ports: devices plugged in and out while the machine runs ────────
+/* ── Ports: devices plugged in and out while the machine runs ─────────────
  *
  * A machine registers each socket an input device plugs into (a controller
- * port, the expansion port) with the devices that fit it.  The monitor's
- * device_add / device_del / info qtree, QMP's device_add / device_del and
- * the Input menu then work on them as QEMU's do on its buses:
+ * port, the expansion port) - and each drive bay (storage: an Atari's D2:)
+ * - with the devices that fit it.  The monitor's device_add / device_del /
+ * info qtree, QMP's device_add / device_del and the Input menu (Blocks for
+ * drive bays) then work on them as QEMU's do on its buses:
  *
  *   device_add zapper,bus=port2,id=gun     plug a Zapper into port 2
  *   device_del gun                         and unplug it again
@@ -160,9 +161,13 @@ GemuMediaDevice *gemu_monitor_find_media(GemuMonitor *mon, const char *name);
  * plug() runs on the emulator thread: it attaches driver to the port (NULL
  * unplugs it), updating the machine and its window's input
  * (gemu_display_set_input), or returns false with a reason in err. */
+/* A port holds one device, plugged in and out with device_add/device_del
+ * (and the menus): an input device's (a controller port: Input menu), or -
+ * storage - a drive bay's (Blocks menu: Add drive..., and Remove drive on
+ * the drive's media slot, which isn't listed while the bay is empty). */
 typedef struct GemuInputPort {
-    const char *name;                  /* the bus: "port1", "expansion" */
-    const char *label;                 /* for the Input menu: "Port 1" (NULL: name) */
+    const char *name;                  /* the bus: "port1", "expansion", "d2" */
+    const char *label;                 /* for the menus: "Port 1", "D2:" (NULL: name) */
     const char *const *drivers;        /* what fits, NULL-terminated */
     char        driver[32];            /* plugged in now; "" = nothing */
     char        id[32];                /* its id (device_add id=...); may be "" */
@@ -170,6 +175,8 @@ typedef struct GemuInputPort {
     int         arg;                   /* passed to plug: which port */
     bool      (*plug)(void *ud, int arg, const char *driver,
                       char *err, size_t err_len);
+    bool        storage;               /* a drive bay, not an input port */
+    const char *media;                 /* storage: the media slot its drive is (floppy1) */
 } GemuInputPort;
 
 /* port->driver and ->id: what is plugged in at startup ("" for none). */

@@ -108,7 +108,7 @@ static const MonCmdDef mon_cmds[] = {
     { "delete",      "del",          "[N]",
       "delete breakpoint N (or all if N omitted)", cmd_delete, 0 },
     { "device_add",  NULL,           "<driver>[,id=<id>][,bus=<port>] | help",
-      "plug in an input device ('device_add help' lists them)", mon_cmd_device_add, NEED_PORTS },
+      "plug in a device: input, or a drive ('device_add help' lists them)", mon_cmd_device_add, NEED_PORTS },
     { "device_del",  NULL,           "<id>",
       "unplug a device (an id, a port or a driver from 'info qtree')", mon_cmd_device_del, NEED_PORTS },
     { "dipswitch",   "dip",          "[list | <switch> <value>]",

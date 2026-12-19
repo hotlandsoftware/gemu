@@ -5,6 +5,8 @@
 #include "gemu/serial.h"
 #include "mos6502.h"
 
+#define MOS_ATARI_MAX_DRIVES 8   /* Atari 810s on the SIO bus: D1: to D8: */
+
 typedef enum {
     MOS_MACHINE_GENERIC,
     MOS_MACHINE_APPLE1, /* Apple I */
@@ -131,9 +133,15 @@ typedef struct MosConfig {
     uint16_t        start_addr;
     const char     *cart_path;   /* iNES .nes cartridge file (NES machine) */
     bool            fds_enabled; /* Famicom Disk System addon active        */
-    bool            atari810;    /* Atari 810 SIO floppy drive attached      */
+    bool            atari810;    /* Atari 810 SIO floppy drives attached    */
+    int             atari810_given; /* -device atari810 given this many times */
     bool            axlon1056;   /* 48K base + 1008K Axlon-compatible RAM    */
-    const char     *fda_path;    /* floppy image path (NULL = no disk)      */
+    const char     *fda_path;    /* NES FDS disk image path (NULL = no disk) */
+    /* Atari 810 drives D1:..D8: (with atari810): how many (0: just D1:),
+     * and each one's disk at start - path NULL for none */
+    int             atari_drives;
+    struct { const char *path; bool readonly, snapshot; }
+                    atari_disk[MOS_ATARI_MAX_DRIVES];
     MosCrtType      crt_type;    /* -device crt / cheap-crt: see MosCrtType above */
     MosSoundType    sound;
     bool            sound_explicit; /* user passed -soundhw; skip auto-default */

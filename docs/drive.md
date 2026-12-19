@@ -1,6 +1,6 @@
 Disk images are attached the same way as in QEMU: with `-drive`, or with QEMU's shorthand options.
 
-The NES's Famicom Disk System (`-device fds`) and the Atari 810 (`-device atari810`) take `-drive`, `-fda` and `-floppy` too. They read their own image formats (.fds, .atr), so `format=` isn't checked, and they keep their own write behaviour: FDS writes go to the game's save file, Atari writes stay in memory.
+The NES's Famicom Disk System (`-device fds`) and the Atari 810 (`-device atari810`) take `-drive`, `-fda` and `-floppy` too. They read their own image formats (.fds, .atr), so `format=` isn't checked, and they keep their own write behaviour: FDS writes go to the game's save file; Atari writes go to the .atr as they happen (kept in memory with `snapshot=on`, refused on a `readonly=on` or read-only file, as a write-protected disk refuses them).
 
 # -drive
 ```
@@ -55,5 +55,6 @@ floppy0: dos.img (raw)
 | Machine | Drives |
 |---------|--------|
 | `ibm5150` | up to four diskette drives (`if=floppy`, 160K/180K/320K/360K images). The diskette adapter is installed when a floppy drive is given; POST then boots from A:. No IDE. |
+| `atari400` (`atari400a`, `atari800`) | up to eight Atari 810s, D1: to D8: (`floppy0` to `floppy7`, `.atr` images, single or double density). D1: is there by default (`-device none` removes it); each `-device atari810` is a drive, and a disk given for a later one (`-fdb`, `-drive if=floppy,index=N`) adds the drives up to it. Atari DOS 2.0S/2.5 use D1: to D4: (an 810's switches go to 4); MyDOS and SpartaDOS use all eight. The 810's read, write, status and format commands. An empty drive doesn't answer (as a switched-off one), so the machine boots the cartridge, BASIC or Memo Pad. While it runs, drives plug into the bays `d1` to `d8` and out again: `device_add atari810,bus=d5` / `device_del d5`, or Blocks > Add drive... / Remove drive; a removed drive's disk comes out with it. |
 | `i2000` | `ide0-hd0` ATA hard disk (`-hda`), `ide1-cd0` ATAPI CD-ROM (`-cdrom`). |
 | `generic-ia64` | `ide0-hd0` hard disk, `ide1-cd0` CD-ROM. |

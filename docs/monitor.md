@@ -51,7 +51,7 @@ every reply echoes the request's `id`. Requests may span lines or share one.
 | `blockdev-insert-medium` | put a node (`"node-name"`) into an open, empty tray |
 | `blockdev-del` | delete a node that isn't in a drive |
 | `blockdev-change-medium` | swap the medium for `"filename"` in one step (`format`, `read-only-mode` and `force` are accepted and ignored) |
-| `device_add` | plug an input device into one of the machine's ports: `{"driver": D}`, with `"id"` and `"bus"` (the port) optional |
+| `device_add` | plug a device into one of the machine's ports - an input device, or a drive into a drive bay: `{"driver": D}`, with `"id"` and `"bus"` (the port) optional |
 | `device_del` | unplug a device (`"id"`: its id, its port, or its driver when only one is plugged in); a `DEVICE_DELETED` event follows the reply |
 
 ```
@@ -211,7 +211,7 @@ Devices that the guest finds only when it boots (the IBM 5150's serial mouse, th
 
 > ``device_add <driver>[,id=<id>][,bus=<port>]``
 
-Plugs a device in: into the named port, or the first free one it fits. `device_add help` lists the devices this machine takes.
+Plugs a device in: into the named port, or the first free one it fits - an input device, or a drive into a drive bay (`device_add atari810,bus=d5` on an Atari 400/800 adds D5:). `device_add help` lists the devices this machine takes.
 
 > ``device_del <id>``
 

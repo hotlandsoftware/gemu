@@ -1,7 +1,8 @@
 /*
- * GEMU monitor - input devices plugged in and out while the machine runs.
+ * GEMU monitor - devices plugged in and out while the machine runs: input
+ * devices, and drives in drive bays (GemuInputPort.storage).
  *
- * The machine registers its input ports (gemu_monitor_register_input_port):
+ * The machine registers its ports (gemu_monitor_register_input_port):
  * each is a QEMU bus that holds one device.  On them, as in QEMU:
  *
  *   device_add <driver>[,id=<id>][,bus=<port>]   plug a device in
@@ -173,10 +174,10 @@ bool mon_input_del(GemuMonitor *mon, const char *id, char *gone_id, char *gone_p
 
 static void list_drivers(GemuMonitor *mon) {
     if (!mon->n_ports) {
-        mon_printf(mon, "This machine has no ports for input devices.\n");
+        mon_printf(mon, "This machine has no ports for devices.\n");
         return;
     }
-    mon_printf(mon, "Input devices:\n");
+    mon_printf(mon, "Devices (input, and drives):\n");
     for (int i = 0; i < mon->n_ports; i++)
         for (int j = 0; mon->ports[i].drivers[j]; j++) {
             const char *drv = mon->ports[i].drivers[j];
@@ -239,7 +240,7 @@ GemuMonCmd mon_cmd_device_del(GemuMonitor *mon, const char *args) {
 void mon_input_qtree(GemuMonitor *mon) {
     for (int i = 0; i < mon->n_ports; i++) {
         const GemuInputPort *p = &mon->ports[i];
-        mon_printf(mon, "bus: %s\n  type input-port\n", p->name);
+        mon_printf(mon, "bus: %s\n  type %s\n", p->name, p->storage ? "drive-bay" : "input-port");
         if (p->driver[0])
             mon_printf(mon, "  dev: %s, id \"%s\"\n", p->driver, p->id);
     }

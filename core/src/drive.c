@@ -365,6 +365,7 @@ const char *gemu_drive_filename(const GemuDrive *d) { return d ? d->file : ""; }
 GemuDriveMedia gemu_drive_media(const GemuDrive *d) { return d ? d->media : GEMU_DRIVE_MEDIA_DISK; }
 bool gemu_drive_inserted(const GemuDrive *d)        { return d && d->f; }
 bool gemu_drive_readonly(const GemuDrive *d)        { return d && (d->readonly || d->medium_ro); }
+bool gemu_drive_snapshot(const GemuDrive *d)        { return d && d->snapshot; }
 uint64_t gemu_drive_size(const GemuDrive *d)        { return d && d->f ? d->size : 0; }
 
 static bool removable(const GemuDrive *d) {

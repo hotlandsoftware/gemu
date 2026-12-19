@@ -16,7 +16,7 @@
 #define BP_MAX           32
 #define MON_BIND_MAX     64
 #define BLOCK_NODE_MAX   16
-#define INPUT_PORT_MAX   8
+#define INPUT_PORT_MAX   16   /* input ports and drive bays (an Atari: 1 + 8) */
 
 typedef struct {
     uint32_t addr;
