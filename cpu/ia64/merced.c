@@ -6307,33 +6307,17 @@ static MercedStatus fp_report(Merced *m, uint64_t raw, unsigned status) {
     return st;
 }
 
-/* F1 multiply-add semantics, also selected directly by the decoded TB.
- * Keeping this entry point separate avoids the general F-unit dispatcher
- * on every execution; arithmetic, rounding and exception handling are shared. */
-static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
-    unsigned major = (unsigned)bits(raw, 37, 4);
-    unsigned f1 = (unsigned)bits(raw, 6, 7);
-    unsigned f2 = (unsigned)bits(raw, 13, 7);
-    unsigned f3 = (unsigned)bits(raw, 20, 7);
-    unsigned f4 = (unsigned)bits(raw, 27, 7);
-    if (!qp) return MERCED_OK;
-    unsigned xbit = (unsigned)bits(raw, 36, 1);
-    if (xbit && (major & 1)) {
-        /* fpma (parallel) - unimplemented */
-        return mhalt(m, "unimpl F-unit fpma/parallel major %u", major);
-    }
-    MercedFpReg fa = fr_read(m, f3), fb = fr_read(m, f4), fc = fr_read(m, f2);
-    if (fa.nat || fb.nat || fc.nat) {
-        MercedFpReg nat = {0, 0, 0, 1};
-        fr_write(m, f1, nat);
-        return MERCED_OK;
-    }
+/* exec_fma() for what its fast path leaves: other precisions, rounding,
+ * NaN, infinity and faulting operands, out-of-range results.  Kept out of
+ * line, so the common case doesn't pay for its frame. */
+static __attribute__((noinline)) MercedStatus
+exec_fma_general(Merced *m, uint64_t raw, unsigned major, unsigned xbit,
+                 unsigned f1, MercedFpReg fa, MercedFpReg fb, MercedFpReg fc,
+                 unsigned ctl) {
     MercedStatus fst;
     if (fp_fault_check(m, raw, fp_fault_fma(&fa, &fb, &fc, major >= 0xC,
                                             major == 0xA || major == 0xB), &fst))
         return fst;
-    unsigned sf = (unsigned)bits(raw, 34, 2);
-    unsigned ctl = (unsigned)((m->ar[AR_FPSR] >> (6 + 13 * sf)) & 0x7F);
     bool wre = (ctl >> 1) & 1u;
     unsigned dpc = (ctl >> 2) & 3u, rc = (ctl >> 4) & 3u;
     /* Odd major is double precision, even major with x=1 single, and an
@@ -6351,6 +6335,56 @@ static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
                                     exp_bits, rc, &status);
     fr_write(m, f1, res);
     return fp_report(m, raw, status);
+}
+
+/* F1 multiply-add semantics, also selected directly by the decoded TB.
+ * Keeping this entry point separate avoids the general F-unit dispatcher
+ * on every execution; arithmetic, rounding and exception handling are shared. */
+static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
+    unsigned major = (unsigned)bits(raw, 37, 4);
+    unsigned f1 = (unsigned)bits(raw, 6, 7);
+    unsigned f2 = (unsigned)bits(raw, 13, 7);
+    unsigned f3 = (unsigned)bits(raw, 20, 7);
+    unsigned f4 = (unsigned)bits(raw, 27, 7);
+    if (!qp) return MERCED_OK;
+    unsigned xbit = (unsigned)bits(raw, 36, 1);
+    if (xbit && (major & 1)) {
+        /* fpma (parallel) - unimplemented */
+        return mhalt(m, "unimpl F-unit fpma/parallel major %u", major);
+    }
+    /* Operands by reference: copying the three registers out costs more
+     * than the arithmetic of the common case. */
+    static const MercedFpReg fr_fixed[2] = {
+        {0, 0, 0, 0}, {UINT64_C(0x8000000000000000), 0xFFFF, 0, 0}};
+    unsigned rrb = CFM_RRB_FR(m->cfm);
+#define FMA_FR(r) ((r) < 2 ? &fr_fixed[r] \
+                   : &m->fr[(r) < 32 ? (r) : 32 + ((r) - 32 + rrb) % 96])
+    const MercedFpReg *pa = FMA_FR(f3), *pb = FMA_FR(f4), *pc = FMA_FR(f2);
+#undef FMA_FR
+    if (pa->nat | pb->nat | pc->nat) {
+        MercedFpReg nat = {0, 0, 0, 1};
+        fr_write(m, f1, nat);
+        return MERCED_OK;
+    }
+    unsigned sf = (unsigned)bits(raw, 34, 2);
+    unsigned ctl = (unsigned)((m->ar[AR_FPSR] >> (6 + 13 * sf)) & 0x7F);
+    /* The common case first: the status field's precision (64 bits, wre,
+     * round to nearest) and finite operands, which can only raise the
+     * denormal/unnormal fault. */
+    if (!(major & 1) && !xbit && (ctl & 0x3E) == 0x0E &&
+        ((!frc_denorm_or_unnormal(pa) && !frc_denorm_or_unnormal(pb) &&
+          !frc_denorm_or_unnormal(pc)) ||
+         !fp_fault_enabled(m, raw, FPF_D))) {
+        unsigned status;
+        MercedFpReg res = merced_fp_fma_rne64(pa, pb, pc, major >= 0xC,
+                                              major == 0xA || major == 0xB,
+                                              &status);
+        if (status != MERCED_FP_RNE64_NONE) {
+            fr_write(m, f1, res);
+            return fp_report(m, raw, status);
+        }
+    }
+    return exec_fma_general(m, raw, major, xbit, f1, *pa, *pb, *pc, ctl);
 }
 
 static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
@@ -6496,13 +6530,14 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 if (!qp) return MERCED_OK;
                 MercedFpReg a = fr_read(m, f2);
                 MercedFpReg r = {0, 0x1003E, 0, a.nat};
+                uint64_t ival = 0;
                 if (major == 0) {
                     /* a NaN or infinity has no integer value, nor does a value
                      * outside the range (integer invalid) */
                     unsigned flt = fp_fault_operands(&a, NULL, true);
                     if (frc_inf(&a)) flt |= FPF_V;
                     bool bad = false;
-                    (void)merced_fp_to_int(a, (x6 & 2) != 0, (x6 & 1) != 0, &bad);
+                    ival = merced_fp_to_int(a, (x6 & 2) != 0, (x6 & 1) != 0, &bad);
                     if (bad) flt |= FPF_V;
                     MercedStatus fst;
                     if (fp_fault_check(m, raw, flt, &fst)) return fst;
@@ -6520,7 +6555,7 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                     fr_write(m, f1, r);
                     return MERCED_OK;
                 }
-                r.sig = merced_fp_to_int(a, (x6 & 2) != 0, (x6 & 1) != 0, NULL);
+                r.sig = ival;           /* (merced_fp_to_int() is pure) */
                 fr_write(m, f1, r);
                 return MERCED_OK;
             }
@@ -8566,3 +8601,4 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
     }
     #undef P
 }
+

@@ -423,6 +423,163 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
     return r;
 }
 
+/* merced_fp_fma() for the shape nearly every multiply-add has: 64-bit
+ * precision, the 17-bit exponent range, round to nearest, finite
+ * operands.  The product is normalized to 128 bits and
+ * the smaller operand shifted against the larger in that window.  Bits
+ * shifted out of it lie below the larger operand's significand, so they
+ * only make the result sticky - and, for a difference, borrow one unit,
+ * except when a single bit is shifted out and the difference can cancel
+ * into it.  False, with nothing computed, for anything else (then
+ * merced_fp_fma() gives the result, including overflow and underflow). */
+MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
+                                const MercedFpReg *d, bool neg_prod,
+                                bool neg_add, unsigned *status) {
+    const MercedFpReg none = {0, 0, 0, 0};
+    if (a->exp >= FP_EXP_MAX || b->exp >= FP_EXP_MAX || d->exp >= FP_EXP_MAX)
+        return *status = MERCED_FP_RNE64_NONE, none;
+    bool dzero = d->sig == 0;       /* a pseudo-zero adds as zero too */
+    bool psign = (a->sign ^ b->sign) ^ neg_prod;
+    bool dsign = d->sign ^ neg_add;
+    if (!a->sig || !b->sig) {
+        /* a zero product: the addend, which fits; or zero, negative only
+         * when both addends are */
+        MercedFpReg r = { 0, 0, (uint8_t)(psign && dsign), 0 };
+        if (!dzero) {
+            r = *d;
+            r.sign = (uint8_t)dsign;
+        }
+        *status = 0;
+        return r;
+    }
+    /* 128-bit values as explicit halves (hi:lo): kept in registers, where
+     * unsigned __int128 temporaries went through the stack */
+    unsigned __int128 prod = (unsigned __int128)a->sig * b->sig;
+    uint64_t ph = (uint64_t)(prod >> 64), pl = (uint64_t)prod;
+    /* register exponent of window bit 127, once normalized */
+    int64_t e = (int64_t)a->exp + b->exp - FP_EXP_BIAS + 1;
+    if (!ph) {
+        ph = pl;
+        pl = 0;
+        e -= 64;
+    }
+    unsigned pz = (unsigned)__builtin_clzll(ph);
+    if (pz) {
+        ph = (ph << pz) | (pl >> (64 - pz));
+        pl <<= pz;
+        e -= pz;
+    }
+    uint64_t wh = ph, wl = pl;
+    bool lost = false, rsign = psign;
+    if (!dzero) {
+        unsigned dz = (unsigned)__builtin_clzll(d->sig);
+        uint64_t dsig = d->sig << dz;
+        int64_t dexp = (int64_t)d->exp - (int64_t)dz;
+        int64_t sh = e - dexp;                  /* d's leading bit below p's */
+        uint64_t xh, xl, yh, yl;                /* x on top, y shifted */
+        bool ysign;
+        if (sh >= 0) {
+            if (sh > 64)
+                return *status = MERCED_FP_RNE64_NONE, none;
+            xh = ph; xl = pl;
+            /* dsig << 64 >> sh, exact */
+            if (sh == 0)       { yh = dsig; yl = 0; }
+            else if (sh == 64) { yh = 0; yl = dsig; }
+            else               { yh = dsig >> sh; yl = dsig << (64 - sh); }
+            ysign = dsign;
+        } else {
+            unsigned k = (unsigned)-sh;
+            if (k > 127)
+                return *status = MERCED_FP_RNE64_NONE, none;
+            xh = dsig; xl = 0;
+            /* p >> k, noting the bits shifted out */
+            if (k < 64) {
+                lost = (pl << (64 - k)) != 0;
+                yl = (pl >> k) | (ph << (64 - k));
+                yh = ph >> k;
+            } else if (k == 64) {
+                lost = pl != 0;
+                yl = ph;
+                yh = 0;
+            } else {
+                lost = pl != 0 || (ph << (128 - k)) != 0;
+                yl = ph >> (k - 64);
+                yh = 0;
+            }
+            ysign = psign;
+            rsign = dsign;
+            e = dexp;
+        }
+        if (rsign == ysign) {
+            bool c0 = __builtin_add_overflow(xl, yl, &wl);
+            bool c1 = __builtin_add_overflow(xh, yh, &wh);
+            c1 |= __builtin_add_overflow(wh, (uint64_t)c0, &wh);
+            if (c1) {                           /* carried out */
+                lost |= (wl & 1u) != 0;
+                wl = (wl >> 1) | (wh << 63);
+                wh = (wh >> 1) | (UINT64_C(1) << 63);
+                e++;
+            }
+        } else {
+            bool y_above = !lost && (yh > xh || (yh == xh && yl > xl));
+            if (y_above) {                      /* only when sh == 0 */
+                uint64_t th = xh, tl = xl;
+                xh = yh; xl = yl; yh = th; yl = tl;
+                rsign = ysign;
+            } else if (lost && sh == -1) {
+                /* one bit shifted out: the difference may cancel into it */
+                return *status = MERCED_FP_RNE64_NONE, none;
+            }
+            /* x - y, and one unit more when y lost bits (x > y then, and
+             * x - y > 2^126) */
+            bool b0 = __builtin_sub_overflow(xl, yl, &wl);
+            __builtin_sub_overflow(xh, yh, &wh);
+            wh -= (uint64_t)b0;
+            if (lost) {
+                if (wl-- == 0)
+                    wh--;
+            }
+            if (!(wh | wl)) {                   /* exact cancellation: +0 */
+                MercedFpReg z = { 0, 0, 0, 0 };
+                *status = 0;
+                return z;
+            }
+        }
+    }
+    /* leading one at bit msb of wh:wl */
+    int msb = wh ? 127 - __builtin_clzll(wh) : 63 - __builtin_clzll(wl);
+    uint64_t sig;
+    bool round_bit, sticky;
+    if (msb > 63) {
+        unsigned drop = (unsigned)msb - 63;     /* 1..64 */
+        if (drop == 64) {
+            sig = wh;
+            round_bit = (wl >> 63) & 1u;
+            sticky = (wl << 1) != 0;
+        } else {
+            sig = (wl >> drop) | (wh << (64 - drop));
+            round_bit = (wl >> (drop - 1)) & 1u;
+            sticky = drop > 1 && (wl << (65 - drop)) != 0;
+        }
+        sticky |= lost;
+    } else {
+        sig = wl << (63 - msb);
+        round_bit = false;
+        sticky = lost;
+    }
+    e -= 127 - msb;
+    bool up = round_bit && (sticky || (sig & 1u));
+    if (up && ++sig == 0) {
+        sig = UINT64_C(1) << 63;
+        e++;
+    }
+    if (e < 0 || e > (int64_t)FP_EXP_MAX - 1)
+        return *status = MERCED_FP_RNE64_NONE, none;
+    MercedFpReg r = { sig, (uint32_t)e, (uint8_t)rsign, 0 };
+    *status = (round_bit || sticky ? MERCED_FP_I : 0u) | (up ? MERCED_FP_FPA : 0u);
+    return r;
+}
+
 /* The seed tables of the reciprocal and reciprocal square root
  * approximations, as the architecture's pseudo-code defines them (vol. 3,
  * frcpa and frsqrta).  Firmware self-tests compare the results against fixed

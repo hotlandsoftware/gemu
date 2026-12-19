@@ -28,6 +28,17 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
                           bool neg_prod, bool neg_add, unsigned prec,
                           unsigned exp_bits, unsigned rc, unsigned *status);
 
+/* The same for 64-bit precision, the 17-bit exponent range and rounding to
+ * nearest, when a, b and d are finite.  For other operands or a result
+ * outside the range, *status is MERCED_FP_RNE64_NONE and nothing was
+ * computed.  Operand faults are the caller's to check.  (The result comes
+ * back by value, in registers: through a pointer, the caller's reload of
+ * the pieces just stored would stall.) */
+#define MERCED_FP_RNE64_NONE (~0u)
+MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
+                                const MercedFpReg *d, bool neg_prod,
+                                bool neg_add, unsigned *status);
+
 /* frcpa: the approximation of 1/den, or the special-case result for NaN,
  * zero and infinite operands.  Returns the value for the second predicate
  * (true: the approximation is valid and needs refining). */
