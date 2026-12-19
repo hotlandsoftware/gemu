@@ -3130,6 +3130,23 @@ static void i2000_type_key(Ia64I2000State *s, uint32_t keysym) {
     i2000_kbd_queue(s, keysym, 0);
 }
 
+/* A key typed with Ctrl held.  The PS/2 keyboard gets the key itself - the
+ * Ctrl make is already with it - but the serial console and the EFI BIOS
+ * key buffer take characters, so they get the control character: Ctrl+C is
+ * 03h (ETX), the interrupt for HP-UX's and the EFI shell's consoles.  False
+ * for a key with no control character (digits, most punctuation), which is
+ * left to i2000_type_key(). */
+static bool i2000_type_ctrl_key(Ia64I2000State *s, uint32_t keysym) {
+    uint32_t up = keysym >= 'a' && keysym <= 'z' ? keysym - 0x20 : keysym;
+    if (up < '@' || up > '_')
+        return false;
+    uint8_t c = (uint8_t)(up & 0x1F);
+    i2000_con_rx(s, c);
+    i2000_efi_bios_ring_put(s, c, i2000_bios_scan((uint8_t)keysym));
+    i2000_kbd_queue(s, keysym, 0);
+    return true;
+}
+
 /* QEMU key names (sendkey), as X11 keysyms or ASCII. */
 static const struct { const char *name; uint32_t keysym; } i2000_key_names[] = {
     { "ret", '\r' }, { "spc", ' ' }, { "tab", '\t' }, { "esc", 0x1B },
@@ -3188,9 +3205,14 @@ static bool i2000_send_combo(Ia64I2000State *s, const char *tok) {
     uint32_t key = i2000_lookup_key(p, strlen(p), false);
     if (!key)
         return false;
-    for (unsigned i = 0; i < nmods; i++)
+    bool ctrl = false;
+    for (unsigned i = 0; i < nmods; i++) {
         i2000_kbd_queue(s, mods[i], 1);
-    i2000_kbd_queue(s, key, 0);
+        ctrl |= mods[i] == 0xffe3 || mods[i] == 0xffe4;
+    }
+    /* "ctrl-c" reaches the serial console and BIOS buffer as 03h too */
+    if (!ctrl || !i2000_type_ctrl_key(s, key))
+        i2000_kbd_queue(s, key, 0);
     for (unsigned i = nmods; i-- > 0; )
         i2000_kbd_queue(s, mods[i], 2);
     return true;
@@ -4748,7 +4770,10 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
             uint32_t cp;
             while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
                 if (cp <= 0x7F) {
-                    i2000_type_key(s, cp);
+                    bool ctrl = keys_held & (GEMU_ACTION(PS2_HOST_KEY_LCTRL) |
+                                             GEMU_ACTION(PS2_HOST_KEY_RCTRL));
+                    if (!ctrl || !i2000_type_ctrl_key(s, cp))
+                        i2000_type_key(s, cp);
                     /* An uppercase character carries its own Shift make/
                      * break; re-assert a Shift the user is still holding. */
                     if (keys_held & GEMU_ACTION(I2000_KEY_LSHIFT))

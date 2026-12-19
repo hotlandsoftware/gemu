@@ -65,6 +65,10 @@ typedef struct {
     SDL_Keycode alt_fix_key;
     uint32_t    alt_fix_bits;
     Uint32      focus_gained_at;
+    /* The character a Ctrl+key press pushed itself (0: none), so a
+     * TEXTINPUT for the same press, where a platform sends one, isn't
+     * pushed again. */
+    uint32_t    ctrl_raw;
 
     bool menu_was_open;   /* detect menu close to reload INI */
     const GemuActionDef *action_defs;
@@ -716,8 +720,20 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
              * come from SDL_TEXTINPUT (which is layout-correct and avoids
              * double-pushing the same key press). */
             uint32_t cp = sdl_to_raw(kc);
+            b->ctrl_raw = 0;
             if (cp && (cp < 0x20 || cp == 0x7f))
                 gemu_display_push_raw(d, cp);
+            /* Ctrl+C and the like: SDL drops the control character a
+             * Ctrl+letter types, so no TEXTINPUT comes and the letter
+             * would never reach the machine.  Push the key's own character,
+             * as the GTK and VNC displays do; the machine sees Ctrl held
+             * (an action) and makes the combination of the two.  Not with
+             * Alt or GUI: AltGr is Ctrl+Alt on Windows and types text. */
+            else if (cp && (ev.key.keysym.mod & KMOD_CTRL) &&
+                     !(ev.key.keysym.mod & (KMOD_ALT | KMOD_GUI))) {
+                gemu_display_push_raw(d, cp);
+                b->ctrl_raw = cp;
+            }
             break;
         }
 
@@ -753,7 +769,10 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
                 else if (u[0] < 0xe0)  cp = ((u[0]&0x1f)<<6)|(u[1]&0x3f);
                 else if (u[0] < 0xf0)  cp = ((u[0]&0x0f)<<12)|((u[1]&0x3f)<<6)|(u[2]&0x3f);
                 else                   cp = ((u[0]&0x07)<<18)|((u[1]&0x3f)<<12)|((u[2]&0x3f)<<6)|(u[3]&0x3f);
-                if (cp >= 0x20 && cp != 0x7f)
+                uint32_t pushed = b->ctrl_raw;
+                b->ctrl_raw = 0;
+                if (cp >= 0x20 && cp != 0x7f &&
+                    !(pushed && (cp == pushed || cp == (pushed ^ 0x20))))
                     gemu_display_push_raw(d, cp);
             }
             break;
