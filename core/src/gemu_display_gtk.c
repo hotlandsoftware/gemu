@@ -108,6 +108,8 @@ typedef struct GtkBackendS {
     int                  n_actions;
     const char          *ini_section;
     GemuPadBindings      pad;        /* the game controller's bindings */
+    bool                 mouse_seen;       /* mouse_x/y hold a position */
+    double               mouse_x, mouse_y; /* where rel_x/rel_y were last counted from */
 } GtkBackend;
 
 static void build_bindings(GtkBackend *b) {
@@ -189,25 +191,35 @@ static void gtk_pointer_update(GtkBackend *b, double x, double y,
                                bool button, bool pressed,
                                bool right_button, bool right_pressed) {
     GemuDisplay *d = b->parent;
+    /* Relative motion for mouse-driven machines, in window pixels, as the
+     * SDL and Win32 displays report it; it builds up until the next poll. */
+    if (b->mouse_seen) {
+        /* whole pixels only; the fraction carries over (HiDPI gives halves) */
+        int dx = (int)(x - b->mouse_x), dy = (int)(y - b->mouse_y);
+        d->pointer.rel_x += dx;
+        d->pointer.rel_y += dy;
+        b->mouse_x += dx;
+        b->mouse_y += dy;
+    } else {
+        b->mouse_seen = true;
+        b->mouse_x = x;
+        b->mouse_y = y;
+    }
+    d->pointer.button = button;
+    d->pointer.pressed = d->pointer.pressed || pressed;
+    d->pointer.right_button = right_button;
+    d->pointer.right_pressed = d->pointer.right_pressed || right_pressed;
+
     int px, py, aw, ah;
     gemu_video_gtk_picture_rect(b->video, &px, &py, &aw, &ah);
     x -= px;
     y -= py;
     if (aw <= 0 || ah <= 0 || x < 0.0 || y < 0.0 || x >= aw || y >= ah) {
-        d->pointer = (GemuPointerState){
-            .x = -1, .y = -1,
-            .button = button, .pressed = pressed,
-            .right_button = right_button, .right_pressed = right_pressed,
-        };
+        d->pointer.x = d->pointer.y = -1;
         return;
     }
-
     d->pointer.x = (int)(x * (double)b->fb_width / (double)aw);
     d->pointer.y = (int)(y * (double)b->fb_height / (double)ah);
-    d->pointer.button = button;
-    d->pointer.pressed = d->pointer.pressed || pressed;
-    d->pointer.right_button = right_button;
-    d->pointer.right_pressed = d->pointer.right_pressed || right_pressed;
 }
 
 static gboolean on_pointer_motion(GtkWidget *w, GdkEventMotion *ev, gpointer ud) {
@@ -237,6 +249,7 @@ static gboolean on_button(GtkWidget *w, GdkEventButton *ev, gpointer ud) {
 
 static gboolean on_leave(GtkWidget *w, GdkEventCrossing *ev, gpointer ud) {
     GtkBackend *b = ud;
+    b->mouse_seen = false;
     b->parent->pointer = (GemuPointerState){ .x = -1, .y = -1, .button = false };
     (void)w; (void)ev;
     return FALSE;
