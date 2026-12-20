@@ -10,9 +10,9 @@
  *   alt_palette_rgb   a host pointer to the VS. System's palette (wiring)
  *   dirty             the front end's "a frame is ready" flag, not the chip's
  *   chr_read, chr_write, chr_ud, nt_read, nt_write, nt_ud,
- *   irq_scanline, irq_ud, cart_open, cart_open_ud
+ *   irq_scanline, irq_ud, ext_read, ext_write, ext_ud
  *                     callbacks and their contexts: the machine's wiring
- *                     (cart_open follows the NesPins debugging setting)
+ *                     (ext_* are set while the board models a faulty connector)
  *   debug             a host setting
  * Everything else is registered, including pixels (the palette-index frame:
  * a loaded game shows its frame before the next one is drawn) and the

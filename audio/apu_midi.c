@@ -273,7 +273,7 @@ static void look_noise(ApuMidi *m, int pos, bool restart) {
     m->v[V_NOISE].level = (uint8_t)vol;
     if (!hit) return;
     int idx = 0;
-    while (idx < 15 && apu2a03_noise_period[idx] < n->period) idx++;
+    while (idx < 15 && apu2a03_noise_periods[m->apu->pal][idx] < n->period) idx++;
     int key = nes_sf2_noise_key[n->mode][idx];
     voice_off(m, pos, V_NOISE);
     send_at(m, pos, (uint8_t)(0x90 | CH_DRUMS), (uint8_t)key, expr_of(vol) < 1 ? 1 : expr_of(vol));

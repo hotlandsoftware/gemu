@@ -1,5 +1,5 @@
 #pragma once
-#include "storage/fds.h"
+#include "fds.h"
 
 /* Fill f->bios[] with a minimal stub ROM:
  *   $E18B  NMI  → JMP ($DFFA)

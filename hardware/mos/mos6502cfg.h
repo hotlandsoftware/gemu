@@ -155,8 +155,8 @@ typedef struct MosConfig {
     int             n_a2600_ports;
     bool            is_secam;    /* SECAM TV (Atari 2600: 8-colour palette) */
     bool            ppu_debug;
-    bool            is_pal;      /* PAL/Dendy: 312 lines, ~50 Hz frame rate */
-    bool            is_dendy;   /* Dendy Famiclone: NTSC-compatible PPU/APU within PAL 50 Hz */
+    bool            is_pal;      /* a PAL TV (also set for the Dendy): 312 lines, 50 Hz */
+    bool            is_dendy;   /* the Dendy Famiclone (the NES's timing: machine_nes.c's nes_regions) */
     bool            is_arcade;  /* NES-based arcade cabinet (VS. System, etc.) - coin-op, DIP switches */
     bool            is_7mezzo;  /* MOS_MACHINE_MAGICFLY game variant: "7 e Mezzo" vs Magic Fly */
     bool            devices_none;    /* -device none: suppress default input devices */

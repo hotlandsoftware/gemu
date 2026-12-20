@@ -30,13 +30,13 @@ static const GemuStateField pulse_fields[] = {
  *                        clock (apu2a03_init) and the NesPins clock setting;
  *                        the machine reapplies it (nes_pins_apply)
  *   audio_dev            the host audio device
- *   no_sound_in, no_sound_out
- *                        follow the NesPins debugging setting, which isn't
- *                        machine state; the machine reapplies them
+ *   mute_chip, mute_out  the board's wiring (on the NES, its connector
+ *                        debugging setting), which the machine reapplies
  *   mem_read, mem_ud, write_tap, write_tap_ud
  *                        callbacks and their contexts: the machine's wiring
  * Registered: every channel field, the frame counter, cycle and apu_clk,
- * fds_in (the expansion input, rewritten before each tick), the
+ * ext_in (the board's input, rewritten before each tick; saved as "fds_in",
+ * its old name, so older states load), the
  * compatibility switches (settings: the same values on the same machine)
  * and sample_acc - the resampler's phase, which decides on which cycles
  * samples are taken, so the output after a load is the same sample for
@@ -70,7 +70,7 @@ bool apu2a03_state_add(GemuDevice *d, const char *prefix, Apu2a03 *x) {
     M(fc_write_delay); M(fc_new); M(fc_clear_pending); M(dma_external);
     M(cycle); M(apu_clk);
     M(sample_acc);
-    M(fds_in);
+    ok &= gemu_state_add_named(d, prefix, "fds_in", &x->ext_in, sizeof x->ext_in, 1);
     M(sweep_enabled); M(dmc_enabled); M(frame_irq_enabled);
     return ok;
 }

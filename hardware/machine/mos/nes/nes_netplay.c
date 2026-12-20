@@ -45,7 +45,8 @@ static void nes_np_game_name(const NesState *s, char *out, size_t len) {
     gemu_sha256_init(&ctx);
     if (s->cart.prg) gemu_sha256_update(&ctx, s->cart.prg, nes_cart_prg_size(&s->cart));
     if (s->cart.chr && !s->cart.chr_is_ram) gemu_sha256_update(&ctx, s->cart.chr, nes_cart_chr_size(&s->cart));
-    uint8_t cfg[4] = { (uint8_t)s->cfg->is_pal, (uint8_t)s->cfg->n_ports,
+    /* the region (the Dendy's timing is its own; NTSC and PAL as before) */
+    uint8_t cfg[4] = { (uint8_t)(s->cfg->is_pal | (s->cfg->is_dendy << 1)), (uint8_t)s->cfg->n_ports,
                        (uint8_t)s->cfg->ports[0], (uint8_t)s->cfg->ports[1] };
     gemu_sha256_update(&ctx, cfg, sizeof(cfg));
     gemu_sha256_final(&ctx, d);

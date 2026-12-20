@@ -11,7 +11,7 @@
 #include "nes_frontend.h"
 #include "gemu/dev/screen.h"
 #include "gemu/util.h"
-#include "storage/fds.h"
+#include "fds.h"
 #include "nes_ntsc_encode.h"
 #include "ntsc_decode.h"
 #include "crt_tube.h"

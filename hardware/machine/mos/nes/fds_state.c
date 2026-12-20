@@ -1,5 +1,5 @@
 /* The Famicom Disk System's save state: see fds_state.h. */
-#include "storage/fds_state.h"
+#include "fds_state.h"
 #include "gemu/dev/state.h"
 #include <stdio.h>
 #include <string.h>

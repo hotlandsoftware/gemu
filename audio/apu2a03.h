@@ -89,20 +89,24 @@ typedef struct Apu2a03 {
     /* SDL audio */
     GemuAudioOut     *audio_dev;
 
-    /* Expansion audio: written before each tick by the host machine */
-    float    fds_in;
+    /* The board's mixer: what it adds to the chip's output (a cartridge's
+     * or adapter's own sound - written before each tick by the machine),
+     * and where it cuts the sound: the chip's channels before ext_in is
+     * added, or the whole output after. */
+    float    ext_in;
+    bool     mute_chip;
+    bool     mute_out;
 
-    /* The Famicom's audio loops through the cartridge (pin 45 out to its
-     * mixer, pin 46 back): either can be cut (nes_pins.h). */
-    bool     no_sound_in;      /* the console's channels don't reach the mix */
-    bool     no_sound_out;     /* nothing reaches the output */
+    /* The model: false the 2A03 (NTSC), true the 2A07 (PAL) - its frame
+     * counter, noise and DMC rates.  Set after apu2a03_init; kept by reset. */
+    bool     pal;
 
     /* Compatibility switches */
     bool     sweep_enabled;
     bool     dmc_enabled;
     bool     frame_irq_enabled;
 
-    /* DMC memory reader (set by NES machine) */
+    /* DMC memory reader (set by the machine) */
     uint8_t (*mem_read)(uint16_t addr, void *ud);
     void    *mem_ud;
 
@@ -135,5 +139,6 @@ uint64_t apu2a03_until_event(const Apu2a03 *a);
 
 /* The noise channel's periods (CPU cycles, NTSC) and the pulse channels'
  * duty sequences, for the MIDI renderers (apu_midi.c, nes_sf2.c). */
-extern const uint16_t apu2a03_noise_period[16];
+extern const uint16_t apu2a03_noise_periods[2][16];   /* [pal] */
+#define apu2a03_noise_period (apu2a03_noise_periods[0])   /* the 2A03's */
 extern const uint8_t  apu2a03_duty_seq[4][8];

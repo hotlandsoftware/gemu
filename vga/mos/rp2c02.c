@@ -1,5 +1,4 @@
 #include "rp2c02.h"
-#include "nes_pins.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -66,9 +65,6 @@ static void palette_wr(Rp2c02 *ppu, uint8_t addr, uint8_t val) {
     ppu->palette[palette_index(addr)] = val & 0x3Fu;
 }
 
-static uint8_t cart_bus_rd(Rp2c02 *ppu, uint16_t addr);
-static void    cart_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val);
-
 /* Where a read of addr ($0000-$3EFF) can be taken from directly (see
  * rd_page in rp2c02.h), or NULL: ask the callbacks. */
 static inline const uint8_t *direct_rd(const Rp2c02 *ppu, uint16_t addr) {
@@ -79,8 +75,8 @@ static inline const uint8_t *direct_rd(const Rp2c02 *ppu, uint16_t addr) {
 
 static uint8_t ppu_bus_rd(Rp2c02 *ppu, uint16_t addr) {
     addr &= 0x3FFFu;
-    if (ppu->cart_open && addr < 0x3F00u)
-        return cart_bus_rd(ppu, addr);
+    if (ppu->ext_read && addr < 0x3F00u)
+        return ppu->ext_read(addr, ppu->ext_ud);
     if (addr < 0x3F00u) {
         const uint8_t *p = direct_rd(ppu, addr);
         if (p) return *p;
@@ -97,8 +93,8 @@ static uint8_t ppu_bus_rd(Rp2c02 *ppu, uint16_t addr) {
 
 static void ppu_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val) {
     addr &= 0x3FFFu;
-    if (ppu->cart_open && addr < 0x3F00u) {
-        cart_bus_wr(ppu, addr, val);
+    if (ppu->ext_read && addr < 0x3F00u) {
+        ppu->ext_write(addr, val, ppu->ext_ud);
     } else if (addr < 0x2000u) {
         if (ppu->chr_write) ppu->chr_write(addr, val, ppu->chr_ud);
     } else if (addr < 0x3F00u) {
@@ -108,68 +104,6 @@ static void ppu_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val) {
             ppu->vram[nt_mirror(ppu, addr)] = val;
     } else {
         palette_wr(ppu, (uint8_t)addr, val);
-    }
-}
-
-/* ── Accesses through a faulty cartridge connector ──────────────────────────
- * The cartridge sees the address with its open address pins high, enables
- * CHR when that has A13 low and /RD (or /WR) is connected, and drives
- * CIRAM's /CE and A10: /CE from /A13 (a wire on nearly every board), A10
- * from its mirroring of the address it sees.  CIRAM's A0-A9 and data come
- * straight from the PPU.  Whatever no chip drives reads as the address low
- * byte the multiplexed AD bus still holds; CHR and CIRAM both answering
- * fight (0 wins). */
-
-static bool ciram_select(uint64_t open, uint16_t addr) {
-    return (addr & 0x2000u) &&
-           !(open & (NES_PIN_BIT(NP_CIRAM_CE) | NES_PIN_BIT(NP_PPU_A13N)));
-}
-
-/* The nametable address CIRAM gets: page bits from the cartridge. */
-static uint16_t ciram_addr(uint16_t addr, uint16_t cart_addr) {
-    return (uint16_t)(0x2000u | (cart_addr & 0x0C00u) | (addr & 0x03FFu));
-}
-
-static uint8_t ciram_rd(Rp2c02 *ppu, uint64_t open, uint16_t addr, uint16_t cart_addr) {
-    uint16_t a = ciram_addr(addr, cart_addr);
-    if (ppu->nt_read) return ppu->nt_read(a, ppu->nt_ud);
-    if (open & NES_PIN_BIT(NP_CIRAM_A10)) return ppu->vram[0x400u | (addr & 0x3FFu)];   /* floats high */
-    return ppu->vram[nt_mirror(ppu, a)];
-}
-
-static uint8_t cart_bus_rd(Rp2c02 *ppu, uint16_t addr) {
-    uint64_t open = ppu->cart_open(ppu->cart_open_ud);
-    if (!open) {
-        if (addr < 0x2000u) return ppu->chr_read ? ppu->chr_read(addr, ppu->chr_ud) : 0;
-        if (ppu->nt_read) return ppu->nt_read(addr & 0x2FFFu, ppu->nt_ud);
-        return ppu->vram[nt_mirror(ppu, addr & 0x2FFFu)];
-    }
-    uint8_t floating = (uint8_t)addr, v = floating;
-    uint16_t ca = (uint16_t)(addr | nes_pins_ppu_addr_open(open));
-    bool chr = !nes_pins_dead(open) && !(ca & 0x2000u) &&
-               !(open & NES_PIN_BIT(NP_PPU_RD)) && ppu->chr_read;
-    if (chr) {
-        uint8_t d = ppu->chr_read(ca & 0x1FFFu, ppu->chr_ud);
-        uint8_t dopen = nes_pins_ppu_data_open(open);
-        v = (uint8_t)((d & ~dopen) | (floating & dopen));
-    }
-    if (ciram_select(open, addr)) {
-        uint8_t c = ciram_rd(ppu, open, addr, ca);
-        v = chr ? (uint8_t)(v & c) : c;
-    }
-    return v;
-}
-
-static void cart_bus_wr(Rp2c02 *ppu, uint16_t addr, uint8_t val) {
-    uint64_t open = ppu->cart_open(ppu->cart_open_ud);
-    uint16_t ca = (uint16_t)(addr | nes_pins_ppu_addr_open(open));
-    if (!nes_pins_dead(open) && !(ca & 0x2000u) && !(open & NES_PIN_BIT(NP_PPU_WR)) && ppu->chr_write)
-        ppu->chr_write(ca & 0x1FFFu, (uint8_t)(val | nes_pins_ppu_data_open(open)), ppu->chr_ud);
-    if (ciram_select(open, addr)) {
-        uint16_t a = ciram_addr(addr, ca);
-        if (ppu->nt_write) ppu->nt_write(a, val, ppu->nt_ud);
-        else if (open & NES_PIN_BIT(NP_CIRAM_A10)) ppu->vram[0x400u | (addr & 0x3FFu)] = val;
-        else ppu->vram[nt_mirror(ppu, a)] = val;
     }
 }
 
@@ -774,8 +708,7 @@ void rp2c02_tick(Rp2c02 *ppu) {
         }
     }
 
-    if (dot == 260 && active && rendering && ppu->irq_scanline &&
-        !(ppu->cart_open && (ppu->cart_open(ppu->cart_open_ud) & NES_PIN_BIT(NP_PPU_A12))))
+    if (dot == 260 && active && rendering && ppu->irq_scanline)
         ppu->irq_scanline(ppu->irq_ud);
 
     ppu->dot++;
@@ -797,7 +730,7 @@ void rp2c02_tick(Rp2c02 *ppu) {
  * common stretches of a line in loops specialized for them: the visible
  * dots 1-255 (rendering on or off), the sprite-fetch dots 258-320, and
  * lines and dots where nothing happens.  Everything else, and every access
- * through a faulty cartridge connector, goes through rp2c02_tick().
+ * while the board takes the bus (ext_read), goes through rp2c02_tick().
  * Fetches are ppu_bus_rd()'s, taken straight from rd_page where it can. */
 
 uint32_t rp2c02_ticks_to_event(const Rp2c02 *ppu) {
@@ -954,7 +887,7 @@ static void visible_span(Rp2c02 *ppu, uint32_t m) {
     /* Whole tiles (dots 8k+1 .. 8k+8) when the four fetches come straight
      * from memory (nothing can watch them) and no clipping applies: the
      * fetches, then the eight pixels from an 8-bit window of the shifters. */
-    const bool tiles = show_bg && !ppu->cart_open;
+    const bool tiles = show_bg && !ppu->ext_read;
     const bool left_ok = bg_left && (spr_left || !show_spr);   /* tile 0: no clipping */
     uint8_t pal16[16];
     for (int i = 0; i < 16; i++) pal16[i] = pal[(i & 3) ? i : 0];
@@ -1114,8 +1047,8 @@ void rp2c02_run(Rp2c02 *ppu, uint32_t n) {
     while (n) {
         int sl = ppu->scanline, dot = ppu->dot;
         uint32_t m = 0;
-        if (ppu->cart_open) {
-            /* connector faults: the plain path */
+        if (ppu->ext_read) {
+            /* the board sees each access: the plain path */
         } else if (sl < 240) {
             bool rendering = rendering_enabled(ppu);
             if (dot >= 1 && dot <= 255) {
@@ -1204,10 +1137,12 @@ void rp2c02_reset(Rp2c02 *ppu) {
     ppu->spr0_active = false;
 }
 
-void rp2c02_init(Rp2c02 *ppu, bool is_pal) {
+void rp2c02_init(Rp2c02 *ppu, Rp2c02Model model) {
     memset(ppu, 0, sizeof(*ppu));
     ppu->mirror      = RP2C02_MIRROR_VERTICAL;
-    ppu->lines_total = is_pal ? 312 : 262;
-    ppu->vblank_line = 241;   /* overridden to 291 by caller for Dendy */
+    bool tall        = model == RP2C02_MODEL_2C07 || model == RP2C02_MODEL_UA6538;
+    ppu->lines_total = tall ? 312 : 262;
+    ppu->vblank_line = model == RP2C02_MODEL_UA6538 ? 291 : 241;
+    ppu->no_odd_skip = model != RP2C02_MODEL_2C02;
     rp2c02_reset(ppu);
 }

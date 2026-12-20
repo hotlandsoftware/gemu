@@ -12,13 +12,25 @@ static const uint8_t len_table[32] = {
    192, 24, 72, 26, 16, 28, 32, 30
 };
 
-const uint16_t apu2a03_noise_period[16] = {
-    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068
+/* The 2A03's (NTSC) and the 2A07's (PAL) rates, in CPU cycles: [pal] */
+const uint16_t apu2a03_noise_periods[2][16] = {
+    { 4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068 },
+    { 4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708,  944, 1890, 3778 },
 };
 
-static const uint16_t dmc_rate[16] = {
-    428, 380, 340, 320, 286, 254, 226, 214,
-    190, 160, 142, 128, 106,  84,  72,  54
+static const uint16_t dmc_rate[2][16] = {
+    { 428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106,  84,  72,  54 },
+    { 398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118,  98,  78,  66,  50 },
+};
+
+/* The frame counter's steps, in CPU cycles from the (delayed) $4017 write:
+ * quarter, half and quarter frame, then the 4-step sequence's half frame
+ * (its IRQ flag set the cycle before to the cycle after; the count restarts
+ * after that) or the 5-step's (the count restarts the cycle after). */
+typedef struct { uint32_t q1, h1, q2, end4, end5; } FcSteps;
+static const FcSteps fc_steps[2] = {
+    { 7457, 14913, 22371, 29829, 37281 },    /* 2A03 */
+    { 8313, 16627, 24939, 33253, 41565 },    /* 2A07 */
 };
 
 const uint8_t apu2a03_duty_seq[4][8] = {
@@ -244,11 +256,11 @@ static inline void tick_one(Apu2a03 *a) {
         }
     }
 
-    /* Frame counter.  CPU cycles from the (delayed) $4017 write:
-     *   4-step: 7457 Q, 14913 H, 22371 Q, 29829 H; IRQ flag on 29828-29830
-     *   5-step: 7457 Q, 14913 H, 22371 Q, 37281 H
-     * "get" cycles are the even ones (see apu2a03.h). */
+    /* Frame counter (fc_steps; on the 2A03 the 4-step sequence is 7457 Q,
+     * 14913 H, 22371 Q, 29829 H with the IRQ flag on 29828-29830, the
+     * 5-step's ends 37281 H).  "get" cycles are the even ones (apu2a03.h). */
     {
+        const FcSteps *fs = &fc_steps[a->pal];
         bool get = (a->cycle & 1u) == 0;
         if (a->fc_clear_pending && !get) {   /* cleared going from put into get */
             a->fc_irq = false;
@@ -261,15 +273,15 @@ static inline void tick_one(Apu2a03 *a) {
         }
         uint32_t t = ++a->fc_div;
         bool irq_cycle = false;
-        if (t == 7457 || t == 22371) clock_frame(a, false);
-        else if (t == 14913) clock_frame(a, true);
+        if (t == fs->q1 || t == fs->q2) clock_frame(a, false);
+        else if (t == fs->h1) clock_frame(a, true);
         if (!a->fc_mode) {
-            if (t == 29829) clock_frame(a, true);
-            if (t >= 29828 && t <= 29830) irq_cycle = true;
-            if (t == 29830) a->fc_div = 0;
+            if (t == fs->end4) clock_frame(a, true);
+            if (t >= fs->end4 - 1 && t <= fs->end4 + 1) irq_cycle = true;
+            if (t == fs->end4 + 1) a->fc_div = 0;
         } else {
-            if (t == 37281) clock_frame(a, true);
-            if (t == 37282) a->fc_div = 0;
+            if (t == fs->end5) clock_frame(a, true);
+            if (t == fs->end5 + 1) a->fc_div = 0;
         }
         if (irq_cycle && a->frame_irq_enabled && !a->fc_irq_inhibit)
             a->fc_irq = true;
@@ -287,9 +299,9 @@ static inline void tick_one(Apu2a03 *a) {
                 noise_out(&a->noise,       a->ch_en[3]),
                 dmc_out(&a->dmc,           a->dmc_enabled && a->ch_en[4])
             );
-            if (a->no_sound_in) s = 0.0f;
-            s += a->fds_in;
-            if (a->no_sound_out) s = 0.0f;
+            if (a->mute_chip) s = 0.0f;
+            s += a->ext_in;
+            if (a->mute_out) s = 0.0f;
             a->frame_buf[a->frame_n++] = s;
         }
     }
@@ -352,8 +364,9 @@ static uint64_t next_event(const Apu2a03 *a) {
     if (a->sample_acc + (double)d < a->clock_pps) d++;
     while (d > 1 && a->sample_acc + (double)(d - 1) >= a->clock_pps) d--;
 
-    static const uint32_t steps4[] = { 7457, 14913, 22371, 29828, 29829, 29830 };
-    static const uint32_t steps5[] = { 7457, 14913, 22371, 37281, 37282 };
+    const FcSteps *fs = &fc_steps[a->pal];
+    const uint32_t steps4[] = { fs->q1, fs->h1, fs->q2, fs->end4 - 1, fs->end4, fs->end4 + 1 };
+    const uint32_t steps5[] = { fs->q1, fs->h1, fs->q2, fs->end5, fs->end5 + 1 };
     const uint32_t *st = a->fc_mode ? steps5 : steps4;
     int n = a->fc_mode ? 5 : 6;
     uint64_t f = 1;                               /* past them all: just tick */
@@ -391,8 +404,10 @@ void apu2a03_run(Apu2a03 *a, uint64_t to) {
 uint64_t apu2a03_until_event(const Apu2a03 *a) {
     if (a->fc_write_delay || a->fc_clear_pending) return 0;
     uint64_t best = 1u << 30;   /* nothing pending: "a long way off" */
-    if (!a->fc_mode && a->frame_irq_enabled && !a->fc_irq_inhibit)
-        best = a->fc_div < 29828u ? 29828u - a->fc_div : 1;
+    if (!a->fc_mode && a->frame_irq_enabled && !a->fc_irq_inhibit) {
+        uint32_t irq_at = fc_steps[a->pal].end4 - 1u;   /* the IRQ flag's first cycle */
+        best = a->fc_div < irq_at ? irq_at - a->fc_div : 1;
+    }
     if (a->dmc_enabled) {
         if (a->dmc.start_delay) return 0;
         if (a->dmc.buf_empty) {
@@ -483,7 +498,7 @@ void apu2a03_write(Apu2a03 *a, uint16_t addr, uint8_t v) {
         break;
     case 0x400E:
         a->noise.mode   = (v >> 7) & 1;
-        a->noise.period = apu2a03_noise_period[v & 0xF];
+        a->noise.period = apu2a03_noise_periods[a->pal][v & 0xF];
         break;
     case 0x400F:
         if (a->ch_en[3]) a->noise.len = len_table[v >> 3];
@@ -495,7 +510,7 @@ void apu2a03_write(Apu2a03 *a, uint16_t addr, uint8_t v) {
         a->dmc.irq_en   = (v >> 7) & 1;
         a->dmc.loop     = (v >> 6) & 1;
         a->dmc.rate_idx = v & 0xF;
-        a->dmc.period   = dmc_rate[v & 0xF];
+        a->dmc.period   = dmc_rate[a->pal][v & 0xF];
         if (!a->dmc.irq_en) a->dmc.irq_flag = false;
         break;
     case 0x4011:
@@ -593,8 +608,10 @@ void apu2a03_reset(Apu2a03 *a) {
     bool dmc_enabled = a->dmc_enabled;
     bool frame_irq_enabled = a->frame_irq_enabled;
     bool dma_external = a->dma_external;
+    bool pal = a->pal;
     memset(a, 0, sizeof(*a));
     a->dma_external = dma_external;
+    a->pal          = pal;
     a->audio_dev    = dev;
     a->clock_pps    = pps;
     a->mem_read     = mr;

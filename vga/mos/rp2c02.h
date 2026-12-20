@@ -55,8 +55,8 @@ typedef struct Rp2c02 {
 
     int      scanline;
     int      dot;
-    int      lines_total;  /* 262 NTSC, 312 PAL/Dendy */
-    int      vblank_line;  /* scanline where VBlank/NMI fires: 241 NTSC/PAL, 291 Dendy */
+    int      lines_total;  /* lines a frame (the model's: rp2c02_init) */
+    int      vblank_line;  /* the line where VBlank and NMI start */
     uint64_t frame;
     bool     odd_frame;
     bool     no_odd_skip;
@@ -93,7 +93,7 @@ typedef struct Rp2c02 {
     uint8_t  pixels[RP2C02_WIDTH * RP2C02_HEIGHT];
     uint32_t pixels_argb[RP2C02_WIDTH * RP2C02_HEIGHT];
 
-    /* Optional alternate palette (e.g. 2C04-0004 for VS. System).
+    /* Optional alternate palette (e.g. a 2C04's).
      * If non-NULL, points to 64 ARGB values used instead of rp2c02_palette_rgb. */
     const uint32_t *alt_palette_rgb;
     /* pixels only: pixels_argb isn't written (it is rp2c02_rgb(ppu)[pixel &
@@ -115,11 +115,13 @@ typedef struct Rp2c02 {
     void (*irq_scanline)(void *ud);
     void *irq_ud;
 
-    /* Cartridge connector faults (nes_pins.h): when set, called for each
-     * access that goes through the connector; returns the contacts open
-     * for it.  NULL = a good connection (and no cost). */
-    uint64_t (*cart_open)(void *ud);
-    void     *cart_open_ud;
+    /* The board's own handling of $0000-$3EFF (optional): when ext_read is
+     * set, every access there goes to ext_read / ext_write instead of the
+     * chr_* / nt_* callbacks and vram (and rp2c02_run() goes dot by dot, so
+     * the board sees each one).  NULL = the usual path, at no cost. */
+    uint8_t (*ext_read) (uint16_t addr, void *ud);
+    void    (*ext_write)(uint16_t addr, uint8_t val, void *ud);
+    void     *ext_ud;
 
     /* Direct reads (optional): rd_page[i] (i < 63) is host memory holding
      * the bytes chr_read / nt_read return for PPU addresses i*256 to
@@ -140,7 +142,16 @@ static inline const uint32_t *rp2c02_rgb(const Rp2c02 *ppu) {
     return ppu->alt_palette_rgb ? ppu->alt_palette_rgb : rp2c02_palette_rgb;
 }
 
-void    rp2c02_init(Rp2c02 *ppu, bool is_pal);
+/* The family's timing: lines a frame, the VBlank line, and whether a
+ * rendered odd frame drops a dot (only the NTSC 2C02 does). */
+typedef enum {
+    RP2C02_MODEL_2C02,      /* NTSC: 262 lines, VBlank at 241 */
+    RP2C02_MODEL_2C07,      /* PAL: 312 lines, VBlank at 241 */
+    RP2C02_MODEL_2C04,      /* the VS. System's RGB PPU: 262 lines, VBlank at 241 */
+    RP2C02_MODEL_UA6538,    /* the Dendy's: 312 lines, VBlank at 291 */
+} Rp2c02Model;
+
+void    rp2c02_init(Rp2c02 *ppu, Rp2c02Model model);
 /* Where a nametable address ($2000-$2FFF) lands in CIRAM (vram), with the
  * mirroring the board has set. */
 uint16_t rp2c02_ciram_index(const Rp2c02 *ppu, uint16_t addr);

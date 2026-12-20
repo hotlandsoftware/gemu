@@ -10,8 +10,9 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 #include "nes.h"
-#include "storage/fds.h"
-#include "storage/fds_hle.h"
+#include "nes_vs.h"
+#include "fds.h"
+#include "fds_hle.h"
 #include "romdb.h"
 #include "gemu/archive.h"
 #include "apu2a03.h"
@@ -19,7 +20,7 @@
 #include "rp2c02_state.h"
 #include "mos6502_state.h"
 #include "cart/nes_cart_state.h"
-#include "storage/fds_state.h"
+#include "fds_state.h"
 #include "gemu/dev/device.h"
 #include "gemu/dev/line.h"
 #include "gemu/dev/option.h"
@@ -35,140 +36,30 @@
 #include <math.h>
 #include <strings.h>
 
-#define VS_DEBUG(s, ...) do { \
-    if ((s)->cfg->is_arcade && nes_vs_debug_enabled()) { \
-        fprintf(stderr, "vs: " __VA_ARGS__); \
-    } \
-} while (0)
-
-static bool nes_vs_debug_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *env = getenv("GEMU_VS_DEBUG");
-        enabled = env && env[0] && strcmp(env, "0") != 0;
-    }
-    return enabled != 0;
-}
-
-static uint8_t nes_pal3bit(uint8_t v) {
-    v &= 7u;
-    return (uint8_t)((v << 5) | (v << 2) | (v >> 1));
-}
-
-/* VS wiring: bit 2 is the cabinet Select/Start button, not NES Start (bit 3). */
-#define VS_BTN_START NES_BTN_SELECT
-
-/* ── VS. SMB DIP switch table ────────────────────────────────────────────── */
-
-typedef struct { const char *value; const char *desc; uint8_t bits; } VsDipOption;
-typedef struct {
-    const char       *name, *desc;
-    uint8_t           mask;
-    const VsDipOption *options;
-    size_t             n_options;
-} VsDip;
-
-static const VsDipOption vs_coinage_opts[] = {
-    {"1c-1c",     "1 Coin / 1 Credit",  0x00},
-    {"3c-1c",     "3 Coins / 1 Credit", 0x02},
-    {"2c-1c",     "2 Coins / 1 Credit", 0x04},
-    {"1c-2c",     "1 Coin / 2 Credits", 0x06},
-    {"1c-3c",     "1 Coin / 3 Credits", 0x01},
-    {"1c-4c",     "1 Coin / 4 Credits", 0x05},
-    {"1c-5c",     "1 Coin / 5 Credits", 0x03},
-    {"free-play", "Free Play",          0x07},
-};
-static const VsDipOption vs_lives_opts[] = {
-    {"3", "3 lives", 0x00},
-    {"2", "2 lives", 0x08},
-};
-static const VsDipOption vs_bonus_opts[] = {
-    {"200", "200 coins",  0x10},
-    {"150", "150 coins",  0x20},
-    {"100", "100 coins",  0x00},
-    {"250", "250 coins",  0x30},
-};
-static const VsDipOption vs_speed_opts[] = {
-    {"slow", "Slow", 0x00},
-    {"fast", "Fast", 0x40},
-};
-static const VsDipOption vs_continue_opts[] = {
-    {"4", "4 lives on continue", 0x00},
-    {"3", "3 lives on continue", 0x80},
+/* ── The regions ─────────────────────────────────────────────────────────────
+ * The CPU and PPU divide one master clock: NTSC's 21.477272 MHz by 12 and
+ * 4 (three dots a CPU cycle), PAL's 26.601712 MHz by 16 and 5 (3.2), the
+ * Dendy's 26.601712 MHz by 15 and 5 (three again, in PAL's 312 lines, with
+ * the NTSC APU).  As Mesen 2 (NesConstants.h, NesCpu.cpp, NesPpu.cpp). */
+static const NesRegion nes_regions[] = {
+    { "NTSC",  1789773u,  3, 1, RP2C02_MODEL_2C02,   false },
+    { "PAL",   1662607u, 16, 5, RP2C02_MODEL_2C07,   true  },
+    { "Dendy", 1773448u,  3, 1, RP2C02_MODEL_UA6538, false },
+    { "VS.",   1789773u,  3, 1, RP2C02_MODEL_2C04,   false },
 };
 
-static const VsDip vs_dips[] = {
-    {"coinage",  "Coinage",        0x07, vs_coinage_opts,  8},
-    {"lives",    "Lives",          0x08, vs_lives_opts,    2},
-    {"bonus",    "Bonus coins",    0x30, vs_bonus_opts,    4},
-    {"timer",    "Timer speed",    0x40, vs_speed_opts,    2},
-    {"continue", "Continue lives", 0x80, vs_continue_opts, 2},
-};
-/* FCEUX initializes VS. SMB with all DIP switches off. */
-
-static const VsDip *vs_find_dip(const char *name) {
-    for (size_t i = 0; i < sizeof(vs_dips)/sizeof(vs_dips[0]); i++)
-        if (strcasecmp(name, vs_dips[i].name) == 0) return &vs_dips[i];
-    return NULL;
-}
-static const VsDipOption *vs_current_opt(const NesState *s, const VsDip *dip) {
-    uint8_t bits = s->vs_dip & dip->mask;
-    for (size_t i = 0; i < dip->n_options; i++)
-        if (dip->options[i].bits == bits) return &dip->options[i];
-    return NULL;
-}
-static void vs_list_dips(const NesState *s) {
-    gemu_monitor_printf(s->monitor, "VS. SMB DIP switches (raw=0x%02X):\n", s->vs_dip);
-    for (size_t i = 0; i < sizeof(vs_dips)/sizeof(vs_dips[0]); i++) {
-        const VsDip *dip = &vs_dips[i];
-        const VsDipOption *cur = vs_current_opt(s, dip);
-        gemu_monitor_printf(s->monitor, "  %-10s  %-16s  current: %s\n",
-               dip->name, dip->desc, cur ? cur->value : "?");
-        gemu_monitor_printf(s->monitor, "             values:");
-        for (size_t j = 0; j < dip->n_options; j++) gemu_monitor_printf(s->monitor, " %s", dip->options[j].value);
-        gemu_monitor_printf(s->monitor, "\n");
-    }
-}
-static bool vs_set_dip(NesState *s, const char *name, const char *value) {
-    const VsDip *dip = vs_find_dip(name);
-    if (!dip) { gemu_monitor_printf(s->monitor, "unknown DIP '%s' (try 'dipswitch list')\n", name); return true; }
-    uint8_t bits = 0; bool found = false;
-    for (size_t i = 0; i < dip->n_options; i++)
-        if (strcasecmp(value, dip->options[i].value) == 0)
-            { bits = dip->options[i].bits; found = true; break; }
-    if (!found) {
-        char *end; unsigned long v = strtoul(value, &end, 0);
-        if (end && *end == '\0') { bits = (uint8_t)v & dip->mask; found = true; }
-    }
-    if (!found) { gemu_monitor_printf(s->monitor, "invalid value '%s' for DIP '%s'\n", value, name); return true; }
-    s->vs_dip = (uint8_t)((s->vs_dip & ~dip->mask) | (bits & dip->mask));
-    const VsDipOption *cur = vs_current_opt(s, dip);
-    gemu_monitor_printf(s->monitor, "DIP %s = %s\n", dip->name, cur ? cur->value : value);
-    return true;
-}
-static bool vs_dip_cmd(NesState *s, const char *args) {
-    while (*args == ' ' || *args == '\t') args++;
-    char buf[256]; snprintf(buf, sizeof(buf), "%s", args);
-    char *name = strtok(buf, " \t"), *val = strtok(NULL, " \t");
-    if (!name || strcasecmp(name, "list") == 0) { vs_list_dips(s); return true; }
-    if (!val) { gemu_monitor_printf(s->monitor, "usage: dipswitch list | dipswitch <name> <value>\n"); return true; }
-    return vs_set_dip(s, name, val);
+static const NesRegion *nes_region_of(const MosConfig *cfg) {
+    if (cfg->is_dendy) return &nes_regions[2];
+    if (cfg->is_pal)   return &nes_regions[1];
+    if (cfg->vga == MOS_VGA_RP2C04_0004) return &nes_regions[3];
+    return &nes_regions[0];
 }
 
-static bool vs_coin_cmd(NesState *s, const char *args) {
-    while (*args == ' ' || *args == '\t') args++;
-    int slot = (*args == '2') ? 1 : 0;
-    s->vs_coin_latch[slot] = 15;
-    gemu_monitor_printf(s->monitor, "VS coin %d\n", slot + 1);
-    return true;
+/* PPU dots from power-on to CPU cycle c's start. */
+static inline uint64_t nes_dots_at(const NesState *s, uint64_t c) {
+    const NesRegion *r = s->region;
+    return r->dots_den == 1 ? c * r->dots_num : c * r->dots_num / r->dots_den;
 }
-
-static bool vs_service_cmd(NesState *s) {
-    s->vs_service = true;
-    gemu_monitor_printf(s->monitor, "VS service\n");
-    return true;
-}
-
 
 /* ── The cartridge slot ────────────────────────────────────────────────── */
 
@@ -242,8 +133,88 @@ void nes_update_irq(NesState *s) {
     if (s->cart_irq) s->pins.tp_map_irq = true;   /* the test point is on the cartridge side */
 }
 
-static uint64_t nes_ppu_cart_open(void *ud) {
-    return nes_pins_sample(&((NesState *)ud)->pins);
+/* The PPU's accesses through a faulty connector (its ext_read / ext_write).
+ * The cartridge sees the address with its open address pins high, enables
+ * CHR when that has A13 low and /RD (or /WR) is connected, and drives
+ * CIRAM's /CE and A10: /CE from /A13 (a wire on nearly every board), A10
+ * from its mirroring of the address it sees.  CIRAM's A0-A9 and data come
+ * straight from the PPU.  Whatever no chip drives reads as the address low
+ * byte the multiplexed AD bus still holds; CHR and CIRAM both answering
+ * fight (0 wins). */
+
+static bool ciram_select(uint64_t open, uint16_t addr) {
+    return (addr & 0x2000u) &&
+           !(open & (NES_PIN_BIT(NP_CIRAM_CE) | NES_PIN_BIT(NP_PPU_A13N)));
+}
+
+/* The nametable address CIRAM gets: page bits from the cartridge. */
+static uint16_t ciram_addr(uint16_t addr, uint16_t cart_addr) {
+    return (uint16_t)(0x2000u | (cart_addr & 0x0C00u) | (addr & 0x03FFu));
+}
+
+static uint8_t ciram_rd(NesState *s, uint64_t open, uint16_t addr, uint16_t cart_addr) {
+    uint16_t a = ciram_addr(addr, cart_addr);
+    if (s->ppu.nt_read) return s->ppu.nt_read(a, s->ppu.nt_ud);
+    if (open & NES_PIN_BIT(NP_CIRAM_A10)) return s->ppu.vram[0x400u | (addr & 0x3FFu)];   /* floats high */
+    return s->ppu.vram[rp2c02_ciram_index(&s->ppu, a)];
+}
+
+static uint8_t nes_ppu_cart_rd(uint16_t addr, void *ud) {
+    NesState *s = ud;
+    uint64_t open = nes_pins_sample(&s->pins);
+    if (!open) {
+        if (addr < 0x2000u) return s->ppu.chr_read ? s->ppu.chr_read(addr, s->ppu.chr_ud) : 0;
+        if (s->ppu.nt_read) return s->ppu.nt_read(addr & 0x2FFFu, s->ppu.nt_ud);
+        return s->ppu.vram[rp2c02_ciram_index(&s->ppu, addr & 0x2FFFu)];
+    }
+    uint8_t floating = (uint8_t)addr, v = floating;
+    uint16_t ca = (uint16_t)(addr | nes_pins_ppu_addr_open(open));
+    bool chr = !nes_pins_dead(open) && !(ca & 0x2000u) &&
+               !(open & NES_PIN_BIT(NP_PPU_RD)) && s->ppu.chr_read;
+    if (chr) {
+        uint8_t d = s->ppu.chr_read(ca & 0x1FFFu, s->ppu.chr_ud);
+        uint8_t dopen = nes_pins_ppu_data_open(open);
+        v = (uint8_t)((d & ~dopen) | (floating & dopen));
+    }
+    if (ciram_select(open, addr)) {
+        uint8_t c = ciram_rd(s, open, addr, ca);
+        v = chr ? (uint8_t)(v & c) : c;
+    }
+    return v;
+}
+
+static void nes_ppu_cart_wr(uint16_t addr, uint8_t val, void *ud) {
+    NesState *s = ud;
+    uint64_t open = nes_pins_sample(&s->pins);
+    uint16_t ca = (uint16_t)(addr | nes_pins_ppu_addr_open(open));
+    if (!nes_pins_dead(open) && !(ca & 0x2000u) && !(open & NES_PIN_BIT(NP_PPU_WR)) && s->ppu.chr_write)
+        s->ppu.chr_write(ca & 0x1FFFu, (uint8_t)(val | nes_pins_ppu_data_open(open)), s->ppu.chr_ud);
+    if (ciram_select(open, addr)) {
+        uint16_t a = ciram_addr(addr, ca);
+        if (s->ppu.nt_write) s->ppu.nt_write(a, val, s->ppu.nt_ud);
+        else if (open & NES_PIN_BIT(NP_CIRAM_A10)) s->ppu.vram[0x400u | (addr & 0x3FFu)] = val;
+        else s->ppu.vram[rp2c02_ciram_index(&s->ppu, a)] = val;
+    }
+}
+
+/* The scanline counter's clock (dot 260) is the cartridge's PPU A12: none
+ * while that contact is open. */
+static void nes_ppu_cart_scanline(void *ud) {
+    NesState *s = ud;
+    if (!(nes_pins_sample(&s->pins) & NES_PIN_BIT(NP_PPU_A12)))
+        nes_cart_scanline(&s->cart);
+}
+
+/* The PPU's view of the cartridge: straight to the board's callbacks with a
+ * good connection, through the contacts (above) with a faulty one. */
+static void nes_ppu_cart_wire(NesState *s) {
+    bool faulty = s->pins_bad && !s->cfg->is_arcade;
+    s->ppu.ext_read  = faulty ? nes_ppu_cart_rd : NULL;
+    s->ppu.ext_write = faulty ? nes_ppu_cart_wr : NULL;
+    s->ppu.ext_ud    = s;
+    bool scanline = nes_cart_wants_scanline(&s->cart);
+    s->ppu.irq_scanline = !scanline ? NULL : faulty ? nes_ppu_cart_scanline : nes_cart_scanline;
+    s->ppu.irq_ud = faulty ? (void *)s : (void *)&s->cart;
 }
 
 /* Bring the PPU hook, the sound loop and the clock in line with the pins. */
@@ -253,11 +224,10 @@ static void nes_pins_apply(NesState *s) {
         s->pins_seen = p->version;
         s->pins_bad = nes_pins_any(p);
         bool any = s->pins_bad && !s->cfg->is_arcade;
-        s->ppu.cart_open = any ? nes_ppu_cart_open : NULL;
-        s->ppu.cart_open_ud = s;
+        nes_ppu_cart_wire(s);
         uint64_t open = nes_pins_open_mask(p);
-        s->apu.no_sound_in  = any && (open & NES_PIN_BIT(NP_SOUND_IN)) != 0;
-        s->apu.no_sound_out = any && ((open & NES_PIN_BIT(NP_SOUND_OUT)) || nes_pins_dead(open));
+        s->apu.mute_chip = any && (open & NES_PIN_BIT(NP_SOUND_IN)) != 0;
+        s->apu.mute_out = any && ((open & NES_PIN_BIT(NP_SOUND_OUT)) || nes_pins_dead(open));
         s->apu_deadline = s->ppu_deadline = 0;   /* eager or not may have changed */
         nes_update_irq(s);
     }
@@ -354,11 +324,11 @@ static void nes_sync_apu_to_cpu(NesState *s, uint64_t cpu_cycle) {
     while (s->apu_synced_cpu_cycle < cpu_cycle) {
         s->apu_synced_cpu_cycle++;
         if (!m2)
-            s->apu.fds_in = 0.0f;
+            s->apu.ext_in = 0.0f;
         else if (cart_ticks)   /* the board's counters, and its audio */
-            s->apu.fds_in = nes_cart_tick(&s->cart);
+            s->apu.ext_in = nes_cart_tick(&s->cart);
         else if (s->apu.audio_dev && s->fds_enabled)
-            s->apu.fds_in = fds_audio_tick(&s->fds);
+            s->apu.ext_in = fds_audio_tick(&s->fds);
         s->apu.cycle = s->apu_synced_cpu_cycle - 1u;   /* tick numbers the cycle */
         apu2a03_tick(&s->apu);
         nes_dmc_dma_check(s);
@@ -375,7 +345,7 @@ static void nes_sync_apu_to_cpu(NesState *s, uint64_t cpu_cycle) {
  * System's timer runs with it, or the connector is faulty. */
 static inline bool nes_ppu_eager(const NesState *s) {
     const NesMapper *m = s->cart.ops;
-    return s->fds_enabled || s->ppu.cart_open || !s->core ||
+    return s->fds_enabled || s->ppu.ext_read || !s->core ||
            (m && (m->chr_read || m->nt_read));
 }
 
@@ -556,6 +526,14 @@ static void nes_ppu_take_nmi(NesState *s) {
     s->ppu.nmi_pending = false;
 }
 
+/* CPU cycles from ppu_synced_cpu_cycle until the PPU has run t more dots. */
+static uint64_t nes_cycles_for_dots(const NesState *s, uint64_t t) {
+    const NesRegion *r = s->region;
+    if (r->dots_den == 1) return (t + r->dots_num - 1u) / r->dots_num;
+    uint64_t c = s->ppu_synced_cpu_cycle, target = nes_dots_at(s, c) + t;
+    return (target * r->dots_den + r->dots_num - 1u) / r->dots_num - c;
+}
+
 /* When the PPU must next catch up by itself (nes_sync_all()): the CPU cycle
  * of its next event; the next cycle if a register access left NMI pending
  * (as the tick-by-tick catch-up takes it after one tick). */
@@ -565,7 +543,7 @@ static void nes_ppu_deadline_update(NesState *s) {
     else if (s->ppu.nmi_pending)
         s->ppu_deadline = s->ppu_synced_cpu_cycle + 1;
     else
-        s->ppu_deadline = s->ppu_synced_cpu_cycle + (rp2c02_ticks_to_event(&s->ppu) + 2u) / 3u;
+        s->ppu_deadline = s->ppu_synced_cpu_cycle + nes_cycles_for_dots(s, rp2c02_ticks_to_event(&s->ppu));
 }
 
 static void nes_sync_ppu_to_cpu(NesState *s, uint64_t cpu_cycle) {
@@ -574,7 +552,7 @@ static void nes_sync_ppu_to_cpu(NesState *s, uint64_t cpu_cycle) {
         /* in one run: nothing in it can be seen before its end (the
          * deadline keeps that within the cycle of the event) */
         if (s->ppu_synced_cpu_cycle < cpu_cycle) {
-            uint32_t n = (uint32_t)(cpu_cycle - s->ppu_synced_cpu_cycle) * 3u;
+            uint32_t n = (uint32_t)(nes_dots_at(s, cpu_cycle) - nes_dots_at(s, s->ppu_synced_cpu_cycle));
             s->ppu_synced_cpu_cycle = cpu_cycle;
             nes_ppu_pages(s);
             if (s->ppu.nmi_pending) {
@@ -593,10 +571,11 @@ static void nes_sync_ppu_to_cpu(NesState *s, uint64_t cpu_cycle) {
     }
     s->ppu_deadline = 0;
     while (s->ppu_synced_cpu_cycle < cpu_cycle) {
-        s->ppu_synced_cpu_cycle++;
+        uint64_t c = ++s->ppu_synced_cpu_cycle;
         if (s->fds_enabled)
             { s->cart_irq = fds_tick(&s->fds); nes_update_irq(s); }
-        for (int i = 0; i < 3; i++) {
+        unsigned dots = (unsigned)(nes_dots_at(s, c) - nes_dots_at(s, c - 1u));
+        for (unsigned i = 0; i < dots; i++) {
             rp2c02_tick(&s->ppu);
             if (s->ppu.nmi_pending) {
                 nes_lines_nmi(s);
@@ -700,40 +679,8 @@ static uint8_t bus_io_r(void *ud, uint64_t off) {
         nes_update_irq(s);
         return v;
     }
-
-    /* VS. System: DIP switches and coin signals layered onto $4016/$4017.
-     * Hardware wiring: left stick → $4017, right stick → $4016.
-     * VS. SMB P1 uses left stick ($4017) and P2 uses right stick ($4016),
-     * so ctrl_state[0] (P1 keys) feeds $4017 and ctrl_state[1] (P2 keys) feeds $4016.
-     * $4016 D0 = P2 shift reg | D2 = coin1 | D3 = coin2 | D4-D5 = DIP[0:1] | D6 = service
-     * $4017 D0 = P1 shift reg | D2-D7 = DIP[2:7] */
-    if (s->cfg->is_arcade && addr == 0x4016) {
-        uint8_t bit;
-        if (s->ctrl_strobe)
-            s->ctrl_shift[1] = s->ctrl_state[1];
-        bit = s->ctrl_shift[1] & 1;
-        s->ctrl_shift[1] >>= 1;
-        uint8_t v = bit
-             | (s->vs_coin_latch[0] > 0 ? 0x04u : 0u)         /* D2: coin 1 */
-             | (s->vs_coin_latch[1] > 0 ? 0x08u : 0u)         /* D3: coin 2 */
-             | (uint8_t)((s->vs_dip & 0x03u) << 4)             /* D4-D5: DIP bits 0-1 */
-             | (s->vs_service           ? 0x40u : 0u);         /* D6: service */
-        if (s->vs_service || s->vs_coin_latch[0] > 0 || s->vs_coin_latch[1] > 0)
-            VS_DEBUG(s, "read 4016 -> %02X pc=%04X strobe=%d dip=%02X coin=%d/%d\n",
-                     v, s->cpu.PC, s->ctrl_strobe ? 1 : 0, s->vs_dip,
-                     s->vs_coin_latch[0], s->vs_coin_latch[1]);
-        return v;
-    }
-    if (s->cfg->is_arcade && addr == 0x4017) {
-        uint8_t bit;
-        if (s->ctrl_strobe)
-            s->ctrl_shift[0] = s->ctrl_state[0];
-        bit = s->ctrl_shift[0] & 1;
-        s->ctrl_shift[0] >>= 1;
-        uint8_t v = bit
-             | (uint8_t)(s->vs_dip & ~0x03u);                 /* D2-D7: DIP bits 2-7 */
-        return v;
-    }
+    if (s->cfg->is_arcade && (addr == 0x4016 || addr == 0x4017))
+        return nes_vs_input_read(s, addr);
 
     /* The controller ports drive D0-D4 (whatever is plugged in uses D0, the
      * Famicom's microphone D2, the Zapper D3-D4); D5-D7 are open bus. */
@@ -794,10 +741,7 @@ static void bus_io_w(void *ud, uint64_t off, uint8_t val) {
                      val, s->cpu.PC, s->ctrl_strobe ? 1 : 0,
                      new_strobe ? 1 : 0, (val & 0x04u) ? 0x2000u : 0u);
         if (s->cfg->is_arcade) {
-            if (new_strobe) {
-                s->ctrl_shift[0] = s->ctrl_state[0];
-                s->ctrl_shift[1] = s->ctrl_state[1];
-            }
+            nes_vs_strobe(s, new_strobe);
         } else if (s->ctrl_strobe && !new_strobe) {
             s->ctrl_shift[0] = s->ctrl_state[0];
             s->ctrl_shift[1] = s->ctrl_state[1];
@@ -877,20 +821,6 @@ static void bus_gg_w(void *ud, uint64_t off, uint8_t val) {
     nes_maps_sync(s);
 }
 
-/* $4020-$5FFF on the VS. System: the coin counter */
-static uint8_t bus_vs_r(void *ud, uint64_t off) {
-    NesState *s = ud;
-    VS_DEBUG(s, "read %04X -> %02X pc=%04X coin_counter\n",
-             (unsigned)(0x4020u + off), s->vs_coin_counter, s->cpu.PC);
-    return s->vs_coin_counter;
-}
-static void bus_vs_w(void *ud, uint64_t off, uint8_t val) {
-    NesState *s = ud;
-    s->vs_coin_counter = val;
-    VS_DEBUG(s, "write %04X <- %02X pc=%04X coin_counter\n",
-             (unsigned)(0x4020u + off), val, s->cpu.PC);
-}
-
 /* $4020-$408F with the Disk System: its registers (writes to $408B up reach
  * the slot) */
 static uint8_t bus_fds_reg_r(void *ud, uint64_t off) {
@@ -936,7 +866,6 @@ static const GemuHandlers nes_bus_io = { .r8 = bus_io_r, .w8 = bus_io_w };
 static const GemuHandlers nes_bus_cart = { .r8 = bus_cart_r, .w8 = bus_cart_w,
                                            .peek8 = bus_cart_peek };
 static const GemuHandlers nes_bus_gg = { .r8 = bus_gg_r, .w8 = bus_gg_w };
-static const GemuHandlers nes_bus_vs = { .r8 = bus_vs_r, .w8 = bus_vs_w };
 static const GemuHandlers nes_bus_fds_reg = { .r8 = bus_fds_reg_r, .w8 = bus_fds_reg_w };
 static const GemuHandlers nes_bus_fds_mem = { .r8 = bus_fds_mem_r, .w8 = bus_fds_mem_w,
                                               .peek8 = bus_fds_mem_peek };
@@ -1003,8 +932,7 @@ static void nes_install_mapper_hooks(NesState *s) {
     /* the scanline clock may have come or gone, and with the board the
      * need to catch up at every access (nes_fast_page()) */
     s->apu_deadline = s->ppu_deadline = 0;
-    s->ppu.irq_scanline = nes_cart_wants_scanline(c) ? nes_cart_scanline : NULL;
-    s->ppu.irq_ud = c;
+    nes_ppu_cart_wire(s);
     if (s->core) {
         /* the PPU's bus is the "ppu" space (its handlers ask the board) */
         s->ppu.chr_read  = nes_ppu_space_r;
@@ -1066,123 +994,6 @@ void nes_reset(NesState *s) {
              s->cart.prg[0x7FFDu], s->cart.prg[0x7FFCu], s->vs_dip);
     apu2a03_reset(&s->apu);
 }
-
-/* ── Arcade ROM chip assembler ───────────────────────────────────────────── */
-/* Builds a NROM-256 cartridge in memory from individual chip files:
- *   region "prg"  = PRG chips at MAME region offsets 0x0000-0x7FFF
- *   region "gfx1" = CHR chips at MAME region offsets 0x0000-0x3FFF
- *   region "ppu1:palette" = 2C04 palette LUT.
- * Legacy manual loads without a region still accept PRG CPU addresses
- * 0x8000-0xFFFF, CHR at 0x10000-0x1FFFF, and metadata >= 0x20000. */
-static bool nes_arcade_assemble(NesState *s, const MosConfig *cfg) {
-    uint8_t *prg = calloc(1, 32768);
-    uint8_t *chr = calloc(1, 16384); /* 2 × 8 KB VROM banks */
-    if (!prg || !chr) { free(prg); free(chr); return false; }
-
-    bool has_prg = false, has_chr = false;
-
-    /* Load PRG chips directly at their declared CPU offset.  VS. sockets are
-     * 8 KB; keeping that boundary exact catches missing/swapped chips early. */
-    for (int i = 0; i < cfg->n_roms; i++) {
-        uint32_t a = cfg->roms[i].addr;
-        bool is_prg = cfg->roms[i].region
-                   ? strcmp(cfg->roms[i].region, "prg") == 0
-                   : (a >= 0x8000 && a < 0x10000);
-        if (!is_prg) continue;
-        size_t off = cfg->roms[i].region ? a : a - 0x8000u;
-        if (off > 32768u - 0x2000u) {
-            fprintf(stderr, "arcade: PRG chip '%s' offset 0x%zX is out of range\n",
-                    cfg->roms[i].path, off);
-            free(prg); free(chr); return false;
-        }
-        FILE *f = fopen(cfg->roms[i].path, "rb");
-        if (!f) continue;
-        size_t n = fread(prg + off, 1, 0x2000u, f);
-        fclose(f);
-        if (n != 0x2000u) {
-            fprintf(stderr, "arcade: PRG chip '%s' is %zu bytes, expected 8192\n",
-                    cfg->roms[i].path, n);
-            free(prg); free(chr); return false;
-        }
-        has_prg = true;
-        VS_DEBUG(s, "loaded PRG %s -> prg:%04zX\n", cfg->roms[i].path, off);
-    }
-
-    /* Collect CHR chips, sort by addr, concatenate into the two 8KB VROM banks. */
-    struct ChrChip { uint32_t addr; const char *path; } cc[16];
-    int ncc = 0;
-    for (int i = 0; i < cfg->n_roms && ncc < 16; i++) {
-        uint32_t a = cfg->roms[i].addr;
-        bool is_chr = cfg->roms[i].region
-                   ? strcmp(cfg->roms[i].region, "gfx1") == 0
-                   : (a >= 0x10000 && a < 0x20000);
-        if (is_chr) {
-            cc[ncc].addr = cfg->roms[i].region ? a : a - 0x10000u;
-            cc[ncc].path = cfg->roms[i].path;
-            ncc++;
-        }
-    }
-    /* insertion sort by addr (tiny n) */
-    for (int i = 1; i < ncc; i++) {
-        struct ChrChip t = cc[i]; int j = i - 1;
-        for (; j >= 0 && cc[j].addr > t.addr; j--) cc[j+1] = cc[j];
-        cc[j+1] = t;
-    }
-    size_t chr_fill = 0;
-    for (int i = 0; i < ncc && chr_fill < 16384; i++) {
-        FILE *f = fopen(cc[i].path, "rb");
-        if (!f) continue;
-        fseek(f, 0, SEEK_END); long sz = ftell(f); rewind(f);
-        size_t to = (size_t)sz < 16384 - chr_fill ? (size_t)sz : 16384 - chr_fill;
-        chr_fill += fread(chr + chr_fill, 1, to, f);
-        fclose(f);
-        if (to != 0x2000u) {
-            fprintf(stderr, "arcade: CHR chip '%s' is %zu bytes, expected 8192\n",
-                    cc[i].path, to);
-            free(prg); free(chr); return false;
-        }
-        has_chr = true;
-        VS_DEBUG(s, "loaded CHR %s -> gfx1:%04zX\n", cc[i].path, chr_fill - to);
-    }
-
-    if (!has_prg) {
-        fprintf(stderr, "arcade: no PRG ROM chips found in ROM set\n");
-        romdb_print_needed("vssmb");
-        free(prg); free(chr); return false;
-    }
-
-    if (!has_chr) { free(chr); chr = NULL; }
-    if (!nes_cart_init_vs(&s->cart, prg, chr)) { free(prg); free(chr); return false; }
-
-    /* Load 2C04 palette file if present.  MAME .pal files are 64 palette
-     * indexes stored as RGB-looking triples; each first byte selects one of
-     * the normal NES RGB entries. */
-    for (int i = 0; i < cfg->n_roms; i++) {
-        bool is_palette = cfg->roms[i].region
-                       ? strcmp(cfg->roms[i].region, "ppu1:palette") == 0
-                       : cfg->roms[i].addr >= 0x20000;
-        if (!is_palette) continue;
-        FILE *pf = fopen(cfg->roms[i].path, "rb");
-        if (!pf) continue;
-        uint8_t rgb[192];
-        size_t n = fread(rgb, 1, sizeof(rgb), pf);
-        fclose(pf);
-        if (n == 192) {
-            for (int j = 0; j < 64; j++)
-                s->vs_palette_rgb[j] = 0xFF000000u
-                    | ((uint32_t)nes_pal3bit(rgb[j * 3 + 0]) << 16)
-                    | ((uint32_t)nes_pal3bit(rgb[j * 3 + 1]) <<  8)
-                    |  (uint32_t)nes_pal3bit(rgb[j * 3 + 2]);
-            /* ppu not initialised yet; pointer set after rp2c02_init in nes_create */
-            VS_DEBUG(s, "loaded 2C04 palette %s\n", cfg->roms[i].path);
-        }
-        break;
-    }
-
-    snprintf(s->cart_path_buf, sizeof(s->cart_path_buf), "vssmb");
-    return true;
-}
-
 
 /* ── Snapshots (monitor "savevm"/"loadvm") ──────────────────────────────────
  *
@@ -1306,25 +1117,6 @@ static GemuMonCmd nes_cmd_mapperdump(GemuMonitor *mon, const char *args, void *u
     gemu_monitor_printf(mon, "%s", buf);
     return GEMU_MON_NONE;
 }
-
-static GemuMonCmd nes_cmd_dipswitch(GemuMonitor *mon, const char *args, void *ud) {
-    (void)mon;
-    vs_dip_cmd(ud, args);
-    return GEMU_MON_NONE;
-}
-
-static GemuMonCmd nes_cmd_coin(GemuMonitor *mon, const char *args, void *ud) {
-    (void)mon;
-    vs_coin_cmd(ud, args);
-    return GEMU_MON_NONE;
-}
-
-static GemuMonCmd nes_cmd_service(GemuMonitor *mon, const char *args, void *ud) {
-    (void)mon; (void)args;
-    vs_service_cmd(ud);
-    return GEMU_MON_NONE;
-}
-
 
 /* sendkey <button>[-<button>...] [frames]: hold the buttons (e.g. "right-b-a")
  * on controller 1 for the given number of frames (default 5).  A Super NES
@@ -1501,11 +1293,8 @@ static void nes_monitor_setup(NesState *s) {
     gemu_monitor_bind(mon, "ppudump",    nes_cmd_ppudump,    s);
     if (!s->cfg->is_arcade)   /* a VS. board has no cartridge connector */
         gemu_monitor_bind(mon, "cartpin", nes_cmd_cartpin, s);
-    if (s->cfg->is_arcade) {
-        gemu_monitor_bind(mon, "dipswitch", nes_cmd_dipswitch, s);
-        gemu_monitor_bind(mon, "coin",      nes_cmd_coin,      s);
-        gemu_monitor_bind(mon, "service",   nes_cmd_service,   s);
-    }
+    if (s->cfg->is_arcade)
+        nes_vs_monitor_setup(s);
 }
 
 /* ── The console on the core (stage N) ──────────────────────────────────────
@@ -1752,7 +1541,7 @@ static bool nes_bus_build(NesState *s) {
               gemu_space_map(c->bus, 0x4000, 0x20, &nes_bus_io, s, 0, 0) &&
               gemu_space_map(c->bus, 0x4020, 0x10000 - 0x4020, &nes_bus_cart, s, 0, 0);
     if (ok && s->cfg->is_arcade)
-        ok = gemu_space_map(c->bus, 0x4020, 0x6000 - 0x4020, &nes_bus_vs, s, 2, 0);
+        ok = gemu_space_map(c->bus, 0x4020, 0x6000 - 0x4020, &nes_vs_bus, s, 2, 0);
     if (ok && s->fds_enabled)
         ok = gemu_space_map(c->bus, 0x4020, 0x70, &nes_bus_fds_reg, s, 2, 0) &&
              gemu_space_map(c->bus, 0x6000, 0xA000, &nes_bus_fds_mem, s, 2, 0);
@@ -1900,7 +1689,9 @@ static void nes_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
 
 static void nes_screen_timing(NesState *s, uint32_t hz) {
     if (s->core->screen)
-        gemu_screen_set_raw(s->core->screen, (uint64_t)hz * 3u, RP2C02_DOTS_PER_LINE, 0,
+        gemu_screen_set_raw(s->core->screen,
+                            (uint64_t)hz * s->region->dots_num / s->region->dots_den,
+                            RP2C02_DOTS_PER_LINE, 0,
                             RP2C02_WIDTH, s->ppu.lines_total, 0, RP2C02_HEIGHT, false);
 }
 
@@ -2231,7 +2022,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
     } else {
         if (!cfg->cart_path) {
             if (cfg->is_arcade && cfg->n_roms > 0) {
-                if (!nes_arcade_assemble(s, cfg)) { free(s); return NULL; }
+                if (!nes_vs_assemble(s, cfg)) { free(s); return NULL; }
             } else {
                 fprintf(stderr, "nes: no cartridge specified - use -cartridge FILE.nes\n");
                 free(s); return NULL;
@@ -2241,14 +2032,12 @@ NesState *nes_core_create(const MosConfig *cfg) {
         }
     }
 
-    nes_pins_init(&s->pins, cfg->cpu == MOS_CPU_2A07 ? 1662607u : 1789773u);
+    s->region = nes_region_of(cfg);
+    nes_pins_init(&s->pins, s->region->cpu_hz);
     s->clock_seen = s->pins.clock_hz;
 
     /* Wire up PPU CHR bus */
-    rp2c02_init(&s->ppu, cfg->is_pal);
-    if (cfg->is_dendy) s->ppu.vblank_line = 291;  /* Dendy: 50 extra post-render lines */
-    if (cfg->vga == MOS_VGA_RP2C04_0004)
-        s->ppu.no_odd_skip = true;
+    rp2c02_init(&s->ppu, s->region->ppu);
     if (cfg->is_arcade && s->vs_palette_rgb[0])    /* 2C04 palette present */
         s->ppu.alt_palette_rgb = s->vs_palette_rgb;
     s->ppu.chr_read  = nes_cart_chr_read;
@@ -2271,7 +2060,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
     /* APU - only initialise when sound is enabled.  It runs either way
      * (its registers and IRQ), at its output rate either way: without one
      * it would make a sample every cycle (and tick by tick). */
-    uint32_t apu_clock = cfg->cpu == MOS_CPU_2A07 ? 1662607u : 1789773u;
+    uint32_t apu_clock = s->region->cpu_hz;
     s->apu.clock_pps = (double)apu_clock / (double)APU2A03_SAMPLE_RATE;
     if (cfg->sound == MOS_SOUND_2A03) {
         if (!apu2a03_init(&s->apu, apu_clock))
@@ -2290,6 +2079,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
         if (s->apu_midi.synth)
             s->apu.audio_dev = gemu_audio_open("apu", (int)APU2A03_SAMPLE_RATE);
     }
+    s->apu.pal = s->region->apu_pal;   /* after apu2a03_init: the 2A07's tables */
     s->apu.dma_external = true;   /* the DMC's fetches are DMAs that halt the CPU */
 
     s->monitor = gemu_monitor_create();
@@ -2355,7 +2145,8 @@ void nes_run_frame(NesState *s) {
     s->ppu.dirty = false;
     c->stopped = false;
     /* a frame's worth at a time, until the PPU has finished one */
-    uint64_t cycles = (uint64_t)s->ppu.lines_total * RP2C02_DOTS_PER_LINE / 3 + 1;
+    uint64_t cycles = (uint64_t)s->ppu.lines_total * RP2C02_DOTS_PER_LINE *
+                      s->region->dots_den / s->region->dots_num + 1;
     while (!s->ppu.dirty && !c->stopped)
         gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) +
                                gemu_clocks(s->pins.clock_hz, cycles));

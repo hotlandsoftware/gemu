@@ -237,7 +237,7 @@ FAMILY_SRC = {
         'hardware/machine/mos/machine_mos.c', 'hardware/machine/mos/machine_apple1.c',
         'hardware/machine/mos/apple1/apple1_term.c', 'hardware/machine/mos/apple1/apple1_mon.c',
         'hardware/machine/mos/machine_nes.c', 'hardware/machine/mos/nes/nes_frontend.c',
-        'hardware/machine/mos/nes/nes_netplay.c',
+        'hardware/machine/mos/nes/nes_netplay.c', 'hardware/machine/mos/nes/nes_vs.c',
         'hardware/device/cart/nes_cart.c', 'hardware/device/cart/nes_boards.c',
         'hardware/device/cart/nes_simple.c', 'hardware/device/cart/nes_mmc1.c',
         'hardware/device/cart/nes_mmc2.c', 'hardware/device/cart/nes_mmc3.c',
@@ -264,8 +264,8 @@ FAMILY_SRC = {
         'hardware/device/controller/pia6821_state.c',
         'vga/mos/antic.c', 'vga/mos/antic_state.c', 'audio/pokey.c', 'audio/pokey_state.c',
         'crt/ntsc_decode.c', 'crt/nes_ntsc_encode.c', 'crt/fast_trig.c', 'crt/crt_tube.c',
-        'hardware/device/storage/fds.c', 'hardware/device/storage/fds_hle.c',
-        'hardware/device/storage/fds_state.c',
+        'hardware/machine/mos/nes/fds.c', 'hardware/machine/mos/nes/fds_hle.c',
+        'hardware/machine/mos/nes/fds_state.c',
         'hardware/device/terminal/vt100.c', 'hardware/romdb.c',
         # Hex editors, chosen by display at run time (hex_editor_select.c):
         # the native Win32 one is empty off Windows; the SDL one is

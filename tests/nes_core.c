@@ -294,6 +294,42 @@ int main(void) {
     CHECK(gemu_machine_load_state(k->core->machine, a, na) && k->kb_row == 1 && k->kb_enabled);
     free(a);
     nes_core_destroy(k);
+
+    /* the regions (nes_regions): CPU cycles over ten PPU frames with
+     * rendering off (no dot dropped): 262 lines of 341 dots at three dots a
+     * CPU cycle (NTSC), 312 lines at 3.2 (PAL), 312 lines at three (Dendy);
+     * the PPU's VBlank line and odd-frame dot and the APU's tables follow */
+    static const struct {
+        bool pal, dendy; uint32_t hz; uint64_t dots10, num, den; int vblank; bool skip, apu_pal;
+    } regions[] = {
+        { false, false, 1789773u, 10u * 262u * 341u,  3, 1, 241, true,  false },
+        { true,  false, 1662607u, 10u * 312u * 341u, 16, 5, 241, false, true  },
+        { true,  true,  1773448u, 10u * 312u * 341u,  3, 1, 291, false, false },
+    };
+    for (size_t i = 0; i < sizeof regions / sizeof regions[0]; i++) {
+        MosConfig cr2 = cfg_for(nrom);
+        cr2.is_pal = regions[i].pal;
+        cr2.is_dendy = regions[i].dendy;
+        NesState *r = nes_core_create(&cr2);
+        CHECK(r && r->pins.clock_hz == regions[i].hz);
+        CHECK(r->ppu.vblank_line == regions[i].vblank && r->ppu.no_odd_skip == !regions[i].skip);
+        CHECK(r->apu.pal == regions[i].apu_pal);
+        nes_reset(r);
+        while (r->ppu.frame < 2) nes_step_insn(r);
+        nes_sync(r);
+        uint64_t f0 = r->ppu.frame, c0 = r->cpu.cycle_count;
+        while (r->ppu.frame < f0 + 10) { nes_step_insn(r); nes_sync(r); }
+        uint64_t want = regions[i].dots10 * regions[i].den / regions[i].num;
+        uint64_t got = r->cpu.cycle_count - c0;   /* to within the instructions at each end */
+        CHECK(got + 8 >= want && got <= want + 8);
+        /* the APU's noise and DMC rates */
+        apu2a03_write(&r->apu, 0x400E, 0x0F);
+        apu2a03_write(&r->apu, 0x4010, 0x00);
+        CHECK(r->apu.noise.period == (regions[i].apu_pal ? 3778 : 4068));
+        CHECK(r->apu.dmc.period == (regions[i].apu_pal ? 398 : 428));
+        nes_core_destroy(r);
+    }
+
     nes_core_destroy(t);
     nes_core_destroy(u);
     printf("nes_core: %u checks passed\n", checks);

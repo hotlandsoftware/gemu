@@ -1,6 +1,6 @@
 #pragma once
 #include "mos6502cfg.h"
-#include "storage/fds.h"
+#include "fds.h"
 #include "mos6502.h"
 #include "rp2c02.h"
 #include "apu2a03.h"
@@ -14,6 +14,17 @@
 #endif
 #include <stdint.h>
 #include <stdbool.h>
+
+/* The console's timing by region (machine_nes.c's nes_regions): the CPU's
+ * clock (M2) and the PPU's dots a CPU cycle (dots_num / dots_den: the two
+ * dividers of the master clock), and the PPU's and APU's models. */
+typedef struct NesRegion {
+    const char  *name;
+    uint32_t     cpu_hz;
+    uint8_t      dots_num, dots_den;
+    Rp2c02Model  ppu;
+    bool         apu_pal;
+} NesRegion;
 
 /* ── NES controller buttons (shift-register order: A comes out first) ─────── */
 #define NES_BTN_A      0x01u
@@ -73,6 +84,7 @@ typedef struct NesState {
     bool     kb_enabled;
 
     char           cart_path_buf[512]; /* path of currently loaded cartridge */
+    const NesRegion *region;          /* the timing (cfg: tv="ntsc|pal|dendy|vs") */
     uint64_t       ppu_synced_cpu_cycle;
     uint64_t       apu_synced_cpu_cycle;   /* the APU, expansion audio and mapper counters */
     bool           apu_syncing;
