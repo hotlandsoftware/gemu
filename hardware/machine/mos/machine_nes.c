@@ -37,15 +37,18 @@
 #include <strings.h>
 
 /* ── The regions ─────────────────────────────────────────────────────────────
- * The CPU and PPU divide one master clock: NTSC's 21.477272 MHz by 12 and
- * 4 (three dots a CPU cycle), PAL's 26.601712 MHz by 16 and 5 (3.2), the
- * Dendy's 26.601712 MHz by 15 and 5 (three again, in PAL's 312 lines, with
- * the NTSC APU).  As Mesen 2 (NesConstants.h, NesCpu.cpp, NesPpu.cpp). */
+ * The CPU and the PPU each divide the board's crystal: NTSC's 21.477272 MHz
+ * by 12 (2A03) and 4 (2C02), three dots a CPU cycle; PAL's 26.601712 MHz by
+ * 16 (2A07) and 5 (2C07), 3.2; the Dendy's 26.601712 MHz by 15 (UA6527P)
+ * and 5 (UA6538), three again in PAL's 312 lines.  As Mesen 2
+ * (NesConstants.h, NesCpu.cpp, NesPpu.cpp).  Another -cpu is that chip in
+ * the board: its divider of the same crystal, its APU's tables - consoles
+ * nobody built, timed as they would run. */
 static const NesRegion nes_regions[] = {
-    { "NTSC",  1789773u,  3, 1, RP2C02_MODEL_2C02,   false },
-    { "PAL",   1662607u, 16, 5, RP2C02_MODEL_2C07,   true  },
-    { "Dendy", 1773448u,  3, 1, RP2C02_MODEL_UA6538, false },
-    { "VS.",   1789773u,  3, 1, RP2C02_MODEL_2C04,   false },
+    { "NTSC",  21477272u, RP2C02_MODEL_2C02,   4, MOS_CPU_2A03    },
+    { "PAL",   26601712u, RP2C02_MODEL_2C07,   5, MOS_CPU_2A07    },
+    { "Dendy", 26601712u, RP2C02_MODEL_UA6538, 5, MOS_CPU_UA6527P },
+    { "VS.",   21477272u, RP2C02_MODEL_2C04,   4, MOS_CPU_2A03    },
 };
 
 static const NesRegion *nes_region_of(const MosConfig *cfg) {
@@ -55,10 +58,25 @@ static const NesRegion *nes_region_of(const MosConfig *cfg) {
     return &nes_regions[0];
 }
 
+/* The CPU chip: its divider of the crystal, and whether its APU is the
+ * 2A07's (PAL tables).  Any other 6502 as the 2A03. */
+static unsigned nes_cpu_div(MosCpuType t) {
+    return t == MOS_CPU_2A07 ? 16u : t == MOS_CPU_UA6527P ? 15u : 12u;
+}
+
+/* The board's clocks for cfg's CPU: M2 (to the nearest hertz) and the PPU's
+ * dots a CPU cycle, as a reduced fraction. */
+static void nes_clocks_setup(NesState *s, MosCpuType cpu) {
+    unsigned cd = nes_cpu_div(cpu), pd = s->region->ppu_div, g = cd, b = pd;
+    while (b) { unsigned t = g % b; g = b; b = t; }
+    s->cpu_hz   = (s->region->master_hz + cd / 2u) / cd;
+    s->dots_num = (uint8_t)(cd / g);
+    s->dots_den = (uint8_t)(pd / g);
+}
+
 /* PPU dots from power-on to CPU cycle c's start. */
 static inline uint64_t nes_dots_at(const NesState *s, uint64_t c) {
-    const NesRegion *r = s->region;
-    return r->dots_den == 1 ? c * r->dots_num : c * r->dots_num / r->dots_den;
+    return s->dots_den == 1 ? c * s->dots_num : c * s->dots_num / s->dots_den;
 }
 
 /* ── The cartridge slot ────────────────────────────────────────────────── */
@@ -528,10 +546,9 @@ static void nes_ppu_take_nmi(NesState *s) {
 
 /* CPU cycles from ppu_synced_cpu_cycle until the PPU has run t more dots. */
 static uint64_t nes_cycles_for_dots(const NesState *s, uint64_t t) {
-    const NesRegion *r = s->region;
-    if (r->dots_den == 1) return (t + r->dots_num - 1u) / r->dots_num;
+    if (s->dots_den == 1) return (t + s->dots_num - 1u) / s->dots_num;
     uint64_t c = s->ppu_synced_cpu_cycle, target = nes_dots_at(s, c) + t;
-    return (target * r->dots_den + r->dots_num - 1u) / r->dots_num - c;
+    return (target * s->dots_den + s->dots_num - 1u) / s->dots_num - c;
 }
 
 /* When the PPU must next catch up by itself (nes_sync_all()): the CPU cycle
@@ -1690,7 +1707,7 @@ static void nes_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
 static void nes_screen_timing(NesState *s, uint32_t hz) {
     if (s->core->screen)
         gemu_screen_set_raw(s->core->screen,
-                            (uint64_t)hz * s->region->dots_num / s->region->dots_den,
+                            (uint64_t)hz * s->dots_num / s->dots_den,
                             RP2C02_DOTS_PER_LINE, 0,
                             RP2C02_WIDTH, s->ppu.lines_total, 0, RP2C02_HEIGHT, false);
 }
@@ -2033,7 +2050,8 @@ NesState *nes_core_create(const MosConfig *cfg) {
     }
 
     s->region = nes_region_of(cfg);
-    nes_pins_init(&s->pins, s->region->cpu_hz);
+    nes_clocks_setup(s, cfg->cpu);
+    nes_pins_init(&s->pins, s->cpu_hz);
     s->clock_seen = s->pins.clock_hz;
 
     /* Wire up PPU CHR bus */
@@ -2060,7 +2078,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
     /* APU - only initialise when sound is enabled.  It runs either way
      * (its registers and IRQ), at its output rate either way: without one
      * it would make a sample every cycle (and tick by tick). */
-    uint32_t apu_clock = s->region->cpu_hz;
+    uint32_t apu_clock = s->cpu_hz;
     s->apu.clock_pps = (double)apu_clock / (double)APU2A03_SAMPLE_RATE;
     if (cfg->sound == MOS_SOUND_2A03) {
         if (!apu2a03_init(&s->apu, apu_clock))
@@ -2079,7 +2097,7 @@ NesState *nes_core_create(const MosConfig *cfg) {
         if (s->apu_midi.synth)
             s->apu.audio_dev = gemu_audio_open("apu", (int)APU2A03_SAMPLE_RATE);
     }
-    s->apu.pal = s->region->apu_pal;   /* after apu2a03_init: the 2A07's tables */
+    s->apu.pal = cfg->cpu == MOS_CPU_2A07;   /* after apu2a03_init: the 2A07's tables */
     s->apu.dma_external = true;   /* the DMC's fetches are DMAs that halt the CPU */
 
     s->monitor = gemu_monitor_create();
@@ -2146,7 +2164,7 @@ void nes_run_frame(NesState *s) {
     c->stopped = false;
     /* a frame's worth at a time, until the PPU has finished one */
     uint64_t cycles = (uint64_t)s->ppu.lines_total * RP2C02_DOTS_PER_LINE *
-                      s->region->dots_den / s->region->dots_num + 1;
+                      s->dots_den / s->dots_num + 1;
     while (!s->ppu.dirty && !c->stopped)
         gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) +
                                gemu_clocks(s->pins.clock_hz, cycles));

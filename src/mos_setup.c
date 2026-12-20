@@ -52,6 +52,7 @@ static const GemuDevDesc cpus[] = {
     {"6507", "MOS Technology 6507 (6502 with 13 address pins, no IRQ/NMI)"},
     {"2a03", "Ricoh 2A03 (6502-like, no decimal mode)"},
     {"2a07", "Ricoh 2A07 (PAL NES CPU/APU, no decimal mode)"},
+    {"ua6527p", "UMC UA6527P (Dendy CPU/APU, no decimal mode)"},
 };
 static const GemuDevDesc vgas[] = {
 #include "generated/vgas_mos.inc"
@@ -207,6 +208,10 @@ static bool parse_cpu(const char *name, MosCpuType *out) {
     }
     if (strcmp(name, "2a07") == 0) {
         *out = MOS_CPU_2A07;
+        return true;
+    }
+    if (strcmp(name, "ua6527p") == 0) {
+        *out = MOS_CPU_UA6527P;
         return true;
     }
     return false;

@@ -45,11 +45,12 @@ typedef enum {
     MOS_CPU_2A07,   /* Ricoh 2A07: PAL NES CPU/APU, no decimal mode */
     MOS_CPU_6501,   /* 6800-pinout predecessor; same ISA as 6502 */
     MOS_CPU_6507,   /* 28-pin 6502: 13 address pins (8 KB), no IRQ/NMI pins */
+    MOS_CPU_UA6527P, /* UMC UA6527P: the Dendy's 2A03 clone (NTSC APU, clock /15) */
 } MosCpuType;
 
 /* Give a CPU core the pin and ALU differences of a -cpu choice. */
 static inline void mos_cpu_apply(Mos6502 *cpu, MosCpuType type) {
-    cpu->decimal_disable = type == MOS_CPU_2A03 || type == MOS_CPU_2A07;
+    cpu->decimal_disable = type == MOS_CPU_2A03 || type == MOS_CPU_2A07 || type == MOS_CPU_UA6527P;
     cpu->addr_mask       = type == MOS_CPU_6507 ? 0x1FFFu : 0xFFFFu;
     cpu->no_int_pins     = type == MOS_CPU_6507;
 }

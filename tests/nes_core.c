@@ -298,18 +298,24 @@ int main(void) {
     /* the regions (nes_regions): CPU cycles over ten PPU frames with
      * rendering off (no dot dropped): 262 lines of 341 dots at three dots a
      * CPU cycle (NTSC), 312 lines at 3.2 (PAL), 312 lines at three (Dendy);
-     * the PPU's VBlank line and odd-frame dot and the APU's tables follow */
+     * the PPU's VBlank line and odd-frame dot and the APU's tables follow.
+     * Then a CPU chip in another region's board: its divider of that
+     * board's crystal (21.477272 MHz / 16, 26.601712 MHz / 12) and its APU. */
     static const struct {
-        bool pal, dendy; uint32_t hz; uint64_t dots10, num, den; int vblank; bool skip, apu_pal;
+        bool pal, dendy; MosCpuType cpu; uint32_t hz; uint64_t dots10, num, den;
+        int vblank; bool skip, apu_pal;
     } regions[] = {
-        { false, false, 1789773u, 10u * 262u * 341u,  3, 1, 241, true,  false },
-        { true,  false, 1662607u, 10u * 312u * 341u, 16, 5, 241, false, true  },
-        { true,  true,  1773448u, 10u * 312u * 341u,  3, 1, 291, false, false },
+        { false, false, MOS_CPU_2A03,    1789773u, 10u * 262u * 341u,  3, 1, 241, true,  false },
+        { true,  false, MOS_CPU_2A07,    1662607u, 10u * 312u * 341u, 16, 5, 241, false, true  },
+        { true,  true,  MOS_CPU_UA6527P, 1773447u, 10u * 312u * 341u,  3, 1, 291, false, false },
+        { false, false, MOS_CPU_2A07,    1342330u, 10u * 262u * 341u,  4, 1, 241, true,  true  },
+        { true,  false, MOS_CPU_2A03,    2216809u, 10u * 312u * 341u, 12, 5, 241, false, false },
     };
     for (size_t i = 0; i < sizeof regions / sizeof regions[0]; i++) {
         MosConfig cr2 = cfg_for(nrom);
         cr2.is_pal = regions[i].pal;
         cr2.is_dendy = regions[i].dendy;
+        cr2.cpu = regions[i].cpu;
         NesState *r = nes_core_create(&cr2);
         CHECK(r && r->pins.clock_hz == regions[i].hz);
         CHECK(r->ppu.vblank_line == regions[i].vblank && r->ppu.no_odd_skip == !regions[i].skip);

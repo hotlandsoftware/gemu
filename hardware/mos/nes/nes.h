@@ -15,15 +15,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* The console's timing by region (machine_nes.c's nes_regions): the CPU's
- * clock (M2) and the PPU's dots a CPU cycle (dots_num / dots_den: the two
- * dividers of the master clock), and the PPU's and APU's models. */
+/* The board by region (machine_nes.c's nes_regions): its crystal, its PPU
+ * (the model and its divider of the crystal) and the CPU it comes with (the
+ * -cpu default; another one divides the same crystal by its own). */
 typedef struct NesRegion {
     const char  *name;
-    uint32_t     cpu_hz;
-    uint8_t      dots_num, dots_den;
+    uint32_t     master_hz;
     Rp2c02Model  ppu;
-    bool         apu_pal;
+    uint8_t      ppu_div;
+    MosCpuType   cpu;
 } NesRegion;
 
 /* ── NES controller buttons (shift-register order: A comes out first) ─────── */
@@ -84,7 +84,9 @@ typedef struct NesState {
     bool     kb_enabled;
 
     char           cart_path_buf[512]; /* path of currently loaded cartridge */
-    const NesRegion *region;          /* the timing (cfg: tv="ntsc|pal|dendy|vs") */
+    const NesRegion *region;          /* the board (cfg: tv="ntsc|pal|dendy|vs") */
+    uint32_t       cpu_hz;            /* its crystal / the CPU chip's divider (M2) */
+    uint8_t        dots_num, dots_den; /* PPU dots a CPU cycle: the two dividers' ratio */
     uint64_t       ppu_synced_cpu_cycle;
     uint64_t       apu_synced_cpu_cycle;   /* the APU, expansion audio and mapper counters */
     bool           apu_syncing;

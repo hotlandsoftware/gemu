@@ -29,9 +29,9 @@ static void irq_in(void *ud, int idx, bool level) {
 }
 
 /* The variants: the option's names, and the MosCpuType each is. */
-static const char *const variants[] = { "6502", "2a03", "2a07", "6501", "6507", NULL };
+static const char *const variants[] = { "6502", "2a03", "2a07", "6501", "6507", "ua6527p", NULL };
 static const MosCpuType variant_types[] = { MOS_CPU_6502, MOS_CPU_2A03, MOS_CPU_2A07, MOS_CPU_6501,
-                                            MOS_CPU_6507 };
+                                            MOS_CPU_6507, MOS_CPU_UA6527P };
 
 void gemu_mos6502_variant_opts(char *buf, size_t len, MosCpuType type) {
     const char *name = variants[0];

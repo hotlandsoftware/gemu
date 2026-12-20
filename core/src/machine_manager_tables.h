@@ -240,6 +240,7 @@ static const struct { const char *family, *id, *desc; } cpus[] = {
     { "mos",   "6507",    "MOS Technology 6507" },
     { "mos",   "2a03",    "Ricoh 2A03 (NTSC NES)" },
     { "mos",   "2a07",    "Ricoh 2A07 (PAL NES)" },
+    { "mos",   "ua6527p", "UMC UA6527P (Dendy)" },
     { "ia64",  "merced",  "Intel Itanium (Merced)" },
     { "x86",   "8086",    "Intel 8086" },
     { "x86",   "8088",    "Intel 8088" },
