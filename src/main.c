@@ -207,6 +207,17 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* -display ? without -M: the displays this core's machines take.  They
+     * all share one family parser, which lists them and exits. */
+    if (!machine_name && N_MACHINES > 0) {
+        for (int i = 1; i < argc - 1; i++) {
+            if (strcmp(argv[i], "-display") == 0 && gemu_args_is_help(argv[i + 1])) {
+                char *list[] = { argv[0], argv[i], argv[i + 1], NULL };
+                return MACHINES[0].fn(3, list);
+            }
+        }
+    }
+
     /* -M ? (or -M help) lists all machines */
     if (machine_name && gemu_args_is_help(machine_name)) {
         print_machines();
