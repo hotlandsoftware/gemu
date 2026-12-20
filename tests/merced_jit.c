@@ -617,6 +617,13 @@ static void normalize(Merced *m) {
     m->bundle_cache_tmpl = 0;
     memset(m->bundle_cache_slots, 0, sizeof(m->bundle_cache_slots));
     m->itr_hint = m->dtr_hint = m->itc_hint = m->dtc_hint = 0;
+    /* An FP register's tail padding isn't state: a register built in a
+     * local and returned or copied by value (the FMA fast path) carries
+     * whatever the host compiler left there - garbage with mingw on
+     * Windows - so clear it before the byte comparison. */
+    const size_t used = offsetof(MercedFpReg, nat) + sizeof(m->fr[0].nat);
+    for (size_t i = 0; i < sizeof m->fr / sizeof m->fr[0]; i++)
+        memset((uint8_t *)&m->fr[i] + used, 0, sizeof(MercedFpReg) - used);
 }
 
 static int compare_run_boundaries(Mem mem[2], Merced *cpu[2], unsigned budget) {

@@ -799,6 +799,8 @@ static bool generic_serial_open_stdio(Ia64GenericState *s) {
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0)
         fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+#else
+    (void)s;                       /* the console is left as it is */
 #endif
     return true;
 }
@@ -2185,16 +2187,6 @@ static void generic_core_free(Ia64GenericState *s) {
     s->core = NULL;
 }
 
-/* The machine to time base tb (or a halt, a breakpoint, a watchpoint). */
-static inline void generic_run_to(Ia64GenericState *s, uint64_t tb) {
-    GemuMachine *m = s->core->machine;
-    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
-        uint64_t before = merced_get_time_base(s->cpu);
-        gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(GENERIC_ITC_HZ, tb - before));
-        if (merced_get_time_base(s->cpu) == before) break;      /* stopped */
-        if (gemu_monitor_is_paused(s->monitor)) break;
-    }
-}
 
 /* A frame's worth of running: what the time base owes host time, then
  * INSTR_PER_FRAME slots. */
