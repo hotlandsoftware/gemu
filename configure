@@ -125,8 +125,8 @@ COMPAT_86BOX_PORTS = ['compat/86box/ports/novell_cardkey.c', 'compat/86box/ports
                       'compat/86box/ports/fifo.c', 'compat/86box/ports/isarom.c']
 FAMILY_SRC = {
     'chip8': [
-        'cpu/chip8/chip8_cpu.c', 'cpu/chip8/octo.c', 'cpu/chip8/chip8_dev.c',
-        'hardware/machine/chip8/machine_chip8.c',
+        'cpu/chip8/chip8_cpu.c', 'cpu/chip8/chip8_dev.c',
+        'hardware/machine/chip8/machine_chip8.c', 'hardware/machine/chip8/octo.c',
         'src/chip8_setup.c',
     ],
     'ia64': [

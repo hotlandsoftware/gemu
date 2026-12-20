@@ -1,5 +1,6 @@
 #include "family_setup.h"
 #include "chip8.h"
+#include "octo.h"
 #include "gemu/gemu.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"
@@ -118,9 +119,9 @@ int chip8_setup(int argc, char *argv[]) {
         bool is_8o  = rlen >= 3 && cfg.rom_path[rlen - 3] == '.' && cfg.rom_path[rlen - 2] == '8' &&
                       (cfg.rom_path[rlen - 1] == 'o' || cfg.rom_path[rlen - 1] == 'O');   /* DEMO.8O on FAT */
         if (cfg.cpu_hz <= 0)
-            cfg.cpu_hz = is_8o ? CHIP8_DEFAULT_CPF_8O : CHIP8_DEFAULT_CPF;
+            cfg.cpu_hz = is_8o ? OCTO_DEFAULT_CPF : CHIP8_DEFAULT_CPF;
         if (!cfg.fg_argb)
-            cfg.fg_argb = is_8o ? 0xFFFFCC00u : 0xFFFFFFFFu;
+            cfg.fg_argb = is_8o ? OCTO_DEFAULT_FG_ARGB : 0xFFFFFFFFu;
     }
 
     if (!cfg.rom_path) {
