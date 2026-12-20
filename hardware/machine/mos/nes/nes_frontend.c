@@ -838,7 +838,9 @@ static bool nes_port_plug(void *ud, int port, const char *driver, char *err, siz
         nes_input_changed(s);
         return true;
     }
+#ifdef HAVE_ROB
     NesDeviceType was = cfg->ports[port];
+#endif
     NesDeviceType now = driver ? nes_dev_type(driver) : NES_DEVICE_NONE;
     cfg->ports[port] = now;
     if (cfg->n_ports < port + 1) cfg->n_ports = port + 1;

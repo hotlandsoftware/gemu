@@ -27,6 +27,17 @@ static unsigned checks;
 
 static FILE *rep;
 
+/* The machine to time base tb (or a halt, a breakpoint, a watchpoint). */
+static void generic_run_to(Ia64GenericState *s, uint64_t tb) {
+    GemuMachine *m = s->core->machine;
+    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
+        uint64_t before = merced_get_time_base(s->cpu);
+        gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(GENERIC_ITC_HZ, tb - before));
+        if (merced_get_time_base(s->cpu) == before) break;      /* stopped */
+        if (gemu_monitor_is_paused(s->monitor)) break;
+    }
+}
+
 static void run_to(Ia64GenericState *s, uint64_t tb) { generic_run_to(s, tb); }
 void generic_ia64_core_checks(GenericConfig *c, const char *fw);
 

@@ -385,7 +385,10 @@ DEV_CORE_LINKS = ['core/src/dev/device.c', 'core/src/dev/parts.c', 'core/src/dev
                   'core/src/dev/bench.c']
 TESTS = [
     dict(name='audio_out', family=None, kind='device', src='tests/audio_out.c',
-         links=[], cflags='-Werror', needs=['sdl']),
+         links=[], cflags='-Werror', needs=['sdl'],
+         # Windows, SDL2.dll delay-loaded: audio_out.c's waveOut fallback
+         win_links=['core/src/audio_out_win32.c', 'core/src/win32_delayload.c',
+                   'core/src/win32_keys.c']),
     dict(name='e100', family='ia64', kind='device', src='tests/e100.c',
          links=['hardware/device/network/e100.c', 'hardware/device/network/pci_rom.c',
                 'core/src/util_file.c', 'core/src/crc32.c', 'core/third_party/lzma/7zCrc.c',
@@ -1967,6 +1970,8 @@ def main():
             # waits and clock): core/src/win32_compat.c, Windows' DLLs alone
             if on_windows and 'core/src/win32_compat.c' not in t['links']:
                 objs.append(obj_of['core/src/win32_compat.c'])
+            if on_windows:
+                objs += [obj_of[s] for s in t.get('win_links', []) if s not in t['links']]
             if 'core/src/dev/device.c' in t['links']:
                 # its own type registry: the types it links (and its own)
                 reg_src = f'{build_dir}/tests/{name}_types.c'

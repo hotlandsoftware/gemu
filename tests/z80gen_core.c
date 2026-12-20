@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     if (f) {
         fclose(f);
         if (argc > 1) fprintf(rep, "zexdoc\n");
-        freopen(OUT_FILE, "w", stdout);
+        if (!freopen(OUT_FILE, "w", stdout)) { perror(OUT_FILE); return 1; }
         Z80Config z = cfg_for(NULL, zex);
         static const int zat[] = { 1, 20, 200 };
         run(&z, zat, sizeof zat / sizeof zat[0], argc > 1);
