@@ -45,10 +45,6 @@ static const GemuActionDef destroyer_actions[DESTROYER_N_ACTIONS] = {
 #define DESTROYER_CPU_HZ 3579000u
 #define DESTROYER_FRAME_HZ 50u
 #define DESTROYER_MCYCLES_PER_FRAME ((DESTROYER_CPU_HZ / CDP1802_CLOCKS_PER_MCYCLE) / DESTROYER_FRAME_HZ)
-#define DESTROYER_PAL_LINES 312u
-/* Lines-from-end constants matching emma02's nonDisplayPeriodEndLine_/preDisplayPeriodLine_ */
-#define DESTROYER_PREDISPLAY_LINE     269u   /* EF1 asserts 1 line before display */
-#define DESTROYER_NONDISPLAY_END_LINE 268u   /* non-display ends; active display begins */
 #define DESTROYER_ROTATED_W           CDP1869_VISIBLE_H
 #define DESTROYER_ROTATED_H           CDP1869_VISIBLE_W
 
@@ -341,52 +337,12 @@ static void destroyer_mon_cpu_state(void *ud, char *buf, size_t len) {
     cdp1802_format_state(s->cpu, buf, len);
 }
 
-/*
- * Return the cycle (counting from frame start) at which the active display ends.
- * Accounts for 2× pixel scaling (fresvert/freshorz): the CDP1869 doubles each
- * character row/column when those flags are clear, halving the number of unique
- * scan lines that need to be rendered and therefore the display window in cycles.
- */
-static unsigned destroyer_display_end_cycle(const Cdp1869 *vis) {
-    unsigned pixel_w = vis->freshorz ? 1u : 2u;
-    unsigned pixel_h = vis->fresvert ? 1u : 2u;
-    unsigned non_display_end =
-        (DESTROYER_MCYCLES_PER_FRAME * DESTROYER_NONDISPLAY_END_LINE) /
-        DESTROYER_PAL_LINES;
-    unsigned display_period =
-        (DESTROYER_MCYCLES_PER_FRAME * CDP1869_VISIBLE_H) /
-        DESTROYER_PAL_LINES;
-    return non_display_end - (display_period / (pixel_w * pixel_h));
-}
-
+/* The board's wiring of the VIS's PREDISPLAY: inverted, to EF1, and its end
+ * (the start of VBlank) interrupts the CPU. */
 static void destroyer_video_timing(RcaDestroyerState *s, unsigned frame_cycle) {
-    /*
-     * Emma02 models VIS1870 timing with a countdown from cycleSize_ to 0.
-     * Convert that coordinate to our frame_cycle value by subtracting each
-     * VIS threshold from the frame length once.
-     */
-    unsigned predisplay =
-        DESTROYER_MCYCLES_PER_FRAME -
-        ((DESTROYER_MCYCLES_PER_FRAME * DESTROYER_PREDISPLAY_LINE) /
-         DESTROYER_PAL_LINES);
-    unsigned non_display_end =
-        DESTROYER_MCYCLES_PER_FRAME -
-        ((DESTROYER_MCYCLES_PER_FRAME * DESTROYER_NONDISPLAY_END_LINE) /
-         DESTROYER_PAL_LINES);
-    unsigned display_end = DESTROYER_MCYCLES_PER_FRAME -
-                           destroyer_display_end_cycle(s->vis);
-
-    /* non_display: true during VBlank so CPU can access page/char RAM */
-    s->vis->non_display = frame_cycle < non_display_end ||
-                         frame_cycle >= display_end ||
-                         s->vis->dispoff;
-
-    /* EF1 (active-low) goes asserted one line before display starts */
-    s->cpu->EF[0] = !(frame_cycle >= predisplay && frame_cycle < display_end &&
-                     !s->vis->dispoff);
-
-    /* IRQ fires at the START of VBlank (= end of active display) */
-    if (frame_cycle == display_end && !s->vis->dispoff)
+    cdp1869_beam(s->vis, frame_cycle);
+    s->cpu->EF[0] = !s->vis->prd;
+    if (frame_cycle == cdp1869_display_end(s->vis) && !s->vis->dispoff)
         cdp1802_request_irq(s->cpu);
 }
 
@@ -545,6 +501,7 @@ static bool destroyer_stop_after(void *ud) {
 
 /* The VIS's settings on this board (cdp1869_reset puts some back). */
 static void destroyer_vis_setup(RcaDestroyerState *s) {
+    cdp1869_set_timing(s->vis, false, DESTROYER_MCYCLES_PER_FRAME);   /* PAL */
     cdp1869_set_page_ram_mask(s->vis, 0x03ffu);
     cdp1869_set_char_stride(s->vis, 8u);
     cdp1869_set_block_cpu_access(s->vis, false);

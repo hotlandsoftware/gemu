@@ -1,5 +1,5 @@
 #include "gemu/util.h"
-#include "storage/tape.h"
+#include "vip_tape.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>

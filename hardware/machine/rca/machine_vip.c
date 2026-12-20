@@ -190,8 +190,13 @@ static void vip_sync(void *ud) {
     RcaVipState *s = ud;
     if (s->cfg->vga == RCA_VGA_CDP1861)
         cdp1861_sync(s->vdc, s->cpu);
-    else if (s->cfg->vga == RCA_VGA_CDP1869)
-        cdp1869_sync(s->vis, s->cpu);
+    else if (s->cfg->vga == RCA_VGA_CDP1869) {
+        /* this board's interrupt: machine cycle 2 of the VIS's line 2 */
+        bool irq = s->vis->lc == 2 && s->vis->mc == 2;
+        cdp1869_sync(s->vis);
+        if (irq)
+            cdp1802_request_irq(s->cpu);
+    }
 }
 
 static void vip_tone_gate(RcaVipState *s, uint8_t q);
@@ -475,6 +480,8 @@ typedef struct RcaVipCore {
 } RcaVipCore;
 
 #define VIP_MCYCLE_HZ CDP1802_MCYCLES_PER_SEC
+/* With a VIS (-vga cdp1869): PAL, 312 lines of 14 of the CPU's machine cycles */
+#define VIP_CDP1869_MCYCLES_PER_FRAME (CDP1869_PAL_LINES * 14u)
 
 static uint8_t vip_bus_read(uint16_t addr, void *ud) {
     return gemu_space_cache_read8(&((RcaVipState *)ud)->core->cache, addr);
@@ -596,6 +603,8 @@ static bool vip_core_build(RcaVipState *s) {
         s->cpu = gemu_cdp1802(c->cpu);
         s->vdc = c->vdc ? gemu_cdp1861(c->vdc) : NULL;
         s->vis = c->vis ? gemu_cdp1869(c->vis) : NULL;
+        if (s->vis)
+            cdp1869_set_timing(s->vis, false, VIP_CDP1869_MCYCLES_PER_FRAME);   /* PAL */
         Cdp1802 *cpu = s->cpu;
         cpu->mem = s->mem;
         cpu->mem_mask = VIP_MEM_SIZE - 1u;
@@ -665,7 +674,7 @@ static void vip_frame(RcaVipState *s) {
         for (int k = 0; k < 16; k++) if (s->keys[k]) { s->key_down = k; break; }
     s->cpu->EF[3] = !vip_ascii_pending(s) && (!rca_vip_has_keypad(cfg) || s->key_down < 0);
     s->hold_c = s->boot && !s->mem[0];
-    uint64_t n = cfg->vga == RCA_VGA_CDP1869 ? CDP1869_MCYCLES_PER_FRAME : CDP1861_MCYCLES_PER_FRAME;
+    uint64_t n = cfg->vga == RCA_VGA_CDP1869 ? VIP_CDP1869_MCYCLES_PER_FRAME : CDP1861_MCYCLES_PER_FRAME;
     gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) + gemu_clocks(VIP_MCYCLE_HZ, n));
     gemu_mixer_run(c->machine);
     gemu_screen_frame_begin(c->screen);

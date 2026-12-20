@@ -1,5 +1,4 @@
 #include "cdp1869.h"
-#include "cdp1802.h"
 #include <string.h>
 
 #define CH_WIDTH 6
@@ -20,6 +19,7 @@ void cdp1869_init(Cdp1869 *vis) {
     vis->char_stride = 8u;
     vis->block_cpu_access = true;
     vis->dirty = true;
+    cdp1869_set_timing(vis, false, CDP1869_PAL_LINES * 14u);
 }
 
 void cdp1869_reset(Cdp1869 *vis) {
@@ -257,29 +257,42 @@ void cdp1869_render(Cdp1869 *vis) {
     vis->dirty = false;
 }
 
-void cdp1869_sync(Cdp1869 *vis, Cdp1802 *cpu) {
-    uint16_t lc = vis->lc;
-    uint8_t  mc = vis->mc;
+/* Machine cycles from the frame's start to line L's, counted back from the
+ * frame's end as Emma 02 counts the VIS's (so a board whose frame isn't a
+ * whole number of lines rounds as it does). */
+static unsigned frame_cycle_of(const Cdp1869 *vis, unsigned line) {
+    uint64_t f = vis->frame_mcycles;
+    return (unsigned)(f - f * (vis->lines - line) / vis->lines);
+}
 
-    /*
-     * non_display: true during VBlank (lines 0..DISPLAY_START-1 and
-     * DISPLAY_END..LINES_TOTAL-1) so the CPU can write to page/char RAM.
-     * false during active display so the 1869 owns the data bus.
-     */
-    vis->non_display = (lc < CDP1869_DISPLAY_START || lc >= CDP1869_DISPLAY_END);
+void cdp1869_set_timing(Cdp1869 *vis, bool ntsc, unsigned frame_mcycles) {
+    unsigned prd  = ntsc ? CDP1869_NTSC_PREDISPLAY_START : CDP1869_PAL_PREDISPLAY_START;
+    unsigned disp = ntsc ? CDP1869_NTSC_DISPLAY_START : CDP1869_PAL_DISPLAY_START;
+    unsigned end  = ntsc ? CDP1869_NTSC_DISPLAY_END : CDP1869_PAL_DISPLAY_END;
+    vis->ntsc = ntsc;
+    vis->lines = ntsc ? CDP1869_NTSC_LINES : CDP1869_PAL_LINES;
+    vis->frame_mcycles = frame_mcycles;
+    vis->t_predisplay = frame_cycle_of(vis, prd);
+    vis->t_display = frame_cycle_of(vis, disp);
+    /* the display's start, plus its length, both rounded down */
+    uint64_t f = frame_mcycles;
+    vis->t_display_end = (unsigned)(f - (f * (vis->lines - disp) / vis->lines -
+                                         f * (end - disp) / vis->lines));
+}
 
-    /*
-     * Interrupt at line CDP1869_INT_LINE, machine cycle 2.
-     * This fires near the start of VBlank, giving the CPU time to update
-     * page RAM before the display period begins at line CDP1869_DISPLAY_START.
-     */
-    if (lc == CDP1869_INT_LINE && mc == 2)
-        cdp1802_request_irq(cpu);
+void cdp1869_beam(Cdp1869 *vis, unsigned cycle) {
+    vis->non_display = cycle < vis->t_display || cycle >= vis->t_display_end || vis->dispoff;
+    vis->prd = !vis->dispoff && cycle >= vis->t_predisplay && cycle < vis->t_display_end;
+}
 
-    /* Advance scan-line and machine-cycle counters. */
-    if (++vis->mc == CDP1869_MCYCLES_PER_LINE) {
+unsigned cdp1869_display_end(const Cdp1869 *vis) { return vis->t_display_end; }
+
+void cdp1869_sync(Cdp1869 *vis) {
+    unsigned per_line = vis->frame_mcycles / vis->lines;
+    cdp1869_beam(vis, vis->lc * per_line + vis->mc);
+    if (++vis->mc == per_line) {
         vis->mc = 0;
-        if (++vis->lc == CDP1869_LINES_TOTAL)
+        if (++vis->lc == vis->lines)
             vis->lc = 0;
     }
 }

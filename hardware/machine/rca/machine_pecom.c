@@ -284,14 +284,8 @@ static void pecom_q_out(uint8_t q, void *ud) {
 /* ── Per-frame video timing ──────────────────────────────────────────────── */
 
 static void pecom_video_timing(RcaPecom32State *s, unsigned frame_cycle) {
-    /* Map CPU frame cycle → VIS-1870 scan line */
-    unsigned vis_line =
-        (frame_cycle * CDP1869_LINES_TOTAL) / PECOM32_MCYCLES_PER_FRAME;
-
-    /* non_display: true during VBlank (lines 0–47 and 264–311) */
-    bool nd = (vis_line < CDP1869_DISPLAY_START ||
-               vis_line >= CDP1869_DISPLAY_END);
-    s->vis->non_display = nd || s->vis->dispoff;
+    /* the VIS's beam: non_display outside the display (or with it off) */
+    cdp1869_beam(s->vis, frame_cycle);
 
     /* EF1: open-drain shared between VIS-1870 display timing and CTRL key.
      * High only when NOT in active display AND CTRL is not pressed. */
@@ -309,7 +303,7 @@ static void pecom_video_timing(RcaPecom32State *s, unsigned frame_cycle) {
 
     /* Single interrupt per frame at "line 2" (start of VBlank) */
     unsigned int_cycle =
-        (2u * PECOM32_MCYCLES_PER_FRAME) / CDP1869_LINES_TOTAL;
+        (2u * PECOM32_MCYCLES_PER_FRAME) / CDP1869_PAL_LINES;
     if (frame_cycle == int_cycle)
         cdp1802_request_irq(s->cpu);
 }
@@ -473,6 +467,7 @@ static bool pecom_core_build(RcaPecom32State *s) {
     if (inited) {
         s->cpu = gemu_cdp1802(c->cpu);
         s->vis = gemu_cdp1869(c->vis);
+        cdp1869_set_timing(s->vis, false, PECOM32_MCYCLES_PER_FRAME);   /* PAL */
         Cdp1802 *cpu = s->cpu;
         cpu->mem_read  = pecom_bus_read;
         cpu->mem_write = pecom_bus_write;

@@ -34,8 +34,9 @@
 #define PECOM32_PRAM_BASE     0xF800u   /* VIS-1870 page RAM start */
 
 #define PECOM32_FRAME_HZ      50u
-/* CDP1869 PAL timing: 312 lines × 14 machine cycles per line */
-#define PECOM32_MCYCLES_PER_FRAME  CDP1869_MCYCLES_PER_FRAME
+/* The VIS-1869/1870 at PAL (its pin tied so), 312 lines of 14 of the
+ * CPU's machine cycles */
+#define PECOM32_MCYCLES_PER_FRAME  (CDP1869_PAL_LINES * 14u)
 
 struct RcaPecomCore;
 

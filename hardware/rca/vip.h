@@ -3,7 +3,7 @@
 #include "cdp1861.h"
 #include "cdp1869.h"
 #include "rca.h"
-#include "storage/tape.h"
+#include "vip_tape.h"
 #include "gemu/gemu_display.h"
 #include "gemu/monitor.h"
 #include <stdlib.h>
