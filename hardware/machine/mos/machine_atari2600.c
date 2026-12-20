@@ -3,6 +3,7 @@
  */
 #include "atari2600.h"
 #include "a2600_bus.h"
+#include "a2600_input.h"
 #include "a2600_core.h"
 #include "gemu/screendump.h"
 #include "a2600_cart_state.h"
@@ -71,158 +72,6 @@ static const uint32_t secam_colors[8] = {
 static uint32_t palette_color(const Atari2600State *s, uint8_t colu) {
     if (s->cfg->is_secam) return 0xFF000000u | secam_colors[(colu >> 1) & 7u];
     return 0xFF000000u | (s->pal ? pal_palette : ntsc_palette)[colu >> 1];
-}
-
-/* ── Input actions ───────────────────────────────────────────────────────── */
-
-static const GemuActionDef a26_actions[A26_NUM_ACTIONS] = {
-    { "Up",               GEMU_ACTION(A26_ACT_P1_UP),      "Up"         },
-    { "Down",             GEMU_ACTION(A26_ACT_P1_DOWN),    "Down"       },
-    { "Left",             GEMU_ACTION(A26_ACT_P1_LEFT),    "Left"       },
-    { "Right",            GEMU_ACTION(A26_ACT_P1_RIGHT),   "Right"      },
-    { "Fire",             GEMU_ACTION(A26_ACT_P1_FIRE),    "Space"      },
-    { "P2 Up",            GEMU_ACTION(A26_ACT_P2_UP),      "w"          },
-    { "P2 Down",          GEMU_ACTION(A26_ACT_P2_DOWN),    "s"          },
-    { "P2 Left",          GEMU_ACTION(A26_ACT_P2_LEFT),    "a"          },
-    { "P2 Right",         GEMU_ACTION(A26_ACT_P2_RIGHT),   "d"          },
-    { "P2 Fire",          GEMU_ACTION(A26_ACT_P2_FIRE),    "Left Shift" },
-    { "Game Reset",       GEMU_ACTION(A26_ACT_RESET),      "F2"         },
-    { "Game Select",      GEMU_ACTION(A26_ACT_SELECT),     "F1"         },
-    { "Color/B&W",        GEMU_ACTION(A26_ACT_COLOR),      "F3"         },
-    { "Left Difficulty",  GEMU_ACTION(A26_ACT_LEFT_DIFF),  "F5"         },
-    { "Right Difficulty", GEMU_ACTION(A26_ACT_RIGHT_DIFF), "F6"         },
-};
-
-static const char *ctrl_name(A2600Controller c) {
-    switch (c) {
-    case A2600_CTRL_CX10: return "cx10";
-    case A2600_CTRL_CX30: return "cx30";
-    case A2600_CTRL_NONE: return "none";
-    default:              return "cx40";
-    }
-}
-
-static bool is_joystick(A2600Controller c) {
-    return c == A2600_CTRL_CX40 || c == A2600_CTRL_CX10;
-}
-
-/* Which paddle (0-3) player p (0/1) turns, or -1. */
-static int player_paddle(const Atari2600State *s, int p) {
-    if (s->cfg->a2600_ports[0] == A2600_CTRL_CX30) return p;
-    if (s->cfg->a2600_ports[1] == A2600_CTRL_CX30) return 2 + p;
-    return -1;
-}
-
-/* The window's actions for what's plugged in: one page of five per
- * controller (a26_actions' P1 or P2 five), then the console's five, all in
- * [atari2600].  Sets in's actions, n_actions, ini_section, pages, n_pages. */
-static void a26_input_cfg(const MosConfig *cfg, GemuDisplayConfig *in) {
-    static GemuActionDef actions[A26_NUM_ACTIONS];
-    static GemuInputPage pages[3];
-    int n = 0, n_pages = 0;
-    for (int port = 0; port < 2; port++) {
-        if (cfg->a2600_ports[port] == A2600_CTRL_NONE) continue;
-        memcpy(&actions[n], &a26_actions[port * 5], 5 * sizeof(actions[0]));
-        n += 5;
-        pages[n_pages++] = (GemuInputPage){ ctrl_name(cfg->a2600_ports[port]), 5 };
-    }
-    memcpy(&actions[n], &a26_actions[10], 5 * sizeof(actions[0]));   /* the console */
-    n += 5;
-    pages[n_pages++] = (GemuInputPage){ "console", 5 };
-    in->actions     = actions;
-    in->n_actions   = n;
-    in->ini_section = "atari2600";
-    in->pages       = pages;
-    in->n_pages     = n_pages;
-}
-
-/* ── Input ports: device_add / device_del and Input > Left/Right controller
- * The RIOT and TIA read cfg->a2600_ports as they go, so a plug changes it
- * and the window's bindings. */
-
-static const char *const a26_jack_devs[] = { "cx40", "cx10", "cx30", NULL };
-
-static bool a26_jack_plug(void *ud, int port, const char *driver, char *err, size_t err_len) {
-    (void)err; (void)err_len;
-    Atari2600State *s = ud;
-    MosConfig *cfg = (MosConfig *)s->cfg;   /* the setup's, not a constant */
-    A2600Controller c = !driver                  ? A2600_CTRL_NONE
-                      : !strcmp(driver, "cx10")  ? A2600_CTRL_CX10
-                      : !strcmp(driver, "cx30")  ? A2600_CTRL_CX30 : A2600_CTRL_CX40;
-    cfg->a2600_ports[port] = c;
-    if (cfg->n_a2600_ports < port + 1) cfg->n_a2600_ports = port + 1;
-    s->paddle[port * 2] = s->paddle[port * 2 + 1] = 0.5;    /* a pair, centred */
-    if (s->display) {
-        GemuDisplayConfig in = { 0 };
-        a26_input_cfg(cfg, &in);
-        gemu_display_set_input(s->display, &in);
-    }
-    return true;
-}
-
-static void a26_jacks_register(Atari2600State *s) {
-    static const char *const names[2]  = { "left", "right" };
-    static const char *const labels[2] = { "Left controller", "Right controller" };
-    for (int port = 0; port < 2; port++) {
-        A2600Controller c = s->cfg->a2600_ports[port];
-        GemuInputPort jack = {
-            .name = names[port], .label = labels[port], .drivers = a26_jack_devs,
-            .ud = s, .arg = port, .plug = a26_jack_plug,
-        };
-        snprintf(jack.driver, sizeof jack.driver, "%s", c == A2600_CTRL_NONE ? "" : ctrl_name(c));
-        gemu_monitor_register_input_port(s->monitor, &jack);
-    }
-}
-
-/* ── RIOT ports ──────────────────────────────────────────────────────────── */
-
-static uint8_t a26_read_pa(void *ud) {
-    const Atari2600State *s = ud;
-    uint32_t h = s->held;
-    uint8_t v = 0xFF;
-    for (int port = 0; port < 2; port++) {
-        A2600Controller c = s->cfg->a2600_ports[port];
-        int shift = port ? 0 : 4;
-        if (is_joystick(c)) {
-            int base = port ? A26_ACT_P2_UP : A26_ACT_P1_UP;
-            if (h & GEMU_ACTION(base + 0)) v &= (uint8_t)~(0x1u << shift);   /* up */
-            if (h & GEMU_ACTION(base + 1)) v &= (uint8_t)~(0x2u << shift);   /* down */
-            if (h & GEMU_ACTION(base + 2)) v &= (uint8_t)~(0x4u << shift);   /* left */
-            if (h & GEMU_ACTION(base + 3)) v &= (uint8_t)~(0x8u << shift);   /* right */
-        } else if (c == A2600_CTRL_CX30) {   /* paddle buttons on the right/left lines */
-            for (int p = 0; p < 2; p++)
-                if (player_paddle(s, p) == port * 2 + p &&
-                    (h & GEMU_ACTION(p ? A26_ACT_P2_FIRE : A26_ACT_P1_FIRE)))
-                    v &= (uint8_t)~((p ? 0x4u : 0x8u) << shift);
-        }
-    }
-    return v;
-}
-
-static uint8_t a26_read_pb(void *ud) {
-    const Atari2600State *s = ud;
-    uint8_t v = 0x3F;   /* Color; buttons released; bits 2, 4, 5 float high */
-    if (s->held & GEMU_ACTION(A26_ACT_RESET))  v &= (uint8_t)~0x01u;
-    if (s->held & GEMU_ACTION(A26_ACT_SELECT)) v &= (uint8_t)~0x02u;
-    if (!s->color)    v &= (uint8_t)~0x08u;
-    if (s->diff_a[0]) v |= 0x40u;
-    if (s->diff_a[1]) v |= 0x80u;
-    return v;
-}
-
-/* Joystick fire buttons go to INPT4/5; paddles to the pot inputs. */
-static void update_tia_inputs(Atari2600State *s) {
-    for (int port = 0; port < 2; port++) {
-        bool fire = is_joystick(s->cfg->a2600_ports[port]) &&
-                    (s->held & GEMU_ACTION(port ? A26_ACT_P2_FIRE : A26_ACT_P1_FIRE));
-        s->tia.fire[port] = fire;
-    }
-    for (int i = 0; i < 4; i++) {
-        bool connected = s->cfg->a2600_ports[i / 2] == A2600_CTRL_CX30;
-        /* Charge time grows with the pot's resistance (counter-clockwise). */
-        s->tia.pot_charge[i] = connected
-            ? (uint32_t)(TIA_LINE_CLOCKS * (4.0 + s->paddle[i] * 230.0)) : UINT32_MAX;
-    }
 }
 
 /* ── Reset / frame output ────────────────────────────────────────────────── */
@@ -317,15 +166,13 @@ static void a26_cpu_state(void *ud, char *buf, size_t len) {
              m6532_timer(&s->riot, s->cpu.cycle_count));
 }
 
+/* The monitor's view: the bus's, without side effects (gemu_space_peek8():
+ * the RIOT's RAM, and the TIA's, the RIOT's and the cartridge's peeks,
+ * decoded as the 6507 sees them, mirrors included). */
 static bool a26_mon_read(void *ud, uint64_t addr64, uint8_t *val) {
     const Atari2600State *s = ud;
-    uint16_t addr = (uint16_t)(addr64 & 0x1FFFu);
-    if (addr64 > 0xFFFF) return false;
-    if (addr & 0x1000u)        *val = a26_cart_peek(&s->cart, addr);
-    else if (!(addr & 0x80u))  *val = tia_peek(&s->tia, addr);
-    else if (!(addr & 0x200u)) *val = s->riot.ram[addr & 0x7Fu];
-    else                       *val = m6532_peek(&s->riot, addr, s->cpu.cycle_count);
-    return true;
+    if (addr64 > 0xFFFF || !s->core || !s->core->bus) return false;
+    return gemu_space_peek8(s->core->bus, addr64 & 0x1FFFu, val);
 }
 
 /* Side-effect-free bus read (debugger, disassembler). */
@@ -335,11 +182,15 @@ uint8_t a26_peek(const Atari2600State *s, uint16_t addr) {
     return v;
 }
 
+/* Writes go where the CPU's would land in plain memory: the RIOT's RAM
+ * (and its mirrors); not the chips' registers, nor the cartridge. */
 static bool a26_mon_write(void *ud, uint64_t addr64, uint8_t val) {
     Atari2600State *s = ud;
-    uint16_t addr = (uint16_t)(addr64 & 0x1FFFu);
-    if (addr64 > 0xFFFF || (addr & 0x1000u) || !(addr & 0x80u) || (addr & 0x200u)) return false;
-    s->riot.ram[addr & 0x7Fu] = val;
+    uint64_t avail;
+    uint8_t *p = addr64 <= 0xFFFF && s->core && s->core->bus
+               ? gemu_space_ptr_run(s->core->bus, addr64 & 0x1FFFu, true, &avail) : NULL;
+    if (!p) return false;
+    *p = val;
     return true;
 }
 
@@ -678,7 +529,7 @@ static uint64_t a26_exec_run(void *ud, uint64_t budget) {
      * between runs: breakpoints, the trace, the line stops */
     const bool exec_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
     const bool dbg = s->dbg.trace || s->dbg.stop_lines || s->dbg.break_line >= 0;
-    while ((s->cpu.cycle_count - start) * 3u < gemu_executor_budget(c->exec)) {
+    while (tia_clock_at(s->cpu.cycle_count - start) < gemu_executor_budget(c->exec)) {
         if (exec_bp && gemu_monitor_check_exec(s->monitor, s->cpu.PC)) { c->stopped = true; break; }
         if (dbg && a26_debug_before_step(s)) { c->stopped = true; break; }
         a26_bus_step(s);
@@ -688,12 +539,12 @@ static uint64_t a26_exec_run(void *ud, uint64_t budget) {
     }
     if (c->stopped || s->tia.frame_ready)
         gemu_machine_stop(c->machine);
-    return (s->cpu.cycle_count - start) * 3u;
+    return tia_clock_at(s->cpu.cycle_count - start);
 }
 
 static uint64_t a26_exec_elapsed(void *ud) {
     Atari2600State *s = ud;
-    return (s->cpu.cycle_count - s->core->run_start) * 3u;
+    return tia_clock_at(s->cpu.cycle_count - s->core->run_start);
 }
 
 /* Run until the TIA finishes a frame or something stops the machine, a
@@ -704,7 +555,7 @@ static void a26_run_frame(Atari2600State *s) {
     uint64_t hz = (uint64_t)s->color_hz;
     while (!s->tia.frame_ready && !c->stopped)
         gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) +
-                               gemu_clocks(hz, (uint64_t)TIA_LINE_CLOCKS * 262u + 1u));
+                               gemu_clocks(hz, (uint64_t)TIA_LINE_CLOCKS * TIA_NTSC_LINES + 1u));
 }
 
 /* ── The TIA's screen (stage T4) ─────────────────────────────────────────────
@@ -852,7 +703,7 @@ Atari2600State *atari2600_create(const MosConfig *cfg) {
     s->pal = cfg->is_pal;
     s->window_start = 20;
 
-    s->cart.cpu_hz = s->color_hz / 3.0;
+    s->cart.cpu_hz = s->color_hz / TIA_CLOCKS_PER_CPU;
     if (cfg->cart_path) {
         if (!a26_cart_load(&s->cart, cfg->cart_path)) { free(s); return NULL; }
         snprintf(s->cart_path, sizeof(s->cart_path), "%s", cfg->cart_path);
@@ -860,9 +711,9 @@ Atari2600State *atari2600_create(const MosConfig *cfg) {
 
     tia_init(&s->tia);
     if (cfg->sound != MOS_SOUND_NONE &&
-        !tia_sound_init(&s->tia.sound, s->color_hz / 114.0, true))
+        !tia_sound_init(&s->tia.sound, s->color_hz / TIA_SOUND_DIV, true))
         fprintf(stderr, "atari2600: no audio (continuing silently)\n");
-    if (!s->tia.sound.tia_rate) s->tia.sound.tia_rate = s->color_hz / 114.0;
+    if (!s->tia.sound.tia_rate) s->tia.sound.tia_rate = s->color_hz / TIA_SOUND_DIV;
 
     m6532_init(&s->riot);
     s->riot.read_pa = a26_read_pa;
@@ -965,34 +816,6 @@ void atari2600_destroy(Atari2600State *s) {
 /* Keep about three frames of audio queued. */
 #define A26_AUDIO_QUEUE_MAX (3u * 735u * (unsigned)sizeof(float))
 
-static void handle_input(Atari2600State *s) {
-    uint32_t h = s->held;
-    if (s->inject_frames > 0) { h |= s->inject_mask; s->inject_frames--; }
-    s->held = h;
-    uint32_t pressed = h & ~s->prev_held;
-    s->prev_held = h;
-    if (pressed & GEMU_ACTION(A26_ACT_COLOR))      s->color = !s->color;
-    if (pressed & GEMU_ACTION(A26_ACT_LEFT_DIFF))  s->diff_a[0] = !s->diff_a[0];
-    if (pressed & GEMU_ACTION(A26_ACT_RIGHT_DIFF)) s->diff_a[1] = !s->diff_a[1];
-
-    /* Paddles: the mouse turns player 1's; the left/right keys turn either. */
-    for (int p = 0; p < 2; p++) {
-        int i = player_paddle(s, p);
-        if (i < 0) continue;
-        int left = p ? A26_ACT_P2_LEFT : A26_ACT_P1_LEFT, right = left + 1;
-        if (h & GEMU_ACTION(left))  s->paddle[i] += 0.02;
-        if (h & GEMU_ACTION(right)) s->paddle[i] -= 0.02;
-        if (p == 0 && s->display) {
-            GemuPointerState ptr = gemu_display_get_pointer(s->display);
-            if (ptr.x >= 0) s->paddle[i] = 1.0 - (double)ptr.x / (A2600_FB_W - 1);
-            if (ptr.button) s->held |= GEMU_ACTION(A26_ACT_P1_FIRE);
-        }
-        if (s->paddle[i] < 0) s->paddle[i] = 0;
-        if (s->paddle[i] > 1) s->paddle[i] = 1;
-    }
-    update_tia_inputs(s);
-}
-
 /* The TIA finished a frame: hand it to the debugger's statistics. */
 static void a26_end_frame(Atari2600State *s) {
     s->tia.frame_ready = false;
@@ -1043,7 +866,7 @@ void atari2600_run(Atari2600State *s, const MosConfig *cfg) {
         bool paused = gemu_monitor_is_paused(s->monitor);
         gemu_display_set_paused(s->display, paused);
 
-        handle_input(s);
+        a26_input_frame(s);
         a26_debug_poll(s);
 
         if (s->display) a26_pick_frame_kind(s);

@@ -27,6 +27,11 @@
  *
  * The scheme is detected from the image (size and code signatures, as
  * Stella does), or forced with a file extension such as ".f8" or ".e0".
+ *
+ * Each scheme is one row of a table in a2600_cart.c - its reset, read,
+ * write, bus snoop, peek and description side by side - and the functions
+ * below only dispatch to it.  A new scheme is a new row (and its enum
+ * value); a fix to one stays in its block.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -76,6 +81,10 @@ typedef struct A2600Cart {
     uint8_t  ram[A26_CART_RAM_MAX];
     uint32_t ram_size;
     double   cpu_hz;           /* for the DPC music oscillator */
+    /* The console's RAM, for the Supercharger BIOS hotspot (a26_cart_set_ram_access()) */
+    uint8_t (*ram_peek)(void *ud, uint8_t addr);
+    void    (*ram_poke)(void *ud, uint8_t addr, uint8_t val);
+    void     *ram_ud;
     uint64_t distinct;         /* bus accesses to a new address (the machine
                                   counts them; the Supercharger's write
                                   timing is measured in them) */
@@ -83,7 +92,8 @@ typedef struct A2600Cart {
     A26Supercharger ar;
 } A2600Cart;
 
-/* Load path (forced type from the extension if it names one). */
+/* Load path (forced type from the extension if it names one).  cpu_hz and
+ * the RAM access hooks are kept. */
 bool        a26_cart_load(A2600Cart *c, const char *path);
 void        a26_cart_free(A2600Cart *c);
 void        a26_cart_reset(A2600Cart *c);
@@ -95,11 +105,20 @@ void        a26_cart_write(A2600Cart *c, uint16_t addr, uint8_t val, uint64_t cy
 /* Every bus access, after it completes: schemes that watch addresses
  * outside the cartridge space (FE, 3F, 3E, UA, 0840, SB). */
 void        a26_cart_snoop(A2600Cart *c, uint16_t addr, uint8_t val, bool write);
-/* Supercharger BIOS hotspot: lets the cartridge read and write 2600 RAM
- * ($80, $FE, $FF) when it loads a tape image. */
-void        a26_cart_set_ram_access(uint8_t (*peek)(void *ud, uint8_t addr),
+/* Supercharger BIOS hotspot: lets this cartridge read and write its
+ * console's RAM ($80, $FE, $FF) when it loads a tape image. */
+void        a26_cart_set_ram_access(A2600Cart *c, uint8_t (*peek)(void *ud, uint8_t addr),
                                     void (*poke)(void *ud, uint8_t addr, uint8_t val),
                                     void *ud);
+/* How the bus may read the ROM without a26_cart_read() (its fast path):
+ *   NONE    not at all
+ *   PLAIN   all of $1000-$1FFF is the ROM (rom_size 2K, mirrored, or 4K)
+ *   BANKED  the current 4K bank, a26_cart_fast_rom(), but for its last 64
+ *           bytes ($1FC0-$1FFF), where the hotspots are
+ * Schemes with a fast path snoop nothing and don't count bus accesses. */
+typedef enum { A26_FAST_NONE, A26_FAST_PLAIN, A26_FAST_BANKED } A26FastKind;
+A26FastKind    a26_cart_fast_kind(const A2600Cart *c);
+const uint8_t *a26_cart_fast_rom(const A2600Cart *c);   /* what's at $1000 now */
 /* Debugger view of $1000-$1FFF under the current banking. */
 uint8_t     a26_cart_peek(const A2600Cart *c, uint16_t addr);
 /* Bank state as one line, for mapperdump. */

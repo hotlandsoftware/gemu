@@ -15,8 +15,8 @@ typedef struct A26Core {
     GemuDevice  *board, *cpu, *tia, *riot, *cart;
     /* T2: the 6507's bus, 13 bits */
     GemuSpace   *bus;
-    GemuMapping *rom_map[2];   /* the cartridge's ROM as plain memory (fast schemes) */
-    uint16_t     rom_bank;     /* bank[0] when rom_map[0] was pointed (F8/F6/F4) */
+    GemuMapping *rom_map[2];   /* the cartridge's ROM as plain memory (its fast path) */
+    const uint8_t *rom_at;     /* where rom_map[0] points (a26_cart_fast_rom()) */
     /* reads, writes: how each 64 bytes are served (a2600_bus.c, bus_slot()) */
     struct A26Slot {
         uint8_t     *ram;      /* host memory for the slot's first byte */

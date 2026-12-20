@@ -31,6 +31,9 @@
 #define TIA_HBLANK      68
 #define TIA_WIDTH       160
 #define TIA_MAX_LINES   320
+#define TIA_NTSC_LINES  262   /* a standard NTSC frame (the program decides) */
+#define TIA_CLOCKS_PER_CPU 3  /* the 6507's clock is the colour clock / 3 */
+#define TIA_SOUND_DIV   114   /* the sound's clock: colour clock / 114, two a line */
 
 typedef struct {
     uint8_t counter;     /* position counter, 0-159 */
@@ -123,6 +126,17 @@ typedef struct Tia {
 #define TIA_HIDE_M1 0x08u
 #define TIA_HIDE_BL 0x10u
 #define TIA_HIDE_PF 0x20u
+
+/* The TIA's colour clock at a CPU cycle. */
+static inline uint64_t tia_clock_at(uint64_t cpu_cycle) {
+    return cpu_cycle * TIA_CLOCKS_PER_CPU;
+}
+/* WSYNC: the CPU cycles the 6507 is held (RDY low) from the TIA's clock now
+ * to the start of the next line. */
+static inline uint32_t tia_wsync_cycles(const Tia *t) {
+    int left = (TIA_LINE_CLOCKS - t->hctr) % TIA_LINE_CLOCKS;
+    return (uint32_t)(left + TIA_CLOCKS_PER_CPU - 1) / TIA_CLOCKS_PER_CPU;
+}
 
 /* Horizontal position (0-159) where an object's main copy next starts. */
 int     tia_object_x(const Tia *t, const TiaObject *o, int start_delay);

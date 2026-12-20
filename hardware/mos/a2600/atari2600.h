@@ -22,13 +22,16 @@
  *   A12=0, A7=1, A9=0   RIOT RAM ($80-$FF, also the stack at $180-$1FF)
  *   A12=0, A7=1, A9=1   RIOT ports and timer ($280-$297)
  *
- * The TIA is run to the CPU's cycle before every bus access; WSYNC holds
- * the CPU (RDY) until the end of the scanline.  Frames are what the
+ * The TIA keeps the beam and the frames, colour clock by colour clock,
+ * TIA_CLOCKS_PER_CPU to a CPU cycle; it is run up to the CPU when the CPU
+ * touches it (a2600_bus.h), and WSYNC holds the CPU (RDY) for
+ * tia_wsync_cycles(), to the end of the scanline.  Frames are what the
  * program makes them (VSYNC to VSYNC); the window shows 240 lines centred
  * on the part the program un-blanks, each TIA pixel two pixels wide.
  *
  * Controllers (-device): cx40 (default) / cx10 joysticks and cx30 paddles,
- * one per jack.  Console switches: Reset, Select, Color/B&W and the two
+ * one per jack - a table of kinds in a2600_input.c.  Cartridges: a table of
+ * bank-switching schemes in a2600_cart.c.  Console switches: Reset, Select, Color/B&W and the two
  * difficulty switches (keys, `sendkey reset`, `dipswitch`).
  */
 
@@ -118,6 +121,10 @@ typedef struct Atari2600State {
     GemuMonitor *monitor;
     HexEditor   *hex_editor;
 } Atari2600State;
+
+/* a2600_input.c: the controller a -device / device_add name is
+ * (A2600_CTRL_NONE: none by that name). */
+A2600Controller a26_controller_by_name(const char *name);
 
 /* machine_atari2600.c: the TIA's core screen (stage T4) */
 struct GemuScreen *a26_screen(Atari2600State *s);

@@ -248,11 +248,8 @@ static bool attach_device(MosConfig *cfg, bool *want_vt100, const char *name,
         return true;
     }
     /* Atari 2600 controllers: one per jack, left first. */
-    static const struct { const char *name; A2600Controller type; } a2600_devs[] = {
-        {"cx40", A2600_CTRL_CX40}, {"cx10", A2600_CTRL_CX10}, {"cx30", A2600_CTRL_CX30},
-    };
-    for (int d = 0; d < (int)(sizeof(a2600_devs) / sizeof(a2600_devs[0])); d++) {
-        if (strcmp(name, a2600_devs[d].name) != 0) continue;
+    A2600Controller a2600_dev = a26_controller_by_name(name);
+    if (a2600_dev != A2600_CTRL_NONE) {
         if (cfg->machine != MOS_MACHINE_ATARI2600) {
             if (!quiet) fprintf(stderr, "gemu: -device %s is supported by atari2600 only\n", name);
             return false;
@@ -262,7 +259,7 @@ static bool attach_device(MosConfig *cfg, bool *want_vt100, const char *name,
             return false;
         }
         cfg->devices_none = false;
-        cfg->a2600_ports[cfg->n_a2600_ports++] = a2600_devs[d].type;
+        cfg->a2600_ports[cfg->n_a2600_ports++] = a2600_dev;
         return true;
     }
     if (strcmp(name, "fds") == 0) {

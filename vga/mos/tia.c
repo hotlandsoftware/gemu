@@ -838,7 +838,7 @@ void tia_reset(Tia *t) {
     t->fire[0] = fire0; t->fire[1] = fire1;
     t->hblank = true;
     t->first_lit = t->last_lit = t->done_first_lit = t->done_last_lit = -1;
-    t->frame_lines = 262;
+    t->frame_lines = TIA_NTSC_LINES;
     t->latch[0] = t->latch[1] = true;
     TiaObject *objs[5] = { &t->p[0], &t->p[1], &t->m[0], &t->m[1], &t->bl };
     for (int i = 0; i < 5; i++) {

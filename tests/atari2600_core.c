@@ -66,6 +66,117 @@ static bool same_console(const Atari2600State *a, const Atari2600State *b) {
            !memcmp(a->fb, b->fb, sizeof a->fb);
 }
 
+/* A cartridge image of size bytes, byte i = pattern(i), forced to a scheme
+ * by its extension. */
+static const char *make_cart(const char *name, size_t size, uint8_t (*pattern)(size_t)) {
+    unsigned char *img = malloc(size);
+    CHECK(img);
+    for (size_t i = 0; i < size; i++) img[i] = pattern(i);
+    write_file(name, img, size);
+    free(img);
+    return name;
+}
+static uint8_t pat_low(size_t i) { return (uint8_t)(i * 13u + (i >> 12)); }
+
+/* The Supercharger's BIOS hotspot loads into its own console's RAM, with
+ * another console made after it (its RAM hooks are the cartridge's, not
+ * the last console's). */
+static void supercharger_checks(void) {
+    size_t n = 8448u * 2u;
+    unsigned char *img = calloc(1, n);
+    CHECK(img);
+    for (int l = 0; l < 2; l++) {
+        unsigned char *h = img + l * 8448 + 8192;
+        h[0] = 0x34; h[1] = 0xF2; h[2] = 0x0D;   /* start $F234, bank configuration */
+        h[3] = 1; h[5] = (unsigned char)l;       /* one page, load number l */
+        unsigned char sum = 0;
+        for (int i = 0; i < 8; i++) if (i != 4) sum = (unsigned char)(sum + h[i]);
+        h[4] = (unsigned char)(0x55 - sum);      /* the header checksum */
+    }
+    write_file("core-ar.ar", img, n);
+    free(img);
+    MosConfig c1 = cfg_for("core-ar.ar"), c2 = cfg_for("core-ar.ar");
+    Atari2600State *a = atari2600_create(&c1), *b = atari2600_create(&c2);
+    CHECK(a && b && a->cart.type == A26_CART_AR && b->cart.type == A26_CART_AR);
+    a->riot.ram[0x00] = 1;                       /* $80: load 1 */
+    b->riot.ram[0x7E] = b->riot.ram[0x7F] = 0x99;
+    a26_cart_read(&a->cart, 0x1850, 0, a->cpu.cycle_count);
+    CHECK(a->riot.ram[0x7E] == 0x34 && a->riot.ram[0x7F] == 0xF2 && a->riot.ram[0x00] == 0x0D);
+    CHECK(b->riot.ram[0x7E] == 0x99 && b->riot.ram[0x7F] == 0x99);
+    atari2600_destroy(b);
+    atari2600_destroy(a);
+    remove("core-ar.ar");
+}
+
+/* Fast paths as the schemes have them; the DPC's registers peeked without
+ * clocking them. */
+static void scheme_checks(void) {
+    static const struct { const char *name; size_t size; A26FastKind fast; } t[] = {
+        { "core-s.4k", 4096, A26_FAST_PLAIN }, { "core-s.2k", 2048, A26_FAST_PLAIN },
+        { "core-s.f8", 8192, A26_FAST_BANKED }, { "core-s.f8sc", 8192, A26_FAST_NONE },
+        { "core-s.e0", 8192, A26_FAST_NONE }, { "core-s.dpc", 10240, A26_FAST_NONE },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        A2600Cart c;
+        memset(&c, 0, sizeof c);
+        c.cpu_hz = 1193182.0;
+        CHECK(a26_cart_load(&c, make_cart(t[i].name, t[i].size, pat_low)));
+        CHECK(a26_cart_fast_kind(&c) == t[i].fast);
+        if (t[i].fast == A26_FAST_BANKED) {
+            a26_cart_read(&c, 0x1FF8, 0, 0);        /* bank 0 */
+            CHECK(a26_cart_fast_rom(&c) == c.rom && a26_cart_peek(&c, 0x1123) == c.rom[0x123]);
+        }
+        if (c.type == A26_CART_DPC) {
+            A26Dpc before = c.dpc;
+            uint8_t r = a26_cart_peek(&c, 0x1000);   /* RANDOM */
+            CHECK(r == c.dpc.random && a26_cart_peek(&c, 0x1000) == r);
+            a26_cart_peek(&c, 0x1008);               /* a display fetcher */
+            CHECK(!memcmp(&before, &c.dpc, sizeof before));
+        }
+        a26_cart_free(&c);
+        remove(t[i].name);
+    }
+}
+
+/* The controllers through their table: the RIOT's port A lines and the
+ * TIA's inputs for a joystick on the left and paddles on the right. */
+static void controller_checks(void) {
+    CHECK(a26_controller_by_name("cx30") == A2600_CTRL_CX30 &&
+          a26_controller_by_name("cx10") == A2600_CTRL_CX10 &&
+          a26_controller_by_name("joystick") == A2600_CTRL_NONE);
+    MosConfig c = cfg_for(NULL);
+    c.a2600_ports[1] = A2600_CTRL_CX30;
+    Atari2600State *s = atari2600_create(&c);
+    CHECK(s);
+    CHECK(a26_read_pa(s) == 0xFF);
+    s->held = GEMU_ACTION(A26_ACT_P1_UP) | GEMU_ACTION(A26_ACT_P1_RIGHT) | GEMU_ACTION(A26_ACT_P1_FIRE);
+    a26_input_frame(s);
+    /* left: up (bit 4) and right (bit 7); right jack: P1 turns its first
+     * paddle, whose button is pin 4 (bit 3) */
+    CHECK(a26_read_pa(s) == (uint8_t)~(0x10u | 0x80u | 0x08u));
+    CHECK(s->tia.fire[0] && !s->tia.fire[1]);
+    CHECK(s->tia.pot_charge[0] == UINT32_MAX && s->tia.pot_charge[1] == UINT32_MAX &&
+          s->tia.pot_charge[2] != UINT32_MAX && s->tia.pot_charge[3] != UINT32_MAX);
+    /* the right paddle turned (P1's right: clockwise) charges faster */
+    uint32_t before = s->tia.pot_charge[2];
+    a26_input_frame(s);
+    CHECK(s->tia.pot_charge[2] < before);
+    atari2600_destroy(s);
+}
+
+/* WSYNC: the CPU cycles to the next line's start from each colour clock. */
+static void wsync_checks(void) {
+    Tia t;
+    memset(&t, 0, sizeof t);
+    static const struct { int hctr; uint32_t cycles; } w[] = {
+        { 0, 0 }, { 1, 76 }, { 3, 75 }, { 226, 1 }, { 227, 1 }, { 225, 1 }, { 224, 2 },
+    };
+    for (size_t i = 0; i < sizeof w / sizeof w[0]; i++) {
+        t.hctr = w[i].hctr;
+        CHECK(tia_wsync_cycles(&t) == w[i].cycles);
+    }
+}
+
 int main(void) {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
     const char *f8 = write_file("core-f8.a26", a2600_test_f8, sizeof a2600_test_f8);
@@ -77,6 +188,23 @@ int main(void) {
     CHECK(s->cart.type == A26_CART_F8);
     steps(s, 300000);
     CHECK(s->riot.ram[0] != 0 && s->tia.frame_count > 10);
+    /* the monitor's view is the bus's peeks: the chips as the 6507 decodes
+     * them (A12 the cartridge, A7 = 0 the TIA, A9 the RIOT's RAM or ports),
+     * mirrors included; writes reach the RIOT's RAM only */
+    bool same_view = true;
+    for (uint16_t addr = 0; addr < 0x2000u; addr++) {
+        uint8_t v = 0, want;
+        if (addr & 0x1000u)        want = a26_cart_peek(&s->cart, addr);
+        else if (!(addr & 0x80u))  want = tia_peek(&s->tia, addr);
+        else if (!(addr & 0x200u)) want = s->riot.ram[addr & 0x7Fu];
+        else                       want = m6532_peek(&s->riot, addr, s->cpu.cycle_count);
+        same_view &= a26_mon_read(s, addr, &v) && v == want && a26_peek(s, addr) == want;
+    }
+    CHECK(same_view);
+    uint8_t keep = s->riot.ram[0x7F];
+    CHECK(a26_mon_write(s, 0x01FF, 0x5A) && s->riot.ram[0x7F] == 0x5A);   /* the stack's mirror */
+    s->riot.ram[0x7F] = keep;
+    CHECK(!a26_mon_write(s, 0x0002, 0) && !a26_mon_write(s, 0x0280, 0) && !a26_mon_write(s, 0x1000, 0));
 
     /* save, run on, load: back where it was; save again: the same bytes */
     uint8_t *a, *b;
@@ -242,6 +370,11 @@ int main(void) {
     CHECK(!atari2600_create(&cs));
     cs.machine_opts = "right_difficulty=c";
     CHECK(!atari2600_create(&cs));
+
+    supercharger_checks();
+    scheme_checks();
+    controller_checks();
+    wsync_checks();
 
     atari2600_destroy(u);
     atari2600_destroy(t);

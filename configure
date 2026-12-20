@@ -255,6 +255,7 @@ FAMILY_SRC = {
         'hardware/machine/mos/a400/a400_cart.c', 'hardware/machine/mos/a400/a400_sio.c',
         'hardware/machine/mos/machine_atari2600.c', 'hardware/machine/mos/a2600/a2600_cart.c',
         'hardware/machine/mos/a2600/a2600_debug.c', 'hardware/machine/mos/a2600/a2600_bus.c',
+        'hardware/machine/mos/a2600/a2600_input.c',
         'hardware/machine/mos/a2600/a2600_cart_state.c',
         'vga/mos/tia.c', 'vga/mos/tia_state.c', 'audio/tia_sound.c',
         'hardware/device/controller/m6532.c', 'hardware/device/controller/m6532_state.c',
