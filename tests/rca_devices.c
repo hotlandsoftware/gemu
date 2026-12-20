@@ -22,7 +22,10 @@ static GemuDevice *tone_dev;
 static unsigned dma_bytes;
 static uint16_t bp = 0xFFFF;
 
-static void dma_out(uint8_t *b, void *ud) { (void)b; (void)ud; dma_bytes++; }
+static void pixels(void *ud, int line, int col, uint8_t b) {
+    (void)ud; (void)b;
+    if (line >= 0 && line < CDP1861_DISPLAY_H && col >= 0 && col < CDP1861_BYTES_PER_LINE) dma_bytes++;
+}
 static void q_out(uint8_t q, void *ud) { (void)ud; gemu_tone_set_gate(tone_dev, q); }
 static uint8_t io_in(uint8_t port, void *ud) {
     (void)ud;
@@ -58,8 +61,8 @@ int main(void) {
     cpu->on_sync = sync;
     cpu->q_out = q_out;
     cpu->io_in = io_in;
-    gemu_cdp1861_set_dma(v, dma_out, NULL);
-    gemu_cdp1802_set_dma_target(c, dma_out, NULL);
+    gemu_cdp1861_set_pixels(v, pixels, NULL);
+    gemu_cdp1802_set_dma_target(c, cdp1861_dma_out, vdc);
     static const GemuCpuHooks hooks = { .stop_before = stop_before, .step = cycle };
     CHECK(gemu_cdp1802_exec(c, 220000, &hooks));
     gemu_mixer_set_output(m, 44100, 1, capture, NULL);
@@ -130,7 +133,7 @@ int main(void) {
     for (unsigned i = 0; i < CDP1802_DMA_QUEUE_CAP; i++) cpu->dma_queue[i].cb = NULL;
     CHECK(gemu_machine_load_state(m, a, na));
     CHECK(cpu->cycle_count == cyc && cpu->dma_count == queued &&
-          cpu->dma_queue[cpu->dma_head].cb == dma_out);
+          cpu->dma_queue[cpu->dma_head].cb == cdp1861_dma_out);
     CHECK(gemu_machine_save_state(m, &b, &nb));
     CHECK(na == nb && !memcmp(a, b, na));
     unsigned bytes = dma_bytes;

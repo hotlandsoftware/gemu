@@ -61,6 +61,9 @@
  *   $5000-$7FFF  RAM (12KB, no mirroring)
  *   $8000-$FFFF  8 x 4KB banked ROM windows
  *
+ * The mouse port is hardware/machine/mos/um6578/um6578_mouse.c; what one
+ * program needs beyond the hardware model is its title profile there.
+ *
  * Mouse (-device mouse, legacy alias -device subor-mouse): Connie-chan uses
  * a removable two-button PS/2 ball mouse. The ROM sends PS/2-style commands
  * through $4021, then drains command replies and 3-byte movement packets
@@ -87,6 +90,7 @@
 #define UM6578_REFRESH_HZ  60.0988
 #define UM6578_LINES_TOTAL 262
 #define UM6578_VBLANK_LINE 241
+#define UM6578_LINE_CYCLES 114          /* CPU cycles a line, rounded up (341 dots / 3) */
 
 #define UM6578_ROM_MAX  0x200000u  /* 2MB, largest known cart on this hardware */
 
@@ -103,6 +107,7 @@ enum {
 };
 
 struct Um6578Core;
+struct Um6578Title;
 
 typedef struct Um6578State {
     struct Um6578Core *core;   /* the core machine (stage M7) */
@@ -110,6 +115,8 @@ typedef struct Um6578State {
     Sh6578Ppu ppu;
     Apu2a03   apu;
     const MosConfig *cfg;
+    /* what the program needs beyond the hardware (um6578_mouse.h); NULL: none */
+    const struct Um6578Title *title;
 
     uint8_t ram_lo[0x2000];   /* $0000-$1FFF */
     uint8_t ram_hi[0x3000];   /* $5000-$7FFF */

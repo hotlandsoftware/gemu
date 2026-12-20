@@ -191,14 +191,24 @@ void mon_dev_info_help(GemuMonitor *mon, void (*row)(GemuMonitor *, const char *
 static bool space_read(void *ud, uint64_t addr, uint8_t *v) {
     return gemu_space_peek8(ud, addr, v);
 }
+/* An explicit space ("io:60"): the write as the CPU's, devices and all. */
 static bool space_write(void *ud, uint64_t addr, uint8_t v) {
     gemu_space_write8(ud, addr, v);
     return true;
 }
+/* The default view: where the CPU's write would land in plain memory (RAM,
+ * a bank of it), nowhere else - not ROM, nor a device's registers. */
+static bool space_write_ram(void *ud, uint64_t addr, uint8_t v) {
+    uint64_t avail;
+    uint8_t *p = gemu_space_ptr_run(ud, addr, true, &avail);
+    if (!p) return false;
+    *p = v;
+    return true;
+}
 
-static void view_of(GemuSpace *s, GemuMonMemory *v) {
+static void view_of(GemuSpace *s, GemuMonMemory *v, bool raw_writes) {
     v->read = space_read;
-    v->write = space_write;
+    v->write = raw_writes ? space_write : space_write_ram;
     v->ud = s;
     v->addr_bits = gemu_space_addr_bits(s);
     v->big_endian = gemu_space_endian(s) == GEMU_BIG_ENDIAN;
@@ -229,7 +239,7 @@ bool mon_dev_view(GemuMonitor *mon, const char *cmd, const char *tok, GemuMonMem
             name[n] = 0;
             GemuSpace *s = gemu_space_find(mon->machine, name);
             if (s) {
-                view_of(s, view);
+                view_of(s, view, true);
                 *addr_text = colon + 1;
                 return true;
             }
@@ -247,7 +257,7 @@ bool mon_dev_view(GemuMonitor *mon, const char *cmd, const char *tok, GemuMonMem
     if (mon->machine && mon->default_space[0]) {
         GemuSpace *s = gemu_space_find(mon->machine, mon->default_space);
         if (s) {
-            view_of(s, view);
+            view_of(s, view, false);
             return true;
         }
     }

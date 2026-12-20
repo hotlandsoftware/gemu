@@ -525,9 +525,8 @@ static bool fiveclown_core_build(FiveClownState *s) {
     /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
     if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
-    snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
+    gemu_mos6502_variant_opts(cpu_opts, sizeof cpu_opts, s->cfg->cpu);
     bool ok = (c->board = fiveclown_part(s, &fiveclown_board_type, "board", NULL)) &&
               (c->cpu = fiveclown_part(s, &gemu_mos6502_type, "cpu", cpu_opts)) &&
               (c->audiocpu = fiveclown_part(s, &gemu_mos6502_type, "audiocpu", NULL)) &&

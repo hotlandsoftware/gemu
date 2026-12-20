@@ -28,7 +28,17 @@ static void irq_in(void *ud, int idx, bool level) {
     ((Cpu *)ud)->cpu.irq = level;
 }
 
+/* The variants: the option's names, and the MosCpuType each is. */
 static const char *const variants[] = { "6502", "2a03", "2a07", "6501", "6507", NULL };
+static const MosCpuType variant_types[] = { MOS_CPU_6502, MOS_CPU_2A03, MOS_CPU_2A07, MOS_CPU_6501,
+                                            MOS_CPU_6507 };
+
+void gemu_mos6502_variant_opts(char *buf, size_t len, MosCpuType type) {
+    const char *name = variants[0];
+    for (size_t i = 0; i < sizeof variant_types / sizeof variant_types[0]; i++)
+        if (variant_types[i] == type) name = variants[i];
+    snprintf(buf, len, "variant=%s", name);
+}
 static const GemuOptionDef cpu_opts[] = {
     { "variant", "6502 variant (pins, decimal mode)", GEMU_OPT_CHOICE, "6502", 0, 0, variants },
     { NULL, NULL, 0, NULL, 0, 0, NULL },
@@ -37,9 +47,7 @@ static const GemuOptionDef cpu_opts[] = {
 static bool cpu_init(GemuDevice *d) {
     Cpu *c = d->priv;
     mos6502_init(&c->cpu);
-    static const MosCpuType types[] = { MOS_CPU_6502, MOS_CPU_2A03, MOS_CPU_2A07, MOS_CPU_6501,
-                                        MOS_CPU_6507 };
-    mos_cpu_apply(&c->cpu, types[gemu_opt_choice(d, "variant")]);
+    mos_cpu_apply(&c->cpu, variant_types[gemu_opt_choice(d, "variant")]);
     return (c->nmi = gemu_line_in(d, "nmi", nmi_in, c, 0)) &&
            (c->irq = gemu_line_in(d, "irq", irq_in, c, 0)) &&
            mos6502_state_add(d, "", &c->cpu);

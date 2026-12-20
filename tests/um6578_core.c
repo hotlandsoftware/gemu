@@ -171,4 +171,30 @@ void um6578_core_checks(void) {
     MosConfig e = cfg_for();
     e.machine_opts = "dips=1";
     CHECK(!um6578_create(&e));
+
+    /* The mouse port as plain hardware (no title profile for this image):
+     * after a reset command the mouse waits for F4 before it streams, and
+     * then queues a packet each frame the pointer moves, raising the
+     * Keyboard IRQ; $4020 drains it.  The Connie-chan profile is chosen by
+     * the image's SHA-256 only. */
+    MosConfig mc = cfg_for();
+    mc.ports[0] = NES_DEVICE_MOUSE;
+    Um6578State *m = um6578_create(&mc);
+    CHECK(m && !m->title && !um6578_title_of(mos_standin_um6578, sizeof mos_standin_um6578));
+    um6578_write(0x4021, 0xFF, m);                 /* reset */
+    CHECK(!m->mouse.streaming);
+    while (!um6578_mouse_queue_empty(m)) um6578_mouse_read_queue(m);
+    um6578_write(0x4021, 0xF4, m);                 /* enable data reporting */
+    CHECK(m->mouse.streaming);
+    while (ps2_mouse_has_data(&m->mouse)) ps2_mouse_read(&m->mouse);   /* its ACK */
+    while (!um6578_mouse_queue_empty(m)) um6578_mouse_read_queue(m);
+    gemu_monitor_enqueue_command(m->monitor, "mouse 10 10");
+    while (gemu_monitor_poll(m->monitor) != GEMU_MON_NONE) {}
+    gemu_monitor_enqueue_command(m->monitor, "mousemove 5 0");
+    while (gemu_monitor_poll(m->monitor) != GEMU_MON_NONE) {}
+    um6578_mouse_frame_tick(m);
+    CHECK(!um6578_mouse_queue_empty(m) && (m->irq_pending & UM6578_IRQ_KEYBOARD));
+    uint8_t p0 = um6578_read(0x4020, m), p1 = um6578_read(0x4020, m);
+    CHECK((p0 & 0x08) && p1 == 5);                 /* PS/2 packet: bit 3 set, dx = 5 */
+    um6578_destroy(m);
 }

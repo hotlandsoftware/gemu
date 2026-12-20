@@ -1442,9 +1442,8 @@ static bool kim1_core_build(Kim1State *s) {
     /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
     if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
-    snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
+    gemu_mos6502_variant_opts(cpu_opts, sizeof cpu_opts, s->cfg->cpu);
     bool ok = (c->board = gemu_device_add(c->machine, &kim1_board_type, "board", NULL, NULL)) &&
               (c->cpu = gemu_device_add(c->machine, &gemu_mos6502_type, "cpu", NULL, cpu_opts)) &&
               (c->riot003 = gemu_device_add(c->machine, &gemu_m6530_type, "riot003", NULL, NULL)) &&

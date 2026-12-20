@@ -7,13 +7,13 @@
 
 Cdp1861 *gemu_cdp1861(GemuDevice *d) { return d->priv; }
 
-void gemu_cdp1861_set_dma(GemuDevice *d, void (*cb)(uint8_t *byte, void *ud), void *ud) {
+void gemu_cdp1861_set_pixels(GemuDevice *d, Cdp1861PixelsFn pixels, void *ud) {
     Cdp1861 *x = d->priv;
-    x->dma_out_cb = cb;
-    x->dma_out_ud = ud;
+    x->pixels = pixels;
+    x->pixels_ud = ud;
 }
 
-/* Cdp1861, in order; not int_with_display, dma_out_cb and dma_out_ud (the wiring). */
+/* Cdp1861, in order; not int_with_display, pixels and pixels_ud (the wiring). */
 static bool vdc_init(GemuDevice *d) {
     Cdp1861 *x = d->priv;
     cdp1861_init(x, NULL, NULL);

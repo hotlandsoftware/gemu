@@ -1,12 +1,20 @@
 #include "cdp1861.h"
 #include <string.h>
 
-void cdp1861_init(Cdp1861 *vdc,
-                  void (*dma_out_cb)(uint8_t *, void *), void *dma_ud) {
+void cdp1861_init(Cdp1861 *vdc, Cdp1861PixelsFn pixels, void *pixels_ud) {
     memset(vdc, 0, sizeof(*vdc));
     vdc->lines_total = CDP1861_LINES_TOTAL; /* default: NTSC */
-    vdc->dma_out_cb  = dma_out_cb;
-    vdc->dma_out_ud  = dma_ud;
+    vdc->pixels      = pixels;
+    vdc->pixels_ud   = pixels_ud;
+}
+
+void cdp1861_dma_out(uint8_t *byte, void *ud) {
+    Cdp1861 *vdc = ud;
+    if (vdc->pixels)
+        vdc->pixels(vdc->pixels_ud, vdc->display_addr / CDP1861_BYTES_PER_LINE,
+                    vdc->display_addr % CDP1861_BYTES_PER_LINE, *byte);
+    if (++vdc->display_addr >= CDP1861_DISPLAY_W * CDP1861_DISPLAY_H / 8)
+        vdc->display_addr = 0;
 }
 
 void cdp1861_reset(Cdp1861 *vdc) {
@@ -59,7 +67,7 @@ void cdp1861_sync(Cdp1861 *vdc, Cdp1802 *cpu) {
     if (vdc->display_on && vdc->int_fired &&
         lc >= CDP1861_FIRST_LINE && lc <= CDP1861_LAST_LINE && mc == 4) {
         vdc->display_addr = (uint16_t)((lc - CDP1861_FIRST_LINE) * CDP1861_BYTES_PER_LINE);
-        cdp1802_request_dma_out(cpu, 8, vdc->dma_out_cb, vdc->dma_out_ud);
+        cdp1802_request_dma_out(cpu, 8, cdp1861_dma_out, vdc);
     }
 
     if (++vdc->mcycle == CDP1861_MCYCLES_PER_LINE) {

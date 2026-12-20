@@ -2,6 +2,7 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 #include "um6578.h"
+#include "um6578_mouse.h"
 #include "gemu/dev/space_cache.h"
 #include "mos6502_dev.h"
 #include "apu2a03_state.h"
@@ -54,69 +55,7 @@ static uint8_t um6578_joypad_byte(uint32_t held) {
     return v;
 }
 
-static GemuPointerState um6578_pointer_state(Um6578State *s) {
-    if (s->mouse_synth_active) {
-        return (GemuPointerState){
-            .x = s->mouse_synth_x,
-            .y = s->mouse_synth_y,
-            .button = s->mouse_synth_left,
-            .right_button = s->mouse_synth_right,
-        };
-    }
-    if (!s->display) return (GemuPointerState){ .x = -1, .y = -1 };
-    return gemu_display_get_pointer(s->display);
-}
-
-/* Legacy Subor-style $4016 mouse reply. Connie-chan uses the PS/2 stream
- * below after reset, so this path idles once streaming is enabled. */
-static uint32_t um6578_subor_mouse_word(Um6578State *s) {
-    uint32_t v = (1u << 21);                    /* E: some real units keep this always set */
-    if (s->mouse.streaming)
-        return v;
-
-    GemuPointerState ptr = um6578_pointer_state(s);
-
-    int dx = ptr.rel_x;
-    int dy = ptr.rel_y;
-    if (dx == 0 && dy == 0) {
-        if (ptr.x < 0 || ptr.y < 0) return v;
-        dx = s->mouse_legacy_have_pos ? ptr.x - s->mouse_legacy_px : 0;
-        dy = s->mouse_legacy_have_pos ? ptr.y - s->mouse_legacy_py : 0;
-    }
-    if (ptr.x >= 0 && ptr.y >= 0) {
-        s->mouse_legacy_px = ptr.x;
-        s->mouse_legacy_py = ptr.y;
-        s->mouse_legacy_have_pos = true;
-    }
-    bool left = ptr.button || ptr.pressed;
-    bool right = ptr.right_button || ptr.right_pressed;
-    if (s->trace_io && (dx != 0 || dy != 0 || left || right))
-        fprintf(stderr,
-                "um6578: mouse sample (legacy $4016) x=%d y=%d rel=%d,%d dx=%d dy=%d left=%d right=%d pc=%04X\n",
-                ptr.x, ptr.y, ptr.rel_x, ptr.rel_y, dx, dy,
-                left ? 1 : 0, right ? 1 : 0, s->cpu->PC);
-
-    int ax = dx < 0 ? -dx : dx;
-    int ay = dy < 0 ? -dy : dy;
-    if (ax > 127) ax = 127;
-    if (ay > 127) ay = 127;
-
-    if (left)               v |= (1u << 23); /* left button */
-    if (right)              v |= (1u << 22); /* right button */
-    if (dy < 0) v |= (1u << 19);              /* up */
-    if (dy > 0) v |= (1u << 18);              /* down */
-    if (dx < 0) v |= (1u << 17);              /* left */
-    if (dx > 0) v |= (1u << 16);              /* right */
-    v |= ((uint32_t)ax & 0x7Fu) << 8;         /* X magnitude, bits 14-8 */
-    v |= ((uint32_t)ay & 0x7Fu);              /* Y magnitude, bits 6-0 */
-    return v;
-}
-
 /* ── IRQ mux ($4032/4033) ────────────────────────────────────────────────── */
-
-#define UM6578_IRQ_TIMER    0x80u
-#define UM6578_IRQ_MOUSE    0x40u
-#define UM6578_IRQ_KEYBOARD 0x20u
 
 static void um6578_irq_line(Um6578State *s, bool level);
 static void um6578_nmi_line(Um6578State *s);
@@ -131,113 +70,10 @@ static void irq_raise(Um6578State *s, uint8_t bit) {
     irq_recompute(s);
 }
 
-static bool mouse_queue_empty(const Um6578State *s) {
-    return s->mouse_qhead == s->mouse_qtail;
-}
-
-static void mouse_queue_push(Um6578State *s, uint8_t v) {
-    uint8_t next = (uint8_t)((s->mouse_qtail + 1u) & 0x0Fu);
-    if (next == s->mouse_qhead)
-        s->mouse_qhead = (uint8_t)((s->mouse_qhead + 1u) & 0x0Fu);
-    s->mouse_queue[s->mouse_qtail] = v;
-    s->mouse_qtail = next;
-}
-
-static uint8_t mouse_queue_pop(Um6578State *s) {
-    if (mouse_queue_empty(s)) return 0xFFu;
-    uint8_t v = s->mouse_queue[s->mouse_qhead];
-    s->mouse_qhead = (uint8_t)((s->mouse_qhead + 1u) & 0x0Fu);
-    if (mouse_queue_empty(s)) {
-        s->irq_pending &= (uint8_t)~UM6578_IRQ_KEYBOARD;
-        irq_recompute(s);
-    } else {
-        irq_raise(s, UM6578_IRQ_KEYBOARD);
-    }
-    return v;
-}
-
-static void mouse_queue_byte(Um6578State *s, uint8_t v) {
-    mouse_queue_push(s, v);
-    irq_raise(s, UM6578_IRQ_KEYBOARD);
-}
-
-/* A command reply goes to $4020 one byte at a time, each strobe of $4022. */
-static void mouse_maybe_queue_command_response(Um6578State *s) {
-    if (ps2_mouse_has_data(&s->mouse) && mouse_queue_empty(s))
-        mouse_queue_byte(s, ps2_mouse_read(&s->mouse));
-}
-
-static void um6578_queue_ps2_mouse_packet(Um6578State *s, int dx, int dy,
-                                          bool left, bool right) {
-    if (dx == 0 && dy == 0 && left == s->mouse.left && right == s->mouse.right)
-        return;
-    /* host Y grows downward; PS/2 Y grows upward */
-    ps2_mouse_report(&s->mouse, dx, -dy, left, right, NULL, NULL);
-    uint8_t pkt[3];
-    for (int i = 0; i < 3; i++) {
-        pkt[i] = ps2_mouse_read(&s->mouse);
-        mouse_queue_push(s, pkt[i]);
-    }
-    if (s->trace_io)
-        fprintf(stderr, "um6578: queue mouse ps2 %02X %02X %02X dx=%d dy=%d pc=%04X\n",
-                pkt[0], pkt[1], pkt[2], dx, dy, s->cpu->PC);
-    /* Connie-chan services PS/2 bytes through the keyboard byte IRQ. */
-    irq_raise(s, UM6578_IRQ_KEYBOARD);
-}
-
-static void um6578_mouse_device_command(Um6578State *s, uint8_t val) {
-    if (s->trace_io)
-        fprintf(stderr, "um6578: mouse cmd %02X pc=%04X\n", val, s->cpu->PC);
-
-    bool reset = val == 0xFF && !s->mouse.param_cmd;
-    ps2_mouse_clear_output(&s->mouse);      /* a new command drops an unread reply */
-    if (reset) {
-        ps2_mouse_init(&s->mouse);
-        s->mouse_have_pos = false;
-        s->mouse_legacy_have_pos = false;
-        s->mouse_qhead = s->mouse_qtail = 0;
-        s->irq_pending &= (uint8_t)~UM6578_IRQ_KEYBOARD;
-        irq_recompute(s);
-    }
-    ps2_mouse_command(&s->mouse, val);
-    if (reset)
-        s->mouse.streaming = true;          /* Connie-chan never sends F4 */
-}
-
-/* Sample the display pointer (local mouse or VNC) once per frame and queue
- * PS/2 packets when Connie-chan's byte parser is ready for a new movement packet. */
-static void um6578_mouse_frame_tick(Um6578State *s) {
-    if (!s->mouse.streaming)
-        return;
-    if (s->ram_lo[0x36] != 0 || s->ram_lo[0x37] != 1 || !mouse_queue_empty(s) ||
-        ps2_mouse_has_data(&s->mouse))   /* a command reply goes first */
-        return;
-
-    GemuPointerState ptr = um6578_pointer_state(s);
-
-    int dx = ptr.rel_x;
-    int dy = ptr.rel_y;
-    if (dx == 0 && dy == 0) {
-        if (!s->mouse_synth_active)
-            return;
-        dx = s->mouse_have_pos ? ptr.x - s->mouse_px : 0;
-        dy = s->mouse_have_pos ? ptr.y - s->mouse_py : 0;
-    }
-    if (ptr.x >= 0 && ptr.y >= 0) {
-        s->mouse_px = ptr.x;
-        s->mouse_py = ptr.y;
-        s->mouse_have_pos = true;
-    }
-    bool left = ptr.button || ptr.pressed;
-    bool right = ptr.right_button || ptr.right_pressed;
-    if (dx == 0 && dy == 0 && left == s->mouse.left && right == s->mouse.right)
-        return;
-    if (s->trace_io && (dx != 0 || dy != 0 || left || right))
-        fprintf(stderr,
-                "um6578: mouse port sample x=%d y=%d rel=%d,%d dx=%d dy=%d left=%d right=%d\n",
-                ptr.x, ptr.y, ptr.rel_x, ptr.rel_y, dx, dy,
-                left ? 1 : 0, right ? 1 : 0);
-    um6578_queue_ps2_mouse_packet(s, dx, dy, left, right);
+void um6578_irq_raise(Um6578State *s, uint8_t bit) { irq_raise(s, bit); }
+void um6578_irq_clear(Um6578State *s, uint8_t bit) {
+    s->irq_pending &= (uint8_t)~bit;
+    irq_recompute(s);
 }
 
 /* ── Timer ($4034/4035/4036) ─────────────────────────────────────────────── */
@@ -272,22 +108,6 @@ static uint8_t um6578_read(uint16_t addr, void *ud);
 static void    um6578_write(uint16_t addr, uint8_t val, void *ud);
 static uint8_t um6578_decode_read(uint16_t addr, void *ud);
 static void    um6578_decode_write(uint16_t addr, uint8_t val, void *ud);
-
-static bool um6578_mouse_ram_addr(uint16_t addr) {
-    switch (addr) {
-    case 0x06: case 0x07: case 0x08: case 0x09:
-    case 0x28: case 0x29: case 0x2a: case 0x2b:
-    case 0x2c: case 0x2d: case 0x2e: case 0x2f:
-    case 0x30: case 0x31: case 0x32: case 0x33:
-    case 0x34: case 0x35: case 0x36: case 0x37: case 0x38:
-    case 0x60: case 0x67:
-    case 0x68: case 0x69: case 0x6a: case 0x6b:
-    case 0x6c: case 0x6d: case 0x6e: case 0x6f:
-        return true;
-    default:
-        return false;
-    }
-}
 
 static uint8_t bank_read(Um6578State *s, int bank, uint16_t offset) {
     uint32_t address = (offset & 0x0FFFu) | ((uint32_t)s->bankswitch[bank] << 12);
@@ -351,7 +171,7 @@ static uint8_t um6578_decode_read(uint16_t addr, void *ud) {
     }
     if (addr == 0x4017) return 0; /* IN1: unused on every title we support */
     if (addr == 0x4020) {
-        uint8_t v = mouse_queue_pop(s);
+        uint8_t v = um6578_mouse_read_queue(s);
         if (s->trace_io)
             fprintf(stderr, "um6578: read  $4020 -> %02X pc=%04X\n", v, s->cpu->PC);
         return v; /* keyboard/mouse byte queue; empty reads as 0xFF */
@@ -394,7 +214,7 @@ static void um6578_decode_write(uint16_t addr, uint8_t val, void *ud) {
     Um6578State *s = ud;
 
     if (addr < 0x2000) {
-        if (s->trace_mouse_state && um6578_mouse_ram_addr(addr) && s->ram_lo[addr] != val)
+        if (s->trace_mouse_state && um6578_mouse_traced_ram(s, addr) && s->ram_lo[addr] != val)
             fprintf(stderr, "um6578: z%02X <- %02X pc=%04X\n", addr, val, s->cpu->PC);
         s->ram_lo[addr] = val;
         return;
@@ -440,7 +260,7 @@ static void um6578_decode_write(uint16_t addr, uint8_t val, void *ud) {
     }
     if (addr == 0x4021) {
         if (s->cfg->n_ports > 0 && s->cfg->ports[0] == NES_DEVICE_MOUSE) {
-            um6578_mouse_device_command(s, val);
+            um6578_mouse_command(s, val);
         } else if (s->trace_io) {
             fprintf(stderr, "um6578: write $4021 <- %02X pc=%04X\n", val, s->cpu->PC);
         }
@@ -449,9 +269,8 @@ static void um6578_decode_write(uint16_t addr, uint8_t val, void *ud) {
     if (addr == 0x4022) {
         if (s->trace_io)
             fprintf(stderr, "um6578: write $4022 <- %02X pc=%04X\n", val, s->cpu->PC);
-        if (val == 0x80 && s->cfg->n_ports > 0 && s->cfg->ports[0] == NES_DEVICE_MOUSE &&
-            !(s->cpu->PC >= 0xDCF1 && s->cpu->PC <= 0xDD50))
-            mouse_maybe_queue_command_response(s);
+        if (val == 0x80 && s->cfg->n_ports > 0 && s->cfg->ports[0] == NES_DEVICE_MOUSE)
+            um6578_mouse_strobe(s);
         return;
     }
     if (addr == 0x4026) {
@@ -469,7 +288,7 @@ static void um6578_decode_write(uint16_t addr, uint8_t val, void *ud) {
         s->irq_mask = val;
         s->irq_pending &= (uint8_t)~val; /* a 1 bit acknowledges (clears) that pending line */
         irq_recompute(s);
-        if (!mouse_queue_empty(s))
+        if (!um6578_mouse_queue_empty(s))
             irq_raise(s, UM6578_IRQ_KEYBOARD);
         return;
     }
@@ -540,131 +359,6 @@ static bool um6578_screendump(void *ud, const char *path) {
                                 SH6578_WIDTH, SH6578_HEIGHT);
 }
 
-static bool parse_int_token(const char **p, int *out) {
-    while (**p == ' ' || **p == '\t') (*p)++;
-    if (!**p) return false;
-
-    char *end = NULL;
-    long v = strtol(*p, &end, 0);
-    if (end == *p) return false;
-    *out = (int)v;
-    *p = end;
-    return true;
-}
-
-static bool parse_button_token(const char **p, const char *name) {
-    size_t n = strlen(name);
-    while (**p == ' ' || **p == '\t') (*p)++;
-    if (strncasecmp(*p, name, n) != 0)
-        return false;
-    char c = (*p)[n];
-    if (c && c != ' ' && c != '\t')
-        return false;
-    *p += n;
-    return true;
-}
-
-static GemuMonCmd um6578_cmd_mouseclear(GemuMonitor *mon, const char *args, void *ud) {
-    Um6578State *s = ud;
-    if (*args) {
-        gemu_monitor_printf(mon, "usage: mouseclear\n");
-        return GEMU_MON_NONE;
-    }
-    s->mouse_synth_active = false;
-    s->mouse_have_pos = false;
-    s->mouse_legacy_have_pos = false;
-    gemu_monitor_printf(mon, "mouse: using host pointer\n");
-    return GEMU_MON_NONE;
-}
-
-/* mouse <x> <y> [left] [right] [none]  /  mousemove <dx> <dy> [left] [right] [none] */
-static void um6578_mouse_command(GemuMonitor *mon, Um6578State *s, const char *args,
-                                 bool relative) {
-    const char *p = args;
-    const char *usage = relative ? "usage: mousemove <dx> <dy> [left] [right] [none]\n"
-                                 : "usage: mouse <x> <y> [left] [right] [none]\n";
-    int x = 0, y = 0;
-    if (!parse_int_token(&p, &x) || !parse_int_token(&p, &y)) {
-        gemu_monitor_printf(mon, "%s", usage);
-        return;
-    }
-
-    bool left = s->mouse_synth_left;
-    bool right = s->mouse_synth_right;
-    while (true) {
-        if (parse_button_token(&p, "left")) {
-            left = true;
-        } else if (parse_button_token(&p, "right")) {
-            right = true;
-        } else if (parse_button_token(&p, "none")) {
-            left = right = false;
-        } else {
-            break;
-        }
-    }
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p) {
-        gemu_monitor_printf(mon, "%s", usage);
-        return;
-    }
-
-    bool was_synthetic = s->mouse_synth_active;
-    if (relative && was_synthetic) {
-        x += s->mouse_synth_x;
-        y += s->mouse_synth_y;
-    }
-    if (!was_synthetic) {
-        s->mouse_px = x;
-        s->mouse_py = y;
-        s->mouse_have_pos = true;
-        s->mouse_legacy_px = x;
-        s->mouse_legacy_py = y;
-        s->mouse_legacy_have_pos = true;
-    }
-    s->mouse_synth_active = true;
-    s->mouse_synth_x = x;
-    s->mouse_synth_y = y;
-    s->mouse_synth_left = left;
-    s->mouse_synth_right = right;
-    gemu_monitor_printf(mon, "mouse: x=%d y=%d left=%d right=%d\n",
-                        x, y, left ? 1 : 0, right ? 1 : 0);
-}
-
-static GemuMonCmd um6578_cmd_mouse(GemuMonitor *mon, const char *args, void *ud) {
-    um6578_mouse_command(mon, ud, args, false);
-    return GEMU_MON_NONE;
-}
-
-static GemuMonCmd um6578_cmd_mousemove(GemuMonitor *mon, const char *args, void *ud) {
-    um6578_mouse_command(mon, ud, args, true);
-    return GEMU_MON_NONE;
-}
-
-static GemuMonCmd um6578_cmd_mousestate(GemuMonitor *mon, const char *args, void *ud) {
-    Um6578State *s = ud;
-    if (*args) {
-        gemu_monitor_printf(mon, "usage: mousestate\n");
-        return GEMU_MON_NONE;
-    }
-
-    gemu_monitor_printf(mon, "mouse-state: host=%s x=%d y=%d left=%d right=%d stream=%d q=%u/%u\n",
-           s->mouse_synth_active ? "synthetic" : "display",
-           s->mouse_synth_x, s->mouse_synth_y,
-           s->mouse_synth_left ? 1 : 0, s->mouse_synth_right ? 1 : 0,
-           s->mouse.streaming ? 1 : 0,
-           (unsigned)s->mouse_qhead, (unsigned)s->mouse_qtail);
-    gemu_monitor_printf(mon, "mouse-state: z20=%02X z21=%02X bounds x=%02X..%02X y=%02X..%02X pos=%02X,%02X parsed=%02X/%02X/%02X last=%02X/%02X changed=%02X hist=%02X idx=%02X raw=%02X stage=%02X busy=%02X flag=%02X\n",
-           s->ram_lo[0x20], s->ram_lo[0x21],
-           s->ram_lo[0x28], s->ram_lo[0x2a],
-           s->ram_lo[0x29], s->ram_lo[0x2b],
-           s->ram_lo[0x2c], s->ram_lo[0x2d],
-           s->ram_lo[0x31], s->ram_lo[0x32], s->ram_lo[0x33],
-           s->ram_lo[0x2f], s->ram_lo[0x60],
-           s->ram_lo[0x2e], s->ram_lo[0x68], s->ram_lo[0x67],
-           s->ram_lo[0x35], s->ram_lo[0x37], s->ram_lo[0x36], s->ram_lo[0x30]);
-    return GEMU_MON_NONE;
-}
-
 static GemuMonCmd um6578_cmd_sendkey(GemuMonitor *mon, const char *args, void *ud) {
     Um6578State *s = ud;
     const char *p = args;
@@ -690,39 +384,6 @@ static GemuMonCmd um6578_cmd_sendkey(GemuMonitor *mon, const char *args, void *u
     s->input_inject_frames = frames;
     gemu_monitor_printf(mon, "sendkey: holding 0x%08X for %d frame(s)\n", btn, frames);
     return GEMU_MON_NONE;
-}
-
-/* Monitor memory view: work RAM, banked ROM and the bank/DMA registers.
- * PPU, APU, controller, mouse-queue and IRQ/timer I/O return false. */
-static bool um6578_mon_read(void *ud, uint64_t addr, uint8_t *val) {
-    Um6578State *s = ud;
-    if (addr > 0xFFFF) return false;
-    if (addr < 0x2000) { *val = s->ram_lo[addr]; return true; }
-    if (addr >= 0x4040 && addr <= 0x4047) { *val = s->bankswitch[addr - 0x4040]; return true; }
-    if (addr >= 0x4048 && addr <= 0x404F) {
-        switch (addr - 0x4048) {
-        case 0: *val = s->dma_control & 0x7Fu; break;
-        case 1: *val = s->dma_bank;      break;
-        case 2: *val = s->dma_source[0]; break;
-        case 3: *val = s->dma_source[1]; break;
-        case 4: *val = s->dma_dest[0];   break;
-        case 5: *val = s->dma_dest[1];   break;
-        case 6: *val = s->dma_length[0]; break;
-        default: *val = s->dma_length[1]; break;
-        }
-        return true;
-    }
-    if (addr >= 0x5000 && addr <= 0x7FFF) { *val = s->ram_hi[addr - 0x5000]; return true; }
-    if (addr >= 0x8000) { *val = bank_read(s, (int)((addr - 0x8000) >> 12), (uint16_t)addr); return true; }
-    return false;
-}
-
-/* Writes go to work RAM only. */
-static bool um6578_mon_write(void *ud, uint64_t addr, uint8_t val) {
-    Um6578State *s = ud;
-    if (addr < 0x2000) { s->ram_lo[addr] = val; return true; }
-    if (addr >= 0x5000 && addr <= 0x7FFF) { s->ram_hi[addr - 0x5000] = val; return true; }
-    return false;
 }
 
 static void um6578_mon_cpu_state(void *ud, char *buf, size_t len) {
@@ -781,7 +442,7 @@ typedef struct Um6578Core {
     GemuStream  *sound;
 } Um6578Core;
 
-#define UM6578_EXEC_HZ 1789773u
+#define UM6578_EXEC_HZ ((uint64_t)(UM6578_CPU_HZ + 0.5))   /* the scheduler's whole hertz */
 
 static void um6578_irq_line(Um6578State *s, bool level) {
     if (s->core) gemu_line_set(s->core->irq, level);
@@ -811,9 +472,32 @@ static uint8_t io_r(void *ud, uint64_t off) { return page_r(ud, 0x4000u + off); 
 static void io_w(void *ud, uint64_t off, uint8_t v) { page_w(ud, 0x4000u + off, v); }
 static uint8_t banks_r(void *ud, uint64_t off) { return page_r(ud, 0x8000u + off); }
 static void banks_w(void *ud, uint64_t off, uint8_t v) { page_w(ud, 0x8000u + off, v); }
+/* The monitor's peeks (its view is the bus's): of the I/O page the bank and
+ * DMA registers, which reading changes nothing; a bank past the image's end
+ * reads $FF.  The PPU's page, the APU, the ports, the mouse queue and the
+ * IRQ/timer registers can't be peeked. */
+static bool io_peek(void *ud, uint64_t off, uint8_t *v) {
+    const Um6578State *s = ud;
+    if (off >= 0x40 && off <= 0x47) { *v = s->bankswitch[off - 0x40]; return true; }
+    switch (off) {
+    case 0x48: *v = s->dma_control & 0x7Fu; return true;
+    case 0x49: *v = s->dma_bank;      return true;
+    case 0x4A: *v = s->dma_source[0]; return true;
+    case 0x4B: *v = s->dma_source[1]; return true;
+    case 0x4C: *v = s->dma_dest[0];   return true;
+    case 0x4D: *v = s->dma_dest[1];   return true;
+    case 0x4E: *v = s->dma_length[0]; return true;
+    case 0x4F: *v = s->dma_length[1]; return true;
+    default: return false;
+    }
+}
+static bool banks_peek(void *ud, uint64_t off, uint8_t *v) {
+    *v = bank_read(ud, (int)(off >> 12), (uint16_t)off);
+    return true;
+}
 static const GemuHandlers ppu_handlers   = { .r8 = ppu_r, .w8 = ppu_w };
-static const GemuHandlers io_handlers    = { .r8 = io_r, .w8 = io_w };
-static const GemuHandlers banks_handlers = { .r8 = banks_r, .w8 = banks_w };
+static const GemuHandlers io_handlers    = { .r8 = io_r, .w8 = io_w, .peek8 = io_peek };
+static const GemuHandlers banks_handlers = { .r8 = banks_r, .w8 = banks_w, .peek8 = banks_peek };
 
 /* The eight 4K windows: where each bank register points, if its whole page
  * is in the image. */
@@ -967,9 +651,8 @@ static bool um6578_core_build(Um6578State *s) {
     /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
     if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
-    snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
+    gemu_mos6502_variant_opts(cpu_opts, sizeof cpu_opts, s->cfg->cpu);
     bool ok = (c->board = um6578_part(s, &um6578_board_type, "board", NULL)) &&
               (c->cpu = um6578_part(s, &gemu_mos6502_type, "cpu", cpu_opts)) &&
               (c->ppu = um6578_part(s, &um6578_ppu_type, "ppu", NULL)) &&
@@ -1026,7 +709,7 @@ static void um6578_core_free(Um6578State *s) {
 static void um6578_frame(Um6578State *s) {
     Um6578Core *c = s->core;
     s->ppu.dirty = false;
-    uint64_t cycles = (uint64_t)UM6578_LINES_TOTAL * 114u + 1u;
+    uint64_t cycles = (uint64_t)UM6578_LINES_TOTAL * UM6578_LINE_CYCLES + 1u;
     do {
         gemu_machine_run_until(c->machine, gemu_machine_time(c->machine) +
                                gemu_clocks(UM6578_EXEC_HZ, cycles));
@@ -1065,10 +748,7 @@ static bool um6578_port_plug(void *ud, int port, const char *driver, char *err, 
                   : strcmp(driver, "nes-controller") == 0 ? NES_DEVICE_CONTROLLER
                   : NES_DEVICE_MOUSE;
     if (cfg->n_ports < 1) cfg->n_ports = 1;
-    /* a mouse plugged in starts as one just powered on */
-    s->mouse_qhead = s->mouse_qtail = 0;
-    ps2_mouse_init(&s->mouse);
-    s->mouse_have_pos = s->mouse_legacy_have_pos = false;
+    um6578_mouse_reset(s);   /* a mouse plugged in starts as one just powered on */
     if (s->display) {
         GemuDisplayConfig in = { 0 };
         um6578_input_cfg(cfg, &in);
@@ -1127,20 +807,17 @@ Um6578State *um6578_create(const MosConfig *cfg) {
         return NULL;
     }
     s->rom_size = (uint32_t)sz;
+    /* what this program needs beyond the hardware (um6578_mouse.h) */
+    s->title = um6578_title_of(s->rom, s->rom_size);
+    if (s->title) printf("um6578: %s (its mouse driver's profile)\n", s->title->name);
 
     ppu_sh6578_init(&s->ppu, UM6578_CPU_HZ, UM6578_REFRESH_HZ, UM6578_LINES_TOTAL, UM6578_VBLANK_LINE);
 
     s->monitor = gemu_monitor_create();
     if (!s->monitor) { free(s->rom); free(s); return NULL; }
     gemu_monitor_set_screendump_cb(s->monitor, um6578_screendump, s);
-    gemu_monitor_bind(s->monitor, "mouse", um6578_cmd_mouse, s);
-    gemu_monitor_bind(s->monitor, "mousemove", um6578_cmd_mousemove, s);
-    gemu_monitor_bind(s->monitor, "mouseclear", um6578_cmd_mouseclear, s);
-    gemu_monitor_bind(s->monitor, "mousestate", um6578_cmd_mousestate, s);
+    um6578_mouse_bind(s);
     gemu_monitor_bind(s->monitor, "sendkey", um6578_cmd_sendkey, s);
-    gemu_monitor_set_memory(s->monitor, &(GemuMonMemory){
-        .read = um6578_mon_read, .write = um6578_mon_write, .ud = s,
-        .addr_bits = 16, .big_endian = false });
     gemu_monitor_set_cpu_state_cb(s->monitor, um6578_mon_cpu_state, s);
 
     if (cfg->sound == MOS_SOUND_2A03) {

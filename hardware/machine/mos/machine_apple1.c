@@ -1,4 +1,6 @@
 #include "machine_apple1.h"
+#include "apple1_mon.h"
+#include "apple1_term.h"
 #include "gemu/args.h"
 #include "gemu/gemu_display.h"
 #include "gemu/memory.h"
@@ -32,209 +34,13 @@
 #define APPLE1_DSP     0xD012u
 #define APPLE1_DSPCR   0xD013u
 #define APPLE1_ROM     0xFF00u
-#define APPLE1_WOZ_ECHO 0xFFEFu
 #define APPLE1_MAX_RAM 0xD000u
 #define APPLE1_HZ      1000000u
 #define APPLE1_FPS     60u
 #define APPLE1_CPF     (APPLE1_HZ / APPLE1_FPS)
-#define APPLE1_ECHO_CYCLES (APPLE1_HZ / 30u) /* 300 baud, 10 bits/char */
 
-#define A1_COLS        40
-#define A1_ROWS        24
-#define A1_CELL_W      7
-#define A1_CELL_H      8
-#define A1_SCALE       3     /* the window's size unless -scale is given */
-#define A1_FB_W        (A1_COLS * A1_CELL_W)
-#define A1_FB_H        (A1_ROWS * A1_CELL_H)
-#define A1_CHARGEN_SIZE 512u
-
-/* The terminal (the Apple I's video section): 24 rows of 40 characters,
- * the cursor, the keys typed and the character ROM; shown in the GEMU
- * window (gd: NULL for curses, which prints, or no display at all). */
-struct Apple1Display {
-    GemuDisplay  *gd;
-    uint8_t       px[A1_FB_W * A1_FB_H];  /* the last picture: 0 black, 1 white */
-    bool          shown;                  /* gd has been given px */
-    uint8_t       screen[A1_ROWS][A1_COLS];
-    int           row;
-    int           col;
-    bool          dirty;
-    bool          cursor_phase;
-    bool          quit;
-    uint8_t       kbuf[64];
-    int           khead;
-    int           ktail;
-    uint8_t       chargen[A1_CHARGEN_SIZE];
-    bool          have_chargen;
-    MosCharGenType cg;
-};
-
-static void apple1_monitor_prompt(Apple1State *s);
-static uint8_t apple1_read(uint16_t addr, void *ud);
-
-static void apple1_display_kpush(Apple1Display *d, uint8_t ch) {
-    if (!d) return;
-    int n = (d->khead + 1) & 63;
-    if (n != d->ktail) {
-        d->kbuf[d->khead] = ch;
-        d->khead = n;
-    }
-}
-
-static bool apple1_display_key_available(Apple1Display *d) {
-    return d && d->khead != d->ktail;
-}
-
-static uint8_t apple1_display_read_key(Apple1Display *d) {
-    if (!apple1_display_key_available(d)) return 0;
-    uint8_t ch = d->kbuf[d->ktail];
-    d->ktail = (d->ktail + 1) & 63;
-    return ch;
-}
-
-static const uint8_t cm2140_fallback[A1_CHARGEN_SIZE] = {
-    /* @ */
-    0x00,0x0E,0x11,0x15,0x17,0x16,0x10,0x0F,
-    /* A-Z */
-    0x00,0x04,0x0A,0x11,0x11,0x1F,0x11,0x11, 0x00,0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E,
-    0x00,0x0E,0x11,0x10,0x10,0x10,0x11,0x0E, 0x00,0x1E,0x11,0x11,0x11,0x11,0x11,0x1E,
-    0x00,0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F, 0x00,0x1F,0x10,0x10,0x1E,0x10,0x10,0x10,
-    0x00,0x0F,0x10,0x10,0x10,0x13,0x11,0x0F, 0x00,0x11,0x11,0x11,0x1F,0x11,0x11,0x11,
-    0x00,0x0E,0x04,0x04,0x04,0x04,0x04,0x0E, 0x00,0x01,0x01,0x01,0x01,0x01,0x11,0x0E,
-    0x00,0x11,0x12,0x14,0x18,0x14,0x12,0x11, 0x00,0x10,0x10,0x10,0x10,0x10,0x10,0x1F,
-    0x00,0x11,0x1B,0x15,0x15,0x11,0x11,0x11, 0x00,0x11,0x11,0x19,0x15,0x13,0x11,0x11,
-    0x00,0x0E,0x11,0x11,0x11,0x11,0x11,0x0E, 0x00,0x1E,0x11,0x11,0x1E,0x10,0x10,0x10,
-    0x00,0x0E,0x11,0x11,0x11,0x15,0x12,0x0D, 0x00,0x1E,0x11,0x11,0x1E,0x14,0x12,0x11,
-    0x00,0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E, 0x00,0x1F,0x04,0x04,0x04,0x04,0x04,0x04,
-    0x00,0x11,0x11,0x11,0x11,0x11,0x11,0x0E, 0x00,0x11,0x11,0x11,0x11,0x0A,0x0A,0x04,
-    0x00,0x11,0x11,0x11,0x15,0x15,0x1B,0x11, 0x00,0x11,0x11,0x0A,0x04,0x0A,0x11,0x11,
-    0x00,0x11,0x11,0x0A,0x04,0x04,0x04,0x04, 0x00,0x1F,0x01,0x02,0x04,0x08,0x10,0x1F,
-    /* [ \ ] ^ _ */
-    0x00,0x0E,0x08,0x08,0x08,0x08,0x08,0x0E, 0x00,0x10,0x08,0x04,0x02,0x01,0x00,0x00,
-    0x00,0x0E,0x02,0x02,0x02,0x02,0x02,0x0E, 0x00,0x04,0x0A,0x11,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1F,
-    /* space ! " # $ % & ' */
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x04,0x04,0x04,0x04,0x00,0x04,0x00,
-    0x00,0x0A,0x0A,0x00,0x00,0x00,0x00,0x00, 0x00,0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A,
-    0x00,0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04, 0x00,0x18,0x19,0x02,0x04,0x08,0x13,0x03,
-    0x00,0x0C,0x12,0x14,0x08,0x15,0x12,0x0D, 0x00,0x04,0x04,0x00,0x00,0x00,0x00,0x00,
-    /* ( ) * + , - . / */
-    0x00,0x02,0x04,0x08,0x08,0x08,0x04,0x02, 0x00,0x08,0x04,0x02,0x02,0x02,0x04,0x08,
-    0x00,0x00,0x04,0x15,0x0E,0x15,0x04,0x00, 0x00,0x00,0x04,0x04,0x1F,0x04,0x04,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x04,0x04,0x08, 0x00,0x00,0x00,0x00,0x1F,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x00, 0x00,0x01,0x02,0x04,0x08,0x10,0x00,0x00,
-    /* 0-9 : ; < = > ? */
-    0x00,0x0E,0x11,0x13,0x15,0x19,0x11,0x0E, 0x00,0x04,0x0C,0x04,0x04,0x04,0x04,0x0E,
-    0x00,0x0E,0x11,0x01,0x02,0x04,0x08,0x1F, 0x00,0x1F,0x02,0x04,0x02,0x01,0x11,0x0E,
-    0x00,0x02,0x06,0x0A,0x12,0x1F,0x02,0x02, 0x00,0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E,
-    0x00,0x06,0x08,0x10,0x1E,0x11,0x11,0x0E, 0x00,0x1F,0x01,0x02,0x04,0x08,0x08,0x08,
-    0x00,0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E, 0x00,0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C,
-    0x00,0x00,0x04,0x00,0x00,0x04,0x00,0x00, 0x00,0x00,0x04,0x00,0x00,0x04,0x04,0x08,
-    0x00,0x02,0x04,0x08,0x10,0x08,0x04,0x02, 0x00,0x00,0x00,0x1F,0x00,0x1F,0x00,0x00,
-    0x00,0x08,0x04,0x02,0x01,0x02,0x04,0x08, 0x00,0x0E,0x11,0x01,0x02,0x04,0x00,0x04,
-};
-
-static const uint8_t *apple1_display_font(const Apple1Display *d) {
-    return (d && d->cg == MOS_CG_CM2140 && d->have_chargen)
-         ? d->chargen : cm2140_fallback;
-}
-
-static int apple1_glyph_index(uint8_t ch) {
-    ch &= 0x7Fu;
-    if (ch >= '@' && ch <= '_') return ch - '@';
-    if (ch >= ' ' && ch <= '?') return 32 + (ch - ' ');
-    return -1;
-}
-
-static const uint32_t apple1_pal[2] = { 0xFF000000u, 0xFFFFFFFFu };
-
-/* The terminal as 280x192 colour indices (40x24 cells of 7x8; the glyph's
- * 5x8 at the cell's left), white (1) on black (0), the cursor an '@' when
- * cursor_phase. */
-static void apple1_render_px(const Apple1Display *d, uint8_t *px, bool cursor_phase) {
-    memset(px, 0, (size_t)A1_FB_W * A1_FB_H);
-    if (!d) return;
-    const uint8_t *font = apple1_display_font(d);
-    for (int row = 0; row < A1_ROWS; row++) {
-        for (int col = 0; col < A1_COLS; col++) {
-            uint8_t ch = d->screen[row][col];
-            if (cursor_phase && row == d->row && col == d->col)
-                ch = '@';
-            int idx = apple1_glyph_index(ch);
-            if (idx < 0) continue;
-            const uint8_t *glyph = &font[idx * 8];
-            uint8_t *cell = px + (size_t)row * A1_CELL_H * A1_FB_W + (size_t)col * A1_CELL_W;
-            for (int gy = 0; gy < A1_CELL_H; gy++) {
-                uint8_t bits = glyph[gy];
-                for (int gx = 0; gx < 5; gx++)
-                    if (bits & (uint8_t)(0x10u >> gx))
-                        cell[gy * A1_FB_W + gx] = 1;
-            }
-        }
-    }
-}
-
-static void apple1_display_set_paused(Apple1Display *d, bool paused) {
-    if (d && d->gd) gemu_display_set_paused(d->gd, paused);
-}
-
-/* To the window when the text or the cursor's blink (every half second
- * of host time; held while paused) changed. */
-static void apple1_display_render(Apple1Display *d, bool paused) {
-    if (!d || !d->gd) return;
-    bool cursor_phase = paused ? d->cursor_phase
-                               : ((gemu_host_ns() / 500000000u) & 1u) != 0;
-    if (d->shown && !d->dirty && d->cursor_phase == cursor_phase) return;
-    d->cursor_phase = cursor_phase;
-    apple1_render_px(d, d->px, cursor_phase);
-    if (gemu_display_can_render_indexed(d->gd)) {
-        gemu_display_render_indexed(d->gd, d->px, apple1_pal, 1u, A1_FB_W, A1_FB_H);
-    } else {
-        static uint32_t argb[A1_FB_W * A1_FB_H];
-        for (int i = 0; i < A1_FB_W * A1_FB_H; i++) argb[i] = apple1_pal[d->px[i]];
-        gemu_display_render(d->gd, argb, A1_FB_W, A1_FB_H);
-    }
-    d->shown = true;
-    d->dirty = false;
-}
-
-static Apple1Display *apple1_display_create(const MosConfig *cfg, GemuMonitor *monitor) {
-    Apple1Display *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
-    d->cg = cfg->char_gen;
-    if (d->cg == MOS_CG_AUTO)
-        d->cg = MOS_CG_CM2140_COMPAT;
-    memset(d->screen, ' ', sizeof(d->screen));
-    d->dirty = true;
-
-    /* curses: the terminal prints (apple1_write_display()) */
-    if (cfg->display_type == GEMU_DISPLAY_CURSES || !gemu_display_wanted(cfg->display_type))
-        return d;
-
-    d->gd = gemu_display_create(cfg->display_type, &(GemuDisplayConfig){
-        .fb_width      = A1_FB_W,
-        .fb_height     = A1_FB_H,
-        .scale         = cfg->display_scale,
-        .window_width  = cfg->display_scale ? 0 : A1_FB_W * A1_SCALE,
-        .window_height = cfg->display_scale ? 0 : A1_FB_H * A1_SCALE,
-        .renderer      = cfg->display_renderer,
-        .ini_section   = "apple1",
-        .no_rebind     = true,      /* no actions: the keyboard types */
-        .monitor       = monitor,
-    });
-    if (!d->gd)
-        fprintf(stderr, "apple1: display unavailable\n");
-    return d;
-}
-
-static void apple1_display_clear(Apple1Display *d) {
-    if (!d) return;
-    memset(d->screen, ' ', sizeof(d->screen));
-    d->row = 0;
-    d->col = 0;
-    d->khead = d->ktail = 0;
-    d->dirty = true;
-}
+/* The terminal: apple1/apple1_term.c.  The built-in monitor, without a
+ * monitor ROM: apple1/apple1_mon.c. */
 
 static void apple1_pia_setup(Apple1State *s);
 
@@ -246,66 +52,6 @@ static void apple1_reset_machine(Apple1State *s) {
     apple1_display_clear(s->display);
     if (s->native_monitor)
         apple1_monitor_prompt(s);
-}
-
-static void apple1_display_destroy(Apple1Display *d) {
-    if (!d) return;
-    gemu_display_destroy(d->gd);
-    free(d);
-}
-
-static void apple1_display_scroll(Apple1Display *d) {
-    memmove(d->screen[0], d->screen[1], (A1_ROWS - 1) * A1_COLS);
-    memset(d->screen[A1_ROWS - 1], ' ', A1_COLS);
-    d->row = A1_ROWS - 1;
-    d->dirty = true;
-}
-
-static void apple1_display_putc(Apple1Display *d, uint8_t ch) {
-    if (!d) return;
-    ch &= 0x7Fu;
-    if (ch == '\n') return;
-    if (ch == '\r') {
-        d->col = 0;
-        d->row++;
-        if (d->row >= A1_ROWS) apple1_display_scroll(d);
-        d->dirty = true;
-        return;
-    }
-    if (ch >= 'a' && ch <= 'z') ch = (uint8_t)toupper(ch);
-    if (ch < ' ' || ch > '_') ch = ' ';
-    d->screen[d->row][d->col] = ch;
-    d->dirty = true;
-    d->col++;
-    if (d->col >= A1_COLS) {
-        d->col = 0;
-        d->row++;
-        if (d->row >= A1_ROWS) apple1_display_scroll(d);
-    }
-}
-
-/* The window's events: typed characters (Return, Backspace and Delete as
- * the Apple I's CR and rubout), close and the menu's Reset. */
-static void apple1_display_poll(Apple1State *s) {
-    Apple1Display *d = s->display;
-    if (!d || !d->gd) return;
-    gemu_display_poll(d->gd);
-    if (gemu_display_should_quit(d->gd))
-        d->quit = true;
-    if (gemu_display_reset_requested(d->gd)) {
-        gemu_display_clear_flags(d->gd);
-        apple1_reset_machine(s);
-    }
-    uint32_t cp;
-    while ((cp = gemu_display_pop_raw_key(d->gd)) != 0) {
-        if (cp == '\r')
-            apple1_display_kpush(d, '\r');
-        else if (cp == '\b' || cp == 0x7F)
-            apple1_display_kpush(d, 0x7F);
-        else if (cp >= ' ' && cp < 0x7F)
-            apple1_display_kpush(d, (uint8_t)cp);
-    }
-    apple1_display_render(d, false);
 }
 
 static uint8_t apple1_normalize_key(uint8_t ch) {
@@ -334,9 +80,11 @@ static void apple1_poll_curses_keyboard(Apple1State *s) {
 #endif
 }
 
-static void apple1_poll_input_devices(Apple1State *s) {
+static void apple1_reset_cb(void *ud) { apple1_reset_machine(ud); }
+
+void apple1_poll_input_devices(Apple1State *s) {
     if (s->display) {
-        apple1_display_poll(s);
+        apple1_display_poll(s->display, apple1_reset_cb, s);
         apple1_poll_curses_keyboard(s);
     }
 
@@ -344,21 +92,12 @@ static void apple1_poll_input_devices(Apple1State *s) {
     if (ser) ser->poll(ser->ud);
 }
 
-/* The terminal as ARGB, 280x192 (apple1_render_px()). */
-static void apple1_render_argb(const Apple1State *s, uint32_t *argb, int stride, bool cursor_phase) {
-    static uint8_t px[A1_FB_W * A1_FB_H];
-    apple1_render_px(s->display, px, cursor_phase);
-    for (int y = 0; y < A1_FB_H; y++)
-        for (int x = 0; x < A1_FB_W; x++)
-            argb[(size_t)y * (size_t)stride + (size_t)x] = apple1_pal[px[y * A1_FB_W + x]];
-}
-
 /* The core screen's picture (stage M3): the terminal, its cursor as the
  * window last drew it. */
 static void apple1_screen_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
     (void)clip;
     const Apple1State *s = ud;
-    apple1_render_argb(s, bmp->pix, bmp->stride, s->display && s->display->cursor_phase);
+    apple1_display_render_argb(s->display, bmp->pix, bmp->stride, s->display && s->display->cursor_phase);
 }
 
 static struct GemuScreen *apple1_screen(Apple1State *s);
@@ -397,7 +136,7 @@ static void apple1_poll_keyboard(Apple1State *s) {
         apple1_key_strobe(s, apple1_normalize_key(ser->read_byte(ser->ud)));
 }
 
-static void apple1_write_display(Apple1State *s, uint8_t val) {
+void apple1_write_display(Apple1State *s, uint8_t val) {
     if (s->display) {
         apple1_display_putc(s->display, val);
         if (s->cfg->display_type != GEMU_DISPLAY_CURSES)
@@ -452,181 +191,6 @@ static void apple1_pia_setup(Apple1State *s) {
         pia6821_write(s->pia, 1, 0xA7);
         pia6821_write(s->pia, 3, 0xA7);
     }
-}
-
-static bool apple1_romless_woz_trap(Apple1State *s) {
-    if (!s || s->have_monitor_rom || s->cpu->PC != APPLE1_WOZ_ECHO)
-        return false;
-
-    apple1_write_display(s, s->cpu->A);
-    s->cpu->SP++;
-    uint8_t lo = apple1_read((uint16_t)(0x0100u | s->cpu->SP), s);
-    s->cpu->SP++;
-    uint8_t hi = apple1_read((uint16_t)(0x0100u | s->cpu->SP), s);
-    s->cpu->PC = (uint16_t)(((uint16_t)hi << 8) | lo);
-    s->cpu->PC++;
-    s->cpu->cycle_count += APPLE1_ECHO_CYCLES;
-    s->cpu->insn_count++;
-    return true;
-}
-
-static void apple1_monitor_puts(Apple1State *s, const char *text) {
-    while (*text)
-        apple1_write_display(s, (uint8_t)*text++);
-}
-
-static void apple1_monitor_hex8(Apple1State *s, uint8_t v) {
-    static const char hex[] = "0123456789ABCDEF";
-    apple1_write_display(s, (uint8_t)hex[v >> 4]);
-    apple1_write_display(s, (uint8_t)hex[v & 0x0F]);
-}
-
-static void apple1_monitor_hex16(Apple1State *s, uint16_t v) {
-    apple1_monitor_hex8(s, (uint8_t)(v >> 8));
-    apple1_monitor_hex8(s, (uint8_t)v);
-}
-
-static void apple1_monitor_prompt(Apple1State *s) {
-    apple1_monitor_puts(s, "\\\r");
-}
-
-static const char *apple1_monitor_skip_ws(const char *p) {
-    while (*p == ' ' || *p == '\t') p++;
-    return p;
-}
-
-static int apple1_monitor_hex_digit(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    return -1;
-}
-
-static bool apple1_monitor_parse_hex(const char **pp, uint16_t *out) {
-    const char *p = apple1_monitor_skip_ws(*pp);
-    uint32_t v = 0;
-    int n = 0;
-    for (;;) {
-        int d = apple1_monitor_hex_digit(*p);
-        if (d < 0) break;
-        v = ((v << 4) | (uint32_t)d) & 0xFFFFu;
-        p++;
-        n++;
-    }
-    if (!n) return false;
-    *pp = p;
-    *out = (uint16_t)v;
-    return true;
-}
-
-static uint8_t apple1_peek_mem(const Apple1State *s, uint16_t addr) {
-    return (s->rom_map[addr] || addr < s->ram_size) ? s->mem[addr] : 0x00u;
-}
-
-static void apple1_monitor_store(Apple1State *s, uint16_t addr, const char *p) {
-    uint16_t value = 0;
-    bool any = false;
-    while (apple1_monitor_parse_hex(&p, &value)) {
-        if (!s->rom_map[addr] && addr < s->ram_size)
-            s->mem[addr] = (uint8_t)value;
-        s->mon_last_addr = addr++;
-        any = true;
-        p = apple1_monitor_skip_ws(p);
-    }
-    if (!any)
-        apple1_monitor_puts(s, "?\r");
-}
-
-static void apple1_monitor_dump(Apple1State *s, uint16_t start, uint16_t end) {
-    uint16_t addr = start;
-    bool first = true;
-    for (;;) {
-        if (!first)
-            apple1_write_display(s, '\r');
-        first = false;
-        apple1_monitor_hex16(s, addr);
-        apple1_monitor_puts(s, ": ");
-        for (int i = 0; i < 8; i++) {
-            apple1_monitor_hex8(s, apple1_peek_mem(s, addr));
-            s->mon_last_addr = addr;
-            if (addr == end) return;
-            addr++;
-            apple1_write_display(s, ' ');
-        }
-    }
-}
-
-static void apple1_monitor_execute(Apple1State *s, const char *line) {
-    const char *p = apple1_monitor_skip_ws(line);
-    uint16_t addr = s->mon_last_addr;
-    bool have_addr = apple1_monitor_parse_hex(&p, &addr);
-    p = apple1_monitor_skip_ws(p);
-
-    if (!have_addr) {
-        if (*p == '\0') return;
-        if (toupper((unsigned char)*p) == 'R') {
-            s->cpu->PC = s->mon_last_addr;
-            s->native_monitor = false;
-            return;
-        }
-        return;
-    }
-
-    s->mon_last_addr = addr;
-    if (*p == ':') {
-        apple1_monitor_store(s, addr, p + 1);
-    } else if (*p == '.') {
-        p++;
-        uint16_t end = addr;
-        if (!apple1_monitor_parse_hex(&p, &end)) {
-            apple1_monitor_puts(s, "?\r");
-            return;
-        }
-        apple1_monitor_dump(s, addr, end);
-    } else if (toupper((unsigned char)*p) == 'R') {
-        s->cpu->PC = addr;
-        s->native_monitor = false;
-    } else if (*p == '\0') {
-        apple1_monitor_dump(s, addr, addr);
-    } else {
-        apple1_monitor_dump(s, addr, addr);
-    }
-}
-
-static void apple1_monitor_key(Apple1State *s, uint8_t ch) {
-    ch &= 0x7Fu;
-    if (ch == '\n') ch = '\r';
-    if (ch >= 'a' && ch <= 'z') ch = (uint8_t)toupper(ch);
-    if (ch == 0x7F || ch == '\b') {
-        if (s->mon_len > 0)
-            s->mon_len--;
-        return;
-    }
-    if (ch == '\r') {
-        apple1_write_display(s, '\r');
-        s->mon_line[s->mon_len] = '\0';
-        apple1_monitor_execute(s, s->mon_line);
-        s->mon_len = 0;
-        if (s->native_monitor && !s->quit_requested)
-            apple1_monitor_prompt(s);
-        return;
-    }
-    if (ch < ' ' || ch > '_')
-        return;
-    if (s->mon_len < (int)sizeof(s->mon_line) - 1) {
-        s->mon_line[s->mon_len++] = (char)ch;
-        apple1_write_display(s, ch);
-    }
-}
-
-static void apple1_monitor_poll(Apple1State *s) {
-    apple1_poll_input_devices(s);
-    while (s->display && apple1_display_key_available(s->display))
-        apple1_monitor_key(s, apple1_display_read_key(s->display));
-
-    GemuSerial *ser = s->cfg->serial;
-    while (ser && ser->key_available(ser->ud))
-        apple1_monitor_key(s, ser->read_byte(ser->ud));
 }
 
 static bool token_eq(const char *a, const char *b) {
@@ -812,7 +376,7 @@ typedef struct Apple1Core {
 
 static struct GemuScreen *apple1_screen(Apple1State *s) { return s->core->screen; }
 
-static uint8_t apple1_read(uint16_t addr, void *ud) {
+uint8_t apple1_read(uint16_t addr, void *ud) {
     Apple1State *s = ud;
     gemu_monitor_check_read(s->monitor, addr);
     return gemu_space_cache_read8(&s->core->cache, addr);
@@ -852,29 +416,9 @@ static bool apple1_bus_build(Apple1State *s) {
     return gemu_space_map(c->bus, APPLE1_KBD, 4, &gemu_pia6821_bus, c->pia, 2, 0) != NULL;
 }
 
-/* Monitor memory view: RAM and ROM as the CPU sees them.  The PIA keyboard
- * register is reported without clearing the key-ready flag. */
-static bool apple1_mon_read(void *ud, uint64_t addr, uint8_t *val) {
-    Apple1State *s = ud;
-    if (addr > 0xFFFF) return false;
-    if (addr >= APPLE1_KBD && addr <= APPLE1_DSPCR) {
-        *val = pia6821_peek(s->pia, (unsigned)addr & 3u);
-        return true;
-    }
-    *val = apple1_peek_mem(s, (uint16_t)addr);
-    return true;
-}
-
-/* Writes go to RAM only (not ROM or the PIA). */
-static bool apple1_mon_write(void *ud, uint64_t addr, uint8_t val) {
-    Apple1State *s = ud;
-    if (addr > 0xFFFF) return false;
-    if (addr >= APPLE1_KBD && addr <= APPLE1_DSPCR) return false;
-    if (s->rom_map[addr] || addr >= s->ram_size) return false;
-    s->mem[addr] = val;
-    return true;
-}
-
+/* The monitor's memory view is the bus's (the core's default): RAM and ROM
+ * as the CPU sees them, the PIA through its peek (the keyboard register
+ * without clearing the key-ready flag); writes to RAM only. */
 static void apple1_mon_cpu_state(void *ud, char *buf, size_t len) {
     const Apple1State *s = ud;
     mos6502_format_state(s->cpu, buf, len);
@@ -967,9 +511,8 @@ static bool apple1_core_build(Apple1State *s) {
     /* -M settings: to the parts the XML marks settings="yes" (stage H2) */
     if (!gemu_machine_set_settings(c->machine, s->cfg->machine_opts))
         return false;
-    static const char *const variant[] = { "6502", "2a03", "2a07", "6501", "6507" };
     char cpu_opts[32];
-    snprintf(cpu_opts, sizeof cpu_opts, "variant=%s", variant[s->cfg->cpu]);
+    gemu_mos6502_variant_opts(cpu_opts, sizeof cpu_opts, s->cfg->cpu);
     bool ok = (c->board = gemu_device_add(c->machine, &apple1_board_type, "board", NULL, NULL)) &&
               (c->cpu = gemu_device_add(c->machine, &gemu_mos6502_type, "cpu", NULL, cpu_opts)) &&
               (c->pia = gemu_device_add(c->machine, &gemu_pia6821_type, "pia", NULL, NULL));
@@ -1102,9 +645,6 @@ Apple1State *apple1_create(const MosConfig *cfg) {
     }
     gemu_monitor_set_screendump_cb(s->monitor, apple1_screendump, s);
     gemu_monitor_bind(s->monitor, "sendkey", apple1_cmd_sendkey, s);
-    gemu_monitor_set_memory(s->monitor, &(GemuMonMemory){
-        .read = apple1_mon_read, .write = apple1_mon_write, .ud = s,
-        .addr_bits = 16, .big_endian = false });
     gemu_monitor_set_cpu_state_cb(s->monitor, apple1_mon_cpu_state, s);
 
     s->display = apple1_display_create(cfg, s->monitor);

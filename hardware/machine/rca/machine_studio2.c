@@ -39,58 +39,23 @@ static void rca_studio2_reset(RcaStudio2State *s, const RcaConfig *cfg);
 #define ST2_HEADER_SIZE  0x100u
 #define ST2_MAGIC        "RCA2"
 
-/* ── Memory callbacks ────────────────────────────────────────────────────── */
-
-/* The decode, for the monitor's view (the CPU goes through the bus). */
-static uint8_t studio2_decode(const RcaStudio2State *s, uint16_t addr) {
-    if (addr < 0x0400)
-        return s->rom[addr];
-    if (addr < 0x0800)
-        return s->cart_loaded ? s->cart[addr - 0x0400] : s->rom[addr];
-    if (addr >= 0x0C00 && addr < 0x1000 && s->cart_c00)
-        return s->cart[0x0800 + (addr - 0x0C00)];
-    return s->ram[addr & STUDIO2_RAM_MASK];
-}
-
-/* Monitor memory view: the decode is plain array lookups. */
-static bool studio2_mon_read(void *ud, uint64_t addr, uint8_t *val) {
-    if (addr > 0xffffu) return false;
-    *val = studio2_decode(ud, (uint16_t)addr);
-    return true;
-}
-
-static bool studio2_mon_write(void *ud, uint64_t addr, uint8_t val) {
-    RcaStudio2State *s = ud;
-    if (addr > 0xffffu || addr < 0x0800) return false;              /* ROM / cart */
-    if (addr >= 0x0C00 && addr < 0x1000 && s->cart_c00) return false; /* cart bank 2 */
-    s->ram[addr & STUDIO2_RAM_MASK] = val;
-    return true;
-}
+/* ── Monitor ─────────────────────────────────────────────────────────────── */
+/* Its memory view is the bus's (the core's default: the ROM, the cartridge,
+ * the RAM and its mirrors as the CPU sees them; writes to RAM only). */
 
 static void studio2_mon_cpu_state(void *ud, char *buf, size_t len) {
     const RcaStudio2State *s = ud;
     cdp1802_format_state(s->cpu, buf, len);
 }
 
-/* ── DMA: CDP1861 → vram ─────────────────────────────────────────────────── */
+/* ── The CDP1861's picture → vram ────────────────────────────────────────── */
 
-static void studio2_dma_out(uint8_t *data, void *ud) {
+/* The Studio II's 32 rows each take four of the chip's 128 lines. */
+static void studio2_pixels(void *ud, int line, int col, uint8_t b) {
     RcaStudio2State *s = ud;
-    Cdp1861 *vdc = s->vdc;
-
-    int row = vdc->display_addr / CDP1861_BYTES_PER_LINE;
-
-    int logical_row = row / 4;
-    int byte_col = vdc->display_addr % STUDIO2_BYTES_PER_LINE;
-    uint8_t b = *data;
+    int row = line / (CDP1861_DISPLAY_H / STUDIO2_DISPLAY_H);
     for (int bit = 0; bit < 8; bit++)
-        s->vram[logical_row * STUDIO2_DISPLAY_W + byte_col * 8 + bit] =
-            (b >> (7 - bit)) & 1u;
-
-    vdc->display_addr++;
-    if (vdc->display_addr >= (CDP1861_DISPLAY_W * CDP1861_DISPLAY_H / 8))
-        vdc->display_addr = 0;
-
+        s->vram[row * STUDIO2_DISPLAY_W + col * 8 + bit] = (b >> (7 - bit)) & 1u;
     s->draw_flag = true;
 }
 
@@ -387,8 +352,8 @@ static bool studio2_core_build(RcaStudio2State *s) {
         cpu->on_sync   = studio2_sync;
         cpu->q_out     = studio2_q_out;
         cpu->io_ud     = s;
-        gemu_cdp1861_set_dma(c->vdc, studio2_dma_out, s);
-        gemu_cdp1802_set_dma_target(c->cpu, studio2_dma_out, s);
+        gemu_cdp1861_set_pixels(c->vdc, studio2_pixels, s);
+        gemu_cdp1802_set_dma_target(c->cpu, cdp1861_dma_out, s->vdc);
         s->vdc->lines_total = cfg->tv_mode == RCA_TV_PAL ? CDP1861_PAL_LINES_TOTAL : CDP1861_LINES_TOTAL;
     }
     GemuCpuHooks h = { .stop_before = studio2_stop_before, .step = studio2_hook_cycle,
@@ -438,6 +403,12 @@ RcaStudio2State *rca_studio2_create(const RcaConfig *cfg) {
     memset(s->rom,  0xFF, sizeof(s->rom));
     memset(s->cart, 0xFF, sizeof(s->cart));
 
+    /* the monitor first: the ROMs register with it as they load */
+    s->monitor = gemu_monitor_create();
+    if (!s->monitor) { free(s); return NULL; }
+    gemu_monitor_set_screendump_cb(s->monitor, studio2_screendump, s);
+    gemu_monitor_set_cpu_state_cb(s->monitor, studio2_mon_cpu_state, s);
+
     /* Load built-in ROM(s).
      * 0x0000–0x07FF → s->rom
      * 0x0C00–0x0FFF → s->cart[0x0800+] (clone machines with ROM in cart bank) */
@@ -467,12 +438,6 @@ RcaStudio2State *rca_studio2_create(const RcaConfig *cfg) {
     if (cfg->cartridge_path)
         studio2_load_cart(s, cfg->cartridge_path);
 
-    s->monitor = gemu_monitor_create();
-    gemu_monitor_set_screendump_cb(s->monitor, studio2_screendump, s);
-    gemu_monitor_set_memory(s->monitor, &(GemuMonMemory){
-        .read = studio2_mon_read, .write = studio2_mon_write, .ud = s,
-        .addr_bits = 16, .big_endian = true });
-    gemu_monitor_set_cpu_state_cb(s->monitor, studio2_mon_cpu_state, s);
     {
         GemuMediaDevice cart_dev = {
             .name   = "cartridge",
@@ -578,7 +543,7 @@ static void run_frame(void *ud) { RunCtx *r = ud; studio2_frame(r->s); }   /* th
 static void run_present(void *ud, bool paused) {
     RunCtx *r = ud;
     (void)paused;
-    if (r->s->draw_flag) {
+    if (r->display && r->s->draw_flag) {
         r->s->draw_flag = false;
         const GemuBitmap *b = gemu_screen_render(r->s->core->screen);
         gemu_display_render(r->display, b->pix, b->width, b->height);
@@ -586,7 +551,8 @@ static void run_present(void *ud, bool paused) {
 }
 
 void rca_studio2_run(RcaStudio2State *s, const RcaConfig *cfg) {
-    GemuDisplay *display = gemu_display_create(cfg->display_type,
+    GemuDisplay *display = !gemu_display_wanted(cfg->display_type) ? NULL :
+        gemu_display_create(cfg->display_type,
         &(GemuDisplayConfig){
             .fb_width    = STUDIO2_DISPLAY_W,
             .fb_height   = STUDIO2_DISPLAY_H,
@@ -597,11 +563,12 @@ void rca_studio2_run(RcaStudio2State *s, const RcaConfig *cfg) {
             .ini_section = "studio2",
             .gtk         = &(GemuDisplayGtkExtras){ .monitor = s->monitor },
         });
-    if (!display) {
+    if (!display && gemu_display_wanted(cfg->display_type)) {
         fprintf(stderr, "studio2: failed to create display\n");
         return;
     }
-    gemu_monitor_set_input_reset_cb(s->monitor, gemu_display_reset_input_bindings_ud, display);
+    if (display)   /* -display none: headless; the monitor's screendump still works */
+        gemu_monitor_set_input_reset_cb(s->monitor, gemu_display_reset_input_bindings_ud, display);
 
     RunCtx r = { s, cfg, display };
     gemu_run(&(GemuRunLoop){

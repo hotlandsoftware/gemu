@@ -144,23 +144,12 @@ static void vip_install_crash_handlers(RcaVipState *s) {
 #endif
 }
 
-/* ── DMA callback: CDP1861 → vram ────────────────────────────────────────── */
+/* ── The CDP1861's picture → vram ────────────────────────────────────────── */
 
-static void vip_dma_out(uint8_t *data, void *ud) {
+static void vip_pixels(void *ud, int line, int col, uint8_t b) {
     RcaVipState *s = ud;
-    Cdp1861     *vdc = s->vdc;
-
-    int row = vdc->display_addr / CDP1861_BYTES_PER_LINE;
-
-    int byte_col = vdc->display_addr % CDP1861_BYTES_PER_LINE;
-    uint8_t b = *data;
     for (int bit = 0; bit < 8; bit++)
-        s->vram[row * CDP1861_DISPLAY_W + byte_col * 8 + bit] = (b >> (7 - bit)) & 1u;
-
-    vdc->display_addr++;
-    if (vdc->display_addr >= (CDP1861_DISPLAY_W * CDP1861_DISPLAY_H / 8))
-        vdc->display_addr = 0;
-
+        s->vram[line * CDP1861_DISPLAY_W + col * 8 + bit] = (b >> (7 - bit)) & 1u;
     s->draw_flag = true;
 }
 
@@ -620,8 +609,8 @@ static bool vip_core_build(RcaVipState *s) {
         cpu->panic   = vip_cpu_panic;
         cpu->panic_ud = s;
         if (s->vdc) {
-            gemu_cdp1861_set_dma(c->vdc, vip_dma_out, s);
-            gemu_cdp1802_set_dma_target(c->cpu, vip_dma_out, s);
+            gemu_cdp1861_set_pixels(c->vdc, vip_pixels, s);
+            gemu_cdp1802_set_dma_target(c->cpu, cdp1861_dma_out, s->vdc);
         }
     }
     GemuCpuHooks h = { .stop_before = vip_stop_before, .step = vip_hook_cycle,
