@@ -303,6 +303,11 @@ struct Merced {
     /* ITC ticks charged per executed instruction slot while the ITC is not
      * driven by the host (see merced_set_external_itc()). */
     unsigned slot_cycles;
+    /* ITC ticks an IA-32 IN or OUT waits for its I/O-space transaction,
+     * on top of its slot - the board's I/O latency at the processor clock,
+     * so the machine's to say (merced_set_ia32_io_cycles(); 0 = none).
+     * Survives merced_reset(); configuration, not saved state. */
+    unsigned ia32_io_cycles;
 
     /* Firmware-visible PAL state.  These outlive a single PAL call because
      * the procedures that set them are "register this with the processor"
@@ -354,6 +359,7 @@ void    merced_flush_translation_cache(Merced *m);
 /* Select a machine-supplied ITC clock.  The default remains one tick per
  * interpreted slot for deterministic tests and standalone CPU users. */
 void    merced_set_external_itc(Merced *m, bool enabled);
+void    merced_set_ia32_io_cycles(Merced *m, unsigned cycles);
 void    merced_advance_itc(Merced *m, uint64_t ticks);
 /* Idle detection: a counter that moves whenever execution may have written
  * memory (or ran outside translated code), and a hash of the architectural

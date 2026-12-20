@@ -517,6 +517,10 @@ void merced_set_external_itc(Merced *m, bool enabled) {
     m->external_itc = enabled;
 }
 
+void merced_set_ia32_io_cycles(Merced *m, unsigned cycles) {
+    m->ia32_io_cycles = cycles;
+}
+
 void merced_advance_itc(Merced *m, uint64_t ticks) {
     itc_advance(m, ticks);
 }
@@ -2051,6 +2055,7 @@ void merced_reset(Merced *m) {
     uint8_t cpu_model = m->cpu_model;
     bool ia32_int10_shim = m->ia32_int10_shim;
     unsigned slot_cycles = m->slot_cycles;
+    unsigned ia32_io_cycles = m->ia32_io_cycles;
     uint8_t clock_ratio_code = m->clock_ratio_code;
     bool clock_ratio_strapped = m->clock_ratio_strapped;
     bool merced_msrs = m->merced_msrs;
@@ -2066,6 +2071,7 @@ void merced_reset(Merced *m) {
     m->clock_ratio_strapped = clock_ratio_strapped;
     m->merced_msrs = merced_msrs;
     m->slot_cycles = slot_cycles ? slot_cycles : 1;
+    m->ia32_io_cycles = ia32_io_cycles;
     m->translation_cache = translation_cache;
     tb_flush(m);
     m->region7_directmap_limit = UINT64_C(0x80000000) + bus.ram_size;

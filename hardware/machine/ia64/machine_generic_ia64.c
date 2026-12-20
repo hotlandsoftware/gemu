@@ -37,6 +37,9 @@
 /* The processor's time base: 200 MHz, what the firmware advertises (see the
  * core machine's comment). */
 #define GENERIC_ITC_HZ        UINT64_C(200000000)
+/* An IA-32 IN or OUT's wait for the I/O space: the same half microsecond
+ * as a PCI I/O cycle on the i2000's chipset, at this machine's clock. */
+#define GENERIC_IA32_IO_CYCLES 100u
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #endif
@@ -2250,6 +2253,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
      * (see the comment on cpuid[3] in cpu/ia64/merced.c). */
     merced_set_cpu_revision(s->cpu, 6);
     s->cpu->ia32_int10_shim = true;   /* no video BIOS ROM to dispatch to */
+    merced_set_ia32_io_cycles(s->cpu, GENERIC_IA32_IO_CYCLES);
     if (cfg->cpu && strcmp(cfg->cpu, "mckinley") == 0)
         merced_set_cpu_model(s->cpu, 1);
 

@@ -134,15 +134,14 @@ static uint64_t ioaddr(X86 *x, uint16_t port) {
            (port & 0x0fff);
 }
 /* An IA-32 IN or OUT is an uncached transaction to the I/O port space,
- * which the processor waits for: on the 460GX a PCI I/O cycle takes on the
- * order of half a microsecond, about 300 cycles at 733 MHz, not the single
- * slot an instruction is charged.  BIOS delay loops that poll a hardware
+ * which the processor waits for, not the single slot an instruction is
+ * charged.  How long is the board's: the machine sets it in ITC ticks
+ * (merced_set_ia32_io_cycles()).  BIOS delay loops that poll a hardware
  * counter through a port (the Rage 128 video BIOS's microsecond delay,
  * PLL_TEST_CNTL) count iterations against that latency. */
-#define IA32_IO_CYCLES 300u
 static void io_stall(X86 *x) {
-    if (!x->m->external_itc)            /* as fast_slot() charges a slot */
-        merced_advance_itc(x->m, IA32_IO_CYCLES);
+    if (!x->m->external_itc && x->m->ia32_io_cycles) /* as fast_slot() charges a slot */
+        merced_advance_itc(x->m, x->m->ia32_io_cycles);
 }
 
 static unsigned ia32_ata_trace_left;

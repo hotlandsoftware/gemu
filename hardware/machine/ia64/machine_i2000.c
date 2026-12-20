@@ -174,6 +174,11 @@ static unsigned irq_poll_quantum = IRQ_POLL_QUANTUM;
 #define I2000_ITC_HZ UINT64_C(733084000)
 #define I2000_RATIO_CODE       3        /* (8 + 3) / 2 of the 133 MHz bus */
 #define I8254_INPUT_HZ UINT64_C(1193182)
+/* An IA-32 IN or OUT waits for its uncached I/O-space transaction: on the
+ * 460GX a PCI I/O cycle takes on the order of half a microsecond, about
+ * 300 cycles of the 733 MHz processor clock.  The Rage 128 video BIOS's
+ * microsecond delay (polling PLL_TEST_CNTL) counts against it. */
+#define I2000_IA32_IO_CYCLES   300u
 /* The IDE devices' busy time, command to completion, in time-base ticks
  * (2.7 us).  Completion must not be visible in the same CPU instant as the
  * command-register write - AtaPim arms its waiter after submission, so an
@@ -4116,6 +4121,7 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
     /* PAL's MSR command port and cache arrays (merced_msr.c, merced_cache.c). */
     merced_set_msr_model(s->cpu, true);
     merced_set_cpu_revision(s->cpu, 6);             /* Merced C0 */
+    merced_set_ia32_io_cycles(s->cpu, I2000_IA32_IO_CYCLES);
     bool jit = cfg->jit &&
                merced_set_accel(s->cpu, MERCED_ACCEL_JIT) == MERCED_ACCEL_JIT;
     irq_poll_quantum = jit ? JIT_IRQ_POLL_QUANTUM : IRQ_POLL_QUANTUM;
