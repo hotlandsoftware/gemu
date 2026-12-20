@@ -37,7 +37,6 @@
 #include "controller/ppi8255.h"
 #include "gemu/monitor.h"
 #include "gemu/gemu_display.h"
-#include <SDL2/SDL.h>
 #include "gemu/audio_out.h"
 #include <stdbool.h>
 #include <stdint.h>

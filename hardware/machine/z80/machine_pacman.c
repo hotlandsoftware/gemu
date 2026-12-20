@@ -40,7 +40,6 @@
 #include "gemu/dev/stream.h"
 #include "gemu/screendump.h"
 #include "gemu/util.h"
-#include <SDL2/SDL.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
