@@ -12,7 +12,7 @@
 bool antic_state_add(GemuDevice *d, const char *prefix, Antic *x) {
     bool ok = true;
     M(dmactl); M(chactl); M(hscrol); M(vscrol); M(pmbase); M(chbase);
-    M(nmien); M(nmist); M(dlist); M(scanline);
+    M(nmien); M(nmist); M(dlist); M(scanline); M(line_begun); M(wsync);
     M(colpm); M(colpf); M(colbk);
     M(prior); M(gractl); M(consol_w);
     M(hposp); M(hposm); M(sizep); M(sizem); M(grafp); M(grafm);

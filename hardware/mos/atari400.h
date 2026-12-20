@@ -4,6 +4,8 @@
 #include "antic.h"
 #include "pokey.h"
 #include "controller/pia6821.h"
+#include "a400_cart.h"
+#include "a400_sio.h"
 #include "gemu/monitor.h"
 #include "gemu/gemu_display.h"
 #include <stdint.h>
@@ -27,8 +29,13 @@
  *                  co14599 at $F000)
  *   everything else reads $FF (open bus), writes ignored
  *
- * Timing: 262 scanlines x 114 CPU cycles (NTSC); VBI NMI at scanline 248;
- * WSYNC stalls the CPU to the end of the current scanline.
+ * Timing: ANTIC keeps the beam (antic.h: antic_line_begin()/_end()) - 262
+ * or 312 scanlines of 114 CPU cycles, the VBI NMI at scanline 248, WSYNC
+ * to the end of the line - and POKEY divides the CPU clock for its timers
+ * itself (pokey_run()).  The machine only runs the CPU for the cycles each
+ * line leaves it and hands POKEY the cycles that passed.
+ * The cartridge slot and its kinds: a400/a400_cart.h.  The 810s (SIO, high
+ * level): a400/a400_sio.h.
  * An Atari 810 SIO floppy drive (D1:) is attached by default and may be
  * removed with `-device none`; each `-device atari810` is a drive, up to
  * eight (D1: to D8:), and a disk given for drive N (-fdb, -drive
@@ -71,22 +78,6 @@ enum {
 struct A400Core;
 struct Atari400State;
 
-/* An Atari 810 (D1: to D8:): its disk, an ATR image held in memory.  Sector
- * writes go to the image's file as they happen - not with snapshot=on, nor
- * to a write-protected disk, which refuses them as the drive does. */
-typedef struct {
-    struct Atari400State *s;  /* the machine (its media slot's callbacks) */
-    int       unit;           /* 1-8: D1: to D8: */
-    bool      present;        /* an 810 in this bay (-device atari810, device_add) */
-    uint8_t  *data;           /* ATR payload (the 16-byte header stripped); NULL: no disk */
-    size_t    size;
-    uint16_t  sector_size;    /* 128, or 256 (double density) */
-    uint32_t  sectors;
-    FILE     *file;           /* the image, to write sectors back to; NULL: they aren't */
-    bool      readonly;       /* write-protected: readonly=on, or a file that can't be written */
-    bool      snapshot;       /* snapshot=on: writes stay in memory */
-} A400Drive;
-
 typedef struct Atari400State {
     struct A400Core *core;  /* the core machine (stage T) */
     Mos6502  cpu;
@@ -98,22 +89,14 @@ typedef struct Atari400State {
     uint8_t  ram[ATARI400_RAM_MAX];
     uint32_t ram_size;
     uint8_t  os_rom[ATARI400_OS_SIZE];
-    uint8_t *cart;
-    uint32_t cart_size;
-    uint16_t cart_base;     /* $A000 (8K) or $8000 (16K); 0 = no cart */
-    uint32_t cart_type;     /* CAR header type; 0 for a raw image */
-    uint8_t  cart_bank;     /* active 8K bank for bank-switched carts */
-    bool     cart_enabled;
+    A400Cart cart;          /* the slot (a400_cart.h) */
 
     uint8_t *axlon_ram;     /* banks 1-63; bank 0 is ram[$4000-$7FFF] */
     uint8_t  axlon_bank;
 
-    A400Drive drive[MOS_ATARI_MAX_DRIVES];   /* the bays D1: to D8: and their 810s */
+    A400Sio  sio;           /* the bays D1: to D8: and their 810s (a400_sio.h) */
 
-    bool     wsync;         /* WSYNC written; stall to end of scanline */
-    int      line;          /* the beam: scanline, 0..lines_total-1 */
-    bool     line_begun;    /* its start (VCOUNT, the VBI, POKEY's tick) done */
-    uint64_t frame_start;   /* cpu.cycle_count when this frame began */
+    uint64_t line_end;      /* cpu.cycle_count where the beam's line ends (ANTIC has the line) */
 
     /* Keyboard pacing: queued POKEY codes, one every few frames */
     uint8_t  keyq[A400_KEYQ_LEN];

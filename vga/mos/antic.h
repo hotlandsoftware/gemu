@@ -41,8 +41,10 @@ typedef struct Antic {
     uint8_t  dmactl, chactl, hscrol, vscrol, pmbase, chbase;
     uint8_t  nmien, nmist;
     uint16_t dlist;
-    int      scanline;      /* 0..lines_total-1, advanced by the machine */
+    int      scanline;      /* the beam: 0..lines_total-1 (antic_line_end()) */
     int      lines_total;   /* 262 NTSC / 312 PAL */
+    bool     line_begun;    /* antic_line_begin() done for scanline */
+    bool     wsync;         /* WSYNC written: the CPU waits for the line's end */
     bool     pal;
 
     /* GTIA registers */
@@ -81,6 +83,44 @@ void    antic_reg_write(Antic *a, uint8_t reg, uint8_t v);
 uint8_t gtia_reg_read  (Antic *a, uint8_t reg, uint8_t consol_in,
                         uint8_t trig[4]);
 void    gtia_reg_write (Antic *a, uint8_t reg, uint8_t v);
+
+/* ── The beam ───────────────────────────────────────────────────────────────
+ * ANTIC keeps the beam: which line it is on, what happens as a line
+ * begins (VCOUNT, the VBI), how many CPU cycles the line leaves the CPU,
+ * WSYNC, and the frame's end (it paints the frame).  The machine only runs
+ * the CPU for those cycles and wires the NMI:
+ *
+ *     AnticLine l;
+ *     if (antic_line_begin(a, &l)) { line_end += l.cpu_cycles; if (l.nmi) pulse NMI; }
+ *     ... the CPU runs to line_end (antic_take_wsync(): straight to it) ...
+ *     if (antic_line_end(a)) a frame is done
+ *
+ * Today every line gives the CPU all ANTIC_CYCLES_PER_LINE cycles and the
+ * picture is painted once, at the frame's end.  DMA cycle stealing and
+ * display list interrupts belong in antic_line_begin(): the machine needn't
+ * change for them. */
+typedef struct {
+    uint32_t cpu_cycles;    /* CPU cycles in this line */
+    bool     nmi;           /* pulse the NMI line now (an enabled VBI) */
+} AnticLine;
+
+/* The line at scanline begins: false (and *l untouched) if it already has. */
+bool antic_line_begin(Antic *a, AnticLine *l);
+/* The line ends; true when it was the frame's last (the frame is painted,
+ * line 0 is next). */
+bool antic_line_end(Antic *a);
+/* WSYNC was written since the last call. */
+static inline bool antic_take_wsync(Antic *a) {
+    bool w = a->wsync;
+    a->wsync = false;
+    return w;
+}
+
+/* The display list's character rows as screen codes (internal code, as in
+ * memory) without painting: up to rows rows of cols codes, code 0 (a space)
+ * where nothing is; 20-column modes take every other column.  Rows that
+ * aren't character modes 2-7 are skipped.  Returns the rows filled. */
+int antic_text_rows(Antic *a, uint8_t *codes, int rows, int cols);
 
 /* Walk the display list once and paint the full frame. */
 void antic_render_frame(Antic *a);

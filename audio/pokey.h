@@ -7,11 +7,18 @@
  *
  * Scope: everything the Atari 400/800 OS needs to boot and take keyboard
  * input - KBCODE + keyboard/BREAK IRQs, IRQEN/IRQST semantics, the 17-bit
- * polynomial RANDOM register, SKSTAT shift/key-down bits, and just enough
- * serial-port behavior (SEROUT raises one-shot ready/complete IRQs) and
- * coarse timer IRQs for SIO's disk-boot attempt to run to its timeout instead
- * of hanging.  No audio synthesis yet (AUDF/AUDC are stored, not played) and
- * no paddle (POT) scanning.
+ * polynomial RANDOM register, SKSTAT shift/key-down bits, the timer IRQs
+ * (channels 1, 2 and 4 on their AUDCTL clocks), and just enough serial-port
+ * behavior (SEROUT raises one-shot ready/complete IRQs) for SIO's disk-boot
+ * attempt to run to its timeout instead of hanging.  No audio synthesis yet
+ * (AUDF/AUDC are stored, not played) and no paddle (POT) scanning.
+ *
+ * Clocking: POKEY runs on the machine's CPU clock (pokey_run() with the
+ * cycles that passed).  It divides that itself: 64 kHz (/28), 15 kHz
+ * (/114, AUDCTL bit 0) or the full rate for channels 1 and 3 (AUDCTL bits
+ * 6 and 5), and joins channels 1+2 and 3+4 into 16-bit timers (bits 4 and
+ * 3).  A timer's period is counted in CPU cycles from STIMER (or from its
+ * last underflow); the dividers' free-running phase isn't modelled.
  */
 
 /* IRQEN / IRQST bits */
@@ -31,8 +38,8 @@ typedef struct Pokey {
     uint8_t skctl, skstat;
     uint8_t kbcode;
     uint8_t serout;
-    uint8_t serout_delay;
-    uint16_t timer_count[3]; /* IRQ timers 1, 2 and 4 */
+    uint16_t serout_delay;   /* CPU cycles to serial-output complete; 0: none */
+    uint32_t timer_left[3];  /* IRQ timers 1, 2 and 4: CPU cycles to underflow */
     uint32_t poly17;       /* RANDOM LFSR state */
 } Pokey;
 
@@ -45,9 +52,12 @@ void pokey_key_down(Pokey *p, uint8_t code);
 void pokey_key_up  (Pokey *p);
 void pokey_break_key(Pokey *p);
 
-/* Call periodically (e.g. once per scanline): advances serial-complete delay
- * and the coarse IRQ timers used by the OS timeout paths. */
-void pokey_tick(Pokey *p);
+/* POKEY's clocks: cycles of the machine's CPU clock (1.79 MHz) have passed.
+ * Advances the serial-complete delay and the IRQ timers. */
+void pokey_run(Pokey *p, uint32_t cycles);
+
+/* CPU cycles from SEROUT to serial-output complete (no SIO target). */
+#define POKEY_SEROUT_CYCLES (4u * 114u)
 
 static inline bool pokey_irq_asserted(const Pokey *p) {
     return (p->irq_pending & p->irqen) != 0;

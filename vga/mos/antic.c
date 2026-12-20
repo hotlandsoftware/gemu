@@ -85,7 +85,7 @@ void antic_reg_write(Antic *a, uint8_t reg, uint8_t v) {
     case 0x05: a->vscrol = v; break;
     case 0x07: a->pmbase = v; break;
     case 0x09: a->chbase = v; break;
-    case 0x0A: /* WSYNC - CPU stall, handled by the machine */ break;
+    case 0x0A: a->wsync = true; break;                      /* WSYNC: antic_take_wsync() */
     case 0x0E: a->nmien  = v; break;
     case 0x0F: a->nmist  = 0; break;                        /* NMIRES */
     default: break;
@@ -368,4 +368,63 @@ void antic_render_frame(Antic *a) {
         else           render_map_row (&r, mode, bytes, x0, n_lines);
         r.y += n_lines;
     }
+}
+
+/* ── The beam ────────────────────────────────────────────────────────────── */
+
+bool antic_line_begin(Antic *a, AnticLine *l) {
+    if (a->line_begun) return false;
+    a->line_begun = true;
+    l->cpu_cycles = ANTIC_CYCLES_PER_LINE;
+    l->nmi = false;
+    if (a->scanline == ANTIC_VBI_LINE) {
+        a->nmist |= ANTIC_NMI_VBI;
+        l->nmi = (a->nmien & ANTIC_NMI_VBI) != 0;
+    }
+    return true;
+}
+
+bool antic_line_end(Antic *a) {
+    a->line_begun = false;
+    if (++a->scanline < a->lines_total) return false;
+    a->scanline = 0;
+    antic_render_frame(a);
+    return true;
+}
+
+int antic_text_rows(Antic *a, uint8_t *codes, int rows, int cols) {
+    memset(codes, 0, (size_t)rows * (size_t)cols);
+    uint16_t dl = a->dlist, msc = 0;
+    int row = 0;
+    for (int safety = 0; safety < 1024 && row < rows; safety++) {
+        uint8_t op = rd(a, dl);
+        dl = dl_next(dl);
+        int mode = op & 0x0F;
+        if (mode == 0) continue;
+        if (mode == 1) {
+            uint8_t lo = rd(a, dl); dl = dl_next(dl);
+            uint8_t hi = rd(a, dl);
+            if (op & 0x40) break;                 /* JVB */
+            dl = (uint16_t)(lo | ((uint16_t)hi << 8));
+            continue;
+        }
+        if (op & 0x40) {                          /* LMS */
+            uint8_t lo = rd(a, dl); dl = dl_next(dl);
+            uint8_t hi = rd(a, dl); dl = dl_next(dl);
+            msc = (uint16_t)(lo | ((uint16_t)hi << 8));
+        }
+        int bytes = mode_std_bytes[mode];
+        if (mode > 7) {                           /* a map row: past its bytes */
+            for (int i = 0; i < bytes; i++) msc = msc_next(msc);
+            continue;
+        }
+        int step = bytes == 20 ? 2 : 1;
+        for (int col = 0; col < bytes; col++) {
+            uint8_t ch = rd(a, msc);
+            msc = msc_next(msc);
+            if (col * step < cols) codes[row * cols + col * step] = ch;
+        }
+        row++;
+    }
+    return row;
 }

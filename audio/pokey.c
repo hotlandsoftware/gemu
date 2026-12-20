@@ -19,16 +19,28 @@ static uint8_t poly17_step(Pokey *p) {
     return (uint8_t)s;
 }
 
-static uint16_t timer_reload(const Pokey *p, int timer) {
-    int idx = (timer == 2) ? 3 : timer;
-    uint16_t period = (uint16_t)p->audf[idx] + 1u;
-    return period < 2u ? 2u : period;
+/* The IRQ timers 1, 2 and 4 are channels 0, 1 and 3. */
+static const uint8_t timer_chan[3] = { 0, 1, 3 };
+
+/* Channel ch's period in CPU cycles, as AUDCTL clocks it: the base clock
+ * (64 kHz, or 15 kHz with bit 0), channels 1 and 3 at 1.79 MHz (bits 6
+ * and 5), and channels 2 and 4 joined to 1 and 3 as 16-bit counters (bits
+ * 4 and 3).  A joined low channel keeps its own 8-bit period. */
+static uint32_t chan_period(const Pokey *p, int ch) {
+    uint32_t base = (p->audctl & 0x01) ? 114u : 28u;
+    bool fast = (ch == 0 && (p->audctl & 0x40)) || (ch == 2 && (p->audctl & 0x20));
+    bool joined = (ch == 1 && (p->audctl & 0x10)) || (ch == 3 && (p->audctl & 0x08));
+    if (joined) {
+        int lo = ch - 1;
+        bool lo_fast = (lo == 0 && (p->audctl & 0x40)) || (lo == 2 && (p->audctl & 0x20));
+        uint32_t n = (uint32_t)p->audf[ch] << 8 | p->audf[lo];
+        return lo_fast ? n + 7u : (n + 1u) * base;
+    }
+    return fast ? (uint32_t)p->audf[ch] + 4u : ((uint32_t)p->audf[ch] + 1u) * base;
 }
 
 static void reload_timers(Pokey *p) {
-    p->timer_count[0] = timer_reload(p, 0);
-    p->timer_count[1] = timer_reload(p, 1);
-    p->timer_count[2] = timer_reload(p, 2);
+    for (int i = 0; i < 3; i++) p->timer_left[i] = chan_period(p, timer_chan[i]);
 }
 
 uint8_t pokey_read(Pokey *p, uint8_t reg) {
@@ -60,7 +72,7 @@ void pokey_write(Pokey *p, uint8_t reg, uint8_t v) {
         p->serout = v;
         p->irq_pending &= (uint8_t)~POKEY_IRQ_SEROC;
         p->irq_pending |= (uint8_t)(POKEY_IRQ_SEROR & p->irqen);
-        p->serout_delay = 4;
+        p->serout_delay = POKEY_SEROUT_CYCLES;
         break;
     case 0x0E:                             /* IRQEN: 0-bits also clear pending */
         p->irqen = v;
@@ -71,22 +83,32 @@ void pokey_write(Pokey *p, uint8_t reg, uint8_t v) {
     }
 }
 
-void pokey_tick(Pokey *p) {
+void pokey_run(Pokey *p, uint32_t cycles) {
     /* With no SIO device attached, SEROUT immediately raises one-shot ready
      * and complete sources. Do not re-arm SEROR here; the OS has a real
      * vector for that source and will spin if it is held pending forever. */
-    if (p->serout_delay && --p->serout_delay == 0)
-        p->irq_pending |= (uint8_t)(POKEY_IRQ_SEROC & p->irqen);
+    if (p->serout_delay) {
+        if (p->serout_delay <= cycles) {
+            p->serout_delay = 0;
+            p->irq_pending |= (uint8_t)(POKEY_IRQ_SEROC & p->irqen);
+        } else {
+            p->serout_delay = (uint16_t)(p->serout_delay - cycles);
+        }
+    }
 
     static const uint8_t irq_bits[3] = {
         POKEY_IRQ_TIMER1, POKEY_IRQ_TIMER2, POKEY_IRQ_TIMER4
     };
     for (int i = 0; i < 3; i++) {
-        if (!p->timer_count[i]) p->timer_count[i] = timer_reload(p, i);
-        if (--p->timer_count[i] == 0) {
-            p->irq_pending |= (uint8_t)(irq_bits[i] & p->irqen);
-            p->timer_count[i] = timer_reload(p, i);
+        uint32_t period = chan_period(p, timer_chan[i]);
+        if (!p->timer_left[i]) p->timer_left[i] = period;   /* AUDF changes wait for the reload */
+        if (cycles < p->timer_left[i]) {
+            p->timer_left[i] -= cycles;
+            continue;
         }
+        /* one or more underflows: the IRQ is a latch, once is enough */
+        p->irq_pending |= (uint8_t)(irq_bits[i] & p->irqen);
+        p->timer_left[i] = period - (cycles - p->timer_left[i]) % period;
     }
 }
 

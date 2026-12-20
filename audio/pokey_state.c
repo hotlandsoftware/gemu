@@ -11,6 +11,6 @@ bool pokey_state_add(GemuDevice *d, const char *prefix, Pokey *x) {
     M(irqen); M(irq_pending);
     M(skctl); M(skstat); M(kbcode);
     M(serout); M(serout_delay);
-    M(timer_count); M(poly17);
+    M(timer_left); M(poly17);
     return ok;
 }

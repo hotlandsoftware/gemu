@@ -16,7 +16,6 @@
 #include "gemu/dev/screen.h"
 #include "gemu/dev/space.h"
 #include "gemu/util.h"
-#include "gemu/bytes.h"
 #include <inttypes.h>
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -136,31 +135,11 @@ static uint8_t a400_consol(const Atari400State *s) {
     return v;
 }
 
-/* ── Memory map ─────────────────────────────────────────────────────────── */
-
-static bool a400_maxflash_control(Atari400State *s, uint16_t addr) {
-    if (addr < 0xD500u || addr > 0xD5FFu) return false;
-    if (s->cart_type == 41u) {
-        /* The 1Mbit cartridge decodes only D500-D51F.  The rest of CCTL
-         * must not alias it: SDX probes other cartridge implementations. */
-        if (addr > 0xD51Fu) return false;
-        s->cart_bank = (uint8_t)(addr & 0x0Fu);
-        s->cart_enabled = (addr & 0x10u) == 0;
-        return true;
-    }
-    if (s->cart_type == 42u) {
-        s->cart_bank = (uint8_t)(addr & 0x7Fu);
-        s->cart_enabled = (addr & 0x80u) == 0;
-        return true;
-    }
-    return false;
-}
-
 /* ── The bus as a core space (stage T2) ──────────────────────────────────────
  * "program", 16 bits:
  *   RAM from $0000 (ram_size); the OS ROM at $D800 (read-only);
  *   GTIA $D000, POKEY $D200, PIA $D300, ANTIC $D400 (WSYNC), CCTL $D500
- *   (the Maxflash banking), one page each; the rest of $D000-$D7FF is
+ *   (the cartridge's banking, a400_cart_cctl()), one page each; the rest of $D000-$D7FF is
  *   unmapped and reads $FF;
  *   at priority 1, Axlon's window on $4000-$7FFF (bank 1-63) and its bank
  *   selects at $0FC0-$0FFF (a write also lands in RAM: the handler has no
@@ -196,13 +175,12 @@ static uint8_t bus_antic_r(void *ud, uint64_t off) {
     return antic_reg_read(&((Atari400State *)ud)->antic, (uint8_t)off);
 }
 static void bus_antic_w(void *ud, uint64_t off, uint8_t v) {
-    Atari400State *s = ud;
-    if ((off & 0x0Fu) == 0x0A) s->wsync = true;      /* WSYNC */
-    else antic_reg_write(&s->antic, (uint8_t)off, v);
+    antic_reg_write(&((Atari400State *)ud)->antic, (uint8_t)off, v);
 }
+/* CCTL: an access, read or write, is the cartridge's to decode */
 static uint8_t bus_cctl_r(void *ud, uint64_t off) {
     Atari400State *s = ud;
-    if (a400_maxflash_control(s, (uint16_t)(0xD500u + off))) a400_maps_sync(s);
+    if (a400_cart_cctl(&s->cart, (uint8_t)off)) a400_maps_sync(s);
     return 0xFF;
 }
 static void bus_cctl_w(void *ud, uint64_t off, uint8_t v) {
@@ -283,15 +261,14 @@ static void a400_reset(Atari400State *s) {
     s->pia.read_pa = a400_pia_read_pa;
     s->pia.read_pb = a400_pia_read_pb;
     s->pia.ud      = s;
-    s->wsync = false;
     s->axlon_bank = 0;
-    s->cart_bank = 0;
-    s->cart_enabled = s->cart != NULL;
+    a400_cart_reset(&s->cart);
     a400_maps_sync(s);
     s->keyq_head = s->keyq_tail = 0;
     s->key_hold_frames = s->key_gap_frames = 0;
     mos6502_reset(&s->cpu);
     if (s->cfg->has_start_addr) s->cpu.PC = s->cfg->start_addr;
+    s->line_end = s->cpu.cycle_count;   /* line 0 (antic_reset()) begins here */
 }
 
 static bool a400_screendump(void *ud, const char *path) {
@@ -313,48 +290,10 @@ static char a400_screen_to_ascii(uint8_t ch) {
 }
 
 static void a400_render_curses_text(Atari400State *s) {
+    uint8_t codes[24 * 40];
     char out[24 * 40];
-    memset(out, ' ', sizeof(out));
-
-    uint16_t dl = s->antic.dlist;
-    uint16_t msc = 0;
-    int row = 0;
-    for (int safety = 0; safety < 1024 && row < 24; safety++) {
-        uint8_t op = a400_read(dl, s);
-        dl = (uint16_t)((dl & 0xFC00u) | ((dl + 1u) & 0x03FFu));
-        int mode = op & 0x0F;
-        if (mode == 0) continue;
-        if (mode == 1) {
-            uint8_t lo = a400_read(dl, s);
-            dl = (uint16_t)((dl & 0xFC00u) | ((dl + 1u) & 0x03FFu));
-            uint8_t hi = a400_read(dl, s);
-            if (op & 0x40) break;
-            dl = (uint16_t)(lo | ((uint16_t)hi << 8));
-            continue;
-        }
-        if (op & 0x40) {
-            uint8_t lo = a400_read(dl, s);
-            dl = (uint16_t)((dl & 0xFC00u) | ((dl + 1u) & 0x03FFu));
-            uint8_t hi = a400_read(dl, s);
-            dl = (uint16_t)((dl & 0xFC00u) | ((dl + 1u) & 0x03FFu));
-            msc = (uint16_t)(lo | ((uint16_t)hi << 8));
-        }
-
-        int cols = (mode == 6 || mode == 7) ? 20 : 40;
-        if ((mode >= 2 && mode <= 7) && row < 24) {
-            for (int col = 0; col < cols; col++) {
-                char c = a400_screen_to_ascii(a400_read(msc, s));
-                msc = (uint16_t)((msc & 0xF000u) | ((msc + 1u) & 0x0FFFu));
-                if (cols == 20) {
-                    out[row * 40 + col * 2] = c;
-                    out[row * 40 + col * 2 + 1] = ' ';
-                } else {
-                    out[row * 40 + col] = c;
-                }
-            }
-            row++;
-        }
-    }
+    antic_text_rows(&s->antic, codes, 24, 40);
+    for (size_t i = 0; i < sizeof out; i++) out[i] = a400_screen_to_ascii(codes[i]);
     gemu_display_render_text(s->display, out, 24, 40);
 }
 
@@ -394,57 +333,27 @@ static void a400_cpu_state(void *ud, char *buf, size_t buf_len) {
              s->pokey.audf[3]);
 }
 
-/* Monitor memory view: RAM (including the selected Axlon bank), the active
- * cartridge bank and OS ROM, decoded like a400_read() but without touching
- * the hardware.  $D000-$D7FF (GTIA, POKEY, PIA, ANTIC and the CCTL page,
- * whose accesses switch MaxFlash banks) and open bus return false. */
+/* Monitor memory view: the bus as the CPU sees it, without side effects
+ * (gemu_space_peek8(): RAM, the selected Axlon bank, the cartridge's bank,
+ * the OS ROM).  The I/O pages and open bus can't be peeked. */
 static bool a400_mon_read(void *ud, uint64_t addr, uint8_t *val) {
     const Atari400State *s = ud;
-    if (addr > 0xFFFF) return false;
-    if (addr >= 0xD000u && addr < 0xD800u) return false;
-    if (s->cart_enabled && s->cart_base && addr >= s->cart_base &&
-        addr < (s->cart_type ? 0xC000u : (uint32_t)s->cart_base + s->cart_size)) {
-        size_t off;
-        if (s->cart_type == 41u || s->cart_type == 42u)
-            off = (size_t)s->cart_bank * 0x2000u + (addr - 0xA000u);
-        else if (addr < (uint32_t)s->cart_base + s->cart_size)
-            off = addr - s->cart_base;
-        else
-            off = SIZE_MAX;
-        if (off != SIZE_MAX) {
-            if (!s->cart || off >= s->cart_size) return false;
-            *val = s->cart[off];
-            return true;
-        }
-    }
-    if (s->axlon_ram && s->axlon_bank && addr >= 0x4000u && addr < 0x8000u) {
-        *val = s->axlon_ram[(size_t)(s->axlon_bank - 1u) * A400_AXLON_BANK_SIZE +
-                            (addr - 0x4000u)];
-        return true;
-    }
-    if (addr < s->ram_size) { *val = s->ram[addr]; return true; }
-    if (addr >= 0xD800u) { *val = s->os_rom[addr - 0xD800u]; return true; }
-    return false;
+    return addr <= 0xFFFF && gemu_space_peek8(a400_space(s), addr, val);
 }
 
-/* Writes go to RAM only; cartridge-overlaid, ROM and I/O addresses return
- * false.  Axlon bank-select side effects are not triggered. */
+/* Writes go where the CPU's would land in plain memory (RAM, the selected
+ * Axlon bank); ROM, the cartridge, I/O and the Axlon selects return false
+ * (no bank-select side effects). */
 static bool a400_mon_write(void *ud, uint64_t addr, uint8_t val) {
     Atari400State *s = ud;
-    if (addr > 0xFFFF) return false;
-    if (s->cart_enabled && s->cart_base && addr >= s->cart_base &&
-        addr < (s->cart_type ? 0xC000u : (uint32_t)s->cart_base + s->cart_size))
-        return false;
-    if (s->axlon_ram && s->axlon_bank && addr >= 0x4000u && addr < 0x8000u) {
-        s->axlon_ram[(size_t)(s->axlon_bank - 1u) * A400_AXLON_BANK_SIZE +
-                     (addr - 0x4000u)] = val;
-        return true;
-    }
-    if (addr < s->ram_size) { s->ram[addr] = val; return true; }
-    return false;
+    uint64_t avail;
+    uint8_t *p = addr <= 0xFFFF ? gemu_space_ptr_run(a400_space(s), addr, true, &avail) : NULL;
+    if (!p) return false;
+    *p = val;
+    return true;
 }
 
-/* ── ROM / cartridge loading ────────────────────────────────────────────── */
+/* ── ROM loading ────────────────────────────────────────────────────────── */
 
 static bool a400_load_file_at(Atari400State *s, const char *path, uint32_t addr) {
     size_t sz;
@@ -471,243 +380,16 @@ static uint32_t a400_installed_ram_size(const Atari400State *s) {
     return size > ATARI400_RAM_MAX ? ATARI400_RAM_MAX : size;
 }
 
-static bool a400_load_cart(Atari400State *s, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "atari400: cannot open cartridge '%s'\n", path);
-        return false;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
-    uint8_t header[16];
-    uint32_t type = 0;
-    long payload_size = sz;
-    if (sz >= 16 && fread(header, 1, sizeof(header), f) == sizeof(header) &&
-        memcmp(header, "CART", 4) == 0) {
-        type = gemu_get_be32(header + 4);
-        payload_size -= 16;
-    } else {
-        rewind(f);
-    }
-    bool raw = type == 0 &&
-               (payload_size == 0x1000 || payload_size == 0x2000 ||
-                payload_size == 0x4000);
-    bool maxflash = (type == 41u && payload_size == 0x20000) ||
-                    (type == 42u && payload_size == 0x100000);
-    if (!raw && !maxflash) {
-        fprintf(stderr, "atari400: unsupported cartridge format/type %u "
-                        "(%ld-byte payload; supported: raw 4/8/16K, "
-                        "CAR type 41/42)\n", type, payload_size);
-        fclose(f);
-        return false;
-    }
-    uint8_t *image = malloc((size_t)payload_size);
-    if (!image || fread(image, 1, (size_t)payload_size, f) !=
-                  (size_t)payload_size) {
-        fprintf(stderr, "atari400: read error on '%s'\n", path);
-        free(image);
-        fclose(f);
-        return false;
-    }
-    fclose(f);
-    free(s->cart);
-    s->cart = image;
-    s->cart_size = (uint32_t)payload_size;
-    s->cart_type = type;
-    s->cart_bank = 0;
-    s->cart_enabled = true;
-    s->cart_base = maxflash ? 0xA000u :
-                   (uint16_t)(0xC000u - payload_size);
-    /* Cartridge overlays RAM; disabling a bank-switched cart reveals it. */
-    s->ram_size = a400_installed_ram_size(s);
-    printf("atari400: cartridge '%s' (%ldK%s at $%04X)\n", path,
-           payload_size / 1024, maxflash ? " Maxflash" : "", s->cart_base);
-    return true;
-}
-
-/* ── The Atari 810s (D1: to D8:) ─────────────────────────────────────────────
- * ATR is a sector dump with a 16-byte header.  In double-density images
- * sectors 1-3 remain 128 bytes; later sectors use the size in the header. */
-
-#define ATR_HEADER 16u
-
-static void a400_drive_unload(A400Drive *dr) {
-    if (dr->file) fclose(dr->file);
-    free(dr->data);
-    dr->file = NULL;
-    dr->data = NULL;
-    dr->size = 0;
-    dr->sector_size = 0;
-    dr->sectors = 0;
-    dr->readonly = dr->snapshot = false;
-}
-
-static void a400_drives_free(Atari400State *s) {
-    for (int u = 0; u < MOS_ATARI_MAX_DRIVES; u++) a400_drive_unload(&s->drive[u]);
-}
-
-static bool a400_any_drive(const Atari400State *s) {
-    for (int u = 0; u < MOS_ATARI_MAX_DRIVES; u++)
-        if (s->drive[u].present) return true;
-    return false;
-}
-
-/* Put the image at path in the drive.  readonly and snapshot: the -drive
- * options; a file that can't be opened for writing write-protects the disk
- * too.  Otherwise the file stays open for the sectors written back. */
-static bool a400_drive_load(A400Drive *dr, const char *path, bool readonly, bool snapshot) {
-    bool writable = !readonly && !snapshot;
-    FILE *f = fopen(path, writable ? "r+b" : "rb");
-    if (!f && writable) {                       /* a read-only file: write-protected */
-        f = fopen(path, "rb");
-        writable = false;
-        readonly = true;
-    }
-    if (!f) {
-        fprintf(stderr, "atari400: D%d: cannot open floppy '%s'\n", dr->unit, path);
-        return false;
-    }
-    uint8_t h[ATR_HEADER];
-    if (fread(h, 1, sizeof(h), f) != sizeof(h) || h[0] != 0x96 || h[1] != 0x02) {
-        fprintf(stderr, "atari400: D%d: '%s' is not an ATR floppy image\n", dr->unit, path);
-        fclose(f);
-        return false;
-    }
-    uint32_t paragraphs = gemu_get_le16(h + 2) | (uint32_t)gemu_get_le16(h + 6) << 16;
-    size_t declared_bytes = (size_t)paragraphs * 16u;
-    uint16_t sector_size = gemu_get_le16(h + 4);
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long file_size = ftell(f);
-    if (file_size < (long)ATR_HEADER || fseek(f, ATR_HEADER, SEEK_SET) != 0) { fclose(f); return false; }
-    size_t bytes = (size_t)file_size - ATR_HEADER;
-    if ((sector_size != 128 && sector_size != 256) || bytes < 3u * 128u ||
-        (sector_size == 128 && bytes % 128u != 0) ||
-        (sector_size == 256 && (bytes - 3u * 128u) % 256u != 0)) {
-        fprintf(stderr, "atari400: D%d: unsupported ATR geometry in '%s'\n", dr->unit, path);
-        fclose(f);
-        return false;
-    }
-    if (bytes != declared_bytes)
-        fprintf(stderr, "atari400: D%d: warning: ATR header declares %zu bytes, "
-                        "using %zu-byte file payload\n", dr->unit, declared_bytes, bytes);
-    uint8_t *data = malloc(bytes);
-    if (!data || fread(data, 1, bytes, f) != bytes) {
-        fprintf(stderr, "atari400: D%d: truncated ATR image '%s'\n", dr->unit, path);
-        free(data);
-        fclose(f);
-        return false;
-    }
-    if (!writable) {
-        fclose(f);
-        f = NULL;
-    }
-    a400_drive_unload(dr);
-    dr->data = data;
-    dr->size = bytes;
-    dr->sector_size = sector_size;
-    dr->sectors = sector_size == 128 ? (uint32_t)(bytes / 128u) :
-                  3u + (uint32_t)((bytes - 3u * 128u) / sector_size);
-    dr->file = f;
-    dr->readonly = readonly;
-    dr->snapshot = snapshot;
-    printf("atari400: D%d: floppy '%s' (%u sectors, %u-byte density%s)\n",
-           dr->unit, path, dr->sectors, sector_size,
-           readonly ? ", write-protected" : snapshot ? ", snapshot" : "");
-    return true;
-}
-
-/* Sector `sec` (1-based): where it is in the payload and how long; false
- * for a sector the disk hasn't got. */
-static bool a400_drive_sector(const A400Drive *dr, uint32_t sec, size_t *off, size_t *len) {
-    if (sec == 0 || sec > dr->sectors) return false;
-    *len = sec <= 3 ? 128u : dr->sector_size;
-    *off = sec <= 3 ? (size_t)(sec - 1u) * 128u : 3u * 128u + (size_t)(sec - 4u) * dr->sector_size;
-    return *off + *len <= dr->size;
-}
-
-/* Payload bytes [off, off + len) to the image file, as the drive writes
- * them (nothing to do with snapshot=on: they stay in memory). */
-static bool a400_drive_write_back(A400Drive *dr, size_t off, size_t len) {
-    if (!dr->file) return true;
-    if (fseek(dr->file, (long)(ATR_HEADER + off), SEEK_SET) == 0 &&
-        fwrite(dr->data + off, 1, len, dr->file) == len && fflush(dr->file) == 0)
-        return true;
-    fprintf(stderr, "atari400: D%d: writing to the image failed\n", dr->unit);
-    return false;
-}
-
 /* ── Removable media slots ──────────────────────────────────────────────── */
 
-static const char *a400_floppy_name(const A400Drive *dr) {   /* its slot: floppy0 is D1: */
-    static const char *const names[MOS_ATARI_MAX_DRIVES] = {
-        "floppy0", "floppy1", "floppy2", "floppy3",
-        "floppy4", "floppy5", "floppy6", "floppy7",
-    };
-    return names[dr->unit - 1];
-}
-
-static GemuMediaResult a400_floppy_change(void *ud, const char *arg,
-                                          char *err, size_t err_len) {
-    A400Drive *dr = ud;
-    if (!dr->present) {
-        snprintf(err, err_len, "no drive D%d: (device_add atari810,bus=d%d)", dr->unit, dr->unit);
-        return GEMU_MEDIA_ERR;
-    }
-    if (!arg || !arg[0]) {
-        snprintf(err, err_len, "missing floppy path");
-        return GEMU_MEDIA_ERR;
-    }
-    /* (the monitor's change: no -drive options; a file that can't be
-     * written is write-protected) */
-    if (!a400_drive_load(dr, arg, false, false)) {
-        snprintf(err, err_len, "failed to load '%s'", arg);
-        return GEMU_MEDIA_ERR;
-    }
-    return GEMU_MEDIA_OK;
-}
-
-/* A drive bay (d1-d8): an 810 plugged in (driver "atari810") or out
- * (NULL: its disk goes with it).  The OS sees it the next time it asks. */
-static bool a400_bay_plug(void *ud, int arg, const char *driver, char *err, size_t err_len) {
-    (void)err; (void)err_len;
-    Atari400State *s = ud;
-    A400Drive *dr = &s->drive[arg];
-    if (!driver) {
-        a400_drive_unload(dr);
-        GemuMediaDevice *slot = gemu_monitor_find_media(s->monitor, a400_floppy_name(dr));
-        if (slot) slot->file[0] = '\0';
-    }
-    dr->present = driver != NULL;
-    return true;
-}
-
-static GemuMediaResult a400_floppy_eject(void *ud, char *err, size_t err_len) {
-    (void)err; (void)err_len;
-    a400_drive_unload(ud);
-    return GEMU_MEDIA_OK;
-}
-
-static void a400_floppy_status(void *ud, char *buf, size_t buf_len) {
-    const A400Drive *dr = ud;
-    if (!dr->present)
-        snprintf(buf, buf_len, "D%d: no drive", dr->unit);
-    else if (!dr->data)
-        snprintf(buf, buf_len, "D%d: no disk", dr->unit);
-    else
-        snprintf(buf, buf_len, "D%d: %u sectors, %u bytes/sector%s", dr->unit,
-                 dr->sectors, dr->sector_size,
-                 dr->readonly ? ", write-protected" : dr->snapshot ? ", snapshot" : "");
-}
-
-static GemuMediaResult a400_cart_change(void *ud, const char *arg,
-                                        char *err, size_t err_len) {
+static GemuMediaResult a400_cart_media_change(void *ud, const char *arg,
+                                              char *err, size_t err_len) {
     Atari400State *s = ud;
     if (!arg || !arg[0]) {
         snprintf(err, err_len, "missing cartridge path");
         return GEMU_MEDIA_ERR;
     }
-    if (!a400_load_cart(s, arg)) {
+    if (!a400_cart_load(&s->cart, arg)) {
         snprintf(err, err_len, "failed to load '%s'", arg);
         return GEMU_MEDIA_ERR;
     }
@@ -715,128 +397,25 @@ static GemuMediaResult a400_cart_change(void *ud, const char *arg,
     return GEMU_MEDIA_OK_RESET;
 }
 
-static GemuMediaResult a400_cart_eject(void *ud, char *err, size_t err_len) {
+static GemuMediaResult a400_cart_media_eject(void *ud, char *err, size_t err_len) {
     (void)err; (void)err_len;
     Atari400State *s = ud;
-    free(s->cart);
-    s->cart = NULL;
-    s->cart_base = 0;
-    s->cart_size = 0;
-    s->cart_type = 0;
-    s->cart_enabled = false;
-    s->ram_size = a400_installed_ram_size(s);
+    a400_cart_eject(&s->cart);
     a400_maps_sync(s);
     return GEMU_MEDIA_OK_RESET;
 }
 
-static void a400_cart_status(void *ud, char *buf, size_t buf_len) {
-    const Atari400State *s = ud;
-    if (!s->cart_base)
-        snprintf(buf, buf_len, "no cartridge");
-    else
-        snprintf(buf, buf_len, "%uK%s cartridge at $%04X%s",
-                 (unsigned)(s->cart_size / 1024u),
-                 s->cart_type == 41u || s->cart_type == 42u ? " Maxflash" : "",
-                 s->cart_base, s->cart_enabled ? "" : " (disabled)");
+static void a400_cart_media_status(void *ud, char *buf, size_t buf_len) {
+    a400_cart_status(&((const Atari400State *)ud)->cart, buf, buf_len);
 }
 
-static void a400_sio_return(Atari400State *s, uint8_t status) {
-    s->ram[0x0303] = status;               /* DSTATS */
-    s->cpu.Y = status;
-    s->cpu.P = (uint8_t)((s->cpu.P & ~(MOS6502_P_N | MOS6502_P_Z)) |
-                         (status & MOS6502_P_N) |
-                         (status == 0 ? MOS6502_P_Z : 0));
-    s->cpu.SP++;
-    uint8_t lo = a400_read((uint16_t)(0x0100u | s->cpu.SP), s);
-    s->cpu.SP++;
-    uint8_t hi = a400_read((uint16_t)(0x0100u | s->cpu.SP), s);
-    s->cpu.PC = (uint16_t)(((uint16_t)hi << 8) | lo);
-    s->cpu.PC++;
-    s->cpu.cycle_count += 200;             /* keep the trap from being free */
-    s->cpu.insn_count++;
+/* The 810s' trap on the OS's SIO vector (a400_sio.h), on the bus as the
+ * SIO handler's own accesses (no watchpoints). */
+static bool a400_sio_service(Atari400State *s) {
+    const A400SioBus bus = { .read = a400_read, .write = a400_write, .ud = s,
+                             .ram_top = s->ram_size };
+    return a400_sio_trap(&s->sio, &s->cpu, &bus);
 }
-
-/* High-level emulation of the 810s at the Atari OS SIO vector ($E459): the
- * request in the OS's device control block, done on the drive's disk, the
- * status back - without pretending a bare Atari 400 contains the drives'
- * electronics.  Disk device $31, units 1-8 (D1: to D8:; an 810's switches
- * only go to 4 - D5: to D8: are third-party drives' numbers, which MyDOS and
- * SpartaDOS use and Atari DOS doesn't).  Commands as the 810's: read 'R',
- * write 'W' / put 'P', status 'S' and format '!'.  Statuses as the OS's:
- * $01 done, $8A timeout (no such drive, or no disk in it), $8B NAK (a
- * command it hasn't), $90 device error (no such sector, write-protected).
- * An empty drive doesn't answer, as a switched-off one: the OS gives up
- * booting from it and starts the cartridge, BASIC or Memo Pad (a real 810
- * with its door open answers, and the OS tries to boot forever). */
-static bool a400_sio_trap(Atari400State *s) {
-    if (s->cpu.PC != 0xE459u || !a400_any_drive(s)) return false;
-
-    uint8_t device = s->ram[0x0300], unit = s->ram[0x0301];
-    uint8_t command = s->ram[0x0302];
-    uint16_t buffer = (uint16_t)(s->ram[0x0304] | ((uint16_t)s->ram[0x0305] << 8));
-    uint16_t count = (uint16_t)(s->ram[0x0308] | ((uint16_t)s->ram[0x0309] << 8));
-    uint16_t aux = (uint16_t)(s->ram[0x030A] | ((uint16_t)s->ram[0x030B] << 8));
-    uint8_t status = 0x01;                 /* complete without error */
-
-    if (device != 0x31 || unit < 1 || unit > MOS_ATARI_MAX_DRIVES ||
-        !s->drive[unit - 1].present || !s->drive[unit - 1].data) {
-        a400_sio_return(s, 0x8A);          /* device timeout: nothing answers */
-        return true;
-    }
-    A400Drive *dr = &s->drive[unit - 1];
-    size_t off, len;
-    bool fits = (uint32_t)buffer + count <= s->ram_size;
-
-    switch (command) {
-    case 0x52:                             /* 'R' - read sector */
-        if (!a400_drive_sector(dr, aux, &off, &len) || count < len || !fits) {
-            status = 0x90;
-            break;
-        }
-        for (size_t i = 0; i < len; i++)
-            a400_write((uint16_t)(buffer + i), dr->data[off + i], s);
-        break;
-    case 0x57:                             /* 'W' - write sector, verified */
-    case 0x50:                             /* 'P' - put sector */
-        if (dr->readonly || !a400_drive_sector(dr, aux, &off, &len) ||
-            count < len || !fits) {
-            status = 0x90;
-            break;
-        }
-        for (size_t i = 0; i < len; i++)
-            dr->data[off + i] = a400_read((uint16_t)(buffer + i), s);
-        if (!a400_drive_write_back(dr, off, len)) status = 0x90;
-        break;
-    case 0x53:                             /* 'S' - drive status */
-        if (count < 4 || !fits) {
-            status = 0x90;
-            break;
-        }
-        /* command status (motor on; write-protected), the controller's
-         * (inverted: no error), the format timeout, and an unused byte */
-        a400_write(buffer + 0u, (uint8_t)(0x10 | (dr->readonly ? 0x08 : 0)), s);
-        a400_write(buffer + 1u, 0xFF, s);
-        a400_write(buffer + 2u, dr->sector_size == 256 ? 0xA0 : 0xE0, s);
-        a400_write(buffer + 3u, 0x00, s);
-        break;
-    case 0x21:                             /* '!' - format: blank every sector */
-        if (dr->readonly || count < 128 || !fits) {
-            status = 0x90;
-            break;
-        }
-        memset(dr->data, 0, dr->size);
-        if (!a400_drive_write_back(dr, 0, dr->size)) status = 0x90;
-        for (unsigned i = 0; i < 128; i++)  /* the bad sector list: none ($FFFF) */
-            a400_write((uint16_t)(buffer + i), 0xFF, s);
-        break;
-    default:
-        status = 0x8B;                     /* command not implemented */
-        break;
-    }
-    a400_sio_return(s, status);
-    return true;
-}
-
 
 /* ── The core machine (stage T) ──────────────────────────────────────────────
  * As the NES's (stage N1): the parts stay where Atari400State keeps them;
@@ -844,7 +423,7 @@ static bool a400_sio_trap(Atari400State *s) {
  * WSYNC hold, the keyboard queue and the frame count; cpu; antic (ANTIC and
  * GTIA, modelled as one); pokey; pia; cart: the slot and its bank; axlon
  * (-device axlon1056): the banked RAM; fdd (the 810, a high-level trap on
- * the OS's SIO vector, no state of its own; the disk is read-only). */
+ * the OS's SIO vector, a400_sio.h; no state of its own). */
 typedef struct A400Core {
     GemuMachine *machine;
     GemuDevice  *board, *cpu, *antic, *pokey, *pia, *cart, *axlon, *fdd;
@@ -955,11 +534,11 @@ static bool a400_bus_build(Atari400State *s) {
 static void a400_maps_sync(Atari400State *s) {
     A400Core *c = s->core;
     if (!c || !c->bus) return;
-    bool on = s->cart && s->cart_base && s->cart_enabled;
-    uint16_t lo = s->cart ? s->cart_base : 0;
-    uint32_t hi = !s->cart ? 0 : s->cart_type ? 0xC000u : (uint32_t)s->cart_base + s->cart_size;
-    bool maxflash = s->cart_type == 41u || s->cart_type == 42u;
-    uint8_t *ptr = !s->cart ? NULL : maxflash ? s->cart + (size_t)s->cart_bank * 0x2000u : s->cart;
+    uint16_t lo = 0;
+    uint32_t hi = 0;
+    uint8_t *ptr = NULL;
+    bool on = false;
+    a400_cart_window(&s->cart, &lo, &hi, &ptr, &on);
     if (c->cart_rom && (c->cart_lo != lo || c->cart_hi != hi || !ptr)) {
         gemu_mapping_remove(c->cart_rom);
         gemu_mapping_remove(c->cart_drop);
@@ -1010,10 +589,6 @@ static bool a400_lines_build(Atari400State *s) {
 static inline void a400_irq_update(Atari400State *s) {
     gemu_line_set(s->core->irq, pokey_irq_asserted(&s->pokey));
 }
-static void a400_vbi(Atari400State *s) {
-    s->antic.nmist |= ANTIC_NMI_VBI;
-    if (s->antic.nmien & ANTIC_NMI_VBI) gemu_line_pulse(s->core->nmi);
-}
 
 static Atari400State *a400_of(GemuDevice *d) { return *(Atari400State **)d->priv; }
 
@@ -1021,7 +596,7 @@ static void a400_board_describe(GemuDevice *d, char *buf, size_t len) {
     const Atari400State *s = a400_of(d);
     snprintf(buf, len, "%u KB RAM, frame %" PRIu64 "%s\n"
              "keyboard queue %d, key %s",
-             (unsigned)(s->ram_size / 1024), s->frame, s->wsync ? ", WSYNC held" : "",
+             (unsigned)(s->ram_size / 1024), s->frame, s->antic.wsync ? ", WSYNC held" : "",
              (s->keyq_tail - s->keyq_head + A400_KEYQ_LEN) % A400_KEYQ_LEN,
              s->key_hold_frames ? "down" : "up");
 }
@@ -1057,15 +632,8 @@ static void a400_pia_describe(GemuDevice *d, char *buf, size_t len) {
              p->ora, p->ddra, p->cra, p->orb, p->ddrb, p->crb);
 }
 
-static void a400_cart_status(void *ud, char *buf, size_t buf_len);
 static void a400_cart_slot_describe(GemuDevice *d, char *buf, size_t len) {
-    const Atari400State *s = a400_of(d);
-    char st[96];
-    a400_cart_status((void *)s, st, sizeof st);
-    if (s->cart_type == 41u || s->cart_type == 42u)
-        snprintf(buf, len, "%s, bank %u", st, s->cart_bank);
-    else
-        snprintf(buf, len, "%s", st);
+    a400_cart_status(&a400_of(d)->cart, buf, len);
 }
 
 static void a400_axlon_describe(GemuDevice *d, char *buf, size_t len) {
@@ -1074,15 +642,14 @@ static void a400_axlon_describe(GemuDevice *d, char *buf, size_t len) {
              s->axlon_bank ? "" : " (base RAM)");
 }
 
-static void a400_floppy_status(void *ud, char *buf, size_t buf_len);
 static void a400_fdd_describe(GemuDevice *d, char *buf, size_t len) {
     const Atari400State *s = a400_of(d);
     size_t at = 0;
     buf[0] = '\0';
     for (int u = 0; u < MOS_ATARI_MAX_DRIVES && at < len; u++) {   /* "D1: ...; D2: ..." */
-        if (!s->drive[u].present) continue;
+        if (!s->sio.drive[u].present) continue;
         char one[96];
-        a400_floppy_status((void *)&s->drive[u], one, sizeof one);
+        a400_drive_status((void *)&s->sio.drive[u], one, sizeof one);
         int w = snprintf(buf + at, len - at, "%s%s", at ? "; " : "", one);
         if (w < 0) break;
         at += (size_t)w;
@@ -1100,10 +667,10 @@ static void a400_board_post_load(GemuDevice *d) {
 /* ── "info": which cartridge is in the slot ── its size, CAR type and base
  * (0 for none).  A state for another is refused. */
 static void a400_cart_info_save(void *ud, GemuStateWriter *w) {
-    const Atari400State *s = ud;
-    gemu_state_write_u32(w, s->cart ? s->cart_size : 0);
-    gemu_state_write_u32(w, s->cart ? s->cart_type : 0);
-    gemu_state_write_u32(w, s->cart ? s->cart_base : 0);
+    const A400CartKind *k = ((const Atari400State *)ud)->cart.kind;
+    gemu_state_write_u32(w, k ? k->size : 0);
+    gemu_state_write_u32(w, k ? k->car_type : 0);
+    gemu_state_write_u32(w, k ? k->base : 0);
 }
 static bool a400_cart_info_check(void *ud, GemuStateReader *r) {
     const Atari400State *s = ud;
@@ -1113,7 +680,8 @@ static bool a400_cart_info_check(void *ud, GemuStateReader *r) {
         gemu_state_refuse(r, "atari400 cartridge: bad info item");
         return false;
     }
-    uint32_t hs = s->cart ? s->cart_size : 0, ht = s->cart ? s->cart_type : 0;
+    const A400CartKind *k = s->cart.kind;
+    uint32_t hs = k ? k->size : 0, ht = k ? k->car_type : 0;
     if (size != hs || type != ht) {
         gemu_state_refuse(r, "atari400 cartridge: the state is for %s%uK (type %u); the slot "
                           "holds %s%uK (type %u)", size ? "" : "no cartridge, ", size / 1024, type,
@@ -1151,20 +719,17 @@ static bool a400_parts_state(Atari400State *s) {
     A400Core *c = s->core;
     bool ok = true;
     M(c->board, ram);
-    M(c->board, wsync);
     M(c->board, keyq);
     M(c->board, keyq_head);
     M(c->board, keyq_tail);
     M(c->board, key_hold_frames);
     M(c->board, key_gap_frames);
     M(c->board, frame);
-    M(c->board, line);
-    M(c->board, line_begun);
-    M(c->board, frame_start);
+    M(c->board, line_end);
     ok &= gemu_state_add_custom(c->cart, "info", a400_cart_info_save, a400_cart_info_check,
                                 a400_cart_info_load, s);
-    M(c->cart, cart_bank);
-    M(c->cart, cart_enabled);
+    ok &= GEMU_STATE_MEMBER(c->cart, "", &s->cart, bank);
+    ok &= GEMU_STATE_MEMBER(c->cart, "", &s->cart, enabled);
     if (c->axlon) {
         M(c->axlon, axlon_bank);
         ok &= gemu_state_add(c->axlon, "ram", s->axlon_ram, A400_AXLON_BANK_SIZE, A400_AXLON_EXT_BANKS);
@@ -1263,45 +828,35 @@ static void a400_core_free(Atari400State *s) {
 }
 
 /* ── The beam and the 6502 as the machine's executor (stage T3) ─────────────
- * 114 CPU cycles a line, lines_total lines a frame.  A line's start sets
- * VCOUNT's line, raises the VBI on line 248 and ticks POKEY; WSYNC holds
- * the CPU to the line's end; after the last line ANTIC paints the frame.
- * Before T3 this was the run loop's own loop, restarted at line 0 after
- * every stop; now it is machine state (line, line_begun, frame_start) and a
- * run carries on where the last one stopped.  The monitor's step goes
- * through the same instruction, so it clocks the beam too (before, it
- * didn't: no VBI, no POKEY ticks while stepping). */
+ * ANTIC has the beam (antic.h): a line begins (its cycles, the VBI's NMI),
+ * the CPU runs to the line's end (WSYNC: straight there), the line ends
+ * (after the last, ANTIC paints the frame).  POKEY is handed the cycles
+ * each instruction took and divides them itself.  The machine keeps only
+ * where in CPU cycles the current line ends.  The monitor's step goes
+ * through the same instruction, so it clocks the beam too. */
 static void a400_line_begin(Atari400State *s) {
-    if (s->line_begun) return;
-    s->line_begun = true;
-    s->antic.scanline = s->line;
-    if (s->line == ANTIC_VBI_LINE) a400_vbi(s);
-    pokey_tick(&s->pokey);
-}
-
-static uint64_t a400_line_end(const Atari400State *s) {
-    return s->frame_start + (uint64_t)(s->line + 1) * ANTIC_CYCLES_PER_LINE;
+    AnticLine l;
+    if (!antic_line_begin(&s->antic, &l)) return;
+    s->line_end += l.cpu_cycles;
+    if (l.nmi) gemu_line_pulse(s->core->nmi);
 }
 
 /* One instruction (or an SIO trap) on the beam; true if it finished the
  * frame. */
 static bool a400_insn(Atari400State *s) {
     a400_line_begin(s);
-    uint64_t end = a400_line_end(s);
-    if (!a400_sio_trap(s)) {
+    uint64_t before = s->cpu.cycle_count;
+    if (!a400_sio_service(s)) {
         a400_irq_update(s);
         mos6502_step(&s->cpu);
-        if (s->wsync) {
-            s->wsync = false;
-            if (s->cpu.cycle_count < end) s->cpu.cycle_count = end;
-        }
+        if (antic_take_wsync(&s->antic) && s->cpu.cycle_count < s->line_end)
+            s->cpu.cycle_count = s->line_end;
     }
-    while (s->cpu.cycle_count >= a400_line_end(s)) {
-        s->line_begun = false;
-        if (++s->line == s->antic.lines_total) {
-            s->line = 0;
-            s->frame_start = s->cpu.cycle_count;
-            antic_render_frame(&s->antic);
+    pokey_run(&s->pokey, (uint32_t)(s->cpu.cycle_count - before));
+    while (s->cpu.cycle_count >= s->line_end) {
+        if (antic_line_end(&s->antic)) {
+            /* a frame starts where the instruction that ended it did */
+            s->line_end = s->cpu.cycle_count;
             s->frame++;
             if (s->core->screen) gemu_screen_frame_begin(s->core->screen);
             return true;
@@ -1391,32 +946,31 @@ Atari400State *atari400_create(const MosConfig *cfg) {
     for (int i = 0; i < cfg->n_roms; i++) {
         uint32_t addr = cfg->roms[i].addr;
         if (!a400_load_file_at(s, cfg->roms[i].path, addr)) {
-            free(s->cart); free(s->axlon_ram); free(s);
+            free(s->axlon_ram); free(s);
             return NULL;
         }
         if (addr >= 0xD800u) have_os = true;
     }
     if (!have_os) {
         fprintf(stderr, "atari400: missing OS ROMs - use -rom roms/a400.zip\n");
-        free(s->cart); free(s->axlon_ram); free(s);
+        free(s->axlon_ram); free(s);
         return NULL;
     }
-    if (cfg->cart_path && !a400_load_cart(s, cfg->cart_path)) {
-        free(s->cart); free(s->axlon_ram); free(s);
+    if (cfg->cart_path && !a400_cart_load(&s->cart, cfg->cart_path)) {
+        free(s->axlon_ram); free(s);
         return NULL;
     }
     /* The 810s at start: D1:, and up to D8: with -device atari810 given
      * more than once or a disk for a later drive (the setup's atari_drives) */
-    int n_drives = !cfg->atari810 ? 0 : cfg->atari_drives > 0 ? cfg->atari_drives : 1;
+    a400_sio_init(&s->sio, !cfg->atari810 ? 0 : cfg->atari_drives > 0 ? cfg->atari_drives : 1);
+    const char *disk_paths[MOS_ATARI_MAX_DRIVES];
     for (int u = 0; u < MOS_ATARI_MAX_DRIVES; u++) {
-        A400Drive *dr = &s->drive[u];
-        dr->s = s;
-        dr->unit = u + 1;
-        dr->present = u < n_drives;
-        if (dr->present && cfg->atari_disk[u].path &&
-            !a400_drive_load(dr, cfg->atari_disk[u].path,
-                             cfg->atari_disk[u].readonly, cfg->atari_disk[u].snapshot)) {
-            a400_drives_free(s); free(s->cart); free(s->axlon_ram); free(s);
+        A400Drive *dr = &s->sio.drive[u];
+        disk_paths[u] = cfg->atari_disk[u].path;
+        if (dr->present && disk_paths[u] &&
+            !a400_drive_load(dr, disk_paths[u], cfg->atari_disk[u].readonly,
+                             cfg->atari_disk[u].snapshot)) {
+            a400_sio_free(&s->sio); a400_cart_eject(&s->cart); free(s->axlon_ram); free(s);
             return NULL;
         }
     }
@@ -1433,7 +987,8 @@ Atari400State *atari400_create(const MosConfig *cfg) {
 
     s->monitor = gemu_monitor_create();
     if (!s->monitor) {
-        a400_drives_free(s); free(s->cart); free(s->axlon_ram); free(s); return NULL;
+        a400_sio_free(&s->sio); a400_cart_eject(&s->cart); free(s->axlon_ram); free(s);
+        return NULL;
     }
     gemu_monitor_set_cpu_state_cb(s->monitor, a400_cpu_state, s);
     gemu_monitor_set_screendump_cb(s->monitor, a400_screendump, s);
@@ -1442,38 +997,12 @@ Atari400State *atari400_create(const MosConfig *cfg) {
         .read = a400_mon_read, .write = a400_mon_write, .ud = s,
         .addr_bits = 16, .big_endian = false });
 
-    /* The SIO bus's drive bays d1-d8 (device_add atari810,bus=d5; Blocks >
-     * Add drive...), each with its drive's media slot, by -drive's names
-     * (floppy0 is D1:; the menus leave out an empty bay's) */
-    static const char *const bay_names[MOS_ATARI_MAX_DRIVES] = {
-        "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8",
-    };
-    static const char *const bay_labels[MOS_ATARI_MAX_DRIVES] = {
-        "D1:", "D2:", "D3:", "D4:", "D5:", "D6:", "D7:", "D8:",
-    };
-    static const char *const bay_devs[] = { "atari810", NULL };
-    for (int u = 0; u < MOS_ATARI_MAX_DRIVES; u++) {
-        GemuInputPort bay = {
-            .name = bay_names[u], .label = bay_labels[u], .drivers = bay_devs,
-            .ud = s, .arg = u, .plug = a400_bay_plug,
-            .storage = true, .media = a400_floppy_name(&s->drive[u]),
-        };
-        snprintf(bay.driver, sizeof bay.driver, "%s", s->drive[u].present ? "atari810" : "");
-        gemu_monitor_register_input_port(s->monitor, &bay);
-        GemuMediaDevice floppy_dev = {
-            .name = a400_floppy_name(&s->drive[u]), .kind = "atari810", .ud = &s->drive[u],
-            .change = a400_floppy_change, .eject = a400_floppy_eject,
-            .status = a400_floppy_status,
-        };
-        if (s->drive[u].data && cfg->atari_disk[u].path)
-            snprintf(floppy_dev.file, sizeof(floppy_dev.file), "%s", cfg->atari_disk[u].path);
-        gemu_monitor_register_media(s->monitor, &floppy_dev);
-    }
+    a400_sio_register(&s->sio, s->monitor, disk_paths);
 
     GemuMediaDevice cart_dev = {
         .name = "cartridge", .kind = "cartridge", .ud = s,
-        .change = a400_cart_change, .eject = a400_cart_eject,
-        .status = a400_cart_status,
+        .change = a400_cart_media_change, .eject = a400_cart_media_eject,
+        .status = a400_cart_media_status,
     };
     if (cfg->cart_path)
         snprintf(cart_dev.file, sizeof(cart_dev.file), "%s", cfg->cart_path);
@@ -1499,7 +1028,6 @@ Atari400State *atari400_create(const MosConfig *cfg) {
         return NULL;
     }
     a400_reset(s);
-    s->frame_start = s->cpu.cycle_count;   /* frame 0 begins after the reset */
     return s;
 }
 
@@ -1508,8 +1036,8 @@ void atari400_destroy(Atari400State *s) {
     a400_core_free(s);
     gemu_monitor_destroy(s->monitor);
     gemu_display_destroy(s->display);
-    a400_drives_free(s);
-    free(s->cart);
+    a400_sio_free(&s->sio);
+    a400_cart_eject(&s->cart);
     free(s->axlon_ram);
     free(s);
 }
