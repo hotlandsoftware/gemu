@@ -350,6 +350,13 @@ static GemuDisplay *create_backend(GemuDisplayType type,
         return create ? create(cfg) : NULL;
     }
 #endif
+#ifdef GEMU_QT6
+    case GEMU_DISPLAY_QT6: {
+        GemuDisplay *(*create)(const GemuDisplayConfig *) =
+            GEMU_MODULE_FN("qt6", gemu_display_qt6_create);
+        return create ? create(cfg) : NULL;
+    }
+#endif
     case GEMU_DISPLAY_CURSES: {
 #ifndef _WIN32
         /* Default: built-in ANSI truecolor half-block renderer (pixterm
@@ -394,6 +401,15 @@ bool gemu_display_available(GemuDisplayType type) {
 #ifdef GEMU_GTK
     {
         bool (*available)(void) = GEMU_MODULE_FN("gtk", gemu_display_gtk_available);
+        return available && available();
+    }
+#else
+        return false;
+#endif
+    case GEMU_DISPLAY_QT6:
+#ifdef GEMU_QT6
+    {
+        bool (*available)(void) = GEMU_MODULE_FN("qt6", gemu_display_qt6_available);
         return available && available();
     }
 #else

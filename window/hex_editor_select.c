@@ -20,6 +20,7 @@ struct HexEditor {
  * --enable-modules, SDL's in "sdl-mos" (Linux; gemu/module.h); only called
  * once its create worked. */
 #define HE_FN_gtk(f)   GEMU_MODULE_FN("gtk-mos", f)
+#define HE_FN_qt6(f)   GEMU_MODULE_FN("qt6-mos", f)
 #define HE_FN_win32(f) (&f)
 #define HE_FN_sdl(f)   GEMU_SDL_FN("sdl-mos", f)
 #define HE_FN(prefix, f) HE_FN_##prefix(f)
@@ -45,6 +46,9 @@ struct HexEditor {
 #ifdef GEMU_GTK
 WRAP(gtk, HexEditorGtk)
 #endif
+#ifdef GEMU_QT6
+WRAP(qt6, HexEditorQt6)
+#endif
 #ifdef _WIN32
 WRAP(win32, HexEditorWin32)
 #else
@@ -59,6 +63,13 @@ HexEditor *hex_editor_create(GemuDisplayType display, const HexRegion *regions, 
         HexEditorGtk *(*create)(const HexRegion *, int) = HE_FN(gtk, hex_editor_gtk_create);
         he->impl = create ? create(regions, n_regions) : NULL;
         BIND(he, gtk);
+    }
+#endif
+#ifdef GEMU_QT6
+    if (display == GEMU_DISPLAY_QT6) {
+        HexEditorQt6 *(*create)(const HexRegion *, int) = HE_FN(qt6, hex_editor_qt6_create);
+        he->impl = create ? create(regions, n_regions) : NULL;
+        BIND(he, qt6);
     }
 #endif
     if (gemu_display_is_sdl(display) || display == GEMU_DISPLAY_WIN32) {

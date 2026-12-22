@@ -8,6 +8,7 @@ typedef enum {
     GEMU_DISPLAY_NONE,
     GEMU_DISPLAY_WIN32,     /* Windows: the native window (gemu_display_win32.c) */
     GEMU_DISPLAY_MAC,       /* macOS: SDL's window with the native menu bar (gemu_menubar_mac.m) */
+    GEMU_DISPLAY_QT6,       /* Qt 6's window (gemu_display_qt6.cpp; configure --enable-qt6) */
 } GemuDisplayType;
 
 /* An SDL window: the tool windows that go with it are SDL's too. */

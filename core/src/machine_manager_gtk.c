@@ -1263,6 +1263,9 @@ static GtkWidget *page_general(Manager *mg) {
     combo_add(disp, "default", "Machine default");
     combo_add(disp, "sdl", "SDL window");
     combo_add(disp, "gtk", "GTK window");
+#ifdef GEMU_QT6
+    combo_add(disp, "qt6", "Qt window");
+#endif
     combo_add(disp, "none", "None (headless)");
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp), vm->display ? vm->display : "default");
     g_signal_connect(disp, "changed", G_CALLBACK(on_display), mg);
@@ -3159,6 +3162,7 @@ static const char *display_name(const char *d) {
     if (!d) return "Machine default";
     if (strcmp(d, "sdl") == 0) return "SDL window";
     if (strcmp(d, "gtk") == 0) return "GTK window";
+    if (strcmp(d, "qt6") == 0) return "Qt window";
     if (strcmp(d, "none") == 0) return "None (headless)";
     return d;
 }

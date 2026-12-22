@@ -24,6 +24,7 @@ typedef struct { GemuDisplayType type; const char *name; const char *desc; } Dis
 static const DispEntry display_table[] = {
     { GEMU_DISPLAY_SDL,    "sdl",    "SDL2 windowed display (hardware-accelerated)" },
     { GEMU_DISPLAY_GTK,    "gtk",    "GTK3 windowed display" },
+    { GEMU_DISPLAY_QT6,    "qt6",    "Qt 6 windowed display" },
     { GEMU_DISPLAY_CURSES, "curses", "ncurses terminal (half-block Unicode characters)" },
     { GEMU_DISPLAY_NONE,   "none",   "Headless (no display)" },
 #ifdef _WIN32
@@ -301,7 +302,8 @@ static void list_devices(const char *kind, const GemuDevDesc *devs, int n) {
 }
 
 /* The display a machine gets without -display: GTK in a GTK build (where
- * the family takes it), else the platform's own window. */
+ * the family takes it), else Qt 6 in a Qt build, else the platform's own
+ * window. */
 static GemuDisplayType default_display(unsigned mask) {
 #ifdef GEMU_GTK
     /* (with --enable-modules, only once GTK's module is installed) */
@@ -311,9 +313,16 @@ static GemuDisplayType default_display(unsigned mask) {
 #  endif
        )
         return GEMU_DISPLAY_GTK;
-#else
-    (void)mask;
 #endif
+#ifdef GEMU_QT6
+    if ((mask & GEMU_DISP_F(GEMU_DISPLAY_QT6))
+#  ifdef GEMU_MODULES
+        && gemu_module_load("qt6", false)
+#  endif
+       )
+        return GEMU_DISPLAY_QT6;
+#endif
+    (void)mask;
     return gemu_display_default_window();
 }
 
@@ -334,7 +343,7 @@ static GemuDisplayType usable_display(GemuDisplayType type, unsigned mask) {
     (void)mask;
     while (!gemu_display_available(type)) {
         GemuDisplayType next = GEMU_DISPLAY_NONE;
-        if (type == GEMU_DISPLAY_GTK)
+        if (type == GEMU_DISPLAY_GTK || type == GEMU_DISPLAY_QT6)
             next = gemu_display_default_window();
 #ifdef _WIN32
         else if (type == GEMU_DISPLAY_SDL)
@@ -343,6 +352,8 @@ static GemuDisplayType usable_display(GemuDisplayType type, unsigned mask) {
         else if (type == GEMU_DISPLAY_SDL) {
             if ((mask & GEMU_DISP_F(GEMU_DISPLAY_GTK)) && gemu_display_available(GEMU_DISPLAY_GTK))
                 next = GEMU_DISPLAY_GTK;
+            else if ((mask & GEMU_DISP_F(GEMU_DISPLAY_QT6)) && gemu_display_available(GEMU_DISPLAY_QT6))
+                next = GEMU_DISPLAY_QT6;
             else if (mask & GEMU_DISP_F(GEMU_DISPLAY_CURSES))
                 next = GEMU_DISPLAY_CURSES;
         }
@@ -359,6 +370,9 @@ static GemuDisplayType usable_display(GemuDisplayType type, unsigned mask) {
 static const char *display_module(GemuDisplayType type) {
 #if defined(GEMU_MODULES) && defined(GEMU_GTK)
     if (type == GEMU_DISPLAY_GTK) return "gtk";
+#endif
+#if defined(GEMU_MODULES) && defined(GEMU_QT6)
+    if (type == GEMU_DISPLAY_QT6) return "qt6";
 #endif
 #ifdef GEMU_SDL_MODULE
     if (type == GEMU_DISPLAY_SDL) return "sdl";
@@ -396,6 +410,9 @@ void gemu_list_displays(void) {
     unsigned mask = GEMU_DISP_F(GEMU_DISPLAY_SDL) | GEMU_DISP_F(GEMU_DISPLAY_NONE);
 #ifdef GEMU_GTK
     mask |= GEMU_DISP_F(GEMU_DISPLAY_GTK);
+#endif
+#ifdef GEMU_QT6
+    mask |= GEMU_DISP_F(GEMU_DISPLAY_QT6);
 #endif
 #ifndef GEMU_NO_CURSES
     mask |= GEMU_DISP_F(GEMU_DISPLAY_CURSES);
@@ -735,6 +752,7 @@ bool gemu_args_parse(int argc, char **argv,
                 size_t len = opts ? (size_t)(opts - opt) : strlen(opt);
                 bool menubar_display = gemu_display_is_sdl(out->display_type) ||
                                        out->display_type == GEMU_DISPLAY_GTK ||
+                                       out->display_type == GEMU_DISPLAY_QT6 ||
                                        out->display_type == GEMU_DISPLAY_WIN32;
                 if (menubar_display && len == 16 && strncmp(opt, "show-menubar=off", 16) == 0) {
                     gemu_display_set_show_menubar(false);

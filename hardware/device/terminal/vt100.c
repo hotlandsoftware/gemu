@@ -1112,9 +1112,10 @@ static void sdl_poll_events(Vt100State *t) {
 }
 
 static bool sdl_create(Vt100State *t, const char *title, GemuDisplayType dtype) {
-    /* In GTK mode the frame cadence is driven by GLib; SDL VSync would
-     * fight GLib's timing and break the cursor blink accumulator. */
-    bool use_vsync = (dtype != GEMU_DISPLAY_GTK);
+    /* In GTK (or Qt) mode the frame cadence is driven by the toolkit; SDL
+     * VSync would fight its timing and break the cursor blink accumulator. */
+    bool toolkit = dtype == GEMU_DISPLAY_GTK || dtype == GEMU_DISPLAY_QT6;
+    bool use_vsync = !toolkit;
 
     /* Ensure SDL video subsystem is up */
     if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
@@ -1161,7 +1162,7 @@ static bool sdl_create(Vt100State *t, const char *title, GemuDisplayType dtype) 
      * In GTK mode use software rendering: the accelerated renderer uses OpenGL,
      * and every SDL_RenderPresent triggers glXSwapBuffers which causes the
      * compositor to re-composite all windows - making the GTK menu bar flicker. */
-    Uint32 rflags = (dtype == GEMU_DISPLAY_GTK)
+    Uint32 rflags = toolkit
                     ? SDL_RENDERER_SOFTWARE
                     : (SDL_RENDERER_ACCELERATED | (use_vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
     t->renderer = SDL_CreateRenderer(t->window, -1, rflags);

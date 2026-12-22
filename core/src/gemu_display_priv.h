@@ -149,6 +149,11 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg);
 #ifdef GEMU_GTK
 GemuDisplay *gemu_display_gtk_create (const GemuDisplayConfig *cfg);
 #endif
+#ifdef GEMU_QT6
+/* Qt 6's window (gemu_display_qt6.cpp; the "qt6" module with --enable-modules) */
+GemuDisplay *gemu_display_qt6_create (const GemuDisplayConfig *cfg);
+bool gemu_display_qt6_available(void);
+#endif
 #ifdef HAVE_CACA
 GemuDisplay *gemu_display_caca_create(const GemuDisplayConfig *cfg);
 #endif

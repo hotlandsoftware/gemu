@@ -10,9 +10,11 @@ Options:
   --target-list=LIST   comma-separated families to include (default: all)
                        valid families: chip8, engine, ia64, mitsu, mos, other, rca, x86, z80
   --enable-gtk         build GTK3 UI (default: no)
-  --enable-modules     build the GTK UI, (not macOS) the SDL one and
-                       libcaca's terminal as run-time modules
-                       (gemu-module-gtk*.so, -sdl*.so, -curses.so in
+  --enable-qt6         build the Qt 6 UI, -display qt6 (Linux, the BSDs;
+                       default: no)
+  --enable-modules     build the GTK UI, the Qt 6 one, (not macOS) the SDL
+                       one and libcaca's terminal as run-time modules
+                       (gemu-module-gtk*.so, -qt6*.so, -sdl*.so, -curses.so in
                        BINDIR/modules) instead of into the programs: the programs then
                        start without GTK, SDL or libcaca installed, and each
                        works once its module is there (default: no; see
@@ -32,6 +34,7 @@ Options:
                        NT, and Win32s) rather than msvcrt.dll, with 8.3
                        names, in BINDIR/crtdll (needs --nosse-runtime)
   --cc=CC              C compiler (default: gcc)
+  --cxx=CXX            C++ compiler, for the Qt 6 UI (default: CC's, g++ for gcc)
   --extra-cflags=F     append extra compiler flags
   --extra-ldflags=F    append extra linker flags
   --debug              build with -O0 -g instead of -O2
@@ -112,6 +115,14 @@ CORE_SRC_GTK = [
     'core/src/gtk_menu.c', 'core/src/video_gtk.c', 'core/src/netplay_dialog_gtk.c',
     'core/src/input_dialog_gtk.c',
     'core/src/machine_manager_gtk.c',
+]
+
+# C++: the Qt 6 UI (-display qt6), as CORE_SRC_GTK is GTK's
+CORE_SRC_QT6 = [
+    'core/src/gemu_display_qt6.cpp',
+    'core/src/qt6_menu.cpp', 'core/src/video_qt6.cpp',
+    'core/src/input_dialog_qt6.cpp', 'core/src/netplay_dialog_qt6.cpp',
+    'core/src/machine_manager_qt6.cpp',
 ]
 
 # GEMU's 86Box layer (compat/86box) and its ports of 86Box v6.0 drivers
@@ -331,6 +342,11 @@ FAMILY_SRC_SDL = {
 FAMILY_SRC_GTK = {
     'mos': ['window/hex_editor_gtk.c', 'window/cheat_dialog_gtk.c',
             'window/nes_pin_window_gtk.c'],
+}
+
+FAMILY_SRC_QT6 = {
+    'mos': ['window/hex_editor_qt6.cpp', 'window/cheat_dialog_qt6.cpp',
+            'window/nes_pin_window_qt6.cpp'],
 }
 
 FAMILY_SRC_ALSA = {
@@ -1077,6 +1093,8 @@ def main():
     p.add_argument('--target-list', default=','.join(FAMILY_SRC))
     p.add_argument('--enable-gtk',    dest='gtk',  action='store_true',  default=False)
     p.add_argument('--disable-gtk',   dest='gtk',  action='store_false')
+    p.add_argument('--enable-qt6',    dest='qt6',  action='store_true',  default=False)
+    p.add_argument('--disable-qt6',   dest='qt6',  action='store_false')
     p.add_argument('--enable-modules',  dest='modules', action='store_true', default=False)
     p.add_argument('--disable-modules', dest='modules', action='store_false')
     p.add_argument('--enable-sdl',    dest='sdl',  action='store_true',  default=True)
@@ -1091,6 +1109,7 @@ def main():
     p.add_argument('--enable-crtdll', dest='crtdll', action='store_true', default=False)
     p.add_argument('--debug',         action='store_true', default=False)
     p.add_argument('--cc',            default=os.environ.get('CC', 'gcc'))
+    p.add_argument('--cxx',           default=os.environ.get('CXX', ''))
     p.add_argument('--extra-cflags',  default=os.environ.get('CFLAGS', ''))
     p.add_argument('--extra-ldflags', default=os.environ.get('LDFLAGS', ''))
     p.add_argument('--build-dir',     default='build')
@@ -1220,6 +1239,35 @@ def main():
             else:
                 print('  (epoxy not found - building without GTK)')
                 want_gtk = False
+
+    # The Qt 6 UI (C++): Qt Widgets and its OpenGL widget, with a C++
+    # compiler that goes with --cc
+    qt6_cflags = qt6_libs = []
+    want_qt6 = args.qt6
+    if want_qt6 and (on_windows or on_mac):
+        print('  (--enable-qt6: Linux and the BSDs only - building without Qt 6)')
+        want_qt6 = False
+    if want_qt6:
+        if not args.cxx:
+            cc_base = os.path.basename(args.cc)
+            if cc_base.endswith('gcc'):
+                args.cxx = args.cc[:-3] + 'g++'
+            elif 'clang' in cc_base:
+                args.cxx = args.cc.replace('clang', 'clang++', 1)
+            else:
+                args.cxx = 'c++'
+        qt_mods = 'Qt6Widgets Qt6OpenGLWidgets Qt6OpenGL Qt6Gui Qt6Core'   # (one list)
+        cf = pkg(qt_mods, '--cflags', *pkg_flags)
+        lf = pkg(qt_mods, '--libs', *pkg_flags)
+        if not check('Qt 6 (Widgets, OpenGLWidgets)', lf):
+            print('  (Qt 6 not found - building without Qt 6)')
+            want_qt6 = False
+        elif not check(f'C++ compiler ({args.cxx})', shutil.which(args.cxx)):
+            print(f'  ({args.cxx} not found - building without Qt 6; try --cxx=)')
+            want_qt6 = False
+        else:
+            qt6_cflags = cf or []
+            qt6_libs   = lf + ['-lstdc++']
 
     have_ttf  = False
     ttf_cflags = []
@@ -1400,13 +1448,14 @@ def main():
 
     # --enable-modules: the GTK UI, and off macOS the SDL one, as
     # gemu-module-*.so (core/include/gemu/module.h)
-    use_modules = args.modules and not on_windows and (want_gtk or have_caca or not on_mac)
+    use_modules = args.modules and not on_windows and (want_gtk or want_qt6 or have_caca or not on_mac)
     if args.modules and not use_modules:
         print('  (--enable-modules: only on Linux, the BSDs or (with GTK or libcaca) macOS - ignored)')
     use_sdl_module = use_modules and not on_mac
 
     defs_list = [f'HAVE_{t.upper()}' for t in targets]
     if want_gtk:   defs_list.append('GEMU_GTK')
+    if want_qt6:   defs_list.append('GEMU_QT6')
     if use_modules: defs_list.append('GEMU_MODULES')
     if use_sdl_module: defs_list.append('GEMU_SDL_MODULE')
     if on_windows: defs_list.append('GEMU_NO_CURSES')
@@ -1457,6 +1506,8 @@ def main():
     if have_slirp:     ld_parts += slirp_libs
     if want_gtk and not use_modules:
         ld_parts += gtk_libs + epoxy_libs
+    if want_qt6 and not use_modules:
+        ld_parts += qt6_libs
     if use_modules and not on_mac:
         ld_parts += ['-ldl']        # dlopen (in libc itself from glibc 2.34)
     if have_alsa: ld_parts += alsa_libs   # audio_out.c's fallback; NES MIDI
@@ -1562,6 +1613,9 @@ def main():
         if want_gtk and not use_modules:
             for src in CORE_SRC_GTK:
                 add(src)
+        if want_qt6 and not use_modules:
+            for src in CORE_SRC_QT6:
+                add(src)
 
         for tname in fams:
             for src in FAMILY_SRC[tname]:
@@ -1571,6 +1625,9 @@ def main():
                     add(src)
             if want_gtk and not use_modules:
                 for src in FAMILY_SRC_GTK.get(tname, []):
+                    add(src)
+            if want_qt6 and not use_modules:
+                for src in FAMILY_SRC_QT6.get(tname, []):
                     add(src)
             if have_alsa:
                 for src in FAMILY_SRC_ALSA.get(tname, []):
@@ -1597,6 +1654,23 @@ def main():
 
     # ── Write build.ninja ─────────────────────────────────────────────────────
 
+    def compile_lines(src, obj, cflags):
+        """The ninja build statement for one source: C, Objective-C (ARC) or
+        C++ (the Qt 6 UI: cflags in C++ terms, with Qt's)"""
+        if src.endswith('.cpp'):
+            cxxflags = (cflags.replace('$CFLAGS_BASE', '$CXXFLAGS_BASE')
+                              .replace('$CFLAGS_MODULE', '$CXXFLAGS_MODULE'))
+            return [f'build {obj}: cxx {src}',
+                    f'  CXXFLAGS = {cxxflags} {" ".join(qt6_cflags)}']
+        arc = ' -fobjc-arc' if src.endswith('.m') else ''
+        return [f'build {obj}: cc {src}', f'  CFLAGS = {cflags}{arc}']
+
+    # C++ (the Qt 6 UI): the same warnings and optimisation, C++17, and
+    # position-independent code (Qt's headers insist on it) - without LTO,
+    # which would compile it again with the C objects' (non-PIC) code model
+    # and leave copy relocations against Qt's protected symbols
+    cxx_base = base_cflags.replace('-std=gnu11', '-std=c++17').replace(' -flto', '') + ' -fPIC -fno-lto'
+
     lines = [
         f'# Auto-generated by ./configure {orig_args}',
         f'# Do not edit - re-run ./configure to update.',
@@ -1604,10 +1678,13 @@ def main():
         f'ninja_required_version = 1.3',
         f'',
         f'CC          = {args.cc}',
+        f'CXX         = {args.cxx or "c++"}',
         f'CFLAGS_BASE = {base_cflags}',
         # run-time modules: position-independent, without LTO (their own
         # calls into the program are the export list's, gemu/module.h)
         f'CFLAGS_MODULE = {base_cflags.replace(" -flto", "")} -fPIC',
+        f'CXXFLAGS_BASE = {cxx_base}',
+        f'CXXFLAGS_MODULE = {cxx_base.replace(" -flto", "")}',
         f'',
         '# Compile a C file; deps tracked via GCC depfile.',
         'rule cc',
@@ -1615,6 +1692,13 @@ def main():
         '  depfile = $out.d',
         '  deps    = gcc',
         '  description = CC $in',
+        '',
+        '# Compile a C++ file (the Qt 6 UI).',
+        'rule cxx',
+        '  command = $CXX $CXXFLAGS -MD -MF $out.d -c -o $out $in',
+        '  depfile = $out.d',
+        '  deps    = gcc',
+        '  description = CXX $in',
         '',
         '# Link object files into a binary.',
         'rule link',
@@ -1633,10 +1717,8 @@ def main():
 
     all_objs = []
     for src in srcs:
-        obj = f'{build_dir}/{src[:-2]}.o'
-        lines.append(f'build {obj}: cc {src}')
-        arc = ' -fobjc-arc' if src.endswith('.m') else ''
-        lines.append(f'  CFLAGS = {unified_cflags}{arc}')
+        obj = f'{build_dir}/{src.rsplit(".", 1)[0]}.o'
+        lines += compile_lines(src, obj, unified_cflags)
         all_objs.append(obj)
     # the device type registry: the types whose sources are linked
     dev_types = device_types(DEVICE_TYPE_XML)
@@ -1704,7 +1786,8 @@ def main():
     exe_sfx = '.exe' if cross_windows or on_windows else ''
     TABLE_SRC = ({'src/main.c', 'hardware/romdb.c', 'core/src/gemu_display_menu.c'}
                  | {f'src/{f}_setup.c' for f in FAMILY_SRC})
-    MANAGER_SRC = {'core/src/machine_manager_gtk.c', 'core/src/machine_manager_mac.m'}
+    MANAGER_SRC = {'core/src/machine_manager_gtk.c', 'core/src/machine_manager_mac.m',
+                   'core/src/machine_manager_qt6.cpp'}
     fam_def_re = r' -DHAVE_(?:' + '|'.join(f.upper() for f in FAMILY_SRC) + r')(?=\s|$)'
     gen_inc_re = r'-I' + re.escape(build_dir) + r'(?=\s|$)'
 
@@ -1731,9 +1814,7 @@ def main():
     def cc(src, obj, cflags):
         if obj not in emitted:
             emitted.add(obj)
-            arc = ' -fobjc-arc' if src.endswith('.m') else ''
-            lines.append(f'build {obj}: cc {src}')
-            lines.append(f'  CFLAGS = {cflags}{arc}')
+            lines.extend(compile_lines(src, obj, cflags))
         return obj
 
     def programs(objdir, extra_cflags, link_flags, out_dir, core_name, launcher_name):
@@ -1789,6 +1870,13 @@ def main():
             for fam in targets:
                 if FAMILY_SRC_GTK.get(fam):
                     mods[f'gtk-{fam}'] = (FAMILY_SRC_GTK[fam], gtk_ld)
+        if want_qt6:
+            mods['qt6'] = ([x for x in CORE_SRC_QT6 if x not in MANAGER_SRC], qt6_libs)
+            if any(x in MANAGER_SRC for x in CORE_SRC_QT6):
+                mods['qt6-manager'] = ([x for x in CORE_SRC_QT6 if x in MANAGER_SRC], qt6_libs)
+            for fam in targets:
+                if FAMILY_SRC_QT6.get(fam):
+                    mods[f'qt6-{fam}'] = (FAMILY_SRC_QT6[fam], qt6_libs)
         if have_caca:
             mods['curses'] = (CORE_SRC_CACA, caca_libs)
         if use_sdl_module:
@@ -2036,6 +2124,8 @@ def main():
     print(f'  -netdev user: {"yes (libslirp)" if have_slirp else "no"}')
     print(f'  GTK 3     : {"yes" if want_gtk else "no"}'
           + (' (as run-time modules)' if want_gtk and use_modules else ''))
+    print(f'  Qt 6      : {"yes (" + args.cxx + ")" if want_qt6 else "no"}'
+          + (' (as run-time modules)' if want_qt6 and use_modules else ''))
     if use_sdl_module:
         print('  SDL 2     : as run-time modules (the programs load libSDL2 when it\'s there)')
     if use_modules:

@@ -66,6 +66,9 @@ static const GemuArgsDef def = {
 #ifdef GEMU_GTK
                   | GEMU_DISP_F(GEMU_DISPLAY_GTK)
 #endif
+#ifdef GEMU_QT6
+                  | GEMU_DISP_F(GEMU_DISPLAY_QT6)
+#endif
     ,
     .block_devices    = true,
     .block_default_if = GEMU_DRIVE_IF_IDE,

@@ -333,3 +333,8 @@ void gemu_display_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg);
  * "gtk" module with --enable-modules): true for Yes.  For a GTK display. */
 bool gemu_gtk_ask_yes_no(const char *title, const char *question);
 #endif
+#ifdef GEMU_QT6
+/* The same in a Qt message box (gemu_display_qt6.cpp, the "qt6" module).
+ * For a Qt 6 display. */
+bool gemu_qt6_ask_yes_no(const char *title, const char *question);
+#endif

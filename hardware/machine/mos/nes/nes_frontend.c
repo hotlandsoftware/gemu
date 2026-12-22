@@ -283,9 +283,14 @@ static bool nes_battery_prompt(const NesState *s) {
         bool (*ask)(const char *, const char *) = GEMU_MODULE_FN("gtk", gemu_gtk_ask_yes_no);
         if (ask) return ask(title, question);
     }
-#else
-    (void)s;
 #endif
+#ifdef GEMU_QT6
+    if (s->cfg->display_type == GEMU_DISPLAY_QT6) {
+        bool (*ask)(const char *, const char *) = GEMU_MODULE_FN("qt6", gemu_qt6_ask_yes_no);
+        if (ask) return ask(title, question);
+    }
+#endif
+    (void)s;
     SDL_MessageBoxButtonData buttons[] = {
         { SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes" },
         { SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "No"  },
@@ -1005,6 +1010,12 @@ NesState *nes_create(const MosConfig *cfg) {
                 if (create) g_cheat_dialog = create(&g_cheats);
             }
 #endif
+#ifdef GEMU_QT6
+            if (cfg->display_type == GEMU_DISPLAY_QT6) {
+                CheatDialog *(*create)(NesCheats *) = GEMU_MODULE_FN("qt6-mos", cheat_dialog_qt6_create);
+                if (create) g_cheat_dialog = create(&g_cheats);
+            }
+#endif
 #ifdef _WIN32
             if (gemu_display_type(g_display) == GEMU_DISPLAY_WIN32)
                 g_cheat_dialog = cheat_dialog_win32_create(&g_cheats);
@@ -1020,6 +1031,12 @@ NesState *nes_create(const MosConfig *cfg) {
 #ifdef GEMU_GTK
             if (cfg->display_type == GEMU_DISPLAY_GTK) {
                 NesPinWindow *(*create)(NesPins *) = GEMU_MODULE_FN("gtk-mos", nes_pin_window_gtk_create);
+                if (create) g_pin_window = create(&s->pins);
+            }
+#endif
+#ifdef GEMU_QT6
+            if (cfg->display_type == GEMU_DISPLAY_QT6) {
+                NesPinWindow *(*create)(NesPins *) = GEMU_MODULE_FN("qt6-mos", nes_pin_window_qt6_create);
                 if (create) g_pin_window = create(&s->pins);
             }
 #endif

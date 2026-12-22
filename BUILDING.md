@@ -6,19 +6,29 @@ Install the required dependencies first:
 ```
 sudo apt-get install gcc make ninja-build python3 libsdl2-dev libsdl2-ttf-dev libncurses-dev libssl-dev
 ```
-Optional: `libzip-dev` (`-rom FILE.zip`), `libsdl2-image-dev` (window icon), `libgtk-3-dev libepoxy-dev` (`--enable-gtk`), `libcaca-dev` (`-display curses` fallback), `libasound2-dev` (ALSA MIDI out).
+Optional: `libzip-dev` (`-rom FILE.zip`), `libsdl2-image-dev` (window icon), `libgtk-3-dev libepoxy-dev` (`--enable-gtk`), `qt6-base-dev` (`--enable-qt6`), `libcaca-dev` (`-display curses` fallback), `libasound2-dev` (ALSA MIDI out).
 
 **Arch Linux**
 ```
 sudo pacman -S --needed base-devel ninja python sdl2 sdl2_ttf ncurses openssl
 ```
-Optional: `libzip`, `sdl2_image`, `gtk3 libepoxy`, `libcaca`, `alsa-lib`.
+Optional: `libzip`, `sdl2_image`, `gtk3 libepoxy`, `qt6-base`, `libcaca`, `alsa-lib`.
 
 Then configure and build:
 ```
 python configure && ninja -j$(nproc)
 python configure --enable-gtk && ninja -j$(nproc) # for GTK support
+python configure --enable-qt6 && ninja -j$(nproc) # for Qt 6 support
 ```
+
+`--enable-qt6` adds `-display qt6`: the same window and menus as `-display gtk`, made with Qt 6 Widgets (it needs a C++17 compiler: `g++` beside `gcc`, or `--cxx=`). With both `--enable-gtk` and `--enable-qt6`, GTK is the default display; with only Qt 6, `qt6` is. Add `--enable-modules` to build each toolkit as a run-time module (`gemu-module-qt6.so` ...), so gemu still starts on a system without Qt or GTK. `gemu` with no arguments opens the Machine Manager (GTK's when built, else Qt's); `gemu -display qt6` or `gemu -display gtk` opens that one.
+
+**KaOS**
+```
+sudo pacman -S --needed base-devel ninja python sdl2 sdl2_ttf openssl qt6-base
+python configure --enable-qt6 && ninja -j$(nproc)
+```
+`qt6-wayland` lets it run as a native Wayland window (without it, Qt uses XWayland). `packaging/kaos/PKGBUILD` builds a KaOS package of the Qt 6 build: `makepkg -si` in that folder.
 
 ## The launcher and the cores
 Every machine family is its own program, a *core*: `gemu-core-mos` (NES, Atari, KIM-1 ...), `gemu-core-x86`, `gemu-core-rca`, `gemu-core-chip8`, `gemu-core-z80`, `gemu-core-ia64`, `gemu-core-mitsu`, `gemu-core-other` and `gemu-core-engine`. `gemu` is the launcher: `gemu -M nes ...` runs `gemu-core-mos -M nes ...`, and `gemu -M ?` lists the machines of the cores it finds - beside itself, then on `PATH`. A core can be left out, or installed later, on its own; its machines come and go with it. A core also runs by itself, with the same command line.

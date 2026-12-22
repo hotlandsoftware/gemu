@@ -14,3 +14,8 @@
  * has exited (on macOS the process ends there instead).  prog is argv[0], shown in the command-line preview.
  */
 bool gemu_machine_manager_run(const char *prog);
+
+/* The same in Qt 6 (machine_manager_qt6.cpp; configure --enable-qt6, the
+ * "qt6-manager" module with --enable-modules): what gemu opens when it has
+ * no GTK one (a Qt-only build), or GTK's can't start. */
+bool gemu_machine_manager_qt6_run(const char *prog);

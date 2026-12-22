@@ -70,6 +70,9 @@ static const GemuArgsDef def = {
 #ifdef GEMU_GTK
                   | GEMU_DISP_F(GEMU_DISPLAY_GTK)
 #endif
+#ifdef GEMU_QT6
+                  | GEMU_DISP_F(GEMU_DISPLAY_QT6)
+#endif
 #ifdef HAVE_CACA
                   | GEMU_DISP_F(GEMU_DISPLAY_CURSES)
 #endif
@@ -675,12 +678,14 @@ int mos_setup(int argc, char *argv[]) {
     cfg.no_shutdown   = args.no_shutdown;
 
     /* The generic machine has no picture: no window unless -display asks
-     * for one.  The UM6578's mouse wants the platform's window, not GTK's. */
+     * for one.  The UM6578's mouse wants the platform's window, not GTK's
+     * (nor Qt's). */
     if (cfg.machine == MOS_MACHINE_GENERIC && !args.display_explicit)
         cfg.display_type = GEMU_DISPLAY_NONE;
     if (cfg.machine == MOS_MACHINE_UM6578 && cfg.n_ports > 0 &&
         cfg.ports[0] == NES_DEVICE_MOUSE &&
-        cfg.display_type == GEMU_DISPLAY_GTK && !args.display_explicit)
+        (cfg.display_type == GEMU_DISPLAY_GTK || cfg.display_type == GEMU_DISPLAY_QT6) &&
+        !args.display_explicit)
         cfg.display_type = gemu_display_default_window();
 
     if (cfg.machine == MOS_MACHINE_NES) {
@@ -706,6 +711,7 @@ int mos_setup(int argc, char *argv[]) {
         !cfg.sound_explicit && cfg.sound != MOS_SOUND_NONE) {
         bool has_output = (gemu_display_is_sdl(cfg.display_type) ||
                            cfg.display_type == GEMU_DISPLAY_GTK ||
+                           cfg.display_type == GEMU_DISPLAY_QT6 ||
                            cfg.display_type == GEMU_DISPLAY_WIN32);
         if (!has_output)
             cfg.sound = MOS_SOUND_NONE;

@@ -550,6 +550,12 @@ Zc210State *engine_zc210_create(const EngineConfig *cfg)
             if (create) g_np_dialog = create(g_np);
         }
 #endif
+#ifdef GEMU_QT6
+        if (s->display && cfg->display_type == GEMU_DISPLAY_QT6) {
+            NetplayDialog *(*create)(Netplay *) = GEMU_MODULE_FN("qt6", netplay_dialog_qt6_create);
+            if (create) g_np_dialog = create(g_np);
+        }
+#endif
 #ifdef _WIN32
         if (gemu_display_type(s->display) == GEMU_DISPLAY_WIN32) g_np_dialog = netplay_dialog_win32_create(g_np);
         else

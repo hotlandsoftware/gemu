@@ -4,9 +4,10 @@
  * Name / Code / Address / Value / Compare fields that encode and decode as
  * you type, with Add / Update / Delete.
  *
- * Three implementations: cheat_dialog_sdl.c (drawn with SDL; Linux and
- * Windows), cheat_dialog_gtk.c (GTK builds, used with -display gtk) and
- * cheat_dialog_win32.c (Windows, with -display win32). */
+ * Four implementations: cheat_dialog_sdl.c (drawn with SDL; Linux and
+ * Windows), cheat_dialog_gtk.c (GTK builds, used with -display gtk),
+ * cheat_dialog_qt6.cpp (Qt builds, -display qt6) and cheat_dialog_win32.c
+ * (Windows, with -display win32). */
 #include "nes_cheats.h"
 #include <stdbool.h>
 
@@ -21,6 +22,9 @@ typedef struct CheatDialog {
 CheatDialog *cheat_dialog_sdl_create(NesCheats *cheats);
 #ifdef GEMU_GTK
 CheatDialog *cheat_dialog_gtk_create(NesCheats *cheats);
+#endif
+#ifdef GEMU_QT6
+CheatDialog *cheat_dialog_qt6_create(NesCheats *cheats);
 #endif
 #ifdef _WIN32
 CheatDialog *cheat_dialog_win32_create(NesCheats *cheats);

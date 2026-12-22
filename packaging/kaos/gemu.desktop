@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GEMU
+GenericName=Emulator
+Comment=Emulating everything in existence!
+Exec=gemu
+Icon=gemu
+Terminal=false
+Categories=Game;Emulator;
+Keywords=NES;Atari;IBM;Itanium;CHIP-8;

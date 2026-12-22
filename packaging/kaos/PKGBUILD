@@ -1,0 +1,51 @@
+# Maintainer: Hotland Software
+# KaOS package: the Qt 6 build (-display qt6 and the Qt Machine Manager).
+pkgname=gemu
+pkgver=r368.9652c36
+pkgrel=1
+pkgdesc="Accurate multi-machine emulator (NES, Atari 2600/400, IBM 5150, Itanium, Z80, CHIP-8 and more) with QEMU-compatible options and monitor"
+arch=('x86_64')
+url="https://github.com/hotlandsoftware/gemu"
+license=('GPL-3.0-only')
+depends=(
+    'qt6-base'
+    'sdl2'
+    'sdl2_ttf'
+    'sdl2_image'
+    'openssl'
+    'libzip'
+    'alsa-lib'
+    'libslirp'
+)
+optdepends=('qt6-wayland: native Wayland window (else XWayland)')
+makedepends=('git' 'python' 'ninja' 'pkgconf')
+source=("gemu::git+https://github.com/hotlandsoftware/gemu.git"
+        "gemu.desktop")
+sha256sums=('SKIP'
+            'SKIP')
+
+pkgver() {
+    cd gemu
+    printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+    cd gemu
+    python configure --enable-qt6 --enable-modules --prefix=/usr \
+        --extra-cflags="$CFLAGS $CPPFLAGS" --extra-ldflags="$LDFLAGS"
+    ninja
+}
+
+check() {
+    cd gemu
+    ninja check
+}
+
+package() {
+    cd gemu
+    install -Dm755 -t "$pkgdir/usr/bin" bin/gemu bin/gemu-img bin/gemu-core-*
+    install -Dm755 -t "$pkgdir/usr/lib/gemu" bin/modules/gemu-module-*.so
+    install -Dm644 gemu.png "$pkgdir/usr/share/pixmaps/gemu.png"
+    install -Dm644 "$srcdir/gemu.desktop" "$pkgdir/usr/share/applications/gemu.desktop"
+    install -Dm644 -t "$pkgdir/usr/share/doc/gemu" README.md MACHINES_*.md docs/*.md
+}

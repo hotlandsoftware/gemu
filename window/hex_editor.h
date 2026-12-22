@@ -1,7 +1,8 @@
 #pragma once
-/* Debug > Hex Editor.  Three implementations, chosen by the display in use
+/* Debug > Hex Editor.  Four implementations, chosen by the display in use
  * (hex_editor_select.c), as the Game Genie window chooses its own:
  *   window/hex_editor_gtk.c    GTK, with -display gtk (GTK builds)
+ *   window/hex_editor_qt6.cpp  Qt 6, with -display qt6 (Qt builds)
  *   window/hex_editor_sdl.c    an SDL window, with -display sdl
  *   window/hex_editor_win32.c  native Win32, with -display sdl on Windows
  * Every build compiles the ones its platform can run. */
@@ -63,6 +64,9 @@ void hex_editor_refresh(HexEditor *he);
 
 #ifdef GEMU_GTK
 HEX_EDITOR_IMPL(gtk, HexEditorGtk)
+#endif
+#ifdef GEMU_QT6
+HEX_EDITOR_IMPL(qt6, HexEditorQt6)
 #endif
 #ifdef _WIN32
 HEX_EDITOR_IMPL(win32, HexEditorWin32)

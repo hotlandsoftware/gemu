@@ -17,7 +17,7 @@
 #include "gemu/gemu.h"
 #include "gemu/args.h"
 #include "gemu/cores.h"
-#if defined(GEMU_GTK) || defined(__APPLE__)
+#if defined(GEMU_GTK) || defined(GEMU_QT6) || defined(__APPLE__)
 #include "gemu/machine_manager.h"
 #endif
 #include "gemu/module.h"
@@ -347,13 +347,20 @@ int main(int argc, char *argv[]) {
         if (snd_list) return list_table3("Available sound hardware", soundhws);
         if (disp_list) {
             gemu_list_displays();
-            printf("\nEach machine takes some of these: gemu -M MACHINE -display ? lists its own.\n");
             return 0;
         }
         /* No arguments at all: in a graphical session, the Machine Manager
-         * (it starts machines in their cores) */
+         * (it starts machines in their cores).  "gemu -display gtk" or
+         * "-display qt6" (with nothing else) opens that toolkit's */
+        const char *mgr = argc == 3 && !strcmp(argv[1], "-display") ? argv[2] : NULL;
+#ifdef __APPLE__
+        const char *native_mgr = "mac";
+#else
+        const char *native_mgr = "gtk";
+#endif
+        bool mgr_named = mgr && (!strcmp(mgr, native_mgr) || !strcmp(mgr, "qt6"));
 #if defined(GEMU_GTK) || defined(__APPLE__)
-        if (argc == 1) {
+        if (argc == 1 || (mgr && !strcmp(mgr, native_mgr))) {
 #  if defined(GEMU_MODULES) && !defined(__APPLE__)
             bool (*run)(const char *) = GEMU_MODULE_FN("gtk-manager", gemu_machine_manager_run);
 #  else
@@ -363,6 +370,19 @@ int main(int argc, char *argv[]) {
                 return 0;
         }
 #endif
+#ifdef GEMU_QT6
+        /* Qt's, in a build without GTK (or without its module installed) */
+        if (argc == 1 || (mgr && !strcmp(mgr, "qt6"))) {
+            bool (*run)(const char *) = GEMU_MODULE_FN("qt6-manager", gemu_machine_manager_qt6_run);
+            if (run && run(prog))
+                return 0;
+        }
+#endif
+        if (mgr_named) {
+            fprintf(stderr, "gemu: can't open the %s Machine Manager (not in this build, "
+                            "or no graphical session)\n", mgr);
+            return 1;
+        }
         usage(prog);
         return help ? 0 : 1;
     }

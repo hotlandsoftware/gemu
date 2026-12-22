@@ -2,7 +2,8 @@
 
 Every GEMU window has a menu bar along the top, for every machine. With
 `-display sdl` GEMU draws it itself, in the style of DOSBox-X. With
-`-display gtk` it is a normal GTK menu bar. On macOS the default is
+`-display gtk` it is a normal GTK menu bar, and with `-display qt6` a normal
+Qt 6 menu bar (dialogs and tool windows are Qt's too). On macOS the default is
 `-display mac`: the same window as `sdl`, with its menus in the menu bar at the
 top of the screen and macOS's own file and list dialogs. The menus are never
 part of the emulated picture:

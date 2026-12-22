@@ -73,6 +73,9 @@ static const GemuArgsDef def = {
 #ifdef GEMU_GTK
                   | GEMU_DISP_F(GEMU_DISPLAY_GTK)
 #endif
+#ifdef GEMU_QT6
+                  | GEMU_DISP_F(GEMU_DISPLAY_QT6)
+#endif
     ,
     .extra_help =
         "\nArguments:\n"
