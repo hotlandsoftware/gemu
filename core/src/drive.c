@@ -1,6 +1,7 @@
 /*
- * Block devices: QEMU-compatible -drive parsing, the drive table, and raw
- * image I/O (with snapshot=on copy-on-write in memory).  See gemu/drive.h.
+ * Block devices: QEMU-compatible -drive parsing, the drive table, and image
+ * I/O - raw, or VHD (gemu/vhd.h) - with snapshot=on copy-on-write in
+ * memory.  See gemu/drive.h.
  */
 /* Images bigger than 2 GiB on hosts with a 32-bit off_t (fseeko/ftello). */
 #define _FILE_OFFSET_BITS 64
@@ -14,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "gemu/dev/option.h"
+#include "gemu/vhd.h"
 
 #ifdef _WIN32
 #  include "gemu/win32_file.h"
@@ -44,6 +46,8 @@ struct GemuDrive {
     char           file[512];       /* current medium, "" = empty */
 
     FILE          *f;
+    GemuVhd       *vhd;             /* a VHD image, else NULL (raw) */
+    char           format[8];       /* format= given: "raw", "vpc" or "" (probe) */
     uint64_t       size;
     uint8_t      **snap;            /* snapshot=on: written chunks, else NULL */
     size_t         n_snap;
@@ -78,7 +82,17 @@ void gemu_drive_set_default_if(GemuDriveInterface iface) { default_if = iface; }
 
 /* ── Image files ─────────────────────────────────────────────────────────── */
 
+static bool file_pread(void *f, uint64_t off, void *buf, size_t len) {
+    return gemu_fseek(f, (long long)off, SEEK_SET) == 0 && fread(buf, 1, len, f) == len;
+}
+
+static bool file_pwrite(void *f, uint64_t off, const void *buf, size_t len) {
+    return gemu_fseek(f, (long long)off, SEEK_SET) == 0 && fwrite(buf, 1, len, f) == len;
+}
+
 static void close_medium(GemuDrive *d) {
+    gemu_vhd_close(d->vhd);
+    d->vhd = NULL;
     if (d->f) fclose(d->f);
     d->f = NULL;
     for (size_t i = 0; i < d->n_snap; i++) free(d->snap[i]);
@@ -110,10 +124,10 @@ static bool open_medium(GemuDrive *d, const char *file, char *err, size_t err_le
         return false;
     }
     char magic[4] = {0};
-    if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "QFI\xfb", 4) == 0) {
+    if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "QFI\xfb", 4) == 0 && strcmp(d->format, "raw")) {
         fclose(f);
-        snprintf(err, err_len, "'%s' is a qcow2 image; only raw images are supported "
-                               "(convert with: qemu-img convert -O raw)", file);
+        snprintf(err, err_len, "'%s' is a qcow2 image; only raw and VHD images are supported "
+                               "(convert with: qemu-img convert -O vpc)", file);
         return false;
     }
     if (gemu_fseek(f, 0, SEEK_END) != 0) {
@@ -123,6 +137,20 @@ static bool open_medium(GemuDrive *d, const char *file, char *err, size_t err_le
     }
     d->size = (uint64_t)gemu_ftell(f);
     d->f = f;
+    /* format=raw takes the file as it is; else a VHD is found by its footer */
+    if (strcmp(d->format, "raw")) {
+        GemuVhdIo io = { file_pread, file_pwrite, f };
+        char why[256];
+        int r = gemu_vhd_open(&io, d->size, &d->vhd, why, sizeof why);
+        if (r < 0 || (r == 0 && !strcmp(d->format, "vpc"))) {
+            d->f = NULL;
+            fclose(f);
+            if (r < 0) snprintf(err, err_len, "'%s': %s", file, why);
+            else snprintf(err, err_len, "'%s' is not a VHD image (format=vpc)", file);
+            return false;
+        }
+        if (d->vhd) d->size = gemu_vhd_size(d->vhd);
+    }
     snprintf(d->file, sizeof(d->file), "%s", file);
     if (d->snapshot) {
         d->n_snap = (size_t)((d->size + SNAP_CHUNK - 1) / SNAP_CHUNK);
@@ -137,8 +165,8 @@ static bool open_medium(GemuDrive *d, const char *file, char *err, size_t err_le
 }
 
 static bool file_read(GemuDrive *d, uint64_t off, void *buf, size_t len) {
-    return gemu_fseek(d->f, (long long)off, SEEK_SET) == 0 &&
-           fread(buf, 1, len, d->f) == len;
+    if (d->vhd) return gemu_vhd_read(d->vhd, off, buf, len);
+    return file_pread(d->f, off, buf, len);
 }
 
 bool gemu_drive_read(GemuDrive *d, uint64_t off, void *buf, size_t len) {
@@ -158,8 +186,7 @@ bool gemu_drive_read(GemuDrive *d, uint64_t off, void *buf, size_t len) {
 bool gemu_drive_write(GemuDrive *d, uint64_t off, const void *buf, size_t len) {
     if (!d || !d->f || d->readonly || d->medium_ro || off > d->size || len > d->size - off) return false;
     if (!d->snap) {
-        bool ok = gemu_fseek(d->f, (long long)off, SEEK_SET) == 0 &&
-                  fwrite(buf, 1, len, d->f) == len;
+        bool ok = d->vhd ? gemu_vhd_write(d->vhd, off, buf, len) : file_pwrite(d->f, off, buf, len);
         return ok && fflush(d->f) == 0;
     }
     const uint8_t *in = buf;
@@ -418,7 +445,7 @@ static void mon_status(void *ud, char *buf, size_t len) {
     if (!d->f)
         snprintf(buf, len, "[not inserted]");
     else
-        snprintf(buf, len, "%s (raw%s%s)", d->file, d->readonly || d->medium_ro ? ", read-only" : "",
+        snprintf(buf, len, "%s (%s%s%s)", d->file, d->vhd ? "vpc" : "raw", d->readonly || d->medium_ro ? ", read-only" : "",
                  d->snapshot ? ", snapshot" : "");
 }
 
@@ -618,8 +645,14 @@ bool gemu_drive_add(const char *opts) {
         } else if (!strcmp(key, "snapshot")) {
             if (!parse_bool(val, &d->snapshot)) DRIVE_ERR("snapshot must be on or off");
         } else if (!strcmp(key, "format")) {
-            if (!own_images && (!val || strcmp(val, "raw") != 0))
-                DRIVE_ERR("unsupported format '%s' (only raw images are supported)", val ? val : "");
+            /* QEMU calls VHD "vpc" (Virtual PC); "vhd" is taken too */
+            if (val && (!strcmp(val, "vpc") || !strcmp(val, "vhd")))
+                snprintf(d->format, sizeof d->format, "vpc");
+            else if (val && !strcmp(val, "raw"))
+                snprintf(d->format, sizeof d->format, "raw");
+            else if (!own_images)
+                DRIVE_ERR("unsupported format '%s' (raw and vpc/vhd images are supported)",
+                          val ? val : "");
         } else if (!strcmp(key, "id")) {
             snprintf(id, sizeof(id), "%s", val ? val : "");
         } else if (!strcmp(key, "cache") || !strcmp(key, "aio") || !strcmp(key, "discard") ||

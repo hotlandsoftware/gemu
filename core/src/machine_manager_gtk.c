@@ -36,6 +36,7 @@
 #include "gemu/util.h"
 #include "gemu/sdl_dll.h"
 #include "gemu/sha256.h"
+#include "gemu/vhd.h"
 #include "gemu/screendump.h"
 #include <glib/gstdio.h>
 #include <math.h>
@@ -1499,7 +1500,46 @@ static void on_media_eject(GtkButton *b, gpointer data) {
     media_set(mg, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "slot")), NULL);
 }
 
-/* Create an empty raw disk image and put it in the slot. */
+/* A disk image's size: a VHD's disk, and how much of the file it takes. */
+static bool stream_read_at(void *ud, uint64_t off, void *buf, size_t len) {
+    gsize got = 0;
+    return g_seekable_seek(G_SEEKABLE(ud), (goffset)off, G_SEEK_SET, NULL, NULL) &&
+           g_input_stream_read_all(G_INPUT_STREAM(ud), buf, len, &got, NULL, NULL) && got == len;
+}
+
+static char *image_size(const char *path, guint64 file_len) {
+    GFile *f = g_file_new_for_path(path);
+    GFileInputStream *in = g_file_read(f, NULL, NULL);
+    g_object_unref(f);
+    GemuVhd *v = NULL;
+    if (in) {
+        GemuVhdIo io = { stream_read_at, NULL, in };
+        char err[256];
+        gemu_vhd_open(&io, file_len, &v, err, sizeof err);
+        g_object_unref(in);
+    }
+    if (!v) return size_human(file_len);
+    char *disk = size_human(gemu_vhd_size(v)), *file = size_human(file_len);
+    char *s = g_strdup_printf("%s (VHD, %s; the file: %s)", disk, gemu_vhd_dynamic(v) ? "dynamic" : "fixed", file);
+    g_free(disk);
+    g_free(file);
+    gemu_vhd_close(v);
+    return s;
+}
+
+/* The name follows the format: NAME.img for raw, NAME.vhd for VHD. */
+static void on_create_format(GtkComboBox *fmt, gpointer chooser) {
+    char *name = gtk_file_chooser_get_current_name(GTK_FILE_CHOOSER(chooser));
+    size_t n = name ? strlen(name) : 0;
+    if (n > 4 && (!g_ascii_strcasecmp(name + n - 4, ".img") || !g_ascii_strcasecmp(name + n - 4, ".vhd"))) {
+        strcpy(name + n - 4, g_strcmp0(gtk_combo_box_get_active_id(fmt), "vhd") ? ".img" : ".vhd");
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), name);
+    }
+    g_free(name);
+}
+
+/* Create an empty disk image - raw, or a dynamic VHD - and put it in the
+ * slot. */
 static void on_media_create(GtkButton *b, gpointer data) {
     Manager *mg = data;
     SettingsUi *ui = mg->ui;
@@ -1516,6 +1556,15 @@ static void on_media_create(GtkButton *b, gpointer data) {
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d), fname);
     g_free(fname);
     GtkWidget *extra = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *fl = gtk_label_new_with_mnemonic("F_ormat:");
+    GtkWidget *fmt = combo();
+    combo_add(fmt, "raw", "Raw image (.img)");
+    combo_add(fmt, "vhd", "VHD image, dynamic (.vhd)");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(fmt), 0);
+    g_signal_connect(fmt, "changed", G_CALLBACK(on_create_format), d);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(fl), fmt);
+    gtk_container_add(GTK_CONTAINER(extra), fl);
+    gtk_container_add(GTK_CONTAINER(extra), fmt);
     GtkWidget *sl = gtk_label_new_with_mnemonic("_Size:");
     gtk_container_add(GTK_CONTAINER(extra), sl);
     GtkWidget *size = NULL, *preset = NULL;
@@ -1551,6 +1600,14 @@ static void on_media_create(GtkButton *b, gpointer data) {
         guint64 bytes = preset
             ? g_ascii_strtoull(gtk_combo_box_get_active_id(GTK_COMBO_BOX(preset)), NULL, 10)
             : (guint64)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(size)) << 20;
+        if (!g_strcmp0(gtk_combo_box_get_active_id(GTK_COMBO_BOX(fmt)), "vhd")) {
+            char err[600];
+            if (gemu_vhd_create_dynamic(path, bytes, err, sizeof err)) media_set(mg, slot, path);
+            else message(mg, GTK_WINDOW(ui->dialog), GTK_MESSAGE_ERROR, "Could not create the disk image", err);
+            g_free(path);
+            gtk_widget_destroy(d);
+            return;
+        }
         GFile *f = g_file_new_for_path(path);
         GError *e = NULL;
         GFileOutputStream *os = g_file_replace(f, NULL, FALSE, G_FILE_CREATE_NONE, NULL, &e);
@@ -1709,7 +1766,7 @@ static void storage_show(Manager *mg, int slot) {
         bool there = g_stat(path, &st) == 0;
         char *sz = !there ? g_strdup("The file is missing")
                  : !S_ISREG(st.st_mode) ? g_strdup("Not a file")
-                 : size_human((guint64)st.st_size);
+                 : image_size(path, (guint64)st.st_size);
         form_row(g, "Size:", value_label(sz));
         g_free(sz);
         form_row(g, "Location:", value_label(path));

@@ -54,6 +54,7 @@ extern "C" {
 #include "gemu/screendump.h"
 #include "gemu/sha256.h"
 #include "gemu/util.h"
+#include "gemu/vhd.h"
 }
 
 /* The tables header is C: its malloc()s convert from void * implicitly,
@@ -1729,7 +1730,28 @@ struct Manager {
         edit_changed();
     }
 
-    /* Create an empty raw disk image and put it in the slot. */
+    /* A disk image's size: a VHD's disk, and how much of the file it takes */
+    static bool fd_read_at(void *ud, uint64_t off, void *buf, size_t len) {
+        return pread(*(int *)ud, buf, len, (off_t)off) == (ssize_t)len;
+    }
+    QString image_size(const QString &path, uint64_t file_len) {
+        int fd = open(C8(path), O_RDONLY);
+        GemuVhd *v = nullptr;
+        if (fd >= 0) {
+            GemuVhdIo io = { fd_read_at, nullptr, &fd };
+            char err[256];
+            gemu_vhd_open(&io, file_len, &v, err, sizeof err);
+            close(fd);
+        }
+        if (!v) return size_human(file_len);
+        QString s = QStringLiteral("%1 (VHD, %2; the file: %3)").arg(size_human(gemu_vhd_size(v)),
+            gemu_vhd_dynamic(v) ? QStringLiteral("dynamic") : QStringLiteral("fixed"), size_human(file_len));
+        gemu_vhd_close(v);
+        return s;
+    }
+
+    /* Create an empty disk image - raw, or a dynamic VHD - and put it in
+     * the slot. */
     void on_media_create(int slot) {
         Slot sv[MAX_SLOTS];
         type_slots(&types[edit->type], sv);
@@ -1750,6 +1772,22 @@ struct Manager {
         QObject::connect(browse, &QPushButton::clicked, [&d, file]() {
             QString p = QFileDialog::getSaveFileName(&d, QStringLiteral("Create a Hard Disk Image"), file->text());
             if (!p.isEmpty()) file->setText(p);
+        });
+        QComboBox *fmt = new QComboBox;
+        combo_add(fmt, QStringLiteral("raw"), QStringLiteral("Raw image (.img)"));
+        combo_add(fmt, QStringLiteral("vhd"), QStringLiteral("VHD image, dynamic (.vhd)"));
+        QHBoxLayout *fmr = new QHBoxLayout;
+        fmr->addWidget(fmt);
+        fmr->addStretch(1);
+        f.add("F_ormat:", boxed(fmr))->setBuddy(fmt);
+        /* the name follows the format */
+        QObject::connect(fmt, QOverload<int>::of(&QComboBox::currentIndexChanged), [fmt, file](int) {
+            QString t = file->text();
+            const QString ext = fmt->currentData().toString() == QStringLiteral("vhd") ? QStringLiteral(".vhd")
+                                                                                     : QStringLiteral(".img");
+            if (t.endsWith(QStringLiteral(".img"), Qt::CaseInsensitive) ||
+                t.endsWith(QStringLiteral(".vhd"), Qt::CaseInsensitive))
+                file->setText(t.left(t.size() - 4) + ext);
         });
         QHBoxLayout *sr = new QHBoxLayout;
         QComboBox *preset = nullptr;
@@ -1801,6 +1839,15 @@ struct Manager {
         const QString path = QFileInfo(file->text().trimmed()).absoluteFilePath();
         uint64_t bytes = preset ? preset->currentData().toString().toULongLong()
                                 : (uint64_t)size->value() << 20;
+        if (fmt->currentData().toString() == QStringLiteral("vhd")) {
+            char err[600];
+            if (gemu_vhd_create_dynamic(QFile::encodeName(path).constData(), bytes, err, sizeof err))
+                media_set(slot, path);
+            else
+                message(ui->dialog, QMessageBox::Critical, QStringLiteral("Could not create the disk image"),
+                        QString::fromLocal8Bit(err));
+            return;
+        }
         QFile out(path);
         bool ok = out.open(QIODevice::WriteOnly | QIODevice::Truncate) && out.resize((qint64)bytes);
         QString why = out.errorString();
@@ -1908,7 +1955,7 @@ struct Manager {
             bool there = stat(C8(path), &st) == 0;
             g.add("Size:", value_label(!there ? QStringLiteral("The file is missing")
                                        : !S_ISREG(st.st_mode) ? QStringLiteral("Not a file")
-                                       : size_human((uint64_t)st.st_size)));
+                                       : image_size(path, (uint64_t)st.st_size)));
             g.add("Location:", value_label(path));
         } else {
             g.add(nullptr, note(s->info->disk ? QStringLiteral("No disk attached.") : QStringLiteral("Empty.")));

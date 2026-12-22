@@ -4,6 +4,7 @@
  *   gemu-img create [-f FMT] FILE SIZE
  *   gemu-img create [-f FMT] FILE [-ss BYTES] -chs C,H,S
  *   gemu-img create [-f FMT] FILE -type N
+ *   gemu-img info FILE
  *
  * SIZE is read as qemu-img reads it - bytes, or with a K M G T P E suffix
  * (powers of 1024, either case; a decimal fraction is allowed with one),
@@ -17,14 +18,20 @@
  *         fail later for want of space
  *   file  a plain file of that size, sparse where the file system can
  *         (space is taken as the guest writes)
- * Both are the bare sectors, nothing else - any machine's -hda/-drive takes
- * either. Like qemu-img, an existing FILE is overwritten.
+ *   vpc   a VHD image (Virtual PC, Hyper-V; QEMU's name for it, "vhd" is
+ *         taken too): -o subformat=dynamic (the default: blocks added as
+ *         they're written) or subformat=fixed (the sectors, allocated, and a
+ *         footer).  Its size is whole cylinders of the VHD geometry, so a
+ *         SIZE is rounded up to one.
+ * raw and file are the bare sectors, nothing else; any machine's -hda/-drive
+ * takes all three. Like qemu-img, an existing FILE is overwritten.
  */
 #define _FILE_OFFSET_BITS 64
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "gemu/gemu.h"
+#include "gemu/vhd.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -55,21 +62,29 @@ static void usage(FILE *f) {
         "  create [-f FMT] FILE SIZE\n"
         "  create [-f FMT] FILE [-ss BYTES] -chs C,H,S\n"
         "  create [-f FMT] FILE -type N\n"
+        "  create -f vpc [-o subformat=dynamic|fixed] FILE SIZE|-chs C,H,S|-type N\n"
         "      Make a disk image of SIZE bytes (K, M, G, T, P, E suffixes: powers\n"
         "      of 1024), rounded up to whole sectors, as qemu-img does; or of\n"
         "      C x H x S sectors of BYTES each (default 512), as MAME's chdman;\n"
         "      or of IBM AT/PS/2 BIOS fixed disk type N (1-33; -type ? lists them).\n"
         "      An existing FILE is overwritten.\n"
+        "  info FILE\n"
+        "      The image's format and size.\n"
         "\n"
         "Formats (-f, default raw):\n"
         "  raw   the bare sectors, all the space allocated on the disk now\n"
         "  file  the bare sectors as a plain file, sparse where the file system\n"
         "        allows (space is taken as it is written)\n"
+        "  vpc   a VHD image (also -f vhd), as Virtual PC, Hyper-V and QEMU make:\n"
+        "        subformat=dynamic (default) grows as it is written, fixed is\n"
+        "        allocated now; the size is rounded up to whole cylinders\n"
         "\n"
         "Examples:\n"
         "  gemu-img create -f raw a.img 10G\n"
         "  gemu-img create -f raw a.img -ss 512 -chs 1024,16,63\n"
-        "  gemu-img create -f raw a.img -type 1      (306 cylinders, 4 heads, 17 sectors)\n");
+        "  gemu-img create -f raw a.img -type 1      (306 cylinders, 4 heads, 17 sectors)\n"
+        "  gemu-img create -f vpc a.vhd 10G\n"
+        "  gemu-img create -f vpc -o subformat=fixed a.vhd -type 20\n");
 }
 
 /* ── Sizes, as qemu-img's qemu_strtosz() reads them ─────────────────────── */
@@ -256,6 +271,133 @@ static bool make_image(const char *path, Format fmt, uint64_t len) {
     return true;
 }
 
+/* ── VHD images ──────────────────────────────────────────────────────────────
+ * Through the file descriptor, at 64-bit offsets (crtdll.dll's lseek has 32:
+ * Windows' own calls instead, as set_length uses). */
+static bool fd_io(int fd, uint64_t off, void *rbuf, const void *wbuf, size_t len) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    LONG hi = (LONG)(off >> 32);
+    if (SetFilePointer(h, (LONG)(DWORD)off, &hi, FILE_BEGIN) == INVALID_SET_FILE_POINTER &&
+        GetLastError() != NO_ERROR)
+        return false;
+    DWORD n = 0;
+    bool ok = rbuf ? ReadFile(h, rbuf, (DWORD)len, &n, NULL) : WriteFile(h, wbuf, (DWORD)len, &n, NULL);
+    return ok && n == len;
+#else
+    ssize_t n = rbuf ? pread(fd, rbuf, len, (off_t)off) : pwrite(fd, wbuf, len, (off_t)off);
+    return n == (ssize_t)len;
+#endif
+}
+
+static bool fd_read_at(void *ud, uint64_t off, void *buf, size_t len) {
+    return fd_io(*(int *)ud, off, buf, NULL, len);
+}
+
+static bool fd_write_at(void *ud, uint64_t off, const void *buf, size_t len) {
+    return fd_io(*(int *)ud, off, NULL, buf, len);
+}
+
+static int open_fd(const char *path, bool write) {
+#ifdef _WIN32
+    return _open(path, (write ? _O_RDWR : _O_RDONLY) | _O_BINARY);
+#else
+    return open(path, write ? O_RDWR : O_RDONLY);
+#endif
+}
+
+static void close_fd(int fd) {
+#ifdef _WIN32
+    _close(fd);
+#else
+    close(fd);
+#endif
+}
+
+static uint64_t fd_length(int fd) {
+#if defined(_WIN32)
+    DWORD hi = 0, lo = GetFileSize((HANDLE)_get_osfhandle(fd), &hi);
+    return lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR ? 0 : (uint64_t)hi << 32 | lo;
+#else
+    struct stat st;
+    return fstat(fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+#endif
+}
+
+/* A fixed image is a raw one (allocated as raw is) with a footer after
+ * it; a dynamic one is just its tables. */
+static bool make_vhd(const char *path, uint64_t size, const unsigned chs[3], bool fixed) {
+    if (fixed ? !make_image(path, FMT_RAW, size + 512) : !make_image(path, FMT_FILE, 0))
+        return false;
+    int fd = open_fd(path, true);
+    bool ok = fd >= 0;
+    if (ok) {
+        GemuVhdIo io = { fd_read_at, fd_write_at, &fd };
+        ok = gemu_vhd_format(&io, size, chs, fixed);
+#ifndef _WIN32
+        if (fsync(fd) != 0) ok = false;
+#endif
+        close_fd(fd);
+    }
+    if (!ok) {
+        fprintf(stderr, "%s: %s: Could not write the VHD image: %s\n", prog, path, strerror(errno));
+        remove(path);
+    }
+    return ok;
+}
+
+/* "10 GiB", as qemu-img says sizes */
+static void human_size(uint64_t n, char *buf, size_t len) {
+    static const char *const unit[] = { "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
+    int u = 0;
+    double v = (double)n;
+    while (v >= 1024 && u < 6) { v /= 1024; u++; }
+    if (u == 0) snprintf(buf, len, "%" PRIu64 " B", n);
+    else if (v == (double)(uint64_t)v) snprintf(buf, len, "%.0f %s", v, unit[u]);
+    else snprintf(buf, len, "%.3g %s", v, unit[u]);
+}
+
+static int cmd_info(int argc, char **argv) {
+    if (argc != 1 || argv[0][0] == '-') {
+        fprintf(stderr, "%s: info takes one image file\n"
+                "Try 'gemu-img --help' for more information\n", prog);
+        return 1;
+    }
+    const char *file = argv[0];
+    int fd = open_fd(file, false);
+    if (fd < 0) {
+        fprintf(stderr, "%s: Could not open '%s': %s\n", prog, file, strerror(errno));
+        return 1;
+    }
+    uint64_t len = fd_length(fd);
+    GemuVhdIo io = { fd_read_at, NULL, &fd };
+    GemuVhd *v;
+    char err[256], hs[32];
+    int r = gemu_vhd_open(&io, len, &v, err, sizeof err);
+    if (r < 0) {
+        fprintf(stderr, "%s: %s: %s\n", prog, file, err);
+        close_fd(fd);
+        return 1;
+    }
+    uint64_t size = r ? gemu_vhd_size(v) : len;
+    human_size(size, hs, sizeof hs);
+    printf("image: %s\nfile format: %s\nvirtual size: %s (%" PRIu64 " bytes)\n",
+           file, r ? "vpc" : "raw", hs, size);
+    human_size(len, hs, sizeof hs);
+    printf("file length: %s\n", hs);
+    if (r) {
+        printf("Format specific information:\n    subformat: %s\n",
+               gemu_vhd_dynamic(v) ? "dynamic" : "fixed");
+        if (gemu_vhd_dynamic(v)) {
+            human_size(gemu_vhd_allocated(v), hs, sizeof hs);
+            printf("    blocks written: %s\n", hs);
+        }
+    }
+    gemu_vhd_close(v);
+    close_fd(fd);
+    return 0;
+}
+
 /* ── IBM AT / PS/2 BIOS fixed disk types ──────────────────────────────────────
  * The drive types in IBM's BIOS ROM, the number CMOS byte 12h (19h/1Ah for
  * types above 15) holds for each drive: from IBM's PS/2 and PC BIOS
@@ -326,10 +468,11 @@ static void list_types(void) {
 
 static int cmd_create(int argc, char **argv) {
     const char *fmt_name = "raw", *file = NULL, *size_arg = NULL, *chs_arg = NULL, *ss_arg = NULL,
-               *type_arg = NULL;
+               *type_arg = NULL, *opt_arg = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
-        bool takes = !strcmp(a, "-f") || !strcmp(a, "-ss") || !strcmp(a, "-chs") || !strcmp(a, "-type");
+        bool takes = !strcmp(a, "-f") || !strcmp(a, "-ss") || !strcmp(a, "-chs") || !strcmp(a, "-type") ||
+                     !strcmp(a, "-o");
         if (takes) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "%s: option %s needs an argument\n"
@@ -340,6 +483,7 @@ static int cmd_create(int argc, char **argv) {
             if (!strcmp(a, "-f")) fmt_name = v;
             else if (!strcmp(a, "-ss")) ss_arg = v;
             else if (!strcmp(a, "-type")) type_arg = v;
+            else if (!strcmp(a, "-o")) opt_arg = v;
             else chs_arg = v;
         } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             usage(stdout);
@@ -367,11 +511,31 @@ static int cmd_create(int argc, char **argv) {
                 "Try 'gemu-img --help' for more information\n", prog);
         return 1;
     }
-    Format fmt;
+    Format fmt = FMT_RAW;
+    bool vhd = false, fixed = false;
     if (!strcmp(fmt_name, "raw")) fmt = FMT_RAW;
     else if (!strcmp(fmt_name, "file")) fmt = FMT_FILE;
+    else if (!strcmp(fmt_name, "vpc") || !strcmp(fmt_name, "vhd")) vhd = true;
     else {
-        fprintf(stderr, "%s: %s: Unknown file format '%s' (raw or file)\n", prog, file, fmt_name);
+        fprintf(stderr, "%s: %s: Unknown file format '%s' (raw, file or vpc)\n", prog, file, fmt_name);
+        return 1;
+    }
+    /* -o, as qemu-img's: KEY=VALUE,...; the VHD's subformat */
+    if (opt_arg) {
+        char opts[128];
+        snprintf(opts, sizeof opts, "%s", opt_arg);
+        for (char *o = strtok(opts, ","); o; o = strtok(NULL, ",")) {
+            if (vhd && !strcmp(o, "subformat=dynamic")) fixed = false;
+            else if (vhd && !strcmp(o, "subformat=fixed")) fixed = true;
+            else {
+                fprintf(stderr, "%s: %s: Invalid option '%s' for format '%s'%s\n", prog, file, o, fmt_name,
+                        vhd ? " (subformat=dynamic or subformat=fixed)" : "");
+                return 1;
+            }
+        }
+    }
+    if (vhd && ss_arg && strcmp(ss_arg, "512")) {
+        fprintf(stderr, "%s: VHD images have 512-byte sectors (not -ss %s)\n", prog, ss_arg);
         return 1;
     }
 
@@ -444,6 +608,20 @@ static int cmd_create(int argc, char **argv) {
         return 1;
     }
 
+    unsigned vchs[3];
+    if (vhd) {
+        unsigned want[3] = { (unsigned)chs[0], (unsigned)chs[1], (unsigned)chs[2] };
+        if (chs[0] > 65535 || chs[1] > 255 || chs[2] > 255 ||
+            !gemu_vhd_plan(size, chs[0] ? want : NULL, &size, vchs)) {
+            fprintf(stderr, "%s: %s: too big for a VHD image (2040 GiB at most, and C,H,S at "
+                    "most 65535,255,255)\n", prog, file);
+            return 1;
+        }
+        printf("Formatting '%s', fmt=vpc size=%" PRIu64 " subformat=%s chs=%u,%u,%u\n", file, size,
+               fixed ? "fixed" : "dynamic", vchs[0], vchs[1], vchs[2]);
+        fflush(stdout);
+        return make_vhd(file, size, vchs, fixed) ? 0 : 1;
+    }
     printf("Formatting '%s', fmt=%s size=%" PRIu64, file, fmt_name, size);
     if (type_arg) printf(" type=%ld", type_no);
     if (chs_arg) printf(" chs=%" PRIu64 ",%" PRIu64 ",%" PRIu64, chs[0], chs[1], chs[2]);
@@ -469,6 +647,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "create")) return cmd_create(argc - 2, argv + 2);
+    if (!strcmp(cmd, "info")) return cmd_info(argc - 2, argv + 2);
     fprintf(stderr, "%s: Command not found: %s\n", prog, cmd);
     return 1;
 }

@@ -9,7 +9,7 @@
  * Block devices: QEMU's -drive and its legacy shorthands.
  *
  *   -drive [file=PATH][,if=TYPE][,bus=N][,unit=N][,index=N][,media=disk|cdrom]
- *          [,readonly=on|off][,snapshot=on|off][,format=raw][,id=NAME]...
+ *          [,readonly=on|off][,snapshot=on|off][,format=raw|vpc][,id=NAME]...
  *
  * Same option syntax and semantics as QEMU: commas inside a value are
  * written ",,"; index= maps to bus/unit (two units per IDE bus); without
@@ -19,8 +19,11 @@
  * snapshot=on keeps every write in memory and discards it on exit.  Other
  * QEMU keys (cache=, aio=, discard=, werror=, ...) are accepted and ignored.
  *
- * Machines with their own image formats (gemu_drive_set_own_images) take
- * any format= and load the file themselves; the rest only read raw images.
+ * Images are raw or VHD (QEMU's "vpc", gemu/vhd.h; "vhd" is taken too): a
+ * VHD is found by its footer unless format=raw says otherwise, and the
+ * drive is its disk.  Machines with their own image formats
+ * (gemu_drive_set_own_images) take any format= and load the file
+ * themselves.
  *
  * Legacy options, exactly as QEMU defines them:
  *   -hda/-hdb/-hdc/-hdd FILE  = -drive file=FILE,index=0..3,media=disk

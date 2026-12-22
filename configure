@@ -70,7 +70,7 @@ CORE_SRC = [
     'core/src/archive.c',            # ROMs in .7z (LZMA_SRC) and .zip
     'core/src/vnc.c', 'core/src/args.c',
     'core/src/sha256.c', 'core/src/crc32.c', 'core/src/screendump.c', 'core/src/net.c', 'core/src/net_ws.c', 'core/src/util.c', 'core/src/util_file.c', 'core/src/sock.c', 'core/src/run.c', 'core/src/module.c',
-    'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c',
+    'core/src/gemu_display_term.c', 'core/src/drive.c', 'core/src/vhd.c', 'core/src/audio_out.c', 'core/src/netplay.c', 'core/src/netplay_kaillera.c', 'core/src/netplay_lists.c',
     'core/src/gemu_display.c', 'core/src/gamepad.c',
     'core/src/gemu_display_vnc.c', 'core/src/gemu_display_menu.c',
     'core/src/menu.c', 'vga/multi/vgafont16.c', 'vga/multi/font6x8.c',
@@ -494,7 +494,7 @@ TESTS = [
          cflags='-Werror'),
     dict(name='pc_devices', family=None, kind='device', src='tests/pc_devices.c',
          links=DEV_CORE_LINKS + [
-             'core/src/drive.c',
+             'core/src/drive.c', 'core/src/vhd.c',
              'hardware/device/controller/i8237.c', 'hardware/device/controller/i8237_dev.c',
              'hardware/device/controller/i8259.c', 'hardware/device/controller/i8259_dev.c',
              'hardware/device/timer/i8253.c', 'hardware/device/timer/i8253_dev.c',
@@ -563,7 +563,7 @@ TESTS = [
          replaces=['hardware/machine/z80/machine_lagonda.c']),
     dict(name='pacman_core', family='z80', kind='program', src='tests/pacman_core.c',
          replaces=['hardware/machine/z80/machine_pacman.c']),
-    dict(name='gemu_img', family=None, kind='device', src='tests/gemu_img.c', links=[],
+    dict(name='gemu_img', family=None, kind='device', src='tests/gemu_img.c', links=['core/src/vhd.c'],
          cflags='-Werror'),
     dict(name='namco_wsg', family='z80', kind='device', src='tests/namco_wsg.c',
          links=['audio/namco_wsg.c'], cflags='-Werror'),
@@ -1978,9 +1978,12 @@ def main():
     # told, and the old name would make ninja relink it every time)
     img_binary = f'{bin_dir}/gemu-img.exe' if cross_windows or on_windows else f'{bin_dir}/gemu-img'
     img_obj = f'{build_dir}/src/gemu_img.o'
+    img_vhd_obj = f'{build_dir}/src/gemu_img_vhd.o'
     lines.append(f'build {img_obj}: cc src/gemu_img.c')
     lines.append(f'  CFLAGS = {unified_cflags}')
-    lines.append(f'build {img_binary}: link {img_obj}{res_link}')
+    lines.append(f'build {img_vhd_obj}: cc core/src/vhd.c')
+    lines.append(f'  CFLAGS = {unified_cflags}')
+    lines.append(f'build {img_binary}: link {img_obj} {img_vhd_obj}{res_link}')
     # macOS: -arch and the oldest macOS come in --extra-ldflags (tools/build-macos.sh)
     img_ldflags = args.extra_ldflags if sys.platform == 'darwin' else ''
     lines.append(f'  LDFLAGS = {"-static" if cross_windows else ""} {win_version_ldflags}{img_ldflags}'.rstrip())
@@ -1991,10 +1994,13 @@ def main():
     img_crtdll_binary = None
     if args.crtdll:
         img_crtdll_obj = f'{build_dir}/crtdll/src/gemu_img.o'
+        img_crtdll_vhd_obj = f'{build_dir}/crtdll/src/gemu_img_vhd.o'
         lines.append(f'build {img_crtdll_obj}: cc src/gemu_img.c')
         lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
+        lines.append(f'build {img_crtdll_vhd_obj}: cc core/src/vhd.c')
+        lines.append(f'  CFLAGS = {unified_cflags} {i486_flags} -DGEMU_NOSSE -DGEMU_CRTDLL')
         img_crtdll_binary = f'{bin_dir}/crtdll/gemu-img.exe'
-        lines.append(f'build {img_crtdll_binary}: link {img_crtdll_obj}{res_link}')
+        lines.append(f'build {img_crtdll_binary}: link {img_crtdll_obj} {img_crtdll_vhd_obj}{res_link}')
         lines.append(f'  LDFLAGS = -static -B{rt_lib}/ -L{crtdll_dir} -L{rt_lib} {i486_flags} {nt31}')
         lines.append(f'build gemu-img-crtdll: phony {img_crtdll_binary}')
         lines.append(f'build gemu-crtdll: phony {" ".join(crtdll_programs)} {img_crtdll_binary}')

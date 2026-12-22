@@ -1,6 +1,6 @@
 /* gemu-img: sizes read as qemu-img reads them (its results, recorded from
- * qemu-img 11.1), sector rounding, -chs, -type, the two formats. Images go
- * in the run directory. */
+ * qemu-img 11.1), sector rounding, -chs, -type, the formats; VHD images
+ * (core/src/vhd.c) written and read back. Images go in the run directory. */
 #include <stdarg.h>
 #define main gemu_img_main
 #include "../src/gemu_img.c"
@@ -82,6 +82,60 @@ int main(void) {
     CHECK((long long)r.st_blocks * 512 >= 4 << 20);
     CHECK((long long)s.st_blocks * 512 < 4 << 20);
 #endif
+
+    /* VHD: qemu-img 11.1's sizes for -f vpc (whole cylinders, rounded up) */
+    static const struct { const char *s; long long bytes; } vs[] = {
+        { "10G", 10737893376LL }, { "61M", 63991808 }, { "1M", 1079296 },
+        { "100000000", 100061184 }, { "300G", 322122547200LL }, { "5326848", 5326848 },
+    };
+    for (size_t i = 0; i < sizeof vs / sizeof *vs; i++) {
+        uint64_t size;
+        unsigned g[3];
+        uint64_t want;
+        CHECK(parse_size(vs[i].s, &want) && gemu_vhd_plan(want, NULL, &size, g) && size == (uint64_t)vs[i].bytes);
+    }
+    CHECK(run("create", "-f", "vpc", "v.vhd", "61M", NULL) == 0 && file_size("v.vhd") == 2560);
+    CHECK(run("create", "-f", "vhd", "-o", "subformat=fixed", "w.vhd", "-type", "1", NULL) == 0 &&
+          file_size("w.vhd") == 306LL * 4 * 17 * 512 + 512);
+    CHECK(run("create", "-f", "vpc", "-o", "subformat=sparse", "x.vhd", "1M", NULL) == 1);
+    CHECK(run("create", "-f", "raw", "-o", "subformat=fixed", "x.img", "1M", NULL) == 1);
+    CHECK(run("create", "-f", "vpc", "-ss", "4096", "x.vhd", "1M", NULL) == 1);
+    CHECK(run("create", "-f", "vpc", "x.vhd", "3T", NULL) == 1 && file_size("x.vhd") == -1);
+    CHECK(run("info", "v.vhd", NULL) == 0 && run("info", "a.img", NULL) == 0 && run("info", NULL) == 1);
+    static const char *const vhds[] = { "v.vhd", "w.vhd" };
+    for (int k = 0; k < 2; k++) {
+        static uint8_t buf[3 << 20], got[3 << 20];
+        for (size_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 7 + k + (i >> 9));
+        int fd = open_fd(vhds[k], true);
+        GemuVhdIo io = { fd_read_at, fd_write_at, &fd };
+        GemuVhd *v;
+        char err[256];
+        CHECK(gemu_vhd_open(&io, fd_length(fd), &v, err, sizeof err) == 1 && gemu_vhd_dynamic(v) == !k);
+        uint64_t size = gemu_vhd_size(v), off = k ? 512 * 1000 : (2 << 20) - 4096;   /* across a block */
+        CHECK(size == (k ? 10653696u : 63991808u));
+        CHECK(gemu_vhd_read(v, 0, got, 4096) && got[0] == 0 && got[4095] == 0);
+        CHECK(gemu_vhd_write(v, off, buf, sizeof buf));
+        CHECK(gemu_vhd_write(v, size - 512, buf, 512) && !gemu_vhd_write(v, size - 511, buf, 512));
+        CHECK(gemu_vhd_write(v, 8 << 20, got, 4096));           /* zeros: no block for them */
+        if (!k) CHECK(gemu_vhd_allocated(v) == 4 * (2 << 20));   /* blocks 0-2, and the last */
+        gemu_vhd_close(v);
+        CHECK(gemu_vhd_open(&io, fd_length(fd), &v, err, sizeof err) == 1);
+        CHECK(gemu_vhd_read(v, off, got, sizeof got) && !memcmp(buf, got, sizeof got));
+        CHECK(gemu_vhd_read(v, size - 512, got, 512) && !memcmp(buf, got, 512));
+        CHECK(gemu_vhd_read(v, off - 512, got, 512) && got[0] == 0 && got[511] == 0);
+        CHECK(!gemu_vhd_read(v, size - 511, got, 512));
+        gemu_vhd_close(v);
+        close_fd(fd);
+    }
+    /* not a VHD: a raw image, whatever it ends with */
+    {
+        int fd = open_fd("a.img", false);
+        GemuVhdIo io = { fd_read_at, NULL, &fd };
+        GemuVhd *v;
+        char err[64];
+        CHECK(gemu_vhd_open(&io, fd_length(fd), &v, err, sizeof err) == 0 && !v);
+        close_fd(fd);
+    }
     printf("gemu_img: %u checks passed\n", checks);
     return 0;
 }
