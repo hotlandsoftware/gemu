@@ -143,6 +143,11 @@ typedef struct {
                                     * processor's fast path */
     struct GemuNic *nic;           /* the 82559 LAN (gemu/net.h), NULL = -nic none */
     PciAudioModel   sound;         /* -soundhw: CS4281 (default), AC'97 or none */
+    /* -boot, as QEMU's: [order=]DRIVES[,once=DRIVES][,menu=on|off]
+     * [,strict=on|off][,reboot-timeout=MS][,splash=..][,splash-time=..];
+     * c is the first hard disk, d the first CD-ROM.  NULL = the
+     * firmware's own order (its NVRAM's BootOrder, then the CD). */
+    const char     *boot;
 } GenericConfig;
 
 typedef struct Ia64GenericState Ia64GenericState;

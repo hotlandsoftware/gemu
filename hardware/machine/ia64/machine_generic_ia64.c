@@ -131,6 +131,19 @@ struct Ia64GenericState {
     unsigned idle_n_seen;
     /* Asked for through the ACPI PM block; the run loop acts on them. */
     bool     reset_requested, poweroff_requested;
+
+    /* From a reset until the CPU first runs in virtual mode (PSR.it): the
+     * firmware and the boot loaders.  Their time is real time, and -boot
+     * chooses the drives they see (generic_boot_*). */
+    bool     in_firmware;
+    /* -boot: the letters to try this power-on ('c', 'd'; '*' = every
+     * drive), the one tried now, and when the firmware gave up on it. */
+    bool     boot_given, boot_menu, boot_strict, boot_once_used, menu_pending;
+    char     boot_order[17], boot_once[17], boot_seq[4];
+    unsigned boot_pos;
+    long     boot_reboot_ms;            /* reboot-timeout: -1 = stay halted */
+    uint64_t boot_failed_ns;            /* 0 = it hasn't */
+    char     text_tail[40];             /* the last screen text, for the firmware's messages */
     /* The firmware's NVRAM window (EFI variables: the boot entries) kept in
      * a file, saved when the firmware commits it.  "" = volatile. */
     char     nvram_path[512];
@@ -985,6 +998,154 @@ static bool generic_claim_drives(Ia64GenericState *s) {
     return true;
 }
 
+/* ── -boot ──────────────────────────────────────────────────────────────────
+ * The firmware boots its NVRAM's BootNext, then BootOrder, then the CD-ROM
+ * (or, with none, the disk) as removable media; it has no boot-device
+ * setting of its own.  So -boot chooses what it can see: for 'c' the SCSI
+ * CD-ROMs are hidden from it, for 'd' the SCSI disks, until the CPU first
+ * runs in virtual mode (the OS has taken over: Windows then finds every
+ * drive).  When the firmware gives up ("System halted."), the machine
+ * resets to the next letter, and - unless strict=on - last to all drives
+ * as without -boot; with reboot-timeout it starts over after that long. */
+
+static bool generic_boot_onoff(const char *key, const char *val, bool *out) {
+    if (!strcmp(val, "on")) *out = true;
+    else if (!strcmp(val, "off")) *out = false;
+    else {
+        fprintf(stderr, "gemu: -boot: %s must be on or off, not '%s'\n", key, val);
+        return false;
+    }
+    return true;
+}
+
+static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
+    s->boot_reboot_ms = -1;
+    if (!spec) return true;
+    s->boot_given = true;
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+        if (eq) *eq = '\0';
+        const char *key = eq ? tok : "order", *val = eq ? eq + 1 : tok;
+        if (!strcmp(key, "order") || !strcmp(key, "once")) {
+            size_t n = strlen(val);
+            if (!n || n > 16 || strspn(val, "abcdefghijklmnop") != n) {
+                fprintf(stderr, "gemu: -boot: invalid boot device list '%s' (drive letters: "
+                        "c the first hard disk, d the first CD-ROM)\n", val);
+                return false;
+            }
+            snprintf(!strcmp(key, "once") ? s->boot_once : s->boot_order, 17, "%s", val);
+        } else if (!strcmp(key, "menu")) {
+            if (!generic_boot_onoff(key, val, &s->boot_menu)) return false;
+        } else if (!strcmp(key, "strict")) {
+            if (!generic_boot_onoff(key, val, &s->boot_strict)) return false;
+        } else if (!strcmp(key, "reboot-timeout")) {
+            char *end;
+            long ms = strtol(val, &end, 10);
+            if (*end || end == val || ms < -1 || ms > 65535) {
+                fprintf(stderr, "gemu: -boot: reboot-timeout is -1 (never) to 65535 ms, not '%s'\n", val);
+                return false;
+            }
+            s->boot_reboot_ms = ms;
+        } else if (!strcmp(key, "splash") || !strcmp(key, "splash-time")) {
+            /* no boot splash on this machine */
+        } else {
+            fprintf(stderr, "gemu: -boot: Invalid parameter '%s'\n", key);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The drives the firmware sees for the letter tried now (all of them once
+ * the OS runs). */
+static void generic_boot_apply(Ia64GenericState *s) {
+    if (!s->lsi_enabled) return;
+    char l = s->in_firmware && s->boot_seq[0] ? s->boot_seq[s->boot_pos] : '*';
+    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
+        if (!s->scsi_drive[id]) continue;
+        bool cd = gemu_drive_media(s->scsi_drive[id]) == GEMU_DRIVE_MEDIA_CDROM;
+        bool hide = (l == 'c' && cd) || (l == 'd' && !cd);
+        s->lsi.targets[id] = hide ? NULL : &s->scsi[id];
+    }
+}
+
+/* At power-on and every reset: once= for the first boot, then order=. */
+static void generic_boot_start(Ia64GenericState *s) {
+    s->in_firmware = true;
+    s->boot_failed_ns = 0;
+    s->menu_pending = false;
+    s->text_tail[0] = '\0';
+    s->boot_pos = 0;
+    s->boot_seq[0] = '\0';
+    if (s->boot_given) {
+        const char *list = s->boot_once[0] && !s->boot_once_used ? s->boot_once : s->boot_order;
+        unsigned n = 0;
+        for (const char *p = list; *p && n < 2; p++)
+            if ((*p == 'c' || *p == 'd') && !memchr(s->boot_seq, *p, n))
+                s->boot_seq[n++] = *p;
+        if (!s->boot_strict || !n) s->boot_seq[n++] = '*';
+        s->boot_seq[n] = '\0';
+    }
+    generic_boot_apply(s);
+}
+
+/* The firmware's screen text: "System halted." ends a boot that found
+ * nothing; the EFI shell prompt is where menu=on presses F2. */
+static bool tail_is(const char *tail, const char *end) {
+    size_t t = strlen(tail), e = strlen(end);
+    return t >= e && !memcmp(tail + t - e, end, e);
+}
+
+static void generic_boot_text(Ia64GenericState *s, uint8_t c) {
+    size_t n = strlen(s->text_tail);
+    if (n == sizeof s->text_tail - 1) {
+        memmove(s->text_tail, s->text_tail + 1, n - 1);
+        n--;
+    }
+    s->text_tail[n] = (char)c;
+    s->text_tail[n + 1] = '\0';
+    if (tail_is(s->text_tail, "System halted.") && !s->boot_failed_ns)
+        s->boot_failed_ns = gemu_host_ns() | 1;
+    else if (s->boot_menu && tail_is(s->text_tail, "for the EFI shell."))
+        s->menu_pending = true;
+}
+
+static const char *boot_letter_name(char l) {
+    return l == 'c' ? "the hard disk" : l == 'd' ? "the CD-ROM" : "any drive";
+}
+
+static void generic_machine_reset(Ia64GenericState *s);
+
+/* Each frame: the OS taking over, menu=on's key, a boot that failed. */
+static void generic_boot_poll(Ia64GenericState *s) {
+    if (s->in_firmware && ((s->cpu->psr >> 36) & 1)) {
+        s->in_firmware = false;
+        if (s->boot_once[0]) s->boot_once_used = true;
+        generic_boot_apply(s);
+    }
+    if (s->menu_pending) {
+        s->menu_pending = false;
+        ps2_keyboard_key(&s->kbd, 0xffbf, true);         /* F2 */
+        ps2_keyboard_key(&s->kbd, 0xffbf, false);
+    }
+    if (!s->boot_failed_ns || !s->boot_given) return;
+    char now = s->boot_seq[s->boot_pos], next = s->boot_seq[s->boot_pos + 1];
+    if (next) {
+        fprintf(stderr, "gemu: -boot: no boot from %s; trying %s\n",
+                boot_letter_name(now), boot_letter_name(next));
+        unsigned pos = s->boot_pos + 1;
+        generic_machine_reset(s);
+        s->boot_pos = pos;
+        generic_boot_apply(s);
+    } else if (s->boot_reboot_ms >= 0 &&
+               gemu_host_ns() - s->boot_failed_ns >= (uint64_t)s->boot_reboot_ms * 1000000u) {
+        fprintf(stderr, "gemu: -boot: nothing to boot; rebooting (reboot-timeout)\n");
+        generic_machine_reset(s);
+    }
+}
+
 /* ── LSI53C895A ────────────────────────────────────────────────────────────
  * INTA# of slot 4 is GSI 16 in the firmware's _PRT, level triggered; the
  * I/O SAPIC model delivers edges, so a rising edge raises it. */
@@ -1383,9 +1544,13 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
  * routine that prints something) gives a "COM1"-style debug log for
  * free, with no firmware-side bookkeeping and nothing to remember to
  * wire up for future text output paths. */
+static void generic_boot_text(Ia64GenericState *s, uint8_t c);
+
 static void vga_mirror_to_stdout(Ia64GenericState *s, uint32_t voff, uint8_t val) {
     if (!vga_ibm_is_text_mode(&s->vga) || (voff & 1) != 0)
         return;   /* only even offsets are the character plane (odd = attribute) */
+    if (s->in_firmware && val >= 0x20 && val < 0x7F)
+        generic_boot_text(s, val);
     if (val >= 0x20 && val < 0x7F)
         putchar((int)val);
     else if (val == '\n' || val == '\r')
@@ -2263,6 +2428,11 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
     if (s->lsi_enabled)
         generic_lsi_setup(s);
+    if (!generic_boot_parse(s, cfg->boot)) {
+        ia64_generic_destroy(s);
+        return NULL;
+    }
+    generic_boot_start(s);
     generic_devices_setup(s, cfg);
     if (s->cdrom) {
         /* PCI bus 0, device 4, function 0: a compatibility-mode PIIX IDE
@@ -2353,6 +2523,7 @@ static void generic_machine_reset(Ia64GenericState *s) {
                           GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
     }
     generic_devices_reset(s);
+    generic_boot_start(s);
     s->halted = false;
     printf("generic: processor reset, IP=0x%016" PRIX64 "\n", s->cpu->ip);
 }
@@ -2434,13 +2605,24 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
             itc_fraction %= UINT64_C(1000000000);
             itc_last_ns = now_ns;
             itc_target += ticks;
+            /* The firmware and boot loaders - code in physical mode
+             * (PSR.it clear), as EFI boot services run - time their "press
+             * a key" countdowns with the ITC: there (s->in_firmware) a guest
+             * ahead of real time waits for it, a little at a time.  Once the
+             * OS runs, and when far ahead (a reboot), it is let run ahead. */
+            bool firmware = s->in_firmware;
+            uint64_t ahead = time_base - itc_target;
             if (time_base < itc_target)
                 c->owed = itc_target - time_base;
-            else
+            else if (firmware && ahead < GENERIC_ITC_HZ / 2) {
+                uint64_t ms = ahead / (GENERIC_ITC_HZ / 1000);
+                if (ms) gemu_sleep_ms((unsigned)(ms < 10 ? ms : 10));
+            } else
                 itc_target = time_base;
         }
 
         if (!gemu_monitor_is_paused(s->monitor) && !s->halted) {
+            generic_boot_poll(s);
             generic_ps2_feed(s);
             generic_frame(s);
         }

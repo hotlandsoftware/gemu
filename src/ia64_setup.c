@@ -85,6 +85,15 @@ static const GemuArgsDef def = {
         "                  (default: i2000-<firmware hash>.nvram in the config dir),\n"
         "                  generic's EFI variables (default: generic-ia64.nvram;\n"
         "                  'none' keeps them in memory only)\n"
+        "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
+        "        [,reboot-timeout=MS]\n"
+        "                  generic-ia64 only, as QEMU's: boot c (the hard disk) or\n"
+        "                  d (the CD-ROM) first, then the next letter when that\n"
+        "                  finds nothing; once= for the first boot only; menu=on\n"
+        "                  opens the firmware's EFI shell; strict=on tries only\n"
+        "                  the letters given; reboot-timeout reboots after MS\n"
+        "                  when nothing booted. Without it: the firmware's own\n"
+        "                  boot order (its NVRAM), then the CD-ROM\n"
         "  -rtc base=utc|localtime|DATE\n"
         "                  i2000 only: where the clock starts at power-on: the\n"
         "                  host's local time (default, as Windows expects), UTC,\n"
@@ -257,6 +266,7 @@ int ia64_setup(int argc, char *argv[]) {
     char *rem[32];
     int nrem = 0;
     bool rtc_given = false;
+    const char *boot_spec = NULL;
     if (!gemu_args_parse(argc, argv, &def, &args, &nrem, rem))
         return 1;
     gemu_monitor_set_default(args.monitor_spec);
@@ -341,6 +351,9 @@ int ia64_setup(int argc, char *argv[]) {
         } else if (strcmp(rem[i], "-nvram") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -nvram requires an argument\n"); return 1; }
             cfg.nvram = rem[++i];
+        } else if (strcmp(rem[i], "-boot") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -boot requires an argument\n"); return 1; }
+            boot_spec = rem[++i];
         } else if (strcmp(rem[i], "-rtc") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rtc requires an argument\n"); return 1; }
             if (!parse_rtc(rem[++i], &cfg.rtc_base, &cfg.rtc_base_seconds))
@@ -488,6 +501,11 @@ int ia64_setup(int argc, char *argv[]) {
         return 1;
     }
 
+    if (boot_spec && strcmp(alias, "generic-ia64") != 0) {
+        fprintf(stderr, "gemu: -boot is for generic-ia64; the %s's firmware has its own "
+                "Boot Manager for that\n", alias);
+        return 1;
+    }
     if (strcmp(alias, "generic-ia64") == 0) {
         if (rtc_given) {
             fprintf(stderr, "gemu: -rtc is for the i2000; generic-ia64's clock is the host's UTC\n");
@@ -504,6 +522,7 @@ int ia64_setup(int argc, char *argv[]) {
             .menu_disabled = cfg.menu_disabled,
             .mouse_enabled = cfg.mouse_enabled,
             .nvram = cfg.nvram,
+            .boot = boot_spec,
             .nic = cfg.nic,
             .sound = cfg.sound,
         };
