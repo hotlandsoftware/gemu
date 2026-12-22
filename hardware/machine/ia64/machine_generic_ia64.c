@@ -2255,8 +2255,8 @@ static void generic_run_slice(Ia64GenericState *s) {
  * speed.  A quantum that wrote no memory and ended in an architectural state
  * already seen at the end of another such quantum is in a loop only an
  * interrupt can end: the time base moves straight on to the timer deadline,
- * at most `limit` ticks (the rest of the run).  Guest time then runs ahead
- * of the host's.  GEMU_IDLE_SKIP=0 turns it off. */
+ * at most `limit` ticks (the rest of the run), and the run loop sleeps
+ * until real time catches up.  GEMU_IDLE_SKIP=0 turns it off. */
 static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
     if (s->idle_skip < 0) {
         const char *e = getenv("GEMU_IDLE_SKIP");
@@ -2605,16 +2605,15 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
             itc_fraction %= UINT64_C(1000000000);
             itc_last_ns = now_ns;
             itc_target += ticks;
-            /* The firmware and boot loaders - code in physical mode
-             * (PSR.it clear), as EFI boot services run - time their "press
-             * a key" countdowns with the ITC: there (s->in_firmware) a guest
-             * ahead of real time waits for it, a little at a time.  Once the
-             * OS runs, and when far ahead (a reboot), it is let run ahead. */
-            bool firmware = s->in_firmware;
+            /* A guest ahead of real time waits for it, a little at a time:
+             * the ITC is the guest's clock (the firmware's "press a key"
+             * countdowns, Windows' time of day), and a CPU spinning faster
+             * than real time - an idle loop, or idle skipping - would run
+             * it fast.  Only when far ahead is it let go. */
             uint64_t ahead = time_base - itc_target;
             if (time_base < itc_target)
                 c->owed = itc_target - time_base;
-            else if (firmware && ahead < GENERIC_ITC_HZ / 2) {
+            else if (ahead < GENERIC_ITC_HZ / 2) {
                 uint64_t ms = ahead / (GENERIC_ITC_HZ / 1000);
                 if (ms) gemu_sleep_ms((unsigned)(ms < 10 ? ms : 10));
             } else
