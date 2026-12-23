@@ -3,6 +3,7 @@
 #include "gemu/video.h"
 #include "gemu/gtk_menu.h"
 #include "gemu/sdl_dll.h"
+#include "gtk_pointer_lock.h"
 #include <gtk/gtk.h>
 #include <gdk/gdk.h>
 #include <SDL2/SDL.h>
@@ -110,6 +111,20 @@ typedef struct GtkBackendS {
     GemuPadBindings      pad;        /* the game controller's bindings */
     bool                 mouse_seen;       /* mouse_x/y hold a position */
     double               mouse_x, mouse_y; /* where rel_x/rel_y were last counted from */
+
+    /* VM-style mouse capture (cfg capture_pointer), as the SDL display's:
+     * a click locks the pointer in the window and Ctrl+Alt+G frees it.
+     * On Wayland the compositor locks it (wl_lock); elsewhere a seat grab
+     * holds it and it's warped back to the middle as it nears an edge. */
+    bool                 capture_pointer;
+    bool                 captured;
+    bool                 wl_lock_tried;
+    GtkPointerLock      *wl_lock;
+    double               last_root_x, last_root_y; /* grab: last pointer position */
+    bool                 warping;          /* grab: warped, not seen landing yet */
+    int                  warp_x, warp_y;   /* grab: where it was warped to */
+    double               frac_x, frac_y;   /* sub-pixel motion carried over */
+    char                 base_title[200];  /* without the "release" hint */
 } GtkBackend;
 
 static void build_bindings(GtkBackend *b) {
@@ -135,6 +150,154 @@ static uint32_t keyval_to_bits(const GtkBackend *b, guint kv) {
     return 0;
 }
 
+/* ── Mouse capture ───────────────────────────────────────────────────────── */
+
+static void gtk_show_title(GtkBackend *b) {
+    GtkWidget *win = b->video ? gemu_video_gtk_window(b->video) : NULL;
+    if (!win) return;
+    const char *base = b->base_title[0] ? b->base_title : "GEMU";
+    if (b->captured) {
+        /* capturing hides the cursor: say how to get it back */
+        char title[sizeof b->base_title + 48];
+        snprintf(title, sizeof title, "%s - Press Ctrl+Alt+G To Release Input", base);
+        gtk_window_set_title(GTK_WINDOW(win), title);
+    } else {
+        gtk_window_set_title(GTK_WINDOW(win), base);
+    }
+}
+
+/* Captured motion, in pixels; whole pixels go to the guest, the rest waits */
+static void gtk_add_motion(GtkBackend *b, double dx, double dy) {
+    b->frac_x += dx;
+    b->frac_y += dy;
+    int ix = (int)b->frac_x, iy = (int)b->frac_y;
+    b->parent->pointer.rel_x += ix;
+    b->parent->pointer.rel_y += iy;
+    b->frac_x -= ix;
+    b->frac_y -= iy;
+}
+
+/* The middle of the picture area on the screen, and a quarter of its size */
+static bool gtk_area_centre(GtkBackend *b, int *x, int *y, int *qw, int *qh) {
+    GtkWidget *area = gemu_video_gtk_drawing_area(b->video);
+    GdkWindow *w = area ? gtk_widget_get_window(area) : NULL;
+    if (!w) return false;
+    GtkAllocation a;
+    gtk_widget_get_allocation(area, &a);
+    int cx = a.width / 2, cy = a.height / 2;
+    if (!gtk_widget_get_has_window(area)) {   /* drawn in its parent's window */
+        cx += a.x;
+        cy += a.y;
+    }
+    gdk_window_get_root_coords(w, cx, cy, x, y);
+    *qw = a.width / 4 > 8 ? a.width / 4 : 8;
+    *qh = a.height / 4 > 8 ? a.height / 4 : 8;
+    return true;
+}
+
+static void gtk_warp_centre(GtkBackend *b, GdkWindow *gw) {
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_window_get_display(gw));
+    int x, y, qw, qh;
+    if (!seat || !gtk_area_centre(b, &x, &y, &qw, &qh)) return;
+    gdk_device_warp(gdk_seat_get_pointer(seat), gdk_window_get_screen(gw), x, y);
+    b->warp_x = x;
+    b->warp_y = y;
+    b->warping = true;   /* until motion shows the pointer has arrived */
+}
+
+static void gtk_set_captured(GtkBackend *b, bool on);
+
+static void wl_lock_motion(void *ud, double dx, double dy) { gtk_add_motion(ud, dx, dy); }
+static void wl_lock_lost(void *ud) { gtk_set_captured(ud, false); }
+
+static void gtk_set_captured(GtkBackend *b, bool on) {
+    GemuDisplay *d = b->parent;
+    if (on == b->captured) return;
+    GtkWidget *win = gemu_video_gtk_window(b->video);
+    GtkWidget *area = gemu_video_gtk_drawing_area(b->video);
+    GdkWindow *gw = win ? gtk_widget_get_window(win) : NULL;
+    GdkWindow *aw = area ? gtk_widget_get_window(area) : NULL;
+    if (!gw || !aw) return;
+    GdkDisplay *disp = gdk_window_get_display(gw);
+    GdkSeat *seat = gdk_display_get_default_seat(disp);
+    if (on) {
+        if (!b->wl_lock_tried) {
+            b->wl_lock_tried = true;
+            b->wl_lock = gtk_pointer_lock_new(win, wl_lock_motion, wl_lock_lost, b);
+        }
+        GdkCursor *blank = gdk_cursor_new_for_display(disp, GDK_BLANK_CURSOR);
+        bool ok;
+        b->mouse_seen = false;
+        b->warping = false;
+        if (b->wl_lock) {
+            ok = gtk_pointer_lock_start(b->wl_lock);
+        } else {
+            /* owner_events: motion over our own widgets comes as usual (and
+             * the window's handler sees it as it bubbles up) */
+            ok = seat && gdk_seat_grab(seat, gw, GDK_SEAT_CAPABILITY_ALL_POINTING, TRUE,
+                                       blank, NULL, NULL, NULL) == GDK_GRAB_SUCCESS;
+            if (ok) gtk_warp_centre(b, gw);
+        }
+        if (ok) gdk_window_set_cursor(aw, blank);
+        if (blank) g_object_unref(blank);
+        if (!ok) return;
+    } else {
+        if (b->wl_lock) gtk_pointer_lock_stop(b->wl_lock);
+        else if (seat) gdk_seat_ungrab(seat);
+        gdk_window_set_cursor(aw, NULL);
+        d->pointer = (GemuPointerState){ .x = -1, .y = -1 };
+    }
+    b->captured = on;
+    b->frac_x = b->frac_y = 0;
+    gtk_show_title(b);
+}
+
+/* Captured motion without the compositor's help: the change in the
+ * pointer's screen position, warped back to the middle as it nears an edge.
+ * Motion read before a warp lands is still counted from where the pointer
+ * was; the first to land near the middle is counted from there. */
+static gboolean on_window_motion(GtkWidget *w, GdkEventMotion *ev, gpointer ud) {
+    GtkBackend *b = ud;
+    (void)w;
+    if (!b->captured || b->wl_lock) return FALSE;
+    double x = ev->x_root, y = ev->y_root;
+    if (!b->mouse_seen) {
+        b->mouse_seen = true;
+        b->last_root_x = x;
+        b->last_root_y = y;
+        if (!b->warping) return TRUE;
+    }
+    double fx = x - b->last_root_x, fy = y - b->last_root_y;
+    if (b->warping) {
+        double wx = x - b->warp_x, wy = y - b->warp_y;
+        if (wx * wx + wy * wy <= fx * fx + fy * fy) {   /* landed */
+            b->warping = false;
+            fx = wx;
+            fy = wy;
+        }
+    }
+    gtk_add_motion(b, fx, fy);
+    b->last_root_x = x;
+    b->last_root_y = y;
+    int cx, cy, qw, qh;
+    if (!b->warping && gtk_area_centre(b, &cx, &cy, &qw, &qh) &&
+        (x < cx - qw || x > cx + qw || y < cy - qh || y > cy + qh))
+        gtk_warp_centre(b, gtk_widget_get_window(gemu_video_gtk_window(b->video)));
+    return TRUE;
+}
+
+static gboolean on_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer ud) {
+    (void)w; (void)ev;
+    gtk_set_captured(ud, false);   /* the mouse goes back with the focus */
+    return FALSE;
+}
+
+static gboolean on_grab_broken(GtkWidget *w, GdkEventGrabBroken *ev, gpointer ud) {
+    (void)w; (void)ev;
+    gtk_set_captured(ud, false);   /* a menu or dialog took the pointer */
+    return FALSE;
+}
+
 /* ── Signal callbacks ────────────────────────────────────────────────────── */
 
 static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
@@ -142,6 +305,13 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
     GtkBackend  *b    = ud;
     GemuDisplay *d    = b->parent;
     bool         down = (ev->type == GDK_KEY_PRESS);
+
+    /* Ctrl+Alt+G releases a captured mouse, as in QEMU */
+    if (down && b->captured && (ev->state & GDK_CONTROL_MASK) &&
+        (ev->state & GDK_MOD1_MASK) && (ev->keyval == GDK_KEY_g || ev->keyval == GDK_KEY_G)) {
+        gtk_set_captured(b, false);
+        return TRUE;
+    }
 
     /* Ctrl+Alt+1..9 switches monitors, as in QEMU */
     if (down && d->n_heads > 1 &&
@@ -230,6 +400,11 @@ static void gtk_pointer_update(GtkBackend *b, double x, double y,
 
 static gboolean on_pointer_motion(GtkWidget *w, GdkEventMotion *ev, gpointer ud) {
     GtkBackend *b = ud;
+    if (b->capture_pointer) {
+        /* the guest has the mouse only once captured (the window's handler) */
+        if (!b->captured) b->parent->pointer.x = b->parent->pointer.y = -1;
+        return FALSE;
+    }
     bool button = (ev->state & GDK_BUTTON1_MASK) != 0;
     bool right_button = (ev->state & GDK_BUTTON3_MASK) != 0;
     gtk_pointer_update(b, ev->x, ev->y, button, false, right_button, false);
@@ -239,6 +414,32 @@ static gboolean on_pointer_motion(GtkWidget *w, GdkEventMotion *ev, gpointer ud)
 
 static gboolean on_button(GtkWidget *w, GdkEventButton *ev, gpointer ud) {
     GtkBackend *b = ud;
+    GemuDisplay *d = b->parent;
+    bool press = ev->type == GDK_BUTTON_PRESS;
+    if (!press && ev->type != GDK_BUTTON_RELEASE)
+        return FALSE;   /* the double/triple-click extras; the button's still down */
+    if (b->capture_pointer) {
+        /* As the SDL display: a left or right click captures the mouse (and
+         * goes to the guest), a middle click too, Ctrl+middle releases it */
+        bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+        if (press && ev->button == 2) {
+            if (ctrl && b->captured) gtk_set_captured(b, false);
+            else if (!ctrl && !b->captured) gtk_set_captured(b, true);
+        }
+        if (press && (ev->button == 1 || ev->button == 3) && !b->captured)
+            gtk_set_captured(b, true);
+        if (b->captured || !press) {
+            if (ev->button == 1) {
+                d->pointer.button = press;
+                d->pointer.pressed = d->pointer.pressed || press;
+            } else if (ev->button == 3) {
+                d->pointer.right_button = press;
+                d->pointer.right_pressed = d->pointer.right_pressed || press;
+            }
+        }
+        (void)w;
+        return FALSE;
+    }
     if (ev->button == 1)
         gtk_pointer_update(b, ev->x, ev->y,
                            ev->type == GDK_BUTTON_PRESS,
@@ -255,6 +456,7 @@ static gboolean on_button(GtkWidget *w, GdkEventButton *ev, gpointer ud) {
 
 static gboolean on_leave(GtkWidget *w, GdkEventCrossing *ev, gpointer ud) {
     GtkBackend *b = ud;
+    if (b->captured) return FALSE;   /* the grab's crossings; it hasn't left */
     b->mouse_seen = false;
     b->parent->pointer = (GemuPointerState){ .x = -1, .y = -1, .button = false };
     (void)w; (void)ev;
@@ -277,6 +479,7 @@ static void gtk_do_render_indexed(GemuDisplay *d, const uint8_t *px, const uint3
 static uint32_t gtk_do_poll(GemuDisplay *d) {
     GtkBackend *b = d->backend;
     gemu_video_gtk_poll();
+    gtk_pointer_lock_dispatch(b->wl_lock);   /* captured motion, on Wayland */
     /* SDL windows opened alongside GTK (the R.O.B. view) handle their events
      * in event watches, which run during the pump; nothing else reads SDL's
      * queue here.  Without pumping, the compositor's pings go unanswered
@@ -298,6 +501,9 @@ static uint32_t gtk_do_poll(GemuDisplay *d) {
 static void gtk_do_destroy(GemuDisplay *d) {
     GtkBackend *b = d->backend;
     if (!b) return;
+    if (b->parent) gtk_set_captured(b, false);
+    gtk_pointer_lock_free(b->wl_lock);
+    b->wl_lock = NULL;
     for (int i = 0; i < GEMU_DISPLAY_MAX_HEADS; i++) {
         if (b->heads[i].window) gtk_widget_destroy(b->heads[i].window);
         free(b->heads[i].fb);
@@ -310,8 +516,9 @@ static void gtk_do_destroy(GemuDisplay *d) {
 
 static void gtk_do_set_title(GemuDisplay *d, const char *title) {
     GtkBackend *b = d->backend;
-    GtkWidget *win = b && b->video ? gemu_video_gtk_window(b->video) : NULL;
-    if (win) gtk_window_set_title(GTK_WINDOW(win), title ? title : "GEMU");
+    if (!b) return;
+    snprintf(b->base_title, sizeof b->base_title, "%s", title ? title : "GEMU");
+    gtk_show_title(b);
 }
 
 /* ── Detached monitor windows ────────────────────────────────────────────── */
@@ -540,6 +747,9 @@ static void gtk_do_set_input(GemuDisplay *d, const GemuDisplayConfig *cfg) {
     b->action_defs = cfg->actions;
     b->n_actions   = cfg->n_actions;
     b->ini_section = cfg->ini_section;
+    b->capture_pointer = cfg->capture_pointer;
+    if (!b->capture_pointer && b->captured)
+        gtk_set_captured(b, false);   /* the mouse was unplugged */
     build_bindings(b);
     gemu_display_input_ui(d, cfg, gtk_ui_input_config, gtk_do_reset_input_bindings);
 }
@@ -572,6 +782,8 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     b->ini_section = cfg->ini_section;
     b->fb_width    = cfg->fb_width;
     b->fb_height   = cfg->fb_height;
+    b->capture_pointer = cfg->capture_pointer;
+    snprintf(b->base_title, sizeof b->base_title, "%s", initial_title);
 
     GemuVideoGtkSpec spec = {
         .title    = initial_title,
@@ -621,7 +833,8 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
 
     GtkWidget *win = gemu_video_gtk_window(b->video);
     GtkWidget *area = gemu_video_gtk_drawing_area(b->video);
-    gtk_widget_add_events(win, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
+    gtk_widget_add_events(win, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK |
+                               GDK_POINTER_MOTION_MASK | GDK_FOCUS_CHANGE_MASK);
     gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
                                 GDK_BUTTON_PRESS_MASK |
                                 GDK_BUTTON_RELEASE_MASK |
@@ -633,6 +846,9 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     g_signal_connect(area, "button-press-event",  G_CALLBACK(on_button), b);
     g_signal_connect(area, "button-release-event", G_CALLBACK(on_button), b);
     g_signal_connect(area, "leave-notify-event",  G_CALLBACK(on_leave), b);
+    g_signal_connect(win, "motion-notify-event", G_CALLBACK(on_window_motion), b);
+    g_signal_connect(win, "focus-out-event",     G_CALLBACK(on_focus_out), b);
+    g_signal_connect(win, "grab-broken-event",   G_CALLBACK(on_grab_broken), b);
 
     return d;
 }

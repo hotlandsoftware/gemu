@@ -112,7 +112,7 @@ CORE_SRC_MAC = ['core/src/gemu_menubar_mac.m', 'core/src/machine_manager_mac.m']
 
 CORE_SRC_GTK = [
     'core/src/gemu_display_gtk.c',
-    'core/src/gtk_menu.c', 'core/src/video_gtk.c', 'core/src/netplay_dialog_gtk.c',
+    'core/src/gtk_menu.c', 'core/src/gtk_pointer_lock.c', 'core/src/video_gtk.c', 'core/src/netplay_dialog_gtk.c',
     'core/src/input_dialog_gtk.c',
     'core/src/machine_manager_gtk.c',
 ]
@@ -1242,6 +1242,7 @@ def main():
 
     gtk_cflags = gtk_libs = []
     epoxy_cflags = epoxy_libs = []
+    gtk_wayland = False
     want_gtk = args.gtk
     if want_gtk:
         cf = pkg('gtk+-3.0', '--cflags', *pkg_flags)
@@ -1260,6 +1261,16 @@ def main():
             else:
                 print('  (epoxy not found - building without GTK)')
                 want_gtk = False
+            # Locking the mouse in the window on Wayland speaks two Wayland
+            # protocols on GDK's connection (core/src/gtk_pointer_lock.c)
+            targets_out = pkg('gtk+-3.0', '--variable=targets', *pkg_flags) or []
+            if want_gtk and 'wayland' in targets_out:
+                wlf = pkg('wayland-client', '--libs', *pkg_flags)
+                if check('wayland-client (GTK mouse lock on Wayland)', wlf):
+                    gtk_wayland = True
+                    gtk_libs = gtk_libs + wlf
+                else:
+                    print('  (wayland-client not found - GTK locks the mouse on X11 only)')
 
     # The Qt 6 UI (C++): Qt Widgets and its OpenGL widget, with a C++
     # compiler that goes with --cc
@@ -1477,6 +1488,7 @@ def main():
 
     defs_list = [f'HAVE_{t.upper()}' for t in targets]
     if want_gtk:   defs_list.append('GEMU_GTK')
+    if want_gtk and gtk_wayland: defs_list.append('GEMU_GTK_WAYLAND')
     if want_qt6:   defs_list.append('GEMU_QT6')
     if use_modules: defs_list.append('GEMU_MODULES')
     if use_sdl_module: defs_list.append('GEMU_SDL_MODULE')
