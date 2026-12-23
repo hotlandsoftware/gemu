@@ -188,7 +188,7 @@ static void generic_ia64_efi_checks(const GenericConfig *c) {
     CHECK(!generic_cpu_runs(s) && gemu_efi_owns_keyboard(s->efi));
     const uint32_t *px = generic_render_frame(s);
     CHECK(s->pic_w == 800 && s->pic_h == 600 && (px[0] & 0xFFFFFF) == 0x0000AA);
-    CHECK(efi_row(s, "GEMU EFI Boot Manager") == 0 && efi_row(s, "Machine     generic-ia64") > 0);
+    CHECK(efi_row(s, "GEMU EFI Boot Manager") == 0 && efi_row(s, "Running on Itanium (Merced) on ") > 0);
     CHECK(efi_row(s, "Booting in 5 seconds (Hard Drive, CD-ROM, Floppy)") > 0);
     /* keys through the machine's queue: no PS/2 bytes, the menu moves */
     static const uint32_t down_enter[] = { 0xff54, '\r' };

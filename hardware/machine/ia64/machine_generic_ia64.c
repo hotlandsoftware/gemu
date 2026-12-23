@@ -542,6 +542,19 @@ static bool sal_pci_decode(uint64_t addr, uint64_t size, uint64_t type,
 
 static bool generic_firmware_call(void *ud, Merced *m, uint64_t imm) {
     Ia64GenericState *s = ud;
+    if (s->efi && imm == GEMU_EFI_BREAK) {
+        /* GEMU EFI's services; once it has the machine back (the image
+         * returned or faulted) the processor stops here. */
+        bool done = gemu_efi_call(s->efi, imm);
+        if (done && !gemu_efi_cpu_runs(s->efi)) {
+            merced_request_exit(m);
+            if (getenv("GEMU_EFI_DUMP")) {          /* how the image got there */
+                merced_dump_calls(m, 64, stderr);
+                merced_dump_trace(m, 400, stderr);
+            }
+        }
+        return done;
+    }
     if (!s->qemu_firmware || imm != UINT64_C(0x100005))
         return false;
     uint64_t fid = (uint32_t)merced_gr(m, 32), a[8];
@@ -1876,11 +1889,77 @@ static bool generic_efi_device_info(void *ud, unsigned i, GemuEfiDevice *out) {
     out->present = gemu_drive_inserted(d);
     out->block_size = cd ? 2048 : 512;
     out->blocks = gemu_drive_size(d) / out->block_size;
-    if (id < LSI_MAX_TARGETS)
+    if (id < LSI_MAX_TARGETS) {
         snprintf(out->name, sizeof out->name, "SCSI %s (ID %u)", cd ? "CD-ROM" : "disk", id);
-    else
+        out->pci_dev = GENERIC_LSI_PCI_DEV;
+        out->target = (uint16_t)id;
+    } else {
         snprintf(out->name, sizeof out->name, "IDE CD-ROM");
+        out->atapi = true;                      /* the CMD646 at 00:00.0, primary master */
+    }
     return true;
+}
+
+static bool generic_efi_device_write(void *ud, unsigned i, uint64_t lba, uint32_t count,
+                                     const void *buf) {
+    Ia64GenericState *s = ud;
+    unsigned id;
+    GemuDrive *d = generic_efi_drive(s, i, &id);
+    if (!d || !gemu_drive_inserted(d) || gemu_drive_media(d) == GEMU_DRIVE_MEDIA_CDROM)
+        return false;
+    return gemu_drive_write(d, lba * 512, buf, (size_t)count * 512);
+}
+
+static uint8_t *generic_efi_ram(void *ud) {
+    return ((Ia64GenericState *)ud)->ram;
+}
+
+/* RAM below the MMIO windows, around the legacy VGA window and ROM area. */
+static bool generic_efi_ram_range(void *ud, unsigned i, uint64_t *base, uint64_t *size) {
+    Ia64GenericState *s = ud;
+    uint64_t top = s->ram_size < GENERIC_IOSAPIC_BASE ? s->ram_size : GENERIC_IOSAPIC_BASE;
+    if (i == 0) { *base = 0; *size = 0xA0000; return true; }
+    if (i == 1 && top > 0x100000) { *base = 0x100000; *size = top - 0x100000; return true; }
+    return false;
+}
+
+/* The processor as a SAL hands it to an OS loader (as QEMU's firmware
+ * does): physical mode with psr.ic, psr.ac and register bank 1, region
+ * IDs 0x1000-0x1007 with 4 KB pages, ar.rsc 0, the firmware's vectors. */
+static void generic_efi_cpu_start(void *ud, const GemuEfiCpuStart *st) {
+    Ia64GenericState *s = ud;
+    Merced *m = s->cpu;
+    merced_reset(m);
+    m->ip = st->ip;
+    m->psr = (UINT64_C(1) << 3) | (UINT64_C(1) << 13) | (UINT64_C(1) << 44);
+    m->cr[0] = 4;                               /* cr.dcr: lc */
+    m->cr[2] = st->iva;                         /* cr.iva */
+    m->cr[8] = 0x3C;                            /* cr.pta: 32 KB VHPT, off */
+    for (unsigned r = 0; r < 8; r++)
+        m->rr[r] = UINT64_C(0x100030) | (uint64_t)r << 8;
+    m->ar[16] = 0;                              /* ar.rsc */
+    m->ar[17] = m->ar[18] = st->bsp;            /* ar.bsp, ar.bspstore */
+    m->gr_static[12] = st->sp;
+    merced_flush_translation_cache(m);
+    s->halted = false;
+}
+
+static uint64_t generic_efi_cpu_get(void *ud, unsigned reg) {
+    Merced *m = ((Ia64GenericState *)ud)->cpu;
+    if (reg < 128) return merced_gr(m, reg);
+    if (reg >= GEMU_EFI_REG_CR(0) && reg < GEMU_EFI_REG_CR(128)) return m->cr[reg - GEMU_EFI_REG_CR(0)];
+    if (reg == GEMU_EFI_REG_IP) return m->ip;
+    return 0;
+}
+
+static void generic_efi_cpu_set(void *ud, unsigned reg, uint64_t v) {
+    Merced *m = ((Ia64GenericState *)ud)->cpu;
+    if (reg >= 1 && reg < 32) merced_ia32_gr_write(m, reg, v);
+}
+
+static void generic_efi_code_written(void *ud, uint64_t addr, uint64_t len) {
+    (void)addr; (void)len;
+    merced_flush_translation_cache(((Ia64GenericState *)ud)->cpu);
 }
 
 static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t count,
@@ -1912,6 +1991,12 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
         .device_count = generic_efi_device_count, .device_info = generic_efi_device_info,
         .device_read = generic_efi_device_read,
         .reset = generic_efi_reset, .power_off = generic_efi_power_off,
+        .ram = generic_efi_ram, .ram_range = generic_efi_ram_range,
+        .device_write = generic_efi_device_write,
+        .cpu_start = generic_efi_cpu_start, .cpu_get = generic_efi_cpu_get,
+        .cpu_set = generic_efi_cpu_set, .code_written = generic_efi_code_written,
+        .pal_break = UINT64_C(0x100000),        /* Merced's own PAL (pal_dispatch) */
+        .sal_break = UINT64_C(0x100005),        /* generic_firmware_call */
     };
     GemuEfiBootOptions b = {
         .menu = s->boot_menu_given ? s->boot_menu : -1,
@@ -2542,11 +2627,14 @@ static bool generic_state_register(Ia64GenericState *s) {
     return ok;
 }
 
+static bool generic_cpu_runs(const Ia64GenericState *s);
+
 /* A halt: the CPU stopped at an instruction it can't run. */
 static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
     /* Reset or power off asked for: the firmware now spins waiting for it
      * (not a dead loop to report); leave the slice so the run loop acts. */
     if (s->reset_requested || s->poweroff_requested) return false;
+    if (!generic_cpu_runs(s)) return false;     /* GEMU EFI took the machine back */
     if (st == MERCED_OK) return true;
     s->halted = true;
     s->halt_status = st;

@@ -1,6 +1,7 @@
 /* GEMU EFI's boot manager: the menu, its countdown, -boot's order, and the
  * firmware's entry points (gemu_efi.h). */
 #include "efi_priv.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,12 +15,13 @@
 /* The rows of the menu screen. */
 #define ROW_TITLE   0
 #define ROW_INFO    2
-#define ROW_PROMPT  6
-#define ROW_ITEMS   8
+#define ROW_PROMPT  4
+#define ROW_ITEMS   7           /* the box's top border is the row above */
 #define ROW_HELP    (EFI_ROWS - 4)
 #define ROW_STATUS  (EFI_ROWS - 2)
-#define ITEM_COL    4
-#define ITEM_WIDTH  64
+#define BOX_MIN     32          /* the box's inside, in columns: at least */
+#define BOX_ATTR    EFI_ATTR(EFI_WHITE, EFI_BLUE)
+#define ITEM_ATTR   EFI_ATTR(EFI_LIGHTGRAY, EFI_BLUE)
 
 static const char *const main_items[] = {
     "EFI Shell", "Boot From...", "Reset System", "Power Off",
@@ -30,6 +32,14 @@ enum { BOOT_FROM_BACK = 3, BOOT_FROM_COUNT };
 
 const char *efi_media_name(GemuEfiMedia m) {
     return m == GEMU_EFI_DISK ? "Hard Drive" : m == GEMU_EFI_CDROM ? "CD-ROM" : "Floppy";
+}
+
+static int strncasecmp_ascii(const char *a, const char *b, size_t n) {
+    for (; n--; a++, b++) {
+        int x = tolower((unsigned char)*a), y = tolower((unsigned char)*b);
+        if (x != y || !x) return x - y;
+    }
+    return 0;
 }
 
 static uint64_t efi_countdown_ns(const GemuEfi *e) {
@@ -91,12 +101,12 @@ static unsigned efi_menu_count(const GemuEfi *e) {
     return e->st.menu == EFI_MENU_MAIN ? MAIN_COUNT : BOOT_FROM_COUNT;
 }
 
-static void efi_draw_item(GemuEfi *e, unsigned i) {
-    char text[EFI_COLS + 1];
+/* An item's text, as the menu shows it. */
+static void efi_item_text(const GemuEfi *e, unsigned i, char *text, size_t len) {
     if (e->st.menu == EFI_MENU_MAIN) {
-        snprintf(text, sizeof text, "  %s", main_items[i]);
+        snprintf(text, len, "  %s", main_items[i]);
     } else if (i == BOOT_FROM_BACK) {
-        snprintf(text, sizeof text, "  Back to the main menu");
+        snprintf(text, len, "  Back to the main menu");
     } else {
         /* The medium, and what of it is attached. */
         char what[48] = "(none attached)";
@@ -110,17 +120,64 @@ static void efi_draw_item(GemuEfi *e, unsigned i) {
             size_t l = strlen(what);
             snprintf(what + l, sizeof what - l, " + %u more", n - 1);
         }
-        snprintf(text, sizeof text, "  %-14s %s", efi_media_name((GemuEfiMedia)i), what);
+        snprintf(text, len, "  %-14s %s", efi_media_name((GemuEfiMedia)i), what);
     }
-    char padded[ITEM_WIDTH + 1];
-    snprintf(padded, sizeof padded, "%-*s", ITEM_WIDTH, text);
-    uint8_t attr = i == e->st.sel ? EFI_HIGHLIGHT : EFI_NORMAL;
-    for (unsigned c = 0; c < ITEM_WIDTH; c++) {
-        e->st.attr = attr;
-        efi_con_goto(e, ROW_ITEMS + i, ITEM_COL + c);
-        efi_con_putc(e, padded[c]);
+}
+
+/* The box around the items: its inside's width (the longest item and a
+ * margin), and its left border's column, centred. */
+static unsigned efi_box_width(const GemuEfi *e) {
+    unsigned w = BOX_MIN;
+    for (unsigned i = 0; i < efi_menu_count(e); i++) {
+        char text[EFI_COLS + 1];
+        efi_item_text(e, i, text, sizeof text);
+        if (strlen(text) + 2 > w) w = (unsigned)strlen(text) + 2;
+    }
+    return w > EFI_COLS - 2 ? EFI_COLS - 2 : w;
+}
+static unsigned efi_box_col(unsigned width) { return (EFI_COLS - width - 2) / 2; }
+
+static void efi_cell(GemuEfi *e, unsigned row, unsigned col, uint8_t attr, unsigned char c) {
+    e->st.attr = attr;
+    efi_con_goto(e, row, col);
+    efi_con_putc(e, (char)c);
+}
+
+static void efi_draw_item(GemuEfi *e, unsigned i) {
+    char text[EFI_COLS + 1];
+    efi_item_text(e, i, text, sizeof text);
+    unsigned w = efi_box_width(e), col = efi_box_col(w) + 1;
+    size_t n = strlen(text);
+    uint8_t attr = i == e->st.sel ? EFI_HIGHLIGHT : ITEM_ATTR;
+    for (unsigned c = 0; c < w; c++)
+        efi_cell(e, ROW_ITEMS + i, col + c, attr, c < n ? (unsigned char)text[c] : ' ');
+    e->st.attr = EFI_NORMAL;
+}
+
+/* A double-line box, blue inside, around the items. */
+static void efi_draw_box(GemuEfi *e) {
+    unsigned w = efi_box_width(e), col = efi_box_col(w), n = efi_menu_count(e);
+    unsigned top = ROW_ITEMS - 1, bottom = ROW_ITEMS + n;
+    for (unsigned c = 1; c <= w; c++) {
+        efi_cell(e, top, col + c, BOX_ATTR, 0xCD);              /* = */
+        efi_cell(e, bottom, col + c, BOX_ATTR, 0xCD);
+    }
+    efi_cell(e, top, col, BOX_ATTR, 0xC9);                      /* corners */
+    efi_cell(e, top, col + w + 1, BOX_ATTR, 0xBB);
+    efi_cell(e, bottom, col, BOX_ATTR, 0xC8);
+    efi_cell(e, bottom, col + w + 1, BOX_ATTR, 0xBC);
+    for (unsigned r = ROW_ITEMS; r < bottom; r++) {
+        efi_cell(e, r, col, BOX_ATTR, 0xBA);                    /* sides */
+        efi_cell(e, r, col + w + 1, BOX_ATTR, 0xBA);
     }
     e->st.attr = EFI_NORMAL;
+}
+
+/* A row of the screen with `text` centred on it. */
+static void efi_center(GemuEfi *e, unsigned row, uint8_t attr, const char *text) {
+    size_t n = strlen(text);
+    efi_con_line(e, row, 0, attr, "");
+    efi_con_line(e, row, n < EFI_COLS ? (unsigned)(EFI_COLS - n) / 2 : 0, attr, text);
 }
 
 static void efi_draw_status(GemuEfi *e) {
@@ -138,32 +195,28 @@ static void efi_draw_status(GemuEfi *e) {
         snprintf(text, sizeof text, "Booting in %u second%s (%s). Press any key to stop.",
                  (unsigned)secs, secs == 1 ? "" : "s", e->st.n_seq ? order : "nothing to try");
     }
-    efi_con_line(e, ROW_STATUS, 2, EFI_BRIGHT, text);
+    efi_center(e, ROW_STATUS, EFI_BRIGHT, text);
 }
 
 static void efi_draw_menu(GemuEfi *e) {
     efi_con_cursor(e, false);
     efi_con_attr(e, EFI_NORMAL);
     efi_con_clear(e);
-    char title[EFI_COLS + 1];
-    snprintf(title, sizeof title, "GEMU EFI Boot Manager%*s", EFI_COLS - 2 - 21,
-             "Version " EFI_VERSION " ");
-    efi_con_line(e, ROW_TITLE, 0, EFI_TITLE, "");
-    efi_con_line(e, ROW_TITLE, 1, EFI_TITLE, title);
+    efi_center(e, ROW_TITLE, EFI_TITLE, "GEMU EFI Boot Manager");
     char line[EFI_COLS + 1];
-    snprintf(line, sizeof line, "Machine     %s", e->p.machine ? e->p.machine : "IA-64");
-    efi_con_line(e, ROW_INFO, 2, EFI_NORMAL, line);
-    snprintf(line, sizeof line, "Processor   %s", e->p.processor ? e->p.processor : "Itanium");
-    efi_con_line(e, ROW_INFO + 1, 2, EFI_NORMAL, line);
-    snprintf(line, sizeof line, "Memory      %llu MB", (unsigned long long)(e->p.ram_size >> 20));
-    efi_con_line(e, ROW_INFO + 2, 2, EFI_NORMAL, line);
-    efi_con_line(e, ROW_PROMPT, 2, EFI_BRIGHT, e->st.menu == EFI_MENU_MAIN
+    snprintf(line, sizeof line, "Running on %s on %llu MB of RAM",
+             e->p.processor ? e->p.processor : "Itanium",
+             (unsigned long long)(e->p.ram_size >> 20));
+    efi_center(e, ROW_INFO, EFI_NORMAL, line);
+    efi_center(e, ROW_PROMPT, EFI_BRIGHT, e->st.menu == EFI_MENU_MAIN
                  ? "Please select a boot option" : "Boot From...");
     for (unsigned i = 0; i < efi_menu_count(e); i++)
         efi_draw_item(e, i);
-    efi_con_line(e, ROW_HELP, 2, EFI_DIM, e->st.menu == EFI_MENU_MAIN
-                 ? "Use Up and Down to choose an option, then Enter."
-                 : "Use Up and Down to choose an option, then Enter. Esc goes back.");
+    efi_draw_box(e);
+    /* \x18\x19: the font's up and down arrows */
+    efi_center(e, ROW_HELP, EFI_DIM, e->st.menu == EFI_MENU_MAIN
+               ? "\x18\x19 navigate    Enter select"
+               : "\x18\x19 navigate    Enter select    Esc back");
     efi_draw_status(e);
 }
 
@@ -189,8 +242,148 @@ static void efi_open_menu(GemuEfi *e, EfiMenu menu, unsigned sel) {
 
 /* ── Booting ──────────────────────────────────────────────────────────── */
 
-/* One device: true if it started an OS loader.  Stage 1 reads the first
- * block to show the device works, but starts nothing. */
+/* Start the image at `path` on blk k: true if the processor now runs it. */
+bool efi_start_file(GemuEfi *e, int k, const char *path, const uint8_t *options,
+                    uint32_t options_len, int boot_number) {
+    uint8_t *data;
+    uint64_t size, st;
+    if (!efi_fat_load(e, k, path, &data, &size)) return false;
+    /* Its file path node, for LoadedImage.FilePath */
+    size_t n = strlen(path);
+    uint64_t fp = efi_alloc_fw(e, 4 + (n + 1) * 2 + 4, EfiBootServicesData);
+    if (fp) {
+        efi_wr(e, fp, 0x0404, 2);
+        efi_wr(e, fp + 2, 4 + (n + 1) * 2, 2);
+        for (size_t i = 0; i < n; i++) efi_wr(e, fp + 4 + 2 * i, (uint8_t)path[i], 2);
+        efi_wr(e, fp + 4 + (n + 1) * 2, 0x0004FF7F, 4);
+    }
+    efi_con_printf(e, "  Starting %s\n", path);
+    uint64_t h = efi_image_load(e, data, size, 0, e->st.run.blk[k].handle, fp, &st);
+    free(data);
+    if (!h) {
+        efi_con_printf(e, "  It can't be loaded (status %#llx).\n", (unsigned long long)st);
+        return false;
+    }
+    if (options_len) {
+        uint64_t li = efi_find_proto(e, h, efi_guid_loaded_image);
+        uint64_t opt = efi_alloc_pool(e, EfiLoaderData, options_len);
+        uint8_t *p = opt ? efi_mem(e, opt, options_len) : NULL;
+        if (p && li) {
+            memcpy(p, options, options_len);
+            efi_wr(e, li + 48, options_len, 4);
+            efi_wr(e, li + 56, opt, 8);
+        }
+    }
+    if (boot_number >= 0) {
+        uint16_t cur = (uint16_t)boot_number;
+        efi_var_set(e, efi_guid_global, "BootCurrent", 6, &cur, 2);
+    }
+    return efi_image_launch(e, h);
+}
+
+/* Windows keeps copies of its boot options (\EFI\Microsoft\WINNT50\Boot####,
+ * a 16-byte header then the EFI_LOAD_OPTION): with the variables not kept
+ * yet, they are how a disk installed elsewhere boots here. */
+static void efi_import_option(GemuEfi *e, int k, const char *path, bool is_dir,
+                              uint64_t size, void *ctx) {
+    uintptr_t depth = (uintptr_t)ctx;   /* \EFI\<vendor>\<dir>: two levels down */
+    const char *name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    if (is_dir) {
+        if (depth < 2) efi_fat_list(e, k, path, efi_import_option, (void *)(depth + 1));
+        return;
+    }
+    unsigned num;
+    char tail;
+    if (strlen(name) != 8 || strncasecmp_ascii(name, "Boot", 4) ||
+        sscanf(name + 4, "%4x%c", &num, &tail) != 1 || size < 8 || size > 4096)
+        return;
+    uint8_t *data;
+    if (!efi_fat_load(e, k, path, &data, &size)) return;
+    const uint8_t *opt = data;
+    uint64_t len = size;
+    uint64_t hdr_num, hdr_len;
+    memcpy(&hdr_num, data, 8);
+    memcpy(&hdr_len, data + 8, 8);
+    if (size > 16 && hdr_num == num && hdr_len <= size - 16 && hdr_len >= 8) {
+        opt = data + 16;
+        len = hdr_len;
+    }
+    char var[16];
+    snprintf(var, sizeof var, "Boot%04X", num);
+    uint32_t have = 0;
+    if (!efi_var_get(e, efi_guid_global, var, NULL, &have, NULL))
+        efi_var_set(e, efi_guid_global, var, 7, opt, (uint32_t)len);
+    uint16_t order[64];
+    uint32_t olen = sizeof order;
+    if (!efi_var_get(e, efi_guid_global, "BootOrder", order, &olen, NULL)) olen = 0;
+    bool listed = false;
+    for (uint32_t i = 0; i < olen / 2; i++) listed |= order[i] == num;
+    if (!listed && olen / 2 < 64) {
+        order[olen / 2] = (uint16_t)num;
+        efi_var_set(e, efi_guid_global, "BootOrder", 7, order, olen + 2);
+    }
+    free(data);
+}
+
+/* The Boot#### copies on every EFI system partition, as variables. */
+void efi_import_options(GemuEfi *e) {
+    for (int b = 0; b < EFI_MAX_BLK; b++)
+        if (e->st.run.blk[b].live && e->st.run.blk[b].fat)
+            efi_fat_list(e, b, "\\EFI", efi_import_option, (void *)(uintptr_t)0);
+}
+
+/* Boot#### for this device: true if one started. */
+static bool efi_boot_options(GemuEfi *e, unsigned dev) {
+    uint16_t order[64];
+    uint32_t olen = sizeof order;
+    if (!efi_var_get(e, efi_guid_global, "BootOrder", order, &olen, NULL)) return false;
+    for (uint32_t i = 0; i < olen / 2; i++) {
+        char var[16];
+        snprintf(var, sizeof var, "Boot%04X", order[i]);
+        uint8_t opt[4096];
+        uint32_t len = sizeof opt;
+        if (!efi_var_get(e, efi_guid_global, var, opt, &len, NULL) || len < 8) continue;
+        uint16_t fpl = (uint16_t)(opt[4] | opt[5] << 8);
+        uint32_t off = 6;
+        char desc[80];
+        size_t dn = 0;
+        while (off + 1 < len && (opt[off] | opt[off + 1])) {
+            uint16_t ch = (uint16_t)(opt[off] | opt[off + 1] << 8);
+            if (dn + 1 < sizeof desc) desc[dn++] = ch < 0x80 ? (char)ch : '?';
+            off += 2;
+        }
+        desc[dn] = '\0';
+        off += 2;
+        if (off + fpl > len || !(opt[0] & 1)) continue;         /* LOAD_OPTION_ACTIVE */
+        size_t rest;
+        int k = efi_blk_from_path(e, opt + off, fpl, &rest);
+        if (k < 0 || e->st.run.blk[k].dev != dev || !e->st.run.blk[k].fat) continue;
+        char path[256] = "";
+        size_t o = 0;
+        for (size_t p = rest; p + 4 <= fpl && opt[off + p] != 0x7F;) {
+            unsigned n = (unsigned)(opt[off + p + 2] | opt[off + p + 3] << 8);
+            if (n < 4 || p + n > fpl) break;
+            if (opt[off + p] == 4 && opt[off + p + 1] == 4)
+                for (unsigned c = 4; c + 1 < n && o + 1 < sizeof path; c += 2) {
+                    uint16_t ch = (uint16_t)(opt[off + p + c] | opt[off + p + c + 1] << 8);
+                    if (!ch) break;
+                    path[o++] = ch < 0x80 ? (char)ch : '?';
+                }
+            p += n;
+        }
+        path[o] = '\0';
+        if (!o) snprintf(path, sizeof path, "\\EFI\\BOOT\\BOOTIA64.EFI");
+        efi_con_printf(e, "  %s (Boot%04X)\n", desc, order[i]);
+        uint32_t data_off = off + fpl;
+        if (efi_start_file(e, k, path, opt + data_off, len - data_off, order[i]))
+            return true;
+    }
+    return false;
+}
+
+/* One device: true if it started an OS loader - \EFI\BOOT\BOOTIA64.EFI on
+ * one of its FAT partitions, else a boot option on it. */
 static bool efi_boot_device(GemuEfi *e, unsigned k) {
     const GemuEfiDevice *d = &e->dev[k];
     efi_con_printf(e, "  %s: ", d->name);
@@ -207,18 +400,53 @@ static bool efi_boot_device(GemuEfi *e, unsigned k) {
         efi_con_puts(e, "can't be read.\n");
         return false;
     }
-    efi_con_puts(e, "found, but this firmware can't start OS loaders yet.\n");
+    if (!e->st.run.active) {
+        efi_con_puts(e, "found, but this machine can't start OS loaders.\n");
+        return false;
+    }
+    unsigned fats = 0;
+    for (int b = 0; b < EFI_MAX_BLK; b++)
+        fats += e->st.run.blk[b].live && e->st.run.blk[b].dev == k && e->st.run.blk[b].fat;
+    if (!fats) {
+        efi_con_puts(e, "no EFI system partition.\n");
+        return false;
+    }
+    efi_con_puts(e, "\n");
+    for (int b = 0; b < EFI_MAX_BLK; b++) {
+        EfiBlk *blk = &e->st.run.blk[b];
+        if (!blk->live || blk->dev != k || !blk->fat) continue;
+        if (efi_start_file(e, b, "\\EFI\\BOOT\\BOOTIA64.EFI", NULL, 0, -1)) return true;
+    }
+    if (efi_boot_options(e, k)) return true;
+    efi_con_puts(e, "  No boot loader was found on it.\n");
     return false;
+}
+
+void efi_boot_ended(GemuEfi *e, const char *why) {
+    efi_run_stop(e);
+    if (e->st.from_shell) {
+        e->st.from_shell = 0;
+        efi_shell_resume(e, why);
+        return;
+    }
+    e->st.phase = EFI_PHASE_MESSAGE;
+    efi_con_cursor(e, false);
+    efi_con_attr(e, EFI_BRIGHT);
+    efi_con_printf(e, "\n%s\n", why);
+    efi_con_attr(e, EFI_NORMAL);
+    efi_con_puts(e, "Press any key for the boot menu.\n");
 }
 
 /* Boot the media in `seq`, each device of each in turn. */
 static void efi_boot(GemuEfi *e, const uint8_t *seq, unsigned n, bool automatic) {
     e->st.phase = EFI_PHASE_MESSAGE;
+    e->st.from_shell = 0;
     e->st.timer = EFI_TIMER_NONE;
     efi_con_cursor(e, false);
     efi_con_attr(e, EFI_NORMAL);
     efi_con_clear(e);
     efi_scan_devices(e);
+    efi_run_init(e);                    /* memory, tables, partitions; false: can't boot */
     bool booted = false;
     for (unsigned i = 0; i < n && !booted; i++) {
         GemuEfiMedia m = (GemuEfiMedia)seq[i];
@@ -233,6 +461,7 @@ static void efi_boot(GemuEfi *e, const uint8_t *seq, unsigned n, bool automatic)
             if (e->dev[k].media == m) booted = efi_boot_device(e, k);
     }
     if (booted) return;
+    efi_run_stop(e);
     efi_con_attr(e, EFI_BRIGHT);
     efi_con_puts(e, n ? "\nNo bootable device was found.\n" : "\nThere is nothing to boot.\n");
     efi_con_attr(e, EFI_NORMAL);
@@ -309,13 +538,30 @@ static void efi_menu_key(GemuEfi *e, int key) {
     }
 }
 
+/* A key's character with Shift held (US layout), for keys that come
+ * unshifted with the Shift keys separately (the monitor's sendkey); typed
+ * text comes shifted already. */
+static uint32_t efi_shifted(uint32_t k) {
+    static const char from[] = "`1234567890-=[]\\;',./", to[] = "~!@#$%^&*()_+{}|:\"<>?";
+    if (k >= 'a' && k <= 'z') return k - 'a' + 'A';
+    const char *p = k < 0x80 && k ? strchr(from, (int)k) : NULL;
+    return p ? (uint32_t)(unsigned char)to[p - from] : k;
+}
+
 void gemu_efi_key(GemuEfi *e, uint32_t keysym, bool down) {
+    if (keysym == 0xffe1 || keysym == 0xffe2) {         /* Shift_L, Shift_R */
+        uint8_t bit = keysym == 0xffe1 ? 1 : 2;
+        e->st.shift = (uint8_t)(down ? e->st.shift | bit : e->st.shift & ~bit);
+        return;
+    }
+    if (e->st.shift) keysym = efi_shifted(keysym);
     int key = down ? efi_key_code(keysym) : EFI_KEY_NONE;
     if (key == EFI_KEY_NONE) return;
     switch ((EfiPhase)e->st.phase) {
     case EFI_PHASE_MENU:    efi_menu_key(e, key); break;
     case EFI_PHASE_MESSAGE: efi_enter_menu(e, false); break;
     case EFI_PHASE_SHELL:   efi_shell_key(e, key); break;
+    case EFI_PHASE_IMAGE:   efi_con_in_key(e, key); break;
     }
 }
 
@@ -377,13 +623,11 @@ void gemu_efi_poll(GemuEfi *e) {
 }
 
 bool gemu_efi_owns_keyboard(const GemuEfi *e) {
-    (void)e;
-    return true;                /* stage 1: nothing else runs */
+    return !(e->st.phase == EFI_PHASE_IMAGE && e->st.run.exited);
 }
 
 bool gemu_efi_cpu_runs(const GemuEfi *e) {
-    (void)e;
-    return false;
+    return e->st.phase == EFI_PHASE_IMAGE && e->st.run.active;
 }
 
 void *gemu_efi_state(GemuEfi *e, size_t *len) {

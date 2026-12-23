@@ -32,6 +32,14 @@ void efi_con_redraw(GemuEfi *e) {
             efi_con_draw(e, r, c);
 }
 
+/* The console's size: ConOut's mode while an image runs, else the screen. */
+unsigned efi_con_cols(const GemuEfi *e) {
+    return e->st.cols && e->st.cols <= EFI_COLS ? e->st.cols : EFI_COLS;
+}
+unsigned efi_con_rows(const GemuEfi *e) {
+    return e->st.rows && e->st.rows <= EFI_ROWS ? e->st.rows : EFI_ROWS;
+}
+
 void efi_con_init(GemuEfi *e) {
     e->fb = e->p.screen ? e->p.screen(e->p.ud, GEMU_EFI_SCREEN_W, GEMU_EFI_SCREEN_H,
                                       &e->stride) : NULL;
@@ -64,7 +72,8 @@ static void efi_con_move(GemuEfi *e, unsigned row, unsigned col) {
 }
 
 void efi_con_goto(GemuEfi *e, unsigned row, unsigned col) {
-    efi_con_move(e, row < EFI_ROWS ? row : EFI_ROWS - 1, col < EFI_COLS ? col : EFI_COLS - 1);
+    unsigned rows = efi_con_rows(e), cols = efi_con_cols(e);
+    efi_con_move(e, row < rows ? row : rows - 1, col < cols ? col : cols - 1);
 }
 
 void efi_con_cursor(GemuEfi *e, bool on) {
@@ -73,14 +82,15 @@ void efi_con_cursor(GemuEfi *e, bool on) {
 }
 
 static void efi_con_scroll(GemuEfi *e) {
-    memmove(e->st.cells[0], e->st.cells[1], sizeof e->st.cells[0] * (EFI_ROWS - 1));
+    unsigned rows = efi_con_rows(e);
+    memmove(e->st.cells[0], e->st.cells[1], sizeof e->st.cells[0] * (rows - 1));
     for (unsigned c = 0; c < EFI_COLS; c++)
-        e->st.cells[EFI_ROWS - 1][c] = (uint16_t)(' ' | e->st.attr << 8);
+        e->st.cells[rows - 1][c] = (uint16_t)(' ' | e->st.attr << 8);
     efi_con_redraw(e);
 }
 
 static void efi_con_newline(GemuEfi *e) {
-    if (e->st.row + 1u < EFI_ROWS) {
+    if (e->st.row + 1u < efi_con_rows(e)) {
         efi_con_move(e, e->st.row + 1u, 0);
     } else {
         e->st.col = 0;
@@ -99,9 +109,50 @@ void efi_con_putc(GemuEfi *e, char ch) {
     } else {
         e->st.cells[e->st.row][e->st.col] = (uint16_t)(c | e->st.attr << 8);
         efi_con_draw(e, e->st.row, e->st.col);
-        if (e->st.col + 1u < EFI_COLS) efi_con_move(e, e->st.row, e->st.col + 1u);
+        if (e->st.col + 1u < efi_con_cols(e)) efi_con_move(e, e->st.row, e->st.col + 1u);
         else efi_con_newline(e);
     }
+}
+
+/* Unicode as the VGA font (code page 437) has it: box drawing, blocks,
+ * arrows and Latin-1's letters; the rest as '?'. */
+static const struct { uint16_t u; uint8_t c; } efi_cp437[] = {
+    {0x2500, 0xC4}, {0x2502, 0xB3}, {0x250C, 0xDA}, {0x2510, 0xBF}, {0x2514, 0xC0},
+    {0x2518, 0xD9}, {0x251C, 0xC3}, {0x2524, 0xB4}, {0x252C, 0xC2}, {0x2534, 0xC1},
+    {0x253C, 0xC5}, {0x2550, 0xCD}, {0x2551, 0xBA}, {0x2552, 0xD5}, {0x2553, 0xD6},
+    {0x2554, 0xC9}, {0x2555, 0xB8}, {0x2556, 0xB7}, {0x2557, 0xBB}, {0x2558, 0xD4},
+    {0x2559, 0xD3}, {0x255A, 0xC8}, {0x255B, 0xBE}, {0x255C, 0xBD}, {0x255D, 0xBC},
+    {0x255E, 0xC6}, {0x255F, 0xC7}, {0x2560, 0xCC}, {0x2561, 0xB5}, {0x2562, 0xB6},
+    {0x2563, 0xB9}, {0x2564, 0xD1}, {0x2565, 0xD2}, {0x2566, 0xCB}, {0x2567, 0xCF},
+    {0x2568, 0xD0}, {0x2569, 0xCA}, {0x256A, 0xD8}, {0x256B, 0xD7}, {0x256C, 0xCE},
+    {0x2580, 0xDF}, {0x2584, 0xDC}, {0x2588, 0xDB}, {0x258C, 0xDD}, {0x2590, 0xDE},
+    {0x2591, 0xB0}, {0x2592, 0xB1}, {0x2593, 0xB2}, {0x2190, 0x1B}, {0x2191, 0x18},
+    {0x2192, 0x1A}, {0x2193, 0x19}, {0x25B2, 0x1E}, {0x25BA, 0x10}, {0x25BC, 0x1F},
+    {0x25C4, 0x11}, {0x25A0, 0xFE}, {0x2022, 0x07}, {0x00A0, 0xFF}, {0x00A1, 0xAD},
+    {0x00A2, 0x9B}, {0x00A3, 0x9C}, {0x00A5, 0x9D}, {0x00AA, 0xA6}, {0x00AB, 0xAE},
+    {0x00AC, 0xAA}, {0x00B0, 0xF8}, {0x00B1, 0xF1}, {0x00B2, 0xFD}, {0x00B5, 0xE6},
+    {0x00B7, 0xFA}, {0x00BA, 0xA7}, {0x00BB, 0xAF}, {0x00BC, 0xAC}, {0x00BD, 0xAB},
+    {0x00BF, 0xA8}, {0x00C4, 0x8E}, {0x00C5, 0x8F}, {0x00C6, 0x92}, {0x00C7, 0x80},
+    {0x00C9, 0x90}, {0x00D1, 0xA5}, {0x00D6, 0x99}, {0x00DC, 0x9A}, {0x00DF, 0xE1},
+    {0x00E0, 0x85}, {0x00E1, 0xA0}, {0x00E2, 0x83}, {0x00E4, 0x84}, {0x00E5, 0x86},
+    {0x00E6, 0x91}, {0x00E7, 0x87}, {0x00E8, 0x8A}, {0x00E9, 0x82}, {0x00EA, 0x88},
+    {0x00EB, 0x89}, {0x00EC, 0x8D}, {0x00ED, 0xA1}, {0x00EE, 0x8C}, {0x00EF, 0x8B},
+    {0x00F1, 0xA4}, {0x00F2, 0x95}, {0x00F3, 0xA2}, {0x00F4, 0x93}, {0x00F6, 0x94},
+    {0x00F7, 0xF6}, {0x00F9, 0x97}, {0x00FA, 0xA3}, {0x00FB, 0x96}, {0x00FC, 0x81},
+    {0x00FF, 0x98},
+};
+
+void efi_con_putc16(GemuEfi *e, uint16_t u) {
+    if (u < 0x80) {
+        if (u >= 0x20 || u == '\n' || u == '\r' || u == '\b') efi_con_putc(e, (char)u);
+        return;
+    }
+    for (size_t i = 0; i < sizeof efi_cp437 / sizeof efi_cp437[0]; i++)
+        if (efi_cp437[i].u == u) {
+            efi_con_putc(e, (char)efi_cp437[i].c);
+            return;
+        }
+    efi_con_putc(e, '?');
 }
 
 void efi_con_puts(GemuEfi *e, const char *s) {

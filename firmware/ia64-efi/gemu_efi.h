@@ -11,8 +11,11 @@
  * Floppy, Reset System, Power Off) that boots in QEMU's -boot order
  * (default: hard disk, CD-ROM, floppy) after 5 seconds without a key.
  *
- * Stage 1 of the plan: the boot manager and the shell, with devices found
- * and read but no OS loader started yet (so the CPU never runs).
+ * Booting: the firmware finds the EFI system partitions (GPT, MBR or a CD's
+ * El Torito image, FAT inside), loads \EFI\BOOT\BOOTIA64.EFI or a Boot####
+ * option's loader into guest RAM and starts the processor in it.  The EFI
+ * services the loader calls are small guest stubs whose break.m traps into
+ * this firmware (gemu_efi_call): the machine passes those breaks on.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,7 +36,30 @@ typedef struct {
     uint32_t block_size;        /* bytes: 512, or 2048 for a CD */
     uint64_t blocks;
     char     name[48];          /* how menus and `map` show it: "SCSI disk 0" */
+    /* Where it is, for its EFI device path: PCI device and function of its
+     * controller, and on that controller a SCSI target and LUN, or (ATAPI)
+     * channel 0/1 and drive 0 master / 1 slave. */
+    bool     atapi;
+    uint8_t  pci_dev, pci_fn;
+    uint16_t target, lun;
 } GemuEfiDevice;
+
+/* Processor registers, for gemu_efi_call's arguments and results. */
+#define GEMU_EFI_REG_GR(n) (n)              /* r0-r127, the current frame's */
+#define GEMU_EFI_REG_CR(n) (0x100u + (n))   /* cr.iip is GEMU_EFI_REG_CR(19) */
+#define GEMU_EFI_REG_IP    0x200u
+
+/* Where the processor starts an image: physical mode, as at a SAL handoff
+ * to an OS loader (psr.ic and psr.ac, register bank 1, ar.rsc 0). */
+typedef struct {
+    uint64_t ip;                /* a bundle */
+    uint64_t sp;                /* r12: the memory stack's top, 16 below it */
+    uint64_t bsp;               /* ar.bsp/ar.bspstore: the register stack */
+    uint64_t iva;               /* cr.iva: the firmware's vector table */
+} GemuEfiCpuStart;
+
+/* break.m GEMU_EFI_BREAK: the firmware's services, the service in r2. */
+#define GEMU_EFI_BREAK UINT64_C(0x100010)
 
 /* What the machine provides.  Callbacks get `ud`; any may be NULL (the
  * firmware then does without: no screen, no devices, ...). */
@@ -61,6 +87,28 @@ typedef struct {
      * (gemu_efi_reset) as part of its own reset. */
     void      (*reset)(void *ud);
     void      (*power_off)(void *ud);
+
+    /* For booting (all needed, or the firmware boots nothing): */
+    /* Guest RAM from physical address 0, ram_size bytes, for the firmware
+     * to read and write directly. */
+    uint8_t  *(*ram)(void *ud);
+    /* The ranges of it that are RAM (below ram_size; the rest of it is
+     * holes, such as the legacy VGA window): range i, false past the last. */
+    bool      (*ram_range)(void *ud, unsigned i, uint64_t *base, uint64_t *size);
+    /* Block writes; NULL: the devices are read-only. */
+    bool      (*device_write)(void *ud, unsigned i, uint64_t lba, uint32_t count,
+                              const void *buf);
+    /* Reset the processor into `start`; it runs while gemu_efi_cpu_runs. */
+    void      (*cpu_start)(void *ud, const GemuEfiCpuStart *start);
+    uint64_t  (*cpu_get)(void *ud, unsigned reg);
+    void      (*cpu_set)(void *ud, unsigned reg, uint64_t value);  /* GRs r1-r31 */
+    /* Code was written to guest RAM [addr, addr+len): drop what the
+     * processor cached of it.  May be NULL. */
+    void      (*code_written)(void *ud, uint64_t addr, uint64_t len);
+    /* PAL and SAL: the break.m immediates the machine answers as PAL_PROC
+     * (static calls, returning with br b0) and SAL_PROC (br.ret), for the
+     * SAL system table's entry points; 0 if it has none. */
+    uint64_t  pal_break, sal_break;
 } GemuEfiPlatform;
 
 /* QEMU's -boot, parsed by the machine. */
@@ -96,8 +144,13 @@ bool     gemu_efi_owns_keyboard(const GemuEfi *efi);
  * (13 or 10 for Enter, 27 Escape, 8 or 127 Backspace). */
 void     gemu_efi_key(GemuEfi *efi, uint32_t keysym, bool down);
 /* While false the machine leaves its processor stopped: the firmware is
- * at its menu or shell, in the host.  (Always false in stage 1.) */
+ * at its menu or shell, in the host. */
 bool     gemu_efi_cpu_runs(const GemuEfi *efi);
+/* The processor ran break.m GEMU_EFI_BREAK (or GEMU_EFI_BREAK + 1, the
+ * vector table's): the firmware does the service, sets the results, and
+ * execution goes on after the break.  False if the firmware has nothing
+ * running that would make that call (the break is then the guest's). */
+bool     gemu_efi_call(GemuEfi *efi, uint64_t imm);
 
 /* The firmware's state for save states: plain bytes (no pointers), the
  * same size for every firmware of this build. */

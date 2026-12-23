@@ -1,7 +1,10 @@
 /* GEMU EFI (firmware/ia64-efi) on a fake platform: the boot manager's menu,
  * its countdown and -boot's order, the shell, reset and power off, the
- * clock and the save state. */
+ * clock and the save state; then, with RAM and a processor's registers, a
+ * boot: the disk's partition and FAT, the OS loader's image, and the
+ * services it calls (through the break, as the processor would). */
 #include "gemu_efi.h"
+#include "efi_priv.h"           /* the service and routine numbers */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -36,12 +39,14 @@ static unsigned fake_count(void *ud) { (void)ud; return 3; }
 static bool fake_info(void *ud, unsigned i, GemuEfiDevice *d) {
     (void)ud;
     if (i == 0) {
-        *d = (GemuEfiDevice){ GEMU_EFI_DISK, true, 512, 131072, "SCSI disk (ID 0)" };
+        *d = (GemuEfiDevice){ .media = GEMU_EFI_DISK, .present = true, .block_size = 512,
+                              .blocks = 131072, .name = "SCSI disk (ID 0)" };
         return true;
     }
     if (i == 2) {
-        *d = (GemuEfiDevice){ GEMU_EFI_CDROM, cd_present, 2048, cd_present ? 1000 : 0,
-                              "SCSI CD-ROM (ID 2)" };
+        *d = (GemuEfiDevice){ .media = GEMU_EFI_CDROM, .present = cd_present,
+                              .block_size = 2048, .blocks = cd_present ? 1000 : 0,
+                              .name = "SCSI CD-ROM (ID 2)", .target = 2 };
         return true;
     }
     return false;
@@ -127,11 +132,15 @@ static GemuEfiBootOptions opts(const char *order, const char *once, int menu, bo
 
 /* The menu item highlighted: its row's first character is drawn in the
  * highlight (black on light gray), so the pixel just left of the text is
- * light gray. */
+ * light gray (and blue, the box's inside, when it isn't). */
 static bool highlighted(const char *item) {
+    char row[128];
     int r = find(item);
-    if (r < 0) return false;
-    return fb[((unsigned)r * 16 + 8) * GEMU_EFI_SCREEN_W + 4 * 8] == 0xAAAAAA;
+    if (r < 0 || !gemu_efi_screen_row(efi, (unsigned)r, row, sizeof row)) return false;
+    unsigned col = (unsigned)(strstr(row, item) - row);
+    uint32_t px = fb[((unsigned)r * 16 + 8) * GEMU_EFI_SCREEN_W + (col - 1) * 8];
+    CHECK(px == 0xAAAAAA || px == 0x0000AA);
+    return px == 0xAAAAAA;
 }
 
 /* ── Tests ────────────────────────────────────────────────────────────── */
@@ -142,10 +151,17 @@ static void test_menu(void) {
     CHECK(screens == before + 1);
     CHECK(find("GEMU EFI Boot Manager") == 0);
     CHECK(fb[0] == 0x0000AA);                               /* the title bar */
-    CHECK(has("Machine     test-machine") && has("Memory      512 MB"));
+    CHECK(has("Running on Itanium (Merced) on 512 MB of RAM") && !has("Machine") && !has("Version"));
+    CHECK(find("                                       GEMU EFI Boot Manager") == 0);   /* centred */
     CHECK(has("Please select a boot option"));
     CHECK(has("EFI Shell") && has("Boot From...") && has("Reset System") && has("Power Off"));
     CHECK(highlighted("EFI Shell") && !highlighted("Power Off"));
+    CHECK(has(" navigate    Enter select") && !has("Esc back"));
+    /* the box: a double-line border, white on blue, around the items */
+    int r = find("EFI Shell");
+    char row[128];
+    CHECK(r > 0 && gemu_efi_screen_row(efi, (unsigned)r - 1, row, sizeof row));
+    CHECK(strchr(row, (char)0xC9) && strchr(row, (char)0xBB));
     CHECK(has("Booting in 5 seconds (Hard Drive, CD-ROM, Floppy). Press any key to stop."));
     CHECK(gemu_efi_owns_keyboard(efi) && !gemu_efi_cpu_runs(efi));
 }
@@ -159,7 +175,7 @@ static void test_countdown(void) {
     CHECK(has("Booting in 1 second (") && !has("Booting from"));
     run_ms(150);
     CHECK(find("Booting from Hard Drive") == 0);
-    CHECK(has("SCSI disk (ID 0): found, but this firmware can't start OS loaders yet."));
+    CHECK(has("SCSI disk (ID 0): found, but this machine can't start OS loaders."));
     CHECK(reads == 1 && last_read_dev == 0);
     CHECK(find("Booting from CD-ROM") > find("Booting from Hard Drive"));
     CHECK(has("SCSI CD-ROM (ID 2): no medium."));
@@ -207,6 +223,7 @@ static void test_boot_from(void) {
     CHECK(has("CD-ROM         SCSI CD-ROM (ID 2) (no medium)"));
     CHECK(has("Floppy         (none attached)"));
     CHECK(has("Back to the main menu") && highlighted("Hard Drive"));
+    CHECK(has(" navigate    Enter select    Esc back"));
     tap(K_ESC);
     CHECK(has("Please select a boot option") && highlighted("Boot From..."));
     tap(K_ENTER);
@@ -287,7 +304,7 @@ static void test_boot_options(void) {
 static void test_shell(void) {
     start(NULL);
     tap(K_ENTER);
-    CHECK(find("GEMU EFI Shell version 0.1") == 0);
+    CHECK(find("GEMU EFI Shell version 0.2") == 0);
     CHECK(has("Device mapping table"));
     CHECK(has("blk0 : Hard Drive SCSI disk (ID 0), 64 MB"));
     CHECK(has("blk1 : CD-ROM     SCSI CD-ROM (ID 2), no medium"));
@@ -295,7 +312,7 @@ static void test_shell(void) {
     run_ms(10000);
     CHECK(!has("Booting from"));                            /* no countdown here */
     type("ver\r");
-    CHECK(has("GEMU EFI version 0.1 on test-machine, Itanium (Merced)"));
+    CHECK(has("GEMU EFI version 0.2 on test-machine, Itanium (Merced)"));
     type("foo bar\r");
     CHECK(has("'foo' is not a command. Type help for the list."));
     type("verx");
@@ -366,6 +383,345 @@ static void test_state(void) {
     CHECK(resets == 1);                                     /* Reset System */
 }
 
+/* ── Booting ──────────────────────────────────────────────────────────── */
+
+/* 32 MB of RAM with the legacy hole, and the registers the firmware uses. */
+#define RAM_SIZE (UINT64_C(32) << 20)
+static uint8_t *ram;
+static uint64_t regs[0x300];
+static GemuEfiCpuStart cpu_at;
+static unsigned cpu_starts, code_writes;
+
+static uint8_t *fake_ram(void *ud) { (void)ud; return ram; }
+static bool fake_ram_range(void *ud, unsigned i, uint64_t *base, uint64_t *size) {
+    (void)ud;
+    if (i == 0) { *base = 0; *size = 0xA0000; return true; }
+    if (i == 1) { *base = 0x100000; *size = RAM_SIZE - 0x100000; return true; }
+    return false;
+}
+static void fake_cpu_start(void *ud, const GemuEfiCpuStart *at) {
+    (void)ud;
+    cpu_at = *at;
+    cpu_starts++;
+}
+static uint64_t fake_cpu_get(void *ud, unsigned reg) { (void)ud; return reg < 0x300 ? regs[reg] : 0; }
+static void fake_cpu_set(void *ud, unsigned reg, uint64_t v) { (void)ud; if (reg < 0x300) regs[reg] = v; }
+static void fake_code_written(void *ud, uint64_t a, uint64_t n) { (void)ud; (void)a; (void)n; code_writes++; }
+
+/* An 8 MB disk: an MBR, and in its partition 1 (from block 63) FAT16 with
+ * \EFI\BOOT\BOOTIA64.EFI and "Hello World.txt" (a long name; 3000 bytes in
+ * six clusters out of order). */
+#define DISK_BLOCKS 16384u
+#define PART_START  63u
+#define DATA_SEC    (PART_START + 1 + 2 * 64 + 32)          /* cluster 2 */
+#define IMAGE_BASE  UINT64_C(0x400000)
+static uint8_t *disk;
+
+static void le(uint8_t *p, uint64_t v, unsigned n) {
+    for (unsigned i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static uint64_t rd_le(const uint8_t *p, unsigned n) {
+    uint64_t v = 0;
+    for (unsigned i = n; i-- > 0;) v = v << 8 | p[i];
+    return v;
+}
+static uint8_t *cluster(unsigned c) { return disk + (DATA_SEC + c - 2) * 512u; }
+static void dirent(uint8_t *d, const char *name11, uint8_t attr, unsigned clus, uint32_t size) {
+    memcpy(d, name11, 11);
+    d[11] = attr;
+    le(d + 26, clus, 2);
+    le(d + 28, size, 4);
+}
+static void fat16(unsigned c, unsigned next) {
+    for (unsigned f = 0; f < 2; f++)
+        le(disk + (PART_START + 1 + f * 64) * 512u + 2 * c, next, 2);
+}
+static uint8_t hello_byte(unsigned i) { return (uint8_t)('A' + (i * 7 + i / 512) % 26); }
+
+static void make_disk(void) {
+    disk = calloc(DISK_BLOCKS, 512);
+    CHECK(disk);
+    uint8_t *mbr = disk;
+    le(mbr + 440, 0x12345678, 4);
+    mbr[446 + 4] = 0x06;
+    le(mbr + 446 + 8, PART_START, 4);
+    le(mbr + 446 + 12, DISK_BLOCKS - PART_START, 4);
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+    uint8_t *vbr = disk + PART_START * 512u;
+    memcpy(vbr, "\xEB\x3C\x90MSDOS5.0", 11);
+    le(vbr + 11, 512, 2); vbr[13] = 1; le(vbr + 14, 1, 2); vbr[16] = 2;
+    le(vbr + 17, 512, 2); le(vbr + 19, DISK_BLOCKS - PART_START, 2); vbr[21] = 0xF8;
+    le(vbr + 22, 64, 2);
+    vbr[510] = 0x55; vbr[511] = 0xAA;
+    fat16(0, 0xFFF8); fat16(1, 0xFFFF);
+    uint8_t *root = disk + (PART_START + 1 + 128) * 512u;
+    dirent(root, "GEMUTEST   ", 0x08, 0, 0);
+    dirent(root + 32, "EFI        ", 0x10, 2, 0);
+    /* "Hello World.txt": two long-name entries, then its short name */
+    static const char lfn[] = "Hello World.txt";
+    const char *sfn = "HELLOW~1TXT";
+    uint8_t sum = 0;
+    for (int i = 0; i < 11; i++) sum = (uint8_t)(((sum & 1) << 7) + (sum >> 1) + (uint8_t)sfn[i]);
+    static const unsigned at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    for (unsigned part = 2; part >= 1; part--) {
+        uint8_t *d = root + 64 + (2 - part) * 32;
+        d[0] = (uint8_t)(part | (part == 2 ? 0x40 : 0));
+        d[11] = 0x0F;
+        d[13] = sum;
+        for (unsigned j = 0; j < 13; j++) {
+            unsigned idx = (part - 1) * 13 + j;
+            unsigned ch = idx < sizeof lfn - 1 ? (unsigned char)lfn[idx]
+                        : idx == sizeof lfn - 1 ? 0 : 0xFFFF;
+            le(d + at[j], ch, 2);
+        }
+    }
+    dirent(root + 128, sfn, 0x20, 6, 3000);
+    /* \EFI and \EFI\BOOT */
+    fat16(2, 0xFFFF); fat16(3, 0xFFFF);
+    dirent(cluster(2), ".          ", 0x10, 2, 0);
+    dirent(cluster(2) + 32, "..         ", 0x10, 0, 0);
+    dirent(cluster(2) + 64, "BOOT       ", 0x10, 3, 0);
+    dirent(cluster(3), ".          ", 0x10, 3, 0);
+    dirent(cluster(3) + 32, "..         ", 0x10, 2, 0);
+    dirent(cluster(3) + 64, "BOOTIA64EFI", 0x20, 4, 0x400);
+    /* the image: PE32+ for IA-64, linked at IMAGE_BASE, no relocations; at
+     * its entry a function descriptor */
+    uint8_t pe[0x400] = { 'M', 'Z' };
+    le(pe + 0x3C, 0x40, 4);
+    memcpy(pe + 0x40, "PE\0\0", 4);
+    uint8_t *fh = pe + 0x44, *opt = fh + 20;
+    le(fh, 0x200, 2); le(fh + 2, 1, 2); le(fh + 16, 240, 2); le(fh + 18, 0x22, 2);
+    le(opt, 0x20B, 2);
+    le(opt + 16, 0x1000, 4);                                /* entry */
+    le(opt + 24, IMAGE_BASE, 8);
+    le(opt + 32, 0x1000, 4); le(opt + 36, 0x200, 4);
+    le(opt + 56, 0x2000, 4); le(opt + 60, 0x200, 4);
+    le(opt + 68, 10, 2);                                    /* an application */
+    le(opt + 108, 16, 4);
+    uint8_t *sec = opt + 240;
+    memcpy(sec, ".text", 5);
+    le(sec + 8, 0x100, 4); le(sec + 12, 0x1000, 4); le(sec + 16, 0x200, 4); le(sec + 20, 0x200, 4);
+    le(pe + 0x200, IMAGE_BASE + 0x1010, 8);
+    le(pe + 0x208, IMAGE_BASE + 0x1800, 8);
+    memcpy(cluster(4), pe, 0x400);
+    fat16(4, 5); fat16(5, 0xFFFF);
+    /* the text: clusters 6, 8, 7, 9, 10, 11 */
+    static const unsigned chain[6] = { 6, 8, 7, 9, 10, 11 };
+    for (unsigned i = 0; i < 6; i++) {
+        fat16(chain[i], i < 5 ? chain[i + 1] : 0xFFFF);
+        for (unsigned j = 0; j < 512 && i * 512 + j < 3000; j++)
+            cluster(chain[i])[j] = hello_byte(i * 512 + j);
+    }
+}
+
+static unsigned boot_count(void *ud) { (void)ud; return 1; }
+static bool boot_info(void *ud, unsigned i, GemuEfiDevice *d) {
+    (void)ud;
+    if (i) return false;
+    *d = (GemuEfiDevice){ .media = GEMU_EFI_DISK, .present = true, .block_size = 512,
+                          .blocks = DISK_BLOCKS, .name = "SCSI disk (ID 0)", .pci_dev = 4 };
+    return true;
+}
+static bool boot_read(void *ud, unsigned i, uint64_t lba, uint32_t n, void *buf) {
+    (void)ud;
+    if (i || lba + n > DISK_BLOCKS) return false;
+    memcpy(buf, disk + lba * 512, (size_t)n * 512);
+    return true;
+}
+
+static const GemuEfiPlatform boot_platform = {
+    .ud = NULL, .machine = "test-machine", .processor = "Itanium (Merced)",
+    .ram_size = RAM_SIZE,
+    .screen = fake_screen, .clock_ns = fake_clock, .unix_time = fake_time,
+    .device_count = boot_count, .device_info = boot_info, .device_read = boot_read,
+    .reset = fake_reset, .power_off = fake_power_off,
+    .ram = fake_ram, .ram_range = fake_ram_range, .cpu_start = fake_cpu_start,
+    .cpu_get = fake_cpu_get, .cpu_set = fake_cpu_set, .code_written = fake_code_written,
+    .pal_break = 0x100000, .sal_break = 0x100005,
+};
+
+#define EFI_RETRY_R9 UINT64_C(0x5952544552494645)
+static bool last_retry;
+
+/* The break for a service or routine: its number in r2, arguments in
+ * r32-r39; the status from r8. */
+static uint64_t svc(unsigned id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                    bool retry) {
+    regs[2] = id;
+    regs[9] = retry ? EFI_RETRY_R9 : 0;
+    regs[12] = cpu_at.sp;
+    uint64_t a[5] = { a0, a1, a2, a3, a4 };
+    for (unsigned i = 0; i < 5; i++) regs[32 + i] = a[i];
+    CHECK(gemu_efi_call(efi, GEMU_EFI_BREAK));
+    last_retry = regs[9] == EFI_RETRY_R9;
+    return regs[8];
+}
+#define SVC(name, ...) svc(EFI_SVC_##name, __VA_ARGS__, false)
+
+static uint64_t m64(uint64_t a) { CHECK(a + 8 <= RAM_SIZE); return rd_le(ram + a, 8); }
+static void put_guid(uint64_t a, uint32_t d1, uint16_t d2, uint16_t d3, const uint8_t d4[8]) {
+    le(ram + a, d1, 4); le(ram + a + 4, d2, 2); le(ram + a + 6, d3, 2);
+    memcpy(ram + a + 8, d4, 8);
+}
+static void put_str16(uint64_t a, const char *s) {
+    do le(ram + a, (unsigned char)*s, 2), a += 2; while (*s++);
+}
+
+/* The service a table's function pointer calls: descriptors lead to
+ * thunks, one per service in order. */
+static uint64_t thunks;
+static unsigned svc_of(uint64_t fn) {
+    uint64_t entry = m64(fn);
+    CHECK(entry >= thunks && (entry - thunks) % EFI_THUNK_SIZE == 0);
+    return (unsigned)((entry - thunks) / EFI_THUNK_SIZE);
+}
+
+static void test_boot(void) {
+    ram = calloc(1, RAM_SIZE);
+    CHECK(ram);
+    make_disk();
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&boot_platform, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+
+    /* The loader is found, loaded where it was linked, and the processor
+     * started at the firmware's launch routine. */
+    CHECK(has("Booting from Hard Drive") && cpu_starts == 1);
+    CHECK(gemu_efi_cpu_runs(efi) && gemu_efi_owns_keyboard(efi));   /* ConIn */
+    CHECK(cpu_at.ip && !(cpu_at.ip & 15) && cpu_at.ip < RAM_SIZE);
+    CHECK(cpu_at.iva && !(cpu_at.iva & 0x7FFF) && cpu_at.sp && cpu_at.bsp && code_writes >= 2);
+    CHECK(rd_le(ram + IMAGE_BASE + 0x1000, 8) == IMAGE_BASE + 0x1010);
+    svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+    uint64_t image = regs[2], start_routine = regs[14];
+    CHECK(image && start_routine);
+    regs[33] = regs[34] = 0;
+    svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+    CHECK(regs[14] == IMAGE_BASE + 0x1010 && regs[15] == IMAGE_BASE + 0x1800);
+    uint64_t st = regs[3];
+    CHECK(svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false) == EFI_INVALID_PARAMETER);
+    CHECK(regs[14] != IMAGE_BASE + 0x1010);                 /* not started twice */
+
+    /* The system table and its service tables. */
+    CHECK(!memcmp(ram + st, "IBI SYST", 8));
+    uint64_t rt = m64(st + 88), bs = m64(st + 96), conin = m64(st + 48), conout = m64(st + 64);
+    CHECK(!memcmp(ram + bs, "BOOTSERV", 8) && !memcmp(ram + rt, "RUNTSERV", 8));
+    CHECK(ram[m64(st + 24)] == 'G' && ram[m64(st + 24) + 2] == 'E');   /* L"GEMU" */
+    thunks = m64(m64(bs + 24));
+    for (unsigned i = 0; i < 43; i++)                       /* StartImage: its routine */
+        CHECK(i == EFI_SVC_StartImage ? m64(m64(bs + 24 + 8 * i)) == start_routine
+                                      : svc_of(m64(bs + 24 + 8 * i)) == i);
+    for (unsigned i = 0; i < 11; i++)
+        CHECK(svc_of(m64(rt + 24 + 8 * i)) == EFI_SVC_GetTime + i);
+    CHECK(svc_of(m64(conout + 8)) == EFI_SVC_ConOutOutputString);
+    CHECK(svc_of(m64(conin + 8)) == EFI_SVC_ConInReadKeyStroke);
+    uint64_t n_config = m64(st + 104), config = m64(st + 112);
+    CHECK(n_config >= 1 && rd_le(ram + config, 4) == 0xEB9D2D32);       /* the SAL table */
+    CHECK(!memcmp(ram + m64(config + 16), "SST_", 4));
+
+    /* Memory: pages, the map, pool. */
+    uint64_t scratch_ptr = 0x1000;                          /* a page the map leaves out */
+    CHECK(SVC(AllocatePages, EFI_ALLOC_ANY, EfiLoaderData, 4, scratch_ptr, 0) == EFI_SUCCESS);
+    uint64_t sc = m64(scratch_ptr);
+    CHECK(sc && !(sc & 0xFFF) && sc + 0x4000 <= RAM_SIZE);
+    le(ram + sc, 0, 8);
+    CHECK(SVC(GetMemoryMap, sc, 0, sc + 8, sc + 16, sc + 24) == EFI_BUFFER_TOO_SMALL);
+    uint64_t need = m64(sc), dsz = m64(sc + 16);
+    CHECK(need && dsz >= 40 && need + 64 < 0x3000);
+    le(ram + sc, 0x3000 - 64, 8);
+    CHECK(SVC(GetMemoryMap, sc, sc + 64, sc + 8, sc + 16, sc + 24) == EFI_SUCCESS);
+    uint64_t n = m64(sc) / dsz, covered = 0, last_end = 0;
+    bool found = false;
+    for (uint64_t i = 0; i < n; i++) {
+        const uint8_t *d = ram + sc + 64 + i * dsz;
+        uint64_t type = rd_le(d, 4), base = rd_le(d + 8, 8), pages = rd_le(d + 24, 8);
+        CHECK(base >= last_end && pages);                   /* sorted, no overlaps */
+        last_end = base + pages * 4096;
+        covered += pages * 4096;
+        found |= type == EfiLoaderData && base <= sc && sc + 0x4000 <= last_end;
+        if (base == IMAGE_BASE) CHECK(type == EfiLoaderCode && pages == 2);
+    }
+    CHECK(found && covered == 0xA0000 - 0x1000 + RAM_SIZE - 0x100000);
+    CHECK(SVC(AllocatePool, EfiLoaderData, 100, sc + 8, 0, 0) == EFI_SUCCESS);
+    uint64_t pool = m64(sc + 8);
+    CHECK(pool && pool + 100 <= RAM_SIZE);
+    CHECK(SVC(FreePool, pool, 0, 0, 0, 0) == EFI_SUCCESS);
+    CHECK(SVC(AllocatePages, EFI_ALLOC_ADDRESS, EfiLoaderData, 1, scratch_ptr, 0) != EFI_SUCCESS);
+
+    /* The file system, through its handle and protocols. */
+    static const uint8_t sfs_d4[8] = { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b };
+    uint64_t guid = sc + 0x100, str = sc + 0x200, buf = sc + 0x1000;
+    put_guid(guid, 0x964e5b22, 0x6459, 0x11d2, sfs_d4);
+    le(ram + sc, 64, 8);
+    CHECK(SVC(LocateHandle, 2, guid, 0, sc, sc + 0x40) == EFI_SUCCESS && m64(sc) == 8);
+    uint64_t fs = m64(sc + 0x40);
+    CHECK(SVC(HandleProtocol, fs, guid, sc + 8, 0, 0) == EFI_SUCCESS);
+    uint64_t sfs = m64(sc + 8);
+    CHECK(svc_of(m64(sfs + 8)) == EFI_SVC_OpenVolume);
+    CHECK(SVC(OpenVolume, sfs, sc + 8, 0, 0, 0) == EFI_SUCCESS);
+    uint64_t root = m64(sc + 8);
+    CHECK(svc_of(m64(root + 8)) == EFI_SVC_FileOpen && svc_of(m64(root + 32)) == EFI_SVC_FileRead);
+    put_str16(str, "\\efi\\boot\\..\\..\\Hello World.txt");          /* any case, and .. */
+    CHECK(SVC(FileOpen, root, sc + 8, str, 1, 0) == EFI_SUCCESS);
+    uint64_t file = m64(sc + 8);
+    le(ram + sc, 5000, 8);
+    CHECK(SVC(FileRead, file, sc, buf, 0, 0) == EFI_SUCCESS && m64(sc) == 3000);
+    bool same = true;
+    for (unsigned i = 0; i < 3000; i++) same &= ram[buf + i] == hello_byte(i);
+    CHECK(same);
+    CHECK(SVC(FileSetPosition, file, 1020, 0, 0, 0) == EFI_SUCCESS);
+    le(ram + sc, 10, 8);
+    CHECK(SVC(FileRead, file, sc, buf, 0, 0) == EFI_SUCCESS && m64(sc) == 10);
+    CHECK(ram[buf] == hello_byte(1020) && ram[buf + 9] == hello_byte(1029));
+    CHECK(SVC(FileWrite, file, sc, buf, 0, 0) == EFI_WRITE_PROTECTED);
+    CHECK(SVC(FileClose, file, 0, 0, 0, 0) == EFI_SUCCESS);
+    put_str16(str, "\\EFI\\nothing.efi");
+    CHECK(SVC(FileOpen, root, sc + 8, str, 1, 0) == EFI_NOT_FOUND);
+
+    /* A variable, the console, a key and the wait for it. */
+    static const uint8_t global_d4[8] = { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c };
+    put_guid(guid, 0x8be4df61, 0x93ca, 0x11d2, global_d4);
+    put_str16(str, "Lang");
+    le(ram + sc, 16, 8);
+    CHECK(SVC(GetVariable, str, guid, 0, sc, buf) == EFI_SUCCESS && m64(sc) == 4);
+    CHECK(!memcmp(ram + buf, "eng", 4));
+    put_str16(str, "Hi from the loader\r\n");
+    CHECK(SVC(ConOutOutputString, conout, str, 0, 0, 0) == EFI_SUCCESS);
+    CHECK(has("Hi from the loader"));
+    CHECK(SVC(ConInReadKeyStroke, conin, buf, 0, 0, 0) == EFI_NOT_READY);
+    le(ram + sc, m64(conin + 16), 8);                       /* WaitForKey */
+    SVC(WaitForEvent, 1, sc, sc + 8, 0, 0);
+    CHECK(last_retry);                                      /* no key: it waits */
+    gemu_efi_key(efi, 0xffe1, true);
+    tap('q');                                               /* with Shift held: Q */
+    gemu_efi_key(efi, 0xffe1, false);
+    CHECK(svc(EFI_SVC_WaitForEvent, 1, sc, sc + 8, 0, 0, true) == EFI_SUCCESS && !last_retry);
+    CHECK(m64(sc + 8) == 0);
+    CHECK(SVC(ConInReadKeyStroke, conin, buf, 0, 0, 0) == EFI_SUCCESS);
+    CHECK(rd_le(ram + buf + 2, 2) == 'Q');
+
+    /* The loader returns: the boot manager again, the processor stopped. */
+    regs[8] = 0x8000000000000001u;
+    svc(EFI_ROUTINE_LAUNCH_DONE, 0, 0, 0, 0, 0, false);
+    CHECK(has("The boot loader returned (status 0x8000000000000001)."));
+    CHECK(!gemu_efi_cpu_runs(efi) && gemu_efi_owns_keyboard(efi));
+    CHECK(!gemu_efi_call(efi, GEMU_EFI_BREAK));             /* nothing answers now */
+    tap(K_ENTER);
+    CHECK(has("Please select a boot option"));
+
+    /* The shell sees the same volume. */
+    tap(K_ENTER);
+    CHECK(has("fs0  : FAT16, MBR partition 1 of SCSI disk (ID 0)"));
+    type("ls fs0:\\EFI\\BOOT\r");
+    CHECK(has("BOOTIA64.EFI") && has("1024"));
+    type("ls fs0:\\\r");
+    CHECK(has("Hello World.txt") && has("3000") && has("<DIR>"));
+    free(disk);
+    disk = NULL;
+}
+
 int main(void) {
     test_menu();
     test_countdown();
@@ -376,6 +732,7 @@ int main(void) {
     test_shell();
     test_clock();
     test_state();
+    test_boot();
     gemu_efi_destroy(efi);
     efi = NULL;
     printf("gemu_efi: %u checks passed\n", checks);
