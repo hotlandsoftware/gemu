@@ -95,6 +95,7 @@ int main(int argc, char **argv) {
     GenericConfig c;
     memset(&c, 0, sizeof c);
     c.ram_size = UINT64_C(512) << 20;
+    c.nvram = "none";                       /* never the user's ~/.gemu files */
     c.display_type = GEMU_DISPLAY_NONE;
     c.jit = getenv("IA64_JIT") != NULL;      /* the new build's fast path through the JIT */
     if (!fw || !cd) {

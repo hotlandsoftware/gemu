@@ -56,7 +56,7 @@ typedef enum {
 #define EFI_MAX_MAP     256
 #define EFI_MAX_HANDLES 128
 #define EFI_MAX_PROTOS  384
-#define EFI_MAX_EVENTS  64
+#define EFI_MAX_EVENTS  64      /* notify_left is a bit mask of them */
 #define EFI_MAX_IMAGES  16
 #define EFI_MAX_BLK     32
 #define EFI_MAX_FILES   48
@@ -87,6 +87,8 @@ typedef struct {
     uint8_t  live, started, pad[2];
     uint32_t subsystem;
     uint64_t handle, base, pages, entry, loaded;
+    uint32_t rel_rva, rel_len;  /* its base relocations: for a runtime driver's
+                                 * move to SetVirtualAddressMap's addresses */
 } EfiImage;
 
 /* A block device or a partition of one, and its FAT if it has one. */
@@ -148,7 +150,11 @@ typedef struct {
     /* SetVirtualAddressMap: where the OS put the runtime regions */
     uint8_t  virtual_mode;      /* it was called (once only) */
     uint8_t  n_vmap;
-    uint8_t  pad_vmap[6];
+    /* ExitBootServices / SetVirtualAddressMap calling notify functions:
+     * the service (0: none), the events still to notify (bit i: ev[i]) */
+    uint16_t notifying;
+    uint8_t  pad_vmap[4];
+    uint64_t notify_left;
     struct { uint64_t pa, va, size; } vmap[EFI_MAX_VMAP];
     uint8_t  vars[EFI_VAR_STORE];
 } EfiRun;
@@ -174,9 +180,16 @@ typedef struct {
     uint8_t  from_shell;                        /* the running image was the shell's */
     uint8_t  shift;                             /* Shift keys held (bit 0 left, 1 right) */
     uint8_t  pad2[2];
+    /* A boot under way (efi_boot): what to boot after the Driver####
+     * entries, the next of those, and whether one is running now. */
+    uint8_t  boot_seq[3], boot_n, boot_auto;
+    uint8_t  driver_at, driver_running;         /* 1 running, 2 returned */
+    uint8_t  pad3;
+    uint16_t boot_pick;                         /* the menu's Boot####, + 1: 0 none */
+    uint8_t  pad4[6];
     EfiRun   run;
 } EfiState;
-#define EFI_STATE_MAGIC 0x33494645u             /* "EFI3" */
+#define EFI_STATE_MAGIC 0x34494645u             /* "EFI4" */
 
 struct GemuEfi {
     GemuEfiPlatform    p;
@@ -186,6 +199,8 @@ struct GemuEfi {
     uint32_t *fb;
     unsigned  stride;
     uint64_t  last_ns;          /* the clock at the last poll; 0 = not yet */
+    uint8_t   nv[EFI_VAR_STORE];        /* the non-volatile variables: */
+    uint32_t  nv_used;                  /* what each reset starts with */
     bool      xlate;            /* in a runtime call from the OS: guest
                                  * pointers are virtual (p.translate) */
     unsigned  n_dev;
@@ -226,6 +241,8 @@ void efi_import_options(GemuEfi *e);
 uint64_t efi_acpi_build(GemuEfi *e);
 uint64_t efi_smbios_build(GemuEfi *e);
 void efi_boot_ended(GemuEfi *e, const char *why);
+/* A Driver#### image returned `status`: the boot goes on. */
+void efi_boot_driver_done(GemuEfi *e, uint64_t status);
 /* Start the image at `path` on blk k with these load options: true if the
  * processor now runs it. */
 bool efi_start_file(GemuEfi *e, int k, const char *path, const uint8_t *options,
@@ -318,6 +335,8 @@ typedef struct {
     uint64_t status;            /* r8 */
     bool     retry;             /* run the service again (it waits) */
     bool     is_retry;          /* this is such a run */
+    /* With retry: call fn(arg0, arg1) first - fn a function descriptor */
+    uint64_t call_fn, call_arg[2];
 } EfiCall;
 
 typedef void EfiServiceFn(GemuEfi *e, EfiCall *c);
@@ -334,12 +353,18 @@ enum { EFI_ROUTINE_START = 0x1000, EFI_ROUTINE_START_DONE, EFI_ROUTINE_LAUNCH,
 
 /* efi_ia64.c: the guest code */
 #define EFI_THUNK_SIZE 32u
-void     efi_ia64_thunk(uint8_t *at, unsigned service);
+/* A service's thunk: to_routine bytes on is the service routine. */
+void     efi_ia64_thunk(uint8_t *at, unsigned service, int64_t to_routine);
+#define EFI_SERVICE_ROUTINE_SIZE 0xC0u
+unsigned efi_ia64_service_routine(uint8_t *at, uint64_t retry);
 /* The start routine (StartImage), the launch routine and the return stub;
  * sizes in bytes. */
 unsigned efi_ia64_start_routine(uint8_t *at);
 unsigned efi_ia64_launch_routine(uint8_t *at, uint64_t addr);
 unsigned efi_ia64_ret_stub(uint8_t *at);
+/* efi_image.c: runtime drivers' images to where SetVirtualAddressMap put
+ * them (va(pa) the address there, 0 if none). */
+void     efi_image_to_virtual(GemuEfi *e, uint64_t (*va)(GemuEfi *e, uint64_t pa));
 unsigned efi_ia64_pal_stub(uint8_t *at, uint64_t imm);
 unsigned efi_ia64_sal_stub(uint8_t *at, uint64_t imm);
 void     efi_ia64_ivt(uint8_t *at, uint64_t ram_top);    /* 32 KB */

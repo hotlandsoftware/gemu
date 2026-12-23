@@ -59,6 +59,41 @@ static bool relocate(uint8_t *img, uint32_t size, uint32_t rva, uint32_t len, ui
     return true;
 }
 
+/* SetVirtualAddressMap: a runtime driver's image runs at its new address
+ * from now on, so its fixups move by as much - those still holding a
+ * pointer into the image itself (the driver converted the others in its
+ * notify function, or they never pointed there). */
+void efi_image_to_virtual(GemuEfi *e, uint64_t (*va)(GemuEfi *e, uint64_t pa)) {
+    EfiRun *r = &e->st.run;
+    for (int k = 0; k < EFI_MAX_IMAGES; k++) {
+        EfiImage *im = &r->images[k];
+        uint64_t size = im->pages * EFI_PAGE, at = im->base, v = va(e, at);
+        uint8_t *img = efi_mem(e, at, size);
+        if (!im->live || im->subsystem != 12 || !v || !img || !im->rel_len ||
+            im->rel_rva > size || im->rel_len > size - im->rel_rva)
+            continue;
+        const uint8_t *rel = img + im->rel_rva;
+        for (uint32_t off = 0; off + 8 <= im->rel_len;) {
+            uint32_t page = u32(rel + off), block = u32(rel + off + 4);
+            if (block < 8 || block > im->rel_len - off) break;
+            for (uint32_t i = 8; i + 2 <= block; i += 2) {
+                uint16_t ent = u16(rel + off + i);
+                uint64_t where = (uint64_t)page + (ent & 0xFFF), p;
+                if ((ent >> 12) == 10 && where + 8 <= size) {           /* DIR64 */
+                    p = u64(img + where);
+                    if (p - at < size) { p += v - at; memcpy(img + where, &p, 8); }
+                } else if ((ent >> 12) == 9 && (where & ~UINT64_C(15)) + 16 <= size) {
+                    uint8_t *b = img + (where & ~UINT64_C(15));             /* IMM64 */
+                    p = efi_ia64_movl_get(b);
+                    if (p - at < size) efi_ia64_movl_set(b, p + (v - at));
+                }
+            }
+            off += block;
+        }
+        if (e->p.code_written) e->p.code_written(e->p.ud, at, size);
+    }
+}
+
 uint64_t efi_image_load(GemuEfi *e, const uint8_t *d, uint64_t size, uint64_t parent,
                         uint64_t device, uint64_t file_path, uint64_t *st) {
     EfiRun *r = &e->st.run;
@@ -162,6 +197,8 @@ uint64_t efi_image_load(GemuEfi *e, const uint8_t *d, uint64_t size, uint64_t pa
     im->pages = pages;
     im->entry = at + entry;
     im->loaded = li;
+    im->rel_rva = rel_rva;
+    im->rel_len = rel_len;
     *st = EFI_SUCCESS;
     if (getenv("GEMU_EFI_TRACE"))
         fprintf(stderr, "efi: image at %#llx (%llu pages, linked at %#llx), entry %#llx\n",
@@ -377,6 +414,10 @@ void efi_image_routine(GemuEfi *e, unsigned id) {
         set(e, 14, r->start_image);
         break;
     case EFI_ROUTINE_LAUNCH_DONE: {
+        if (e->st.driver_running) {
+            efi_boot_driver_done(e, get(e->p.ud, GEMU_EFI_REG_GR(8)));
+            break;
+        }
         char why[96];
         snprintf(why, sizeof why, "The %s returned (status %#llx).", e->st.from_shell ? "program" : "boot loader",
                  (unsigned long long)get(e->p.ud, GEMU_EFI_REG_GR(8)));

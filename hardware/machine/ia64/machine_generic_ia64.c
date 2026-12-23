@@ -163,6 +163,7 @@ struct Ia64GenericState {
      * a file, saved when the firmware commits it.  "" = volatile. */
     char     nvram_path[512];
     bool     nvram_warned;
+    bool     nvram_foreign;     /* GEMU EFI: the file is someone else's */
     /* PS/2: an 8042 at 60h/64h with the keyboard (IRQ1) and, by default,
      * the mouse (IRQ12) - what the firmware's ACPI tables describe when the
      * handoff block says an i8042 is there. */
@@ -1972,11 +1973,71 @@ static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t
     return gemu_drive_read(d, lba * bs, buf, (size_t)(count * bs));
 }
 
-/* The OS took the console: off with the firmware's DISPI framebuffer, so
- * the standard VGA (which the OS's boot video programs itself) shows. */
+static void vga_ix(Ia64GenericState *s, uint16_t port, uint8_t i, uint8_t v) {
+    vga_ibm_io_write(&s->vga, port, i);
+    vga_ibm_io_write(&s->vga, (uint16_t)(port + 1), v);
+}
+
+/* 80x25 colour text (mode 3, 8x16 cells), as a PC's VGA BIOS leaves it -
+ * the values QEMU's ia64 firmware programs at ExitBootServices. */
+static void generic_vga_text_mode(Ia64GenericState *s) {
+    static const uint8_t seq[] = { 0x03, 0x01, 0x03, 0x00, 0x02 };
+    static const uint8_t crtc[] = {
+        0x5f, 0x4f, 0x50, 0x82, 0x55, 0x81, 0xbf, 0x1f, 0x00, 0x4f, 0x0d, 0x0e, 0x00,
+        0x00, 0x00, 0x00, 0x9c, 0x8e, 0x8f, 0x28, 0x1f, 0x96, 0xb9, 0xa3, 0xff,
+    };
+    static const uint8_t attr[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39,
+        0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x0c, 0x00, 0x0f, 0x08,
+    };
+    static const uint8_t gfx[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0e, 0x00, 0xff };
+    static const uint8_t dac[16][3] = {
+        { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x2a }, { 0x00, 0x2a, 0x00 }, { 0x00, 0x2a, 0x2a },
+        { 0x2a, 0x00, 0x00 }, { 0x2a, 0x00, 0x2a }, { 0x2a, 0x15, 0x00 }, { 0x2a, 0x2a, 0x2a },
+        { 0x15, 0x15, 0x15 }, { 0x15, 0x15, 0x3f }, { 0x15, 0x3f, 0x15 }, { 0x15, 0x3f, 0x3f },
+        { 0x3f, 0x15, 0x15 }, { 0x3f, 0x15, 0x3f }, { 0x3f, 0x3f, 0x15 }, { 0x3f, 0x3f, 0x3f },
+    };
+    /* The font into plane 2: 32 bytes a character, through A0000. */
+    static const uint8_t font_seq[] = { 0x01, 0, 0x04, 0, 0x07 };
+    static const uint8_t font_gfx[] = { 0x00, 0x00, 0, 0x00, 0x02, 0x00, 0x00, 0x00, 0xff };
+    vga_ix(s, 0x3C4, 0x00, 0x01);
+    for (uint8_t i = 1; i < 5; i++) if (i != 1 && i != 3) vga_ix(s, 0x3C4, i, font_seq[i]);
+    vga_ix(s, 0x3C4, 0x00, 0x03);
+    for (uint8_t i = 0; i < 9; i++) if (i != 2) vga_ix(s, 0x3CE, i, font_gfx[i]);
+    for (unsigned ch = 0; ch < 256; ch++)
+        for (unsigned row = 0; row < 32; row++)
+            vga_ibm_mem_write(&s->vga, ch * 32 + row, row < 16 ? vgafont16[ch * 16 + row] : 0);
+
+    vga_ibm_io_write(&s->vga, 0x3C2, 0x67);
+    for (uint8_t i = 0; i < sizeof seq; i++) vga_ix(s, 0x3C4, i, seq[i]);
+    vga_ix(s, 0x3D4, 0x11, crtc[0x11] & 0x7F);
+    for (uint8_t i = 0; i < sizeof crtc; i++) vga_ix(s, 0x3D4, i, crtc[i]);
+    for (uint8_t i = 0; i < sizeof gfx; i++) vga_ix(s, 0x3CE, i, gfx[i]);
+    for (uint8_t i = 0; i < sizeof attr; i++) {
+        vga_ibm_io_read(&s->vga, 0x3DA);
+        vga_ibm_io_write(&s->vga, 0x3C0, i);
+        vga_ibm_io_write(&s->vga, 0x3C0, attr[i]);
+    }
+    vga_ibm_io_write(&s->vga, 0x3C6, 0xFF);
+    for (uint8_t i = 0; i < 16; i++) {
+        vga_ibm_io_write(&s->vga, 0x3C8, i);
+        for (unsigned k = 0; k < 3; k++) vga_ibm_io_write(&s->vga, 0x3C9, dac[i][k]);
+    }
+    vga_ibm_io_read(&s->vga, 0x3DA);
+    vga_ibm_io_write(&s->vga, 0x3C0, 0x20);                 /* the palette on: display */
+    for (uint32_t cell = 0; cell < 80 * 25; cell++) {       /* B8000: blank, light grey */
+        vga_ibm_mem_write(&s->vga, cell * 2, ' ');
+        vga_ibm_mem_write(&s->vga, cell * 2 + 1, 0x07);
+    }
+}
+
+/* The OS took the console: off with the firmware's DISPI framebuffer and
+ * the standard VGA in text mode, as OS loaders (Windows Setup's) expect to
+ * find it; the OS's boot video reprograms it as it likes. */
 static void generic_efi_exit_boot(void *ud) {
     Ia64GenericState *s = ud;
     generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE, 0);
+    generic_vga_text_mode(s);
 }
 
 static bool generic_efi_translate(void *ud, uint64_t va, uint64_t *pa) {
@@ -1989,6 +2050,42 @@ static void generic_efi_reset(void *ud) {
 
 static void generic_efi_power_off(void *ud) {
     ((Ia64GenericState *)ud)->poweroff_requested = true;
+}
+
+/* GEMU EFI's non-volatile variables, in the NVRAM file whole: written
+ * aside and renamed over, as generic_nvram_commit does. */
+static void generic_efi_nvram_write(void *ud, const void *data, size_t len) {
+    Ia64GenericState *s = ud;
+    if (!s->nvram_path[0] || s->nvram_foreign) return;
+    char tmp[sizeof s->nvram_path + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", s->nvram_path);
+    FILE *f = fopen(tmp, "wb");
+    bool ok = f && fwrite(data, 1, len, f) == len;
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok)
+        remove(tmp);
+    else
+        ok = gemu_replace_file(tmp, s->nvram_path);
+    if (!ok && !s->nvram_warned) {
+        fprintf(stderr, "gemu: failed to save NVRAM '%s'\n", s->nvram_path);
+        s->nvram_warned = true;
+    }
+}
+
+/* Gives the firmware what the file holds; a file that isn't GEMU EFI's
+ * (QEMU's firmware's, say) is left alone, not saved over. */
+static void generic_efi_nvram_load(Ia64GenericState *s) {
+    if (!s->nvram_path[0]) return;
+    FILE *f = fopen(s->nvram_path, "rb");
+    if (!f) return;                             /* not created yet */
+    static uint8_t buf[GEMU_EFI_NVRAM_MAX + 1];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (n && !gemu_efi_load_nvram(s->efi, buf, n)) {
+        fprintf(stderr, "gemu: '%s' isn't GEMU EFI's NVRAM; using none, and not saving over it\n",
+                s->nvram_path);
+        s->nvram_foreign = true;
+    }
 }
 
 static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
@@ -2007,6 +2104,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
         .cpu_start = generic_efi_cpu_start, .cpu_get = generic_efi_cpu_get,
         .cpu_set = generic_efi_cpu_set, .code_written = generic_efi_code_written,
         .exit_boot = generic_efi_exit_boot, .translate = generic_efi_translate,
+        .nvram_write = generic_efi_nvram_write,
         .pal_break = UINT64_C(0x100000),        /* Merced's own PAL (pal_dispatch) */
         .sal_break = UINT64_C(0x100005),        /* generic_firmware_call */
         .fpswa_break = UINT64_C(0x100001),      /* the core's FPSWA (merced.c) */
@@ -2035,7 +2133,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
             .pci_io_size = 0x1000000,
             .pci_mem_base = 0xC1000000, .pci_mem_size = 0x10000000,
             .pci_slots = 7, .pci_gsi = GENERIC_LSI_GSI,
-            .ps2 = true,
+            .ps2 = true, .ps2_mouse = s->mouse_enabled,
             .uart = GENERIC_QEMU_UART_BASE, .uart_irq = 4,
             .vendor = "GEMU", .product = "generic-ia64",
         },
@@ -2049,6 +2147,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
     snprintf(b.order, sizeof b.order, "%s", s->boot_order);
     snprintf(b.once, sizeof b.once, "%s", s->boot_once);
     if (!(s->efi = gemu_efi_create(&p, &b))) return false;
+    generic_efi_nvram_load(s);
     s->serial_enabled = true;           /* COM1 is described: as with QEMU's firmware */
     generic_vpc_setup(s);
     s->rom_loaded = true;
@@ -2878,11 +2977,13 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     generic_ps2_reset(s);
     /* -nvram FILE, or the default in the config directory; "none" keeps
      * the store in memory only. */
-    if (!cfg->nvram)
-        gemu_config_path(s->nvram_path, sizeof(s->nvram_path), "generic-ia64.nvram");
+    if (!cfg->nvram)        /* GEMU EFI's variables aren't in QEMU's format */
+        gemu_config_path(s->nvram_path, sizeof(s->nvram_path),
+                         cfg->builtin_firmware ? "generic-ia64-efi.nvram" : "generic-ia64.nvram");
     else if (strcmp(cfg->nvram, "none") != 0)
         snprintf(s->nvram_path, sizeof(s->nvram_path), "%s", cfg->nvram);
-    generic_nvram_load(s);
+    if (!cfg->builtin_firmware)
+        generic_nvram_load(s);
 
     MercedBus bus = {
         .ud = s, .ram_size = s->ram_size,

@@ -734,6 +734,16 @@ static bool fake_translate(void *ud, uint64_t va, uint64_t *pa) {
 }
 static unsigned exit_boots;
 static void fake_exit_boot(void *ud) { (void)ud; exit_boots++; }
+static uint8_t nvram[GEMU_EFI_NVRAM_MAX];
+static size_t nvram_len;
+static unsigned nvram_writes;
+static void fake_nvram_write(void *ud, const void *d, size_t n) {
+    (void)ud;
+    CHECK(n <= sizeof nvram);
+    memcpy(nvram, d, n);
+    nvram_len = n;
+    nvram_writes++;
+}
 
 static uint8_t sum8(uint64_t a, unsigned n) {
     uint8_t s = 0;
@@ -753,11 +763,28 @@ static bool table_crc_ok(uint64_t t) {
     return ok;
 }
 
+/* Whether the DSDT (through the system table's ACPI 2.0 RSDP, XSDT and
+ * FADT's X_DSDT) holds the name `name`. */
+static bool dsdt_has(uint64_t st, const char *name) {
+    uint64_t rsdp = config_find(st, 0x8868E871), xsdt = rsdp ? m64(rsdp + 24) : 0;
+    for (uint64_t e = xsdt + 36; xsdt && e < xsdt + rd_le(ram + xsdt + 4, 4); e += 8) {
+        uint64_t t = m64(e);
+        if (memcmp(ram + t, "FACP", 4)) continue;
+        uint64_t dsdt = m64(t + 140);
+        unsigned len = (unsigned)rd_le(ram + dsdt + 4, 4);
+        CHECK(!memcmp(ram + dsdt, "DSDT", 4) && !sum8(dsdt, len));
+        for (unsigned i = 36; i + 4 <= len; i++)
+            if (!memcmp(ram + dsdt + i, name, 4)) return true;
+    }
+    return false;
+}
+
 static void test_os_handover(void) {
     GemuEfiPlatform p = boot_platform;
     p.fpswa_break = 0x100001;
     p.translate = fake_translate;
     p.exit_boot = fake_exit_boot;
+    p.nvram_write = fake_nvram_write;
     p.hw = (GemuEfiHardware){
         .region = { { 0x0, 0xA0000, GEMU_EFI_REGION_RESERVED },
                     { 0xFEE00000, 0x200000, GEMU_EFI_REGION_MMIO },
@@ -797,6 +824,7 @@ static void test_os_handover(void) {
         apic |= !memcmp(ram + t, "APIC", 4);
     }
     CHECK(facp && apic);
+    CHECK(dsdt_has(st, "PS2K") && !dsdt_has(st, "PS2M"));     /* no mouse on the port */
 
     /* FPSWA: revision 1.0 and a descriptor whose entry is the break stub. */
     static const uint8_t fpswa_d4[8] = { 0x9a, 0x29, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d };
@@ -808,12 +836,41 @@ static void test_os_handover(void) {
     uint64_t fpswa = m64(sc + 8), fpswa_entry = m64(m64(fpswa + 8));
     CHECK(rd_le(ram + fpswa, 4) == 0x10000 && fpswa_entry && !(fpswa_entry & 15));
 
+    /* Variables: the non-volatile ones go to the machine, whole. */
+    static const uint8_t gl_d4[8] = { 0x8b, 0x8c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    uint64_t vg = sc + 0x300, vn = sc + 0x340, vd = sc + 0x380;
+    put_guid(vg, 0x12345678, 0x1234, 0x5678, gl_d4);
+    unsigned w0 = nvram_writes;
+    put_str16(vn, "Volatile");
+    memcpy(ram + vd, "abc", 3);
+    CHECK(SVC(SetVariable, vn, vg, 6, 3, vd) == EFI_SUCCESS && nvram_writes == w0);
+    put_str16(vn, "Kept");
+    CHECK(SVC(SetVariable, vn, vg, 7, 3, vd) == EFI_SUCCESS && nvram_writes == w0 + 1);
+    CHECK(!memcmp(nvram, "GEMUNVAR", 8) && nvram_len > 20);
+    put_str16(vn, "Gone");
+    CHECK(SVC(SetVariable, vn, vg, 7, 3, vd) == EFI_SUCCESS && nvram_writes == w0 + 2);
+    CHECK(SVC(SetVariable, vn, vg, 0, 0, 0) == EFI_SUCCESS && nvram_writes == w0 + 3);
+
+    /* Notify functions for leaving boot services and for the virtual map:
+     * the service asks for each to be called (r10, entry r14, gp r15,
+     * arguments r16-r17), then goes on when called again. */
+    uint64_t fn = sc + 0x400;
+    le(ram + fn, 0x123450, 8);
+    le(ram + fn + 8, 0x777, 8);
+    CHECK(SVC(CreateEvent, 0x201, 16, fn, 0xC0DE, sc + 0x410) == EFI_SUCCESS);
+    CHECK(SVC(CreateEvent, 0x60000202, 16, fn, 0xBEEF, sc + 0x418) == EFI_SUCCESS);
+    uint64_t ev_exit = m64(sc + 0x410), ev_virt = m64(sc + 0x418);
+
     /* ExitBootServices with the map's key; the machine hears of it. */
     le(ram + sc, 0x3000, 8);
     CHECK(SVC(GetMemoryMap, sc, sc + 0x1000, sc + 8, sc + 16, sc + 24) == EFI_SUCCESS);
     uint64_t key = m64(sc + 8), dsz = m64(sc + 16), msize = m64(sc);
     CHECK(SVC(ExitBootServices, image, key + 1, 0, 0, 0) == EFI_INVALID_PARAMETER && !exit_boots);
-    CHECK(SVC(ExitBootServices, image, key, 0, 0, 0) == EFI_SUCCESS && exit_boots == 1);
+    SVC(ExitBootServices, image, key, 0, 0, 0);
+    CHECK(last_retry && regs[10] == 1 && regs[14] == 0x123450 && regs[15] == 0x777);
+    CHECK(regs[16] == ev_exit && regs[17] == 0xC0DE && !exit_boots);
+    CHECK(svc(EFI_SVC_ExitBootServices, image, key, 0, 0, 0, true) == EFI_SUCCESS);
+    CHECK(!last_retry && !regs[10] && exit_boots == 1);
 
     /* SetVirtualAddressMap: the runtime regions at VOFF + pa; the call
      * itself comes with the OS's (virtual) pointer to the map. */
@@ -822,7 +879,14 @@ static void test_os_handover(void) {
         if (m64(d + 32) >> 63) { le(ram + d + 16, m64(d + 8) + VOFF, 8); runtime++; }
     CHECK(runtime >= 3);
     uint64_t gettime_desc = m64(rt + 24), gettime_entry = m64(gettime_desc);
-    CHECK(SVC(SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0) == EFI_SUCCESS);
+    SVC(SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0);
+    CHECK(last_retry && regs[10] == 1 && regs[16] == ev_virt && regs[17] == 0xBEEF);
+    CHECK(m64(st + 88) == rt);                  /* not converted before the drivers are */
+    uint64_t early = sc + 0x420;                /* a driver converts its pointer meanwhile */
+    le(ram + early, rt, 8);
+    CHECK(SVC(ConvertPointer, 0, VOFF + early, 0, 0, 0) == EFI_SUCCESS && m64(early) == VOFF + rt);
+    CHECK(svc(EFI_SVC_SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0, true) == EFI_SUCCESS);
+    CHECK(!last_retry);
     CHECK(SVC(SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0) == EFI_UNSUPPORTED);
     CHECK(m64(st + 88) == VOFF + rt && m64(rt + 24) == VOFF + gettime_desc);
     CHECK(m64(gettime_desc) == VOFF + gettime_entry && m64(m64(fpswa + 8) - VOFF) == VOFF + fpswa_entry);
@@ -835,6 +899,157 @@ static void test_os_handover(void) {
     uint64_t ptr = sc + 0x200;
     le(ram + ptr, gettime_entry, 8);
     CHECK(SVC(ConvertPointer, 0, VOFF + ptr, 0, 0, 0) == EFI_SUCCESS && m64(ptr) == VOFF + gettime_entry);
+
+    /* A firmware given that store has "Kept" and not the others after its
+     * reset; damaged or foreign stores are refused. */
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    nvram[nvram_len - 1] ^= 1;
+    CHECK(!gemu_efi_load_nvram(efi, nvram, nvram_len));
+    nvram[nvram_len - 1] ^= 1;
+    CHECK(!gemu_efi_load_nvram(efi, nvram, 65536) && !gemu_efi_load_nvram(efi, "GEMU", 4));
+    CHECK(gemu_efi_load_nvram(efi, nvram, nvram_len));
+    memset(ram, 0, RAM_SIZE);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+    CHECK(gemu_efi_cpu_runs(efi));
+    uint64_t size = sc + 0x3C0;
+    put_guid(vg, 0x12345678, 0x1234, 0x5678, gl_d4);
+    put_str16(vn, "Kept");
+    le(ram + size, 16, 8);
+    CHECK(SVC(GetVariable, vn, vg, 0, size, vd + 8) == EFI_SUCCESS && !memcmp(ram + vd + 8, "abc", 3));
+    put_str16(vn, "Gone");
+    CHECK(SVC(GetVariable, vn, vg, 0, size, vd + 8) == EFI_NOT_FOUND);
+    put_str16(vn, "Volatile");
+    CHECK(SVC(GetVariable, vn, vg, 0, size, vd + 8) == EFI_NOT_FOUND);
+    free(disk);
+    disk = NULL;
+}
+
+/* ── The menu's boot options ──────────────────────────────────────────── */
+
+static uint8_t store[4096];
+static size_t store_used;
+
+/* A non-volatile EFI_GLOBAL_VARIABLE record in `store`. */
+static void store_var(const char *name, const void *data, uint32_t len) {
+    static const uint8_t global[16] = { 0x61, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11,
+                                        0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C };
+    uint32_t nlen = (uint32_t)strlen(name) + 1, size = (32 + nlen * 2 + len + 7) & ~7u;
+    uint8_t *r = store + 16 + store_used;
+    memset(r, 0, size);
+    le(r, size, 4); le(r + 4, 7, 4);
+    memcpy(r + 8, global, 16);
+    le(r + 24, nlen, 4); le(r + 28, len, 4);
+    for (uint32_t i = 0; i < nlen; i++) le(r + 32 + 2 * i, (uint8_t)name[i], 2);
+    memcpy(r + 32 + nlen * 2, data, len);
+    store_used += size;
+}
+
+/* Boot#### `num`: `desc`, \EFI\BOOT\BOOTIA64.EFI on the MBR partition 1 of
+ * the disk with signature `sig`. */
+static void store_option(unsigned num, bool active, const char *desc, uint32_t sig) {
+    static const char file[] = "\\EFI\\BOOT\\BOOTIA64.EFI";
+    uint8_t opt[512] = { 0 }, *p = opt + 6;
+    le(opt, active, 4);
+    for (const char *c = desc; ; c++, p += 2) { le(p, (uint8_t)*c, 2); if (!*c) break; }
+    p += 2;
+    uint8_t *dp = p;
+    p[0] = 4; p[1] = 1; le(p + 2, 42, 2);           /* hard drive: partition 1 */
+    le(p + 4, 1, 4); le(p + 8, PART_START, 8); le(p + 16, DISK_BLOCKS - PART_START, 8);
+    le(p + 24, sig, 4); p[40] = 1; p[41] = 1;
+    p += 42;
+    unsigned fl = 4 + (unsigned)sizeof file * 2;    /* file path */
+    p[0] = 4; p[1] = 4; le(p + 2, fl, 2);
+    for (unsigned i = 0; i < sizeof file; i++) le(p + 4 + 2 * i, (uint8_t)file[i], 2);
+    p += fl;
+    p[0] = 0x7F; p[1] = 0xFF; le(p + 2, 4, 2);
+    p += 4;
+    le(opt + 4, (uint64_t)(p - dp), 2);
+    char name[16];
+    snprintf(name, sizeof name, "Boot%04X", num);
+    store_var(name, opt, (uint32_t)(p - opt));
+}
+
+/* The firmware with the store's variables, at its menu. */
+static void start_with_store(void) {
+    memcpy(store, "GEMUNVAR", 8);
+    le(store + 8, 1, 4);
+    le(store + 12, store_used, 4);
+    le(store + 16 + store_used, efi_crc32(store, 16 + store_used, 0), 4);
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&boot_platform, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 1, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi && gemu_efi_load_nvram(efi, store, 16 + store_used + 4));
+    memset(ram, 0, RAM_SIZE);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+}
+
+static void test_menu_options(void) {
+    make_disk();
+    /* BootOrder: an inactive option, one that's there, one that isn't */
+    store_used = 0;
+    store_option(4, false, "Hidden", 0x12345678);
+    store_option(3, true, "Test OS", 0x12345678);
+    store_option(5, true, "Elsewhere", 0xDEADBEEF);
+    static const uint16_t order[] = { 4, 3, 9, 5 };
+    store_var("BootOrder", order, sizeof order);
+    start_with_store();
+    CHECK(has("Please select a boot option") && !gemu_efi_cpu_runs(efi));
+    CHECK(has("Test OS") && has("Elsewhere") && !has("Hidden") && !has("Boot0009"));
+    CHECK(highlighted("Test OS") && find("Elsewhere") == find("Test OS") + 1);
+    /* a divider, then the firmware's own items */
+    int r = find("EFI Shell");
+    char row[128];
+    CHECK(r == find("Elsewhere") + 2 && gemu_efi_screen_row(efi, (unsigned)r - 1, row, sizeof row));
+    CHECK(strchr(row, (char)0xC7) && strchr(row, (char)0xC4) && strchr(row, (char)0xB6));
+    tap(K_DOWN); tap(K_DOWN);
+    CHECK(highlighted("EFI Shell") && has("Booting in") == false);
+    tap(K_DOWN); tap(K_ENTER);
+    CHECK(has("Back to the main menu"));
+    tap(K_ESC);
+    CHECK(highlighted("Boot From...") && has("Test OS"));
+    tap(K_DOWN); tap(K_DOWN); tap(K_ENTER);             /* Power Off */
+    CHECK(power_offs == 1);
+    /* an option whose disk isn't here */
+    start_with_store();
+    tap(K_DOWN); tap(K_ENTER);
+    CHECK(has("Boot0005 can't be started") && !gemu_efi_cpu_runs(efi));
+    tap(' ');
+    CHECK(highlighted("Test OS"));
+    /* the one that's there boots, BootCurrent naming it */
+    unsigned starts = cpu_starts;
+    tap(K_ENTER);
+    CHECK(has("Test OS (Boot0003)") && cpu_starts == starts + 1 && gemu_efi_cpu_runs(efi));
+    uint16_t cur = 0;
+    uint32_t len = sizeof cur;
+    CHECK(efi_var_get(efi, efi_guid_global, "BootCurrent", &cur, &len, NULL) && cur == 3);
+    free(disk);
+    disk = NULL;
+}
+
+/* With a mouse on the 8042's aux port, the DSDT lists it. */
+static void test_acpi_mouse(void) {
+    GemuEfiPlatform p = boot_platform;
+    p.hw = (GemuEfiHardware){ .local_sapic = 0xFEE00000, .io_sapic = 0x80110000,
+                              .acpi_pm_port = 0x2000, .sci_irq = 9, .ps2 = true, .ps2_mouse = true };
+    make_disk();
+    memset(ram, 0, RAM_SIZE);
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+    CHECK(gemu_efi_cpu_runs(efi));
+    svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+    uint64_t image = regs[2];
+    regs[33] = regs[34] = 0;
+    svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+    CHECK(dsdt_has(regs[3], "PS2K") && dsdt_has(regs[3], "PS2M"));
     free(disk);
     disk = NULL;
 }
@@ -851,6 +1066,8 @@ int main(void) {
     test_state();
     test_boot();
     test_os_handover();
+    test_menu_options();
+    test_acpi_mouse();
     gemu_efi_destroy(efi);
     efi = NULL;
     printf("gemu_efi: %u checks passed\n", checks);

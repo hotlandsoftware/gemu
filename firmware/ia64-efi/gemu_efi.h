@@ -92,6 +92,7 @@ typedef struct {
     unsigned pci_slots;         /* routed devices 0..slots-1: INTA-D of device */
     unsigned pci_gsi;           /*   d go to GSI pci_gsi + (d + pin) % 4 */
     bool     ps2;               /* an 8042: ports 60/64, IRQs 1 and 12 */
+    bool     ps2_mouse;         /*   with a mouse on its aux port (else not listed) */
     uint64_t uart;              /* a memory-mapped 16550 */
     uint8_t  uart_irq;
     const char *vendor, *product;   /* SMBIOS: "GEMU", "generic-ia64" */
@@ -151,6 +152,11 @@ typedef struct {
      * services, which the OS calls with its own virtual pointers.  NULL:
      * pointers are taken as physical. */
     bool      (*translate)(void *ud, uint64_t va, uint64_t *pa);
+    /* The non-volatile variables (the boot entries, BootOrder, ...)
+     * changed: `data` is all of them, for the machine to keep (a file) and
+     * give back with gemu_efi_load_nvram.  NULL: they last until the
+     * machine is switched off. */
+    void      (*nvram_write)(void *ud, const void *data, size_t len);
     /* PAL and SAL: the break.m immediates the machine answers as PAL_PROC
      * (static calls, returning with br b0) and SAL_PROC (br.ret), for the
      * SAL system table's entry points; 0 if it has none. */
@@ -185,6 +191,11 @@ void     gemu_efi_destroy(GemuEfi *efi);
 /* Power-on and every reset of the machine: the screen, the devices, the
  * menu and its countdown, from the start. */
 void     gemu_efi_reset(GemuEfi *efi);
+/* The non-volatile variables as nvram_write gave them, before the reset
+ * that should see them; false (nothing changed) if `data` isn't such a
+ * store.  At most GEMU_EFI_NVRAM_MAX bytes. */
+bool     gemu_efi_load_nvram(GemuEfi *efi, const void *data, size_t len);
+#define GEMU_EFI_NVRAM_MAX (16u + 32768u + 4u)
 /* Often (each frame) while the machine runs: timers, the countdown. */
 void     gemu_efi_poll(GemuEfi *efi);
 

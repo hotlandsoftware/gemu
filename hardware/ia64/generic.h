@@ -128,7 +128,8 @@ typedef struct {
     bool            menu_disabled; /* machine XML's menu="disabled" */
     bool            mouse_enabled; /* PS/2 mouse on the 8042's aux port (default) */
     /* -nvram FILE: the firmware's NVRAM store (EFI variables, so the boot
-     * entries); NULL = ~/.gemu/generic-ia64.nvram, "none" = memory only. */
+     * entries); NULL = ~/.gemu/generic-ia64-efi.nvram (GEMU EFI) or
+     * generic-ia64.nvram (-bios), "none" = memory only. */
     const char     *nvram;
     bool            jit;           /* -accel jit: the dynamic translator for the
                                     * processor's fast path */

@@ -9,6 +9,8 @@
 #include <time.h>
 
 #define EFI_RETRY UINT64_C(0x5952544552494645)          /* "EFIRETRY" in r9 */
+#define EVT_SIGNAL_EXIT_BOOT_SERVICES       0x00000201u
+#define EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE   0x60000202u
 
 #define G(d1, d2, d3, a, b, c, d, e_, f, g, h) { \
     (uint8_t)(d1), (uint8_t)((d1) >> 8), (uint8_t)((d1) >> 16), (uint8_t)((uint32_t)(d1) >> 24), \
@@ -264,9 +266,12 @@ static bool event_ready(GemuEfi *e, int i) {
 
 void bs_create_event(GemuEfi *e, EfiCall *c) {
     static bool warned;
-    if (c->a[2] && !warned) {
+    uint32_t type = (uint32_t)c->a[0];
+    if (c->a[2] && type != EVT_SIGNAL_EXIT_BOOT_SERVICES &&
+        type != EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE && !warned) {
         warned = true;
-        fprintf(stderr, "GEMU EFI: event notify functions aren't called yet\n");
+        fprintf(stderr, "GEMU EFI: notify functions of events of type %#x aren't called yet\n",
+                type);
     }
     uint64_t ev = event_new(e, (uint32_t)c->a[0], (uint32_t)c->a[1], c->a[2], c->a[3],
                             EFI_EVENT_PLAIN);
@@ -531,8 +536,44 @@ void bs_install_config_table(GemuEfi *e, EfiCall *c) {
     c->status = EFI_SUCCESS;
 }
 
+/* Events of `type` with notify functions, to be called before a service
+ * goes on: notify_start picks them (once), notify_next asks for the next
+ * call - true while there is one. */
+
+static void notify_start(GemuEfi *e, unsigned service, uint32_t type) {
+    EfiRun *r = &e->st.run;
+    r->notifying = (uint16_t)service;
+    r->notify_left = 0;
+    for (int i = 0; i < EFI_MAX_EVENTS; i++)
+        if (r->ev[i].live && r->ev[i].type == type && r->ev[i].notify)
+            r->notify_left |= UINT64_C(1) << i;
+}
+
+static bool notify_next(GemuEfi *e, EfiCall *c) {
+    EfiRun *r = &e->st.run;
+    while (r->notify_left) {
+        int i = __builtin_ctzll(r->notify_left);
+        r->notify_left &= r->notify_left - 1;
+        if (!r->ev[i].live || !r->ev[i].notify) continue;
+        c->call_fn = r->ev[i].notify;
+        c->call_arg[0] = r->events + (uint64_t)i * 16;
+        c->call_arg[1] = r->ev[i].ctx;
+        c->retry = true;
+        return true;
+    }
+    r->notifying = 0;
+    return false;
+}
+
+/* ExitBootServices(ImageHandle, MapKey): the EXIT_BOOT_SERVICES events'
+ * notify functions run first. */
 void bs_exit_boot_services(GemuEfi *e, EfiCall *c) {
     EfiRun *r = &e->st.run;
+    if (r->notifying != EFI_SVC_ExitBootServices) {
+        if (c->a[1] != r->map_key) { c->status = EFI_INVALID_PARAMETER; return; }
+        notify_start(e, EFI_SVC_ExitBootServices, EVT_SIGNAL_EXIT_BOOT_SERVICES);
+    }
+    if (notify_next(e, c)) return;
     if (c->a[1] != r->map_key) { c->status = EFI_INVALID_PARAMETER; return; }
     r->exited = 1;
     fprintf(stderr, "GEMU EFI: ExitBootServices: the OS has the machine\n");
@@ -663,6 +704,11 @@ static bool to_virtual(EfiRun *r, uint64_t pa, uint64_t *va) {
     return false;
 }
 
+static uint64_t virtual_of(GemuEfi *e, uint64_t pa) {
+    uint64_t va;
+    return to_virtual(&e->st.run, pa, &va) ? va : 0;
+}
+
 /* Rewrite the pointer stored at pa (8 bytes) for the virtual map. */
 static void convert_at(GemuEfi *e, uint64_t pa) {
     uint64_t v = efi_rd(e, pa, 8), va;
@@ -679,24 +725,30 @@ static void convert_at(GemuEfi *e, uint64_t pa) {
 void rt_set_virtual_map(GemuEfi *e, EfiCall *c) {
     EfiRun *r = &e->st.run;
     uint64_t size = c->a[0], dsize = c->a[1];
-    if (r->virtual_mode || !r->exited) { c->status = EFI_UNSUPPORTED; return; }
-    if (dsize < 40 || c->a[2] != 1 || size % dsize || !efi_mem_ok(e, c->a[3], size)) {
-        c->status = EFI_INVALID_PARAMETER;
-        return;
+    if (r->notifying != EFI_SVC_SetVirtualAddressMap) {
+        if (r->virtual_mode || !r->exited) { c->status = EFI_UNSUPPORTED; return; }
+        if (dsize < 40 || c->a[2] != 1 || size % dsize || !efi_mem_ok(e, c->a[3], size)) {
+            c->status = EFI_INVALID_PARAMETER;
+            return;
+        }
+        unsigned n = 0;
+        for (uint64_t off = 0; off < size; off += dsize) {
+            uint64_t d = c->a[3] + off;
+            if (!(efi_rd(e, d + 32, 8) >> 63)) continue;        /* not EFI_MEMORY_RUNTIME */
+            if (n == EFI_MAX_VMAP) { c->status = EFI_OUT_OF_RESOURCES; return; }
+            r->vmap[n].pa = efi_rd(e, d + 8, 8);
+            r->vmap[n].va = efi_rd(e, d + 16, 8);
+            r->vmap[n].size = efi_rd(e, d + 24, 8) * EFI_PAGE;
+            n++;
+        }
+        r->n_vmap = (uint8_t)n;     /* ConvertPointer works from here */
+        /* Runtime drivers convert their pointers in their notify functions. */
+        notify_start(e, EFI_SVC_SetVirtualAddressMap, EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE);
     }
-    unsigned n = 0;
-    for (uint64_t off = 0; off < size; off += dsize) {
-        uint64_t d = c->a[3] + off;
-        if (!(efi_rd(e, d + 32, 8) >> 63)) continue;            /* not EFI_MEMORY_RUNTIME */
-        if (n == EFI_MAX_VMAP) { c->status = EFI_OUT_OF_RESOURCES; return; }
-        r->vmap[n].pa = efi_rd(e, d + 8, 8);
-        r->vmap[n].va = efi_rd(e, d + 16, 8);
-        r->vmap[n].size = efi_rd(e, d + 24, 8) * EFI_PAGE;
-        n++;
-    }
-    r->n_vmap = (uint8_t)n;
-    r->virtual_mode = 1;
     e->xlate = false;           /* the rest is the firmware's own, physical */
+    if (notify_next(e, c)) return;
+    r->virtual_mode = 1;
+    efi_image_to_virtual(e, virtual_of);
     for (unsigned s = 0; s < EFI_SVC_COUNT; s++) convert_at(e, r->desc + (uint64_t)s * 16);
     for (unsigned i = 0; i < 11; i++) convert_at(e, r->rt + 24 + 8 * i);
     efi_table_crc(e, r->rt);
@@ -756,6 +808,57 @@ static int var_find(GemuEfi *e, const uint8_t *guid, const uint16_t *name, uint3
     return -1;
 }
 
+/* The non-volatile store: "GEMUNVAR", u32 version 1, u32 the records'
+ * length, the NV variables' records (as in r->vars), u32 CRC-32 of all
+ * before it. */
+#define EFI_VARIABLE_NON_VOLATILE 1u
+#define NV_MAGIC "GEMUNVAR"
+
+static void nv_sync(GemuEfi *e) {
+    EfiRun *r = &e->st.run;
+    e->nv_used = 0;
+    for (uint32_t off = 0; off < r->var_used; off += rec_u32(r->vars + off)) {
+        const uint8_t *p = r->vars + off;
+        if (rec_u32(p) < VAR_HDR) break;
+        if (!(rec_u32(p + 4) & EFI_VARIABLE_NON_VOLATILE)) continue;
+        memcpy(e->nv + e->nv_used, p, rec_u32(p));
+        e->nv_used += rec_u32(p);
+    }
+    if (!e->p.nvram_write) return;
+    static uint8_t out[GEMU_EFI_NVRAM_MAX];
+    uint32_t version = 1, crc;
+    memcpy(out, NV_MAGIC, 8);
+    memcpy(out + 8, &version, 4);
+    memcpy(out + 12, &e->nv_used, 4);
+    memcpy(out + 16, e->nv, e->nv_used);
+    crc = efi_crc32(out, 16 + e->nv_used, 0);
+    memcpy(out + 16 + e->nv_used, &crc, 4);
+    e->p.nvram_write(e->p.ud, out, 16 + e->nv_used + 4);
+}
+
+bool gemu_efi_load_nvram(GemuEfi *e, const void *data, size_t len) {
+    const uint8_t *d = data;
+    uint32_t version, used, crc;
+    if (len < 20 || len > GEMU_EFI_NVRAM_MAX || memcmp(d, NV_MAGIC, 8)) return false;
+    memcpy(&version, d + 8, 4);
+    memcpy(&used, d + 12, 4);
+    if (version != 1 || used > EFI_VAR_STORE || len != 16u + used + 4u) return false;
+    memcpy(&crc, d + 16 + used, 4);
+    if (efi_crc32(d, 16 + used, 0) != crc) return false;
+    for (uint32_t off = 0; off < used;) {           /* every record whole */
+        const uint8_t *p = d + 16 + off;
+        uint32_t size = used - off >= VAR_HDR ? rec_u32(p) : 0;
+        if (size < VAR_HDR || size % 8 || size > used - off ||
+            (uint64_t)rec_u32(p + 24) * 2 + rec_u32(p + 28) > size - VAR_HDR ||
+            !(rec_u32(p + 4) & EFI_VARIABLE_NON_VOLATILE))
+            return false;
+        off += size;
+    }
+    memcpy(e->nv, d + 16, used);
+    e->nv_used = used;
+    return true;
+}
+
 static void var_delete(GemuEfi *e, int off) {
     EfiRun *r = &e->st.run;
     uint32_t size = rec_u32(r->vars + off);
@@ -767,8 +870,15 @@ static bool var_put(GemuEfi *e, const uint8_t *guid, const uint16_t *name, uint3
                     uint32_t attrs, const void *data, uint32_t len) {
     EfiRun *r = &e->st.run;
     int old = var_find(e, guid, name, nlen);
-    if (old >= 0) var_delete(e, old);
-    if (!len || !attrs) return true;
+    bool nv = attrs & EFI_VARIABLE_NON_VOLATILE;
+    if (old >= 0) {
+        nv |= rec_u32(r->vars + old + 4) & EFI_VARIABLE_NON_VOLATILE;
+        var_delete(e, old);
+    }
+    if (!len || !attrs) {
+        if (nv) nv_sync(e);
+        return true;
+    }
     uint32_t size = (VAR_HDR + nlen * 2 + len + 7) & ~7u;
     if (size > sizeof r->vars - r->var_used) return false;
     uint8_t *p = r->vars + r->var_used;
@@ -781,6 +891,7 @@ static bool var_put(GemuEfi *e, const uint8_t *guid, const uint16_t *name, uint3
     memcpy(p + VAR_HDR, name, nlen * 2);
     memcpy(p + VAR_HDR + nlen * 2, data, len);
     r->var_used += size;
+    if (nv) nv_sync(e);
     return true;
 }
 
@@ -1085,6 +1196,8 @@ bool efi_run_init(GemuEfi *e) {
     if (!e->p.ram || !e->p.ram_range || !e->p.cpu_start || !e->p.cpu_get || !e->p.cpu_set)
         return false;
     memset(r, 0, sizeof *r);
+    memcpy(r->vars, e->nv, e->nv_used);                 /* kept from before */
+    r->var_used = e->nv_used;
     efi_mem_init(e);
     r->tpl = 4;                                         /* TPL_APPLICATION */
 
@@ -1099,9 +1212,13 @@ bool efi_run_init(GemuEfi *e) {
     if (!m) return false;
     memset(m, 0, code_size);
     efi_ia64_ivt(efi_mem(e, r->ivt, 0x8000), e->p.ram_size);
-    for (unsigned s = 0; s < EFI_SVC_COUNT; s++)
-        efi_ia64_thunk(efi_mem(e, r->code + (uint64_t)s * EFI_THUNK_SIZE, EFI_THUNK_SIZE), s);
-    r->start_image = r->code + (uint64_t)EFI_SVC_COUNT * EFI_THUNK_SIZE;
+    uint64_t routine = r->code + (uint64_t)EFI_SVC_COUNT * EFI_THUNK_SIZE;
+    for (unsigned s = 0; s < EFI_SVC_COUNT; s++) {
+        uint64_t t = r->code + (uint64_t)s * EFI_THUNK_SIZE;
+        efi_ia64_thunk(efi_mem(e, t, EFI_THUNK_SIZE), s, (int64_t)(routine - t));
+    }
+    efi_ia64_service_routine(efi_mem(e, routine, EFI_SERVICE_ROUTINE_SIZE), EFI_RETRY);
+    r->start_image = routine + EFI_SERVICE_ROUTINE_SIZE;
     uint64_t at = r->start_image + efi_ia64_start_routine(efi_mem(e, r->start_image, 0x80));
     r->launch = at;
     at += efi_ia64_launch_routine(efi_mem(e, at, 0x70), at);
@@ -1283,5 +1400,12 @@ bool gemu_efi_call(GemuEfi *e, uint64_t imm) {
     }
     e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(8), c.status);
     e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(9), c.retry ? EFI_RETRY : 0);
+    e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(10), c.retry && c.call_fn);
+    if (c.retry && c.call_fn) {                 /* the service routine calls it */
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(14), efi_rd(e, c.call_fn, 8));
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(15), efi_rd(e, c.call_fn + 8, 8));
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(16), c.call_arg[0]);
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(17), c.call_arg[1]);
+    }
     return true;
 }

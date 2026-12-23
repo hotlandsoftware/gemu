@@ -229,6 +229,8 @@ static void dsdt_body(GemuEfi *e, Aml *a) {
         n += res_irq(r + n, 1);
         aml_crs(a, r, n);
         aml_close(a);
+    }
+    if (hw->ps2 && hw->ps2_mouse) {             /* as a BIOS lists only a mouse it found */
         aml_device(a, "PS2M");
         aml_name_eisa(a, "_HID", "PNP0F13");
         n = res_irq(r, 12);

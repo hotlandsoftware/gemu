@@ -2,17 +2,22 @@
  * memory, hand-encoded (formats from the Itanium SDM, volume 3).
  *
  * A service's function pointer is a descriptor {entry, gp} whose entry is
- * a thunk:
+ * a thunk, `adds r2 = SERVICE ; br service_routine`, and the service
+ * routine, with a frame of its own (in0-in7 the caller's arguments):
  *
- *   1: { .mmi  adds r2 = SERVICE, r0 ;;  break.m GEMU_EFI_BREAK ;  nop.i ;; }
- *      { .mbb  cmp.eq p6, p7 = r0, r9 ;  (p7) br.cond.sptk 1b ;  br.ret.sptk b0 ;; }
+ *   again: break.m GEMU_EFI_BREAK (r2 = the service)
+ *          r9 == 0: return r8
+ *          r10 == 0: goto again            (r9 = EFI_RETRY: it waits)
+ *          r14(r16, r17) with gp r15; r9 = EFI_RETRY; goto again
  *
  * The break hands the call to gemu_efi_call (arguments in in0-in7, the
  * result in r8); a service that has to wait (Stall, WaitForEvent) sets r9
  * to EFI_RETRY and is called again, so the processor - and time - go on
- * while it waits.  Two routines call guest code from the firmware: the
- * start routine (StartImage) and the launch routine the boot manager
- * starts the processor in. */
+ * while it waits; one that calls guest code (an event's notify function)
+ * also sets r10 and the function, and is called again after it.  Two more
+ * routines call guest code from the firmware: the start routine
+ * (StartImage) and the launch routine the boot manager starts the
+ * processor in. */
 #include "efi_priv.h"
 #include <string.h>
 
@@ -29,6 +34,7 @@ enum {
 
 static const uint64_t NOP_M = UINT64_C(1) << 27;       /* M48: x4 = 1 */
 static const uint64_t NOP_I = UINT64_C(1) << 27;       /* I18 */
+static const uint64_t NOP_B = UINT64_C(2) << 37;       /* B9: opcode 2, x6 0 */
 
 static uint64_t i_break_m(uint64_t imm) {              /* M37 */
     return F(imm, 6, 20) | F(imm >> 20, 36, 1);
@@ -95,6 +101,7 @@ static uint64_t qp(unsigned p, uint64_t insn) { return insn | F(p, 0, 6); }
 
 #define AR_PFS 64
 
+static void put_movl(uint8_t *at, unsigned r1, uint64_t v);
 static void put(uint8_t *at, unsigned tmpl, uint64_t s0, uint64_t s1, uint64_t s2) {
     uint64_t lo = tmpl | s0 << 5 | s1 << 46;
     uint64_t hi = s1 >> 18 | s2 << 23;
@@ -108,9 +115,29 @@ static void put_spin(uint8_t *at) {
     put(at, T_MIB_S, NOP_M | F(1, 6, 20), NOP_I, i_br_cond(0, 0));
 }
 
-void efi_ia64_thunk(uint8_t *at, unsigned service) {
-    put(at, T_M_MI_S, i_adds(2, service, 0), i_break_m(GEMU_EFI_BREAK), NOP_I);
-    put(at + 16, T_MBB_S, i_cmp_eq(6, 7, 0, 9), i_br_cond(7, -1), i_br_ret(0));
+void efi_ia64_thunk(uint8_t *at, unsigned service, int64_t to_routine) {
+    put(at, T_MIB_S, i_adds(2, service, 0), NOP_I, i_br_cond(0, to_routine / 16));
+    put_spin(at + 16);                          /* not reached */
+}
+
+unsigned efi_ia64_service_routine(uint8_t *at, uint64_t retry) {
+    /* in0-in7 r32-r39, locals r40 (ar.pfs) r41 (b0) r42 (gp) r43 (the
+     * service), out0-out1 r44-r45 */
+    put(at + 0x00, T_MII_S, i_alloc(40, 8, 4, 2), i_mov_from_br(41, 0), i_mov(42, 1));
+    put(at + 0x10, T_MII_S, i_mov(43, 2), NOP_I, NOP_I);
+    /* again: */
+    put(at + 0x20, T_M_MI_S, i_mov(2, 43), i_break_m(GEMU_EFI_BREAK), NOP_I);
+    put(at + 0x30, T_MBB_S, i_cmp_eq(6, 7, 0, 9), i_br_cond(6, 7), NOP_B);      /* -> done */
+    put(at + 0x40, T_MBB_S, i_cmp_eq(8, 9, 0, 10), i_br_cond(8, -2), NOP_B);    /* -> again */
+    put(at + 0x50, T_MII_S, NOP_M, i_mov_to_br(6, 14), i_mov(44, 16));
+    put(at + 0x60, T_MII_S, NOP_M, i_mov(45, 17), i_mov(1, 15));
+    put(at + 0x70, T_MIB_S, NOP_M, NOP_I, i_br_call(0, 6));
+    put_movl(at + 0x80, 9, retry);
+    put(at + 0x90, T_MIB_S, i_mov(1, 42), NOP_I, i_br_cond(0, -7));             /* -> again */
+    /* done: */
+    put(at + 0xA0, T_MII_S, NOP_M, i_mov_to_br(0, 41), i_mov_to_ar_i(AR_PFS, 40));
+    put(at + 0xB0, T_MIB_S, NOP_M, NOP_I, i_br_ret(0));
+    return 0xC0;
 }
 
 /* StartImage(ImageHandle, ExitDataSize, ExitData): the firmware (START)
