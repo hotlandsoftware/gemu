@@ -455,6 +455,33 @@ static bool never(void *ud, int arg) {
     return false;
 }
 
+/* ── View > Zoom ─────────────────────────────────────────────────── */
+
+static bool zoom_fit_is(void *ud, int arg) {
+    (void)arg;
+    return !((const GemuDisplay *)ud)->zoom_fixed;
+}
+
+static void zoom_fit_toggle(void *ud, int arg) {
+    (void)arg;
+    GemuDisplay *d = ud;
+    gemu_display_zoom_to_fit(d, d->zoom_fixed);
+}
+
+static bool zoom_fit_possible(void *ud, int arg) {
+    (void)arg;
+    return ((const GemuDisplay *)ud)->do_set_zoom != NULL;
+}
+
+static void zoom_step(void *ud, int step) {
+    gemu_display_zoom(ud, step);
+}
+
+static bool zoom_can_step(void *ud, int step) {
+    const GemuDisplay *d = ud;
+    return step > 0 ? d->zoom < GEMU_DISPLAY_MAX_ZOOM : step < 0 ? d->zoom > 1 : true;
+}
+
 /* ── Input / Help ────────────────────────────────────────────────── */
 
 static void input_config(void *ud, int page) {
@@ -649,13 +676,30 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d) {
             gemu_menu_add(debug, GEMU_MENU_ACTION, d->debug_items[i].label, debug_item, d, i);
     }
 
-    /* View: which monitor the window shows, on machines with several, and
-     * the monitor console (-monitor vc) after them, as QEMU's consoles */
+    /* View: the picture's zoom, as QEMU's; which monitor the window shows,
+     * on machines with several, and the monitor console (-monitor vc)
+     * after them, as QEMU's consoles */
     bool console = d->do_show_console && gemu_monitor_vc_wanted();
-    if (d->n_heads > 1 || console) {
+    bool zoom = gemu_display_can_zoom(d);
+    if (zoom || d->n_heads > 1 || console) {
         GemuMenu *view = gemu_menu_add_submenu(bar, "View");
         char label[96];
-        for (int i = 0; i < gemu_display_pictures(d); i++) {
+        if (zoom) {
+            it = gemu_menu_add(view, GEMU_MENU_CHECK, "Zoom To Fit", zoom_fit_toggle, d, 0);
+            it->checked = zoom_fit_is;
+            it->enabled = zoom_fit_possible;
+            it = gemu_menu_add(view, GEMU_MENU_ACTION, "Zoom In", zoom_step, d, +1);
+            it->enabled = zoom_can_step;
+            snprintf(it->shortcut, sizeof(it->shortcut), "Ctrl+Alt++");
+            it = gemu_menu_add(view, GEMU_MENU_ACTION, "Zoom Out", zoom_step, d, -1);
+            it->enabled = zoom_can_step;
+            snprintf(it->shortcut, sizeof(it->shortcut), "Ctrl+Alt+-");
+            it = gemu_menu_add(view, GEMU_MENU_ACTION, "Best Fit", zoom_step, d, 0);
+            snprintf(it->shortcut, sizeof(it->shortcut), "Ctrl+Alt+0");
+            if (d->n_heads > 1 || console) gemu_menu_add_separator(view);
+        }
+        /* the pictures, only when there's more than one view to pick */
+        for (int i = 0; (d->n_heads > 1 || console) && i < gemu_display_pictures(d); i++) {
             snprintf(label, sizeof(label), "%s%s", d->n_heads > 1 ? d->heads[i].name : "Picture",
                      d->n_heads > 1 && d->head_detached[i] ? " (own window)" : "");
             it = gemu_menu_add(view, GEMU_MENU_RADIO, label, select_head, d, i);

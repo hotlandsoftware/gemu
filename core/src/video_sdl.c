@@ -24,6 +24,7 @@ struct GemuVideoSdl {
     int             width;
     int             height;
     int             aspect_w, aspect_h;   /* shape to show the picture at */
+    int             zoom;       /* View > Zoom To Fit off: this many times; 0 = fit */
     bool            software;
 #ifndef _WIN32
     bool            termios_active;
@@ -247,8 +248,23 @@ void gemu_video_sdl_destroy(GemuVideoSdl *v) {
  * centered (letterboxed or pillarboxed). */
 static SDL_Rect fit_rect(const GemuVideoSdl *v, int ow, int oh) {
     SDL_Rect r;
-    gemu_fit_rect(ow, oh, v->aspect_w, v->aspect_h, &r.x, &r.y, &r.w, &r.h);
+    int want = 0;
+    if (v->zoom > 0) {
+        /* zoom is in window units; the output can have more (HiDPI) */
+        int ww = 0, wh = 0, fw = ow, fh = oh;
+        SDL_GetWindowSize(v->window, &ww, &wh);
+        SDL_GetRendererOutputSize(v->renderer, &fw, &fh);
+        want = v->width * v->zoom;
+        if (ww > 0) want = (int)((long long)want * fw / ww);
+    }
+    gemu_zoom_rect(ow, oh, v->aspect_w, v->aspect_h, want, &r.x, &r.y, &r.w, &r.h);
     return r;
+}
+
+void gemu_video_sdl_set_zoom(GemuVideoSdl *v, int zoom) {
+    if (!v) return;
+    v->zoom = zoom > 0 ? zoom : 0;
+    gemu_video_sdl_redraw(v);
 }
 
 static void set_scale_mode(SDL_Texture *t, bool linear) {

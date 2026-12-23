@@ -41,6 +41,9 @@ int  gemu_video_sdl_shown_height(const GemuVideoSdl *v, int w);
 void gemu_video_sdl_redraw(GemuVideoSdl *v);
 /* Change the framebuffer size and shape (aspect 0 = square pixels). */
 bool gemu_video_sdl_set_geometry(GemuVideoSdl *v, int w, int h, int aspect_w, int aspect_h);
+/* View > Zoom To Fit off: the picture at zoom times its size, centred (0 = fit
+ * the window again). */
+void gemu_video_sdl_set_zoom(GemuVideoSdl *v, int zoom);
 
 /* Optional overlay: called after emulator frame is drawn but before
  * SDL_RenderPresent.  Use for in-emulator menus, OSD, etc. */
@@ -89,5 +92,7 @@ int  gemu_video_gtk_get_scale(GemuVideoGtk *v);
 void gemu_video_gtk_set_scale(GemuVideoGtk *v, int scale);
 /* Change the framebuffer size and shape (switching monitors). */
 void gemu_video_gtk_set_geometry(GemuVideoGtk *v, int w, int h, int aspect_w, int aspect_h);
+/* View > Zoom To Fit off: the picture at zoom times its size, centred (0 = fit). */
+void gemu_video_gtk_set_zoom(GemuVideoGtk *v, int zoom);
 
 #endif /* GEMU_GTK */

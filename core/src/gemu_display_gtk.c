@@ -151,6 +151,15 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
         return TRUE;
     }
 
+    /* Ctrl+Alt with +, - or 0: View's Zoom In, Zoom Out, Best Fit */
+    if (down && (ev->state & GDK_CONTROL_MASK) && (ev->state & GDK_MOD1_MASK)) {
+        guint k = ev->keyval;
+        int ch = k == GDK_KEY_plus || k == GDK_KEY_equal || k == GDK_KEY_KP_Add ? '+'
+               : k == GDK_KEY_minus || k == GDK_KEY_underscore || k == GDK_KEY_KP_Subtract ? '-'
+               : k == GDK_KEY_0 || k == GDK_KEY_parenright || k == GDK_KEY_KP_0 ? '0' : 0;
+        if (ch && gemu_display_zoom_key(d, ch)) return TRUE;
+    }
+
     /* The raw queue (VP-601 mode, terminals) gets every typed character,
      * bound to an action or not. */
     if (down) {
@@ -513,6 +522,11 @@ static void gtk_ui_set_scale(GemuDisplay *d, int scale) {
     gemu_video_gtk_set_scale(b->video, scale);
 }
 
+static void gtk_do_set_zoom(GemuDisplay *d, int zoom) {
+    GtkBackend *b = d->backend;
+    gemu_video_gtk_set_zoom(b->video, zoom);
+}
+
 static void gtk_do_set_geometry(GemuDisplay *d, int w, int h, int aspect_w, int aspect_h) {
     GtkBackend *b = d->backend;
     b->fb_width = w;
@@ -590,6 +604,7 @@ GemuDisplay *gemu_display_gtk_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_item = gtk_ui_choose_item;
     d->ui_get_scale   = gtk_ui_get_scale;
     d->ui_set_scale   = gtk_ui_set_scale;
+    d->do_set_zoom    = gtk_do_set_zoom;
     gemu_display_input_ui(d, cfg, gtk_ui_input_config, gtk_do_reset_input_bindings);
     d->do_set_input = gtk_do_set_input;
     d->do_set_geometry = gtk_do_set_geometry;

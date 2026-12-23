@@ -430,6 +430,19 @@ GemuDisplay *gemu_display_create(GemuDisplayType type,
     if (d) {
         d->type = type;
         stats_init(d);
+        /* View > Zoom To Fit starts off, at -scale (or 1x), or at the
+         * window size the machine asks for when that's a whole multiple of
+         * its picture; a size in between (the KIM-1's panel) starts fitted. */
+        d->zoom = cfg->scale > 0 ? cfg->scale : 1;
+        bool fixed = true;
+        if (cfg->scale <= 0 && cfg->window_width > 0 && cfg->fb_width > 0) {
+            fixed = cfg->window_width % cfg->fb_width == 0;
+            if (fixed) d->zoom = cfg->window_width / cfg->fb_width;
+        }
+        if (fixed && d->do_set_zoom && gemu_display_can_zoom(d)) {
+            d->zoom_fixed = true;
+            d->do_set_zoom(d, d->zoom);
+        }
         /* What the window menus act on (gemu_display_menu.c). */
         d->monitor = cfg->monitor ? cfg->monitor : cfg->gtk ? cfg->gtk->monitor : NULL;
         if (cfg->gtk) {
@@ -585,7 +598,8 @@ void gemu_display_set_size(GemuDisplay *d, int w, int h, int aspect_w, int aspec
     if (w == d->size_w && h == d->size_h &&
         aspect_w == d->size_aspect_w && aspect_h == d->size_aspect_h)
         return;
-    int scale = d->ui_get_scale ? d->ui_get_scale(d) : 0;
+    /* The window keeps a whole-number scale (Zoom To Fit off: the zoom). */
+    int scale = d->zoom_fixed ? d->zoom : d->ui_get_scale ? d->ui_get_scale(d) : 0;
     d->size_w = w;
     d->size_h = h;
     d->size_aspect_w = aspect_w;
@@ -706,6 +720,39 @@ bool gemu_display_console_key(GemuDisplay *d, int n) {
     return true;
 }
 
+/* ── View > Zoom ─────────────────────────────────────────────────────────── */
+
+bool gemu_display_can_zoom(const GemuDisplay *d) {
+    return d && d->ui_set_scale && !d->headless;
+}
+
+void gemu_display_zoom_to_fit(GemuDisplay *d, bool fit) {
+    if (!gemu_display_can_zoom(d) || !d->do_set_zoom) return;
+    d->zoom_fixed = !fit;
+    d->do_set_zoom(d, fit ? 0 : d->zoom);
+    if (!fit) d->ui_set_scale(d, d->zoom);     /* the window shrinks to the picture */
+}
+
+void gemu_display_zoom(GemuDisplay *d, int step) {
+    if (!gemu_display_can_zoom(d)) return;
+    int z = step == 0 ? 1 : d->zoom + step;
+    if (z < 1) z = 1;
+    if (z > GEMU_DISPLAY_MAX_ZOOM) z = GEMU_DISPLAY_MAX_ZOOM;
+    d->zoom = z;
+    if (d->zoom_fixed && d->do_set_zoom) d->do_set_zoom(d, z);
+    d->ui_set_scale(d, z);
+}
+
+bool gemu_display_zoom_key(GemuDisplay *d, int ch) {
+    if (!gemu_display_can_zoom(d)) return false;
+    switch (ch) {
+    case '+': case '=': gemu_display_zoom(d, +1); return true;
+    case '-':           gemu_display_zoom(d, -1); return true;
+    case '0':           gemu_display_zoom(d, 0);  return true;
+    default:            return false;
+    }
+}
+
 /* Switch the window to another monitor, keeping its whole-number scale.
  * A monitor already in a window of its own is brought to the front. */
 void gemu_display_select_head(GemuDisplay *d, int head) {
@@ -714,7 +761,7 @@ void gemu_display_select_head(GemuDisplay *d, int head) {
         if (d->do_raise_head) d->do_raise_head(d, head);
         return;
     }
-    int scale = d->ui_get_scale ? d->ui_get_scale(d) : 0;
+    int scale = d->zoom_fixed ? d->zoom : d->ui_get_scale ? d->ui_get_scale(d) : 0;
     const GemuDisplayHead *h = &d->heads[head];
     d->head = head;
     if (d->do_set_geometry)

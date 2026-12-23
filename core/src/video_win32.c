@@ -16,6 +16,7 @@ struct GemuVideoWin32 {
     int       fb_w, fb_h, fb_cap;
     int       width, height;       /* framebuffer geometry */
     int       aspect_w, aspect_h;
+    int       zoom;         /* View > Zoom To Fit off: this many times; 0 = fit */
     int       want_w, want_h;      /* picture size asked for (client area) */
     /* A strip of the frame scaled to the picture's size, in the screen's
      * pixel format (draw_area) */
@@ -75,7 +76,7 @@ void gemu_video_win32_picture_rect(const GemuVideoWin32 *v, int *x, int *y, int 
     GetClientRect(v->hwnd, &c);
     int pw = v->width, ph = v->height;
     if (v->aspect_w > 0 && v->aspect_h > 0) { pw = v->aspect_w; ph = v->aspect_h; }
-    gemu_fit_rect(c.right, c.bottom, pw, ph, x, y, w, h);
+    gemu_zoom_rect(c.right, c.bottom, pw, ph, v->zoom > 0 ? v->width * v->zoom : 0, x, y, w, h);
 }
 
 /* GEMU scales frames itself (nearest neighbour) and hands GDI rows that
@@ -769,6 +770,12 @@ void gemu_video_win32_set_scale(GemuVideoWin32 *v, int scale) {
     if (scale < 1) return;
     int w = v->width * scale;
     set_client_size(v, w, shown_height(v, w));
+}
+
+void gemu_video_win32_set_zoom(GemuVideoWin32 *v, int zoom) {
+    v->zoom = zoom > 0 ? zoom : 0;
+    v->sc_valid = false;
+    InvalidateRect(v->hwnd, NULL, FALSE);
 }
 
 void gemu_video_win32_set_geometry(GemuVideoWin32 *v, int w, int h, int aspect_w, int aspect_h) {

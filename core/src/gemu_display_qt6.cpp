@@ -267,6 +267,14 @@ static bool on_key(QtBackend *b, QKeyEvent *ev) {
         gemu_display_select_head(d, ev->key() - Qt::Key_1);
         return true;
     }
+    /* Ctrl+Alt with +, - or 0: View's Zoom In, Zoom Out, Best Fit */
+    if (down && (mods & Qt::ControlModifier) && (mods & Qt::AltModifier)) {
+        const int k = ev->key();
+        int ch = k == Qt::Key_Plus || k == Qt::Key_Equal ? '+'
+               : k == Qt::Key_Minus || k == Qt::Key_Underscore ? '-'
+               : k == Qt::Key_0 || k == Qt::Key_ParenRight ? '0' : 0;
+        if (ch && gemu_display_zoom_key(d, ch)) return true;
+    }
 
     /* The raw queue (VP-601 mode, terminals) gets every typed character,
      * bound to an action or not - repeats too, as typing does */
@@ -501,6 +509,10 @@ static void qt_do_set_title(GemuDisplay *d, const char *title) {
     if (b && b->window) b->window->setWindowTitle(QString::fromUtf8(title ? title : "GEMU"));
 }
 
+static void qt_do_set_zoom(GemuDisplay *d, int zoom) {
+    ((QtBackend *)d->backend)->picture->set_zoom(zoom);
+}
+
 static void qt_do_set_geometry(GemuDisplay *d, int w, int h, int aspect_w, int aspect_h) {
     ((QtBackend *)d->backend)->picture->set_fb(w, h, aspect_w, aspect_h);
 }
@@ -672,6 +684,7 @@ extern "C" GemuDisplay *gemu_display_qt6_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_item = qt_ui_choose_item;
     d->ui_get_scale   = qt_ui_get_scale;
     d->ui_set_scale   = qt_ui_set_scale;
+    d->do_set_zoom    = qt_do_set_zoom;
     gemu_display_input_ui(d, cfg, qt_ui_input_config, qt_do_reset_input_bindings);
     d->do_set_input    = qt_do_set_input;
     d->do_set_geometry = qt_do_set_geometry;

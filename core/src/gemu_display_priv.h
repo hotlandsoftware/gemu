@@ -62,6 +62,15 @@ struct GemuDisplay {
     /* UI a backend can offer the menus (NULL = not available there) */
     int  (*ui_get_scale)(struct GemuDisplay *);
     void (*ui_set_scale)(struct GemuDisplay *, int scale);
+    /* View > Zoom To Fit (gemu_display_zoom_*): off (zoom_fixed, the
+     * default) the picture is drawn at `zoom` times its size, centred, and
+     * the window follows the picture's size; on it stretches to fill the
+     * window, keeping its shape.  `zoom` is also what Zoom In/Out step
+     * from.  do_set_zoom: draw at that zoom from now on (0 = fit); NULL =
+     * the backend can only fit. */
+    bool zoom_fixed;
+    int  zoom;
+    void (*do_set_zoom)(struct GemuDisplay *, int zoom);
     void (*ui_choose_file)(struct GemuDisplay *, const char *title,
                            void (*done)(void *ud, const char *path), void *ud);
     /* pick one of items[n] (sel highlighted), the button that takes it
@@ -182,6 +191,17 @@ GemuMenu *gemu_display_build_menubar(GemuDisplay *d);
 bool      gemu_display_console_key(GemuDisplay *d, int n);
 /* How many pictures come before the console in that count (at least 1). */
 int       gemu_display_pictures(const GemuDisplay *d);
+
+/* View's zoom (as QEMU's): Zoom To Fit on or off; Zoom In (+1) / Out (-1)
+ * a whole step, resizing the window to the picture at it; Best Fit (0)
+ * back to 1x.  gemu_display_zoom_key: Ctrl+Alt with '+' (or '='), '-' or
+ * '0', true if it was one.  All do nothing where the backend can't resize
+ * its window (ui_set_scale NULL). */
+bool      gemu_display_can_zoom(const GemuDisplay *d);
+void      gemu_display_zoom_to_fit(GemuDisplay *d, bool fit);
+void      gemu_display_zoom(GemuDisplay *d, int step);
+bool      gemu_display_zoom_key(GemuDisplay *d, int ch);
+#define   GEMU_DISPLAY_MAX_ZOOM 8
 
 /* A detached monitor's window was closed: the head is back in View. */
 void      gemu_display_head_closed(GemuDisplay *d, int head);

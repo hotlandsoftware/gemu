@@ -35,6 +35,24 @@ static inline void gemu_fit_rect(int ow, int oh, int aw, int ah,
     *y = (oh - *h) / 2;
 }
 
+/* View > Zoom To Fit off: the picture want_w output pixels wide (its height
+ * from the aw:ah shape), centered with a border.  want_w <= 0 (Zoom To Fit
+ * on), or an output too small for it: gemu_fit_rect. */
+static inline void gemu_zoom_rect(int ow, int oh, int aw, int ah, int want_w,
+                                  int *x, int *y, int *w, int *h) {
+    if (want_w > 0 && aw > 0 && ah > 0) {
+        int zh = (int)((long long)want_w * ah / aw);
+        if (want_w <= ow && zh >= 1 && zh <= oh) {
+            *w = want_w;
+            *h = zh;
+            *x = (ow - *w) / 2;
+            *y = (oh - *h) / 2;
+            return;
+        }
+    }
+    gemu_fit_rect(ow, oh, aw, ah, x, y, w, h);
+}
+
 typedef enum {
     GEMU_RENDERER_AUTO,
     GEMU_RENDERER_ACCELERATED,

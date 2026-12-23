@@ -20,6 +20,7 @@ struct GemuVideoGtk {
     int              window_width;
     int              window_height;
     int              aspect_w, aspect_h;  /* display shape; 0 = width:height */
+    int              zoom;      /* View > Zoom To Fit off: this many times; 0 = fit */
     bool             active;
     /* OpenGL */
     GLuint           tex;
@@ -162,18 +163,25 @@ static void gl_teardown(GemuVideoGtk *v) {
 /* ── Picture placement ───────────────────────────────────────────────────── */
 
 /* Largest rectangle with the framebuffer's aspect ratio that fits w x h,
- * centered. */
-static void fit_rect(const GemuVideoGtk *v, int w, int h,
+ * centered - or with a zoom, the picture at it (sf: w's pixels to a
+ * logical pixel). */
+static void fit_rect(const GemuVideoGtk *v, int w, int h, int sf,
                      int *rx, int *ry, int *rw, int *rh) {
     int aw = v->aspect_w > 0 && v->aspect_h > 0 ? v->aspect_w : v->width;
     int ah = v->aspect_w > 0 && v->aspect_h > 0 ? v->aspect_h : v->height;
-    gemu_fit_rect(w, h, aw, ah, rx, ry, rw, rh);
+    gemu_zoom_rect(w, h, aw, ah, v->zoom > 0 ? v->width * v->zoom * sf : 0, rx, ry, rw, rh);
 }
 
 void gemu_video_gtk_picture_rect(GemuVideoGtk *v, int *x, int *y, int *w, int *h) {
     int aw = gtk_widget_get_allocated_width(v->gl_area);
     int ah = gtk_widget_get_allocated_height(v->gl_area);
-    fit_rect(v, aw, ah, x, y, w, h);
+    fit_rect(v, aw, ah, 1, x, y, w, h);
+}
+
+void gemu_video_gtk_set_zoom(GemuVideoGtk *v, int zoom) {
+    if (!v) return;
+    v->zoom = zoom > 0 ? zoom : 0;
+    gtk_gl_area_queue_render(GTK_GL_AREA(v->gl_area));
 }
 
 /* ── GTK callbacks ───────────────────────────────────────────────────────── */
@@ -234,7 +242,7 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *ctx, gpointer data) {
 
     if (v->active) {
         int rx, ry, rw, rh;
-        fit_rect(v, w, h, &rx, &ry, &rw, &rh);
+        fit_rect(v, w, h, sf, &rx, &ry, &rw, &rh);
         glViewport(rx, h - ry - rh, rw, rh);   /* GL's origin is bottom-left */
         float pre_x = (float)(rw / v->width), pre_y = (float)(rh / v->height);
         glUseProgram(v->prog);

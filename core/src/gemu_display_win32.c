@@ -203,6 +203,16 @@ static bool on_message(void *ud, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRES
             release_all_keys(b);
             return true;
         }
+        /* Ctrl+Alt with +, - or 0: View's Zoom In, Zoom Out, Best Fit */
+        if (down && ctrl_down() && alt_down()) {
+            int ch = wp == VK_OEM_PLUS || wp == VK_ADD ? '+'
+                   : wp == VK_OEM_MINUS || wp == VK_SUBTRACT ? '-'
+                   : wp == '0' || wp == VK_NUMPAD0 ? '0' : 0;
+            if (ch && gemu_display_zoom_key(d, ch)) {
+                release_all_keys(b);
+                return true;
+            }
+        }
         SDL_Keycode kc = gemu_win32_key_from_vk(wp, lp);
         if (kc == SDLK_UNKNOWN) return false;
         set_held(b, kc, down);
@@ -472,6 +482,11 @@ static int w32_ui_get_scale(GemuDisplay *d) {
     return gemu_video_win32_get_scale(b->video);
 }
 
+static void w32_do_set_zoom(GemuDisplay *d, int zoom) {
+    W32Backend *b = d->backend;
+    gemu_video_win32_set_zoom(b->video, zoom);
+}
+
 static void w32_ui_set_scale(GemuDisplay *d, int scale) {
     W32Backend *b = d->backend;
     gemu_video_win32_set_scale(b->video, scale);
@@ -546,6 +561,7 @@ GemuDisplay *gemu_display_win32_create(const GemuDisplayConfig *cfg) {
     d->ui_choose_item = w32_ui_choose_item;
     d->ui_get_scale   = w32_ui_get_scale;
     d->ui_set_scale   = w32_ui_set_scale;
+    d->do_set_zoom    = w32_do_set_zoom;
     gemu_display_input_ui(d, cfg, w32_ui_input_config, w32_do_reset_input_bindings);
     d->do_set_input = w32_do_set_input;
     d->do_detach_head  = w32_do_detach_head;

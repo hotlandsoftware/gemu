@@ -65,6 +65,8 @@ int  gemu_video_win32_get_scale(const GemuVideoWin32 *v);
 void gemu_video_win32_set_scale(GemuVideoWin32 *v, int scale);
 /* Change the framebuffer size and shape (aspect 0 = square pixels). */
 void gemu_video_win32_set_geometry(GemuVideoWin32 *v, int w, int h, int aspect_w, int aspect_h);
+/* View > Zoom To Fit off: the picture at zoom times its size, centred (0 = fit). */
+void gemu_video_win32_set_zoom(GemuVideoWin32 *v, int zoom);
 int  gemu_video_win32_width(const GemuVideoWin32 *v);
 int  gemu_video_win32_height(const GemuVideoWin32 *v);
 

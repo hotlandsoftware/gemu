@@ -114,8 +114,7 @@ void GemuQtPicture::paintGL() {
     if (!active) return;
 
     int rx, ry, rw, rh;
-    gemu_fit_rect(w, h, asp_w > 0 && asp_h > 0 ? asp_w : fb_w,
-                  asp_w > 0 && asp_h > 0 ? asp_h : fb_h, &rx, &ry, &rw, &rh);
+    place(w, h, dpr, &rx, &ry, &rw, &rh);
     glViewport(rx, h - ry - rh, rw, rh);            /* GL's origin is bottom-left */
     float pre_x = (float)(rw / fb_w), pre_y = (float)(rh / fb_h);
     prog->bind();
@@ -164,11 +163,21 @@ void GemuQtPicture::set_fb(int w, int h, int aspect_w, int aspect_h) {
     update();
 }
 
+void GemuQtPicture::place(int w, int h, qreal dpr, int *x, int *y, int *pw, int *ph) const {
+    gemu_zoom_rect(w, h, asp_w > 0 && asp_h > 0 ? asp_w : fb_w,
+                   asp_w > 0 && asp_h > 0 ? asp_h : fb_h,
+                   zoom > 0 ? (int)(fb_w * zoom * dpr) : 0, x, y, pw, ph);
+}
+
 QRect GemuQtPicture::picture_rect() const {
     int x, y, w, h;
-    gemu_fit_rect(width(), height(), asp_w > 0 && asp_h > 0 ? asp_w : fb_w,
-                  asp_w > 0 && asp_h > 0 ? asp_h : fb_h, &x, &y, &w, &h);
+    place(width(), height(), 1.0, &x, &y, &w, &h);
     return QRect(x, y, w, h);
+}
+
+void GemuQtPicture::set_zoom(int z) {
+    zoom = z > 0 ? z : 0;
+    update();
 }
 
 QSize GemuQtPicture::scaled_size(int scale) const {

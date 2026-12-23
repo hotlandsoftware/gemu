@@ -69,6 +69,8 @@ public:
     QRect picture_rect() const;
     /* the widget size that shows the picture `scale` times its size */
     QSize scaled_size(int scale) const;
+    /* View > Zoom To Fit off: drawn at zoom times its size, centred (0 = fit) */
+    void set_zoom(int zoom);
 
 protected:
     void initializeGL() override;
@@ -77,6 +79,9 @@ protected:
 private:
     std::vector<uint32_t> frame;    /* the frame to upload next */
     int  fb_w, fb_h, asp_w, asp_h;
+    int  zoom = 0;
+    /* where the picture goes in a w x h area of dpr pixels to a logical one */
+    void place(int w, int h, qreal dpr, int *x, int *y, int *pw, int *ph) const;
     bool dirty = false, resized = true, active = false, gl_ok = false;
     unsigned tex = 0;
     class QOpenGLShaderProgram *prog = nullptr;

@@ -575,6 +575,19 @@ static uint32_t sdl_do_poll(GemuDisplay *d) {
             continue;
         }
 
+        /* Ctrl+Alt with +, - or 0: View's Zoom In, Zoom Out, Best Fit */
+        if (ev.type == SDL_KEYDOWN &&
+            (ev.key.keysym.mod & KMOD_CTRL) && (ev.key.keysym.mod & KMOD_ALT)) {
+            SDL_Keycode k = ev.key.keysym.sym;
+            int ch = k == SDLK_KP_PLUS || k == SDLK_PLUS ? '+' : k == SDLK_KP_MINUS ? '-'
+                   : k == SDLK_KP_0 ? '0' : k == SDLK_EQUALS || k == SDLK_MINUS || k == SDLK_0
+                   ? (int)k : 0;
+            if (ch && gemu_display_zoom_key(d, ch)) {
+                taint_alt(b);
+                continue;
+            }
+        }
+
         /* A captured mouse belongs to the guest.  (SDL still tracks a hidden
          * cursor in relative mode, pinned to the window's edges, so near the
          * top it would otherwise land on the menu bar and the bar would take
@@ -953,6 +966,11 @@ static int ui_get_scale(GemuDisplay *d) {
     return w % fw == 0 ? w / fw : 0;
 }
 
+static void sdl_do_set_zoom(GemuDisplay *d, int zoom) {
+    SdlBackend *b = d->backend;
+    gemu_video_sdl_set_zoom(b->video, zoom);
+}
+
 static void ui_set_scale(GemuDisplay *d, int scale) {
     SdlBackend *b = d->backend;
     SDL_Window *win = gemu_video_sdl_get_window(b->video);
@@ -1121,6 +1139,7 @@ static GemuDisplay *sdl_create(const GemuDisplayConfig *cfg, bool native_bar) {
     d->ui_choose_file = ui_choose_file;
     d->ui_get_scale   = ui_get_scale;
     d->ui_set_scale   = ui_set_scale;
+    d->do_set_zoom    = sdl_do_set_zoom;
     if (b->menu) {
         d->ui_input_pages      = ui_input_pages;
         d->ui_input_page_label = ui_input_page_label;
