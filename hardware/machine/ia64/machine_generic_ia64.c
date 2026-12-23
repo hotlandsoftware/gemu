@@ -1,5 +1,6 @@
 #include "generic.h"
 #include "generic_vbe.h"
+#include "gemu_efi.h"
 #include "merced.h"
 #include "merced_state.h"
 #include "vga_ibm_state.h"
@@ -93,7 +94,11 @@ struct Ia64GenericState {
     uint8_t   rom[GENERIC_ROM_SIZE];
     char      rom_file[512];
     bool      rom_loaded;
-    bool      qemu_firmware;            /* flat image linked at 0x00100000 */
+    /* The ia64-vpc platform (PCI ECAM, the standard VGA's BARs, NVRAM and
+     * RTC windows): QEMU's ia64-firmware.bin, a flat image linked at
+     * 0x00100000, or the built-in GEMU EFI (firmware/ia64-efi), `efi`. */
+    bool      qemu_firmware;
+    GemuEfi  *efi;
 
     bool         halted;
     MercedStatus halt_status;
@@ -150,6 +155,8 @@ struct Ia64GenericState {
     char     boot_order[17], boot_once[17], boot_seq[4];
     unsigned boot_pos;
     long     boot_reboot_ms;            /* reboot-timeout: -1 = stay halted */
+    long     boot_splash_ms;            /* splash-time: -1 = not given */
+    bool     boot_menu_given;
     uint64_t boot_failed_ns;            /* 0 = it hasn't */
     char     text_tail[40];             /* the last screen text, for the firmware's messages */
     /* The firmware's NVRAM window (EFI variables: the boot entries) kept in
@@ -638,6 +645,17 @@ static bool generic_key_queue(Ia64GenericState *s, uint32_t keysym) {
 
 #define GENERIC_KEY_TAP_TICKS (UINT64_C(200000000) / 50)   /* 20 ms of the 200 MHz ITC */
 static void generic_ps2_feed(Ia64GenericState *s) {
+    if (s->efi && gemu_efi_owns_keyboard(s->efi)) {
+        /* The firmware has the keyboard: no pacing (it takes them all). */
+        while (s->key_head != s->key_tail) {
+            uint32_t k = s->key_ring[s->key_head];
+            s->key_head = (s->key_head + 1) % GENERIC_KEY_RING;
+            uint32_t sym = k & ~(GENERIC_KEY_PRESS | GENERIC_KEY_RELEASE);
+            if (!(k & GENERIC_KEY_RELEASE)) gemu_efi_key(s->efi, sym, true);
+            if (!(k & GENERIC_KEY_PRESS)) gemu_efi_key(s->efi, sym, false);
+        }
+        return;
+    }
     uint64_t now = merced_get_time_base(s->cpu);
     while (s->key_head != s->key_tail && ps2_keyboard_room(&s->kbd) >= 12 &&
            now >= s->key_next_tb) {
@@ -1044,6 +1062,7 @@ static bool generic_boot_onoff(const char *key, const char *val, bool *out) {
 
 static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
     s->boot_reboot_ms = -1;
+    s->boot_splash_ms = -1;
     if (!spec) return true;
     s->boot_given = true;
     char buf[256];
@@ -1062,6 +1081,7 @@ static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
             snprintf(!strcmp(key, "once") ? s->boot_once : s->boot_order, 17, "%s", val);
         } else if (!strcmp(key, "menu")) {
             if (!generic_boot_onoff(key, val, &s->boot_menu)) return false;
+            s->boot_menu_given = true;
         } else if (!strcmp(key, "strict")) {
             if (!generic_boot_onoff(key, val, &s->boot_strict)) return false;
         } else if (!strcmp(key, "reboot-timeout")) {
@@ -1072,7 +1092,16 @@ static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
                 return false;
             }
             s->boot_reboot_ms = ms;
-        } else if (!strcmp(key, "splash") || !strcmp(key, "splash-time")) {
+        } else if (!strcmp(key, "splash-time")) {
+            /* GEMU EFI's countdown; QEMU's firmware has none */
+            char *end;
+            long ms = strtol(val, &end, 10);
+            if (*end || end == val || ms < 0 || ms > 65535) {
+                fprintf(stderr, "gemu: -boot: splash-time is 0 to 65535 ms, not '%s'\n", val);
+                return false;
+            }
+            s->boot_splash_ms = ms;
+        } else if (!strcmp(key, "splash")) {
             /* no boot splash on this machine */
         } else {
             fprintf(stderr, "gemu: -boot: Invalid parameter '%s'\n", key);
@@ -1085,7 +1114,7 @@ static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
 /* The drives the firmware sees for the letter tried now (all of them once
  * the OS runs). */
 static void generic_boot_apply(Ia64GenericState *s) {
-    if (!s->lsi_enabled) return;
+    if (!s->lsi_enabled || s->efi) return;      /* GEMU EFI does -boot itself */
     char l = s->in_firmware && s->boot_seq[0] ? s->boot_seq[s->boot_pos] : '*';
     for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
         if (!s->scsi_drive[id]) continue;
@@ -1098,6 +1127,10 @@ static void generic_boot_apply(Ia64GenericState *s) {
 /* At power-on and every reset: once= for the first boot, then order=. */
 static void generic_boot_start(Ia64GenericState *s) {
     s->in_firmware = true;
+    if (s->efi) {
+        gemu_efi_reset(s->efi);
+        return;
+    }
     s->boot_failed_ns = 0;
     s->menu_pending = false;
     s->text_tail[0] = '\0';
@@ -1760,6 +1793,156 @@ static bool bus_fill(void *ud, uint64_t addr, uint8_t val, uint64_t len) {
     return false;
 }
 
+/* The ia64-vpc platform both firmwares run on.  PCI bus 0: CMD646 IDE in
+ * slot 0 and standard VGA in slot 5, as wired by the reference ia64-vpc
+ * machine. */
+static void generic_vpc_setup(Ia64GenericState *s) {
+    s->qemu_firmware = true;
+    memset(s->qemu_ide_cfg, 0, sizeof(s->qemu_ide_cfg));
+    s->qemu_ide_cfg[0x00] = 0x95; s->qemu_ide_cfg[0x01] = 0x10;
+    s->qemu_ide_cfg[0x02] = 0x46; s->qemu_ide_cfg[0x03] = 0x06;
+    s->qemu_ide_cfg[0x04] = 0x01;
+    s->qemu_ide_cfg[0x08] = 0x07;   /* Revision ID: matches real CMD646 (qemu-system-ia64 hw/ide/cmd646.c) */
+    s->qemu_ide_cfg[0x09] = 0x8f; s->qemu_ide_cfg[0x0a] = 0x01;
+    s->qemu_ide_cfg[0x0b] = 0x01;
+    s->qemu_ide_cfg[0x0e] = 0x00;
+    { uint32_t bars[5] = { 0x1f1, 0x3f5, 0x171, 0x375, 0xc001 };
+      memcpy(s->qemu_ide_cfg + 0x10, bars, sizeof(bars)); }
+    s->qemu_ide_cfg[0x3c] = 14; s->qemu_ide_cfg[0x3d] = 1;
+
+    memset(s->qemu_vga_cfg, 0, sizeof(s->qemu_vga_cfg));
+    s->qemu_vga_cfg[0x00] = 0x34; s->qemu_vga_cfg[0x01] = 0x12;
+    s->qemu_vga_cfg[0x02] = 0x11; s->qemu_vga_cfg[0x03] = 0x11;
+    s->qemu_vga_cfg[0x04] = 0x03;
+    s->qemu_vga_cfg[0x0b] = 0x03;
+    { uint32_t fb = 0xc4000008u, mmio = 0xc8000000u;
+      memcpy(s->qemu_vga_cfg + 0x10, &fb, 4);
+      memcpy(s->qemu_vga_cfg + 0x18, &mmio, 4); }
+    s->qemu_vga_cfg[0x3d] = 1;
+}
+
+/* ── GEMU EFI ───────────────────────────────────────────────────────────────
+ * The built-in firmware (firmware/ia64-efi), without -bios: what it knows of
+ * this machine is the table below.  Its console is the standard VGA in a
+ * DISPI mode; its devices are the SCSI targets by ID, then the IDE CD-ROM. */
+static uint32_t *generic_efi_screen(void *ud, unsigned w, unsigned h, unsigned *stride) {
+    Ia64GenericState *s = ud;
+    if (w > GENERIC_VBE_MAX_W || h > GENERIC_VBE_MAX_H) return NULL;
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE, 0);
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_XRES, (uint16_t)w);
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_YRES, (uint16_t)h);
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_BPP, 32);
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE,
+                            GENERIC_DISPI_ENABLED | GENERIC_DISPI_LFB);
+    *stride = generic_vbe_dispi_read(&s->vbe, GENERIC_DISPI_VIRT_WIDTH);
+    return (uint32_t *)s->vbe_vram;
+}
+
+static uint64_t generic_efi_clock(void *ud) {
+    (void)ud;
+    return gemu_host_ns();
+}
+
+static uint64_t generic_efi_time(void *ud) {
+    return generic_rtc_seconds(ud);
+}
+
+/* Device i: a SCSI target, or (last) the IDE CD-ROM. */
+static GemuDrive *generic_efi_drive(Ia64GenericState *s, unsigned i, unsigned *scsi_id) {
+    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++)
+        if (s->scsi_drive[id] && !i--) {
+            *scsi_id = id;
+            return s->scsi_drive[id];
+        }
+    *scsi_id = LSI_MAX_TARGETS;
+    return i == 0 ? s->cdrom : NULL;
+}
+
+static unsigned generic_efi_device_count(void *ud) {
+    Ia64GenericState *s = ud;
+    unsigned n = s->cdrom != NULL;
+    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++)
+        n += s->scsi_drive[id] != NULL;
+    return n;
+}
+
+static bool generic_efi_device_info(void *ud, unsigned i, GemuEfiDevice *out) {
+    Ia64GenericState *s = ud;
+    unsigned id;
+    GemuDrive *d = generic_efi_drive(s, i, &id);
+    if (!d) return false;
+    bool cd = gemu_drive_media(d) == GEMU_DRIVE_MEDIA_CDROM;
+    out->media = cd ? GEMU_EFI_CDROM : GEMU_EFI_DISK;
+    out->present = gemu_drive_inserted(d);
+    out->block_size = cd ? 2048 : 512;
+    out->blocks = gemu_drive_size(d) / out->block_size;
+    if (id < LSI_MAX_TARGETS)
+        snprintf(out->name, sizeof out->name, "SCSI %s (ID %u)", cd ? "CD-ROM" : "disk", id);
+    else
+        snprintf(out->name, sizeof out->name, "IDE CD-ROM");
+    return true;
+}
+
+static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t count,
+                                    void *buf) {
+    Ia64GenericState *s = ud;
+    unsigned id;
+    GemuDrive *d = generic_efi_drive(s, i, &id);
+    if (!d || !gemu_drive_inserted(d)) return false;
+    uint64_t bs = gemu_drive_media(d) == GEMU_DRIVE_MEDIA_CDROM ? 2048 : 512;
+    return gemu_drive_read(d, lba * bs, buf, (size_t)(count * bs));
+}
+
+static void generic_efi_reset(void *ud) {
+    ((Ia64GenericState *)ud)->reset_requested = true;
+}
+
+static void generic_efi_power_off(void *ud) {
+    ((Ia64GenericState *)ud)->poweroff_requested = true;
+}
+
+static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
+    GemuEfiPlatform p = {
+        .ud = s, .machine = "generic-ia64",
+        .processor = cpu && !strcmp(cpu, "mckinley") ? "Itanium 2 (McKinley)"
+                                                     : "Itanium (Merced)",
+        .ram_size = s->ram_size,
+        .screen = generic_efi_screen, .clock_ns = generic_efi_clock,
+        .unix_time = generic_efi_time,
+        .device_count = generic_efi_device_count, .device_info = generic_efi_device_info,
+        .device_read = generic_efi_device_read,
+        .reset = generic_efi_reset, .power_off = generic_efi_power_off,
+    };
+    GemuEfiBootOptions b = {
+        .menu = s->boot_menu_given ? s->boot_menu : -1,
+        .strict = s->boot_strict,
+        .reboot_timeout_ms = s->boot_reboot_ms,
+        .splash_time_ms = s->boot_splash_ms,
+    };
+    snprintf(b.order, sizeof b.order, "%s", s->boot_order);
+    snprintf(b.once, sizeof b.once, "%s", s->boot_once);
+    if (!(s->efi = gemu_efi_create(&p, &b))) return false;
+    generic_vpc_setup(s);
+    s->rom_loaded = true;
+    snprintf(s->rom_file, sizeof s->rom_file, "(built-in GEMU EFI)");
+    generic_vbe_install_rom(s->ram);
+    return true;
+}
+
+/* The keys held down changed (the display's): to the firmware while it
+ * has the keyboard, else the PS/2 keyboard. */
+static void generic_keys_update(Ia64GenericState *s, uint32_t held) {
+    if (s->efi && gemu_efi_owns_keyboard(s->efi)) {
+        uint32_t changed = s->keys_held ^ held;
+        for (unsigned i = 0; i < PS2_HOST_KEY_COUNT; i++)
+            if (changed & GEMU_ACTION(i))
+                gemu_efi_key(s->efi, ps2_host_keysyms[i], (held & GEMU_ACTION(i)) != 0);
+    } else {
+        ps2_host_keys_update(&s->kbd, s->keys_held, held);
+    }
+    s->keys_held = held;
+}
+
 /* ── Firmware loading ────────────────────────────────────────────────────── */
 
 bool ia64_generic_load_firmware(Ia64GenericState *s, const char *path) {
@@ -1791,29 +1974,7 @@ bool ia64_generic_load_firmware(Ia64GenericState *s, const char *path) {
             return false;
         }
         s->qemu_firmware = true;
-        /* PCI bus 0: CMD646 IDE in slot 0 and standard VGA in slot 5, as
-         * wired by the reference ia64-vpc machine. */
-        memset(s->qemu_ide_cfg, 0, sizeof(s->qemu_ide_cfg));
-        s->qemu_ide_cfg[0x00] = 0x95; s->qemu_ide_cfg[0x01] = 0x10;
-        s->qemu_ide_cfg[0x02] = 0x46; s->qemu_ide_cfg[0x03] = 0x06;
-        s->qemu_ide_cfg[0x04] = 0x01;
-        s->qemu_ide_cfg[0x08] = 0x07;   /* Revision ID: matches real CMD646 (qemu-system-ia64 hw/ide/cmd646.c) */
-        s->qemu_ide_cfg[0x09] = 0x8f; s->qemu_ide_cfg[0x0a] = 0x01;
-        s->qemu_ide_cfg[0x0b] = 0x01;
-        s->qemu_ide_cfg[0x0e] = 0x00;
-        { uint32_t bars[5] = { 0x1f1, 0x3f5, 0x171, 0x375, 0xc001 };
-          memcpy(s->qemu_ide_cfg + 0x10, bars, sizeof(bars)); }
-        s->qemu_ide_cfg[0x3c] = 14; s->qemu_ide_cfg[0x3d] = 1;
-
-        memset(s->qemu_vga_cfg, 0, sizeof(s->qemu_vga_cfg));
-        s->qemu_vga_cfg[0x00] = 0x34; s->qemu_vga_cfg[0x01] = 0x12;
-        s->qemu_vga_cfg[0x02] = 0x11; s->qemu_vga_cfg[0x03] = 0x11;
-        s->qemu_vga_cfg[0x04] = 0x03;
-        s->qemu_vga_cfg[0x0b] = 0x03;
-        { uint32_t fb = 0xc4000008u, mmio = 0xc8000000u;
-          memcpy(s->qemu_vga_cfg + 0x10, &fb, 4);
-          memcpy(s->qemu_vga_cfg + 0x18, &mmio, 4); }
-        s->qemu_vga_cfg[0x3d] = 1;
+        generic_vpc_setup(s);
         s->rom_loaded = true;
         snprintf(s->rom_file, sizeof(s->rom_file), "%s", path);
         generic_write_qemu_handoff(s);
@@ -2272,6 +2433,7 @@ GENERIC_DEVICE_TYPE(generic_ram_type, "generic-ram", "main memory");
 GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) processor");
 GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
 GENERIC_DEVICE_TYPE(generic_vbe_type, "generic-vbe", "standard VGA's VESA modes");
+GENERIC_DEVICE_TYPE(generic_efi_type, "gemu-efi", "built-in GEMU EFI firmware");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
 GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
@@ -2360,6 +2522,11 @@ static bool generic_state_register(Ia64GenericState *s) {
     }
     if (s->nic_enabled)
         ok &= (d = generic_part(s, &generic_nic_type, "lan")) && e100_state_add(d, "", &s->nic);
+    if (s->efi) {
+        size_t len;
+        void *st = gemu_efi_state(s->efi, &len);
+        ok &= (d = generic_part(s, &generic_efi_type, "efi")) && gemu_state_add(d, "efi", st, 1, len);
+    }
     if (s->audio.model != PCI_AUDIO_NONE)
         ok &= (d = generic_part(s, &generic_audio_type, "audio")) &&
               gemu_state_add_custom(d, "card", generic_audio_model_save,
@@ -2532,6 +2699,11 @@ static void generic_core_free(Ia64GenericState *s) {
 }
 
 
+/* The processor runs, unless GEMU EFI is at its menu or shell (in the host). */
+static bool generic_cpu_runs(const Ia64GenericState *s) {
+    return !s->efi || gemu_efi_cpu_runs(s->efi);
+}
+
 /* A frame's worth of running: what the time base owes host time, then
  * INSTR_PER_FRAME slots. */
 static void generic_frame(Ia64GenericState *s) {
@@ -2615,7 +2787,8 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
     if (s->lsi_enabled)
         generic_lsi_setup(s);
-    if (!generic_boot_parse(s, cfg->boot)) {
+    if (!generic_boot_parse(s, cfg->boot) ||
+        (cfg->builtin_firmware && !generic_efi_create(s, cfg->cpu))) {
         ia64_generic_destroy(s);
         return NULL;
     }
@@ -2689,6 +2862,7 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     /* The drive table owns the drives; just stop them calling back here. */
     gemu_drive_set_change_cb(s->cdrom, NULL, NULL);
     atapi_cdrom_free(&s->cd);
+    gemu_efi_destroy(s->efi);
     free(s->vbe_vram);
     free(s->vbe_out);
     free(s->ram);
@@ -2698,7 +2872,10 @@ void ia64_generic_destroy(Ia64GenericState *s) {
 /* The reset button (monitor system_reset, the window's Reset). */
 static void generic_machine_reset(Ia64GenericState *s) {
     s->reset_requested = s->poweroff_requested = false;
-    if (s->qemu_firmware) {
+    if (s->efi) {
+        merced_reset(s->cpu);               /* idle until it starts a loader */
+        generic_vbe_install_rom(s->ram);
+    } else if (s->qemu_firmware) {
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
         generic_vbe_install_rom(s->ram);
@@ -2780,7 +2957,7 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         itc_seen = time_base;
         if (!c->host_time) {
             itc_last_ns = now_ns;
-        } else if (gemu_monitor_is_paused(s->monitor) || s->halted) {
+        } else if (gemu_monitor_is_paused(s->monitor) || s->halted || !generic_cpu_runs(s)) {
             itc_last_ns = now_ns;
             itc_target = time_base;
             c->owed = 0;
@@ -2814,7 +2991,8 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         if (!gemu_monitor_is_paused(s->monitor) && !s->halted) {
             generic_boot_poll(s);
             generic_ps2_feed(s);
-            generic_frame(s);
+            if (s->efi) gemu_efi_poll(s->efi);
+            if (generic_cpu_runs(s)) generic_frame(s);
         }
         if (s->reset_requested)
             generic_machine_reset(s);
@@ -2831,12 +3009,10 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         generic_serial_poll(s);
 
         if (s->display) {
-            uint32_t held = gemu_display_poll(s->display);
-            /* The keyboard is the PS/2 one (the firmware reads it too, with
-             * the handoff's i8042 flag): held keys without ASCII as they
-             * change, typed text paced in. */
-            ps2_host_keys_update(&s->kbd, s->keys_held, held);
-            s->keys_held = held;
+            /* The keyboard is the PS/2 one (QEMU's firmware reads it too,
+             * with the handoff's i8042 flag; GEMU EFI is handed the keys):
+             * held keys without ASCII as they change, typed text paced in. */
+            generic_keys_update(s, gemu_display_poll(s->display));
             uint32_t cp;
             while ((cp = gemu_display_pop_raw_key(s->display)) != 0) {
                 if (cp <= 0x7F)
@@ -2881,6 +3057,8 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
         }
         if (idle)
             gemu_sleep_ms(30);
+        else if (!generic_cpu_runs(s))
+            gemu_sleep_ms(10);                  /* GEMU EFI at its menu */
     }
     gemu_monitor_stop(s->monitor);
 }

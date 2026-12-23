@@ -317,12 +317,10 @@ static int name_to_token(const char *name) {
 static void term_key(GemuDisplay *d, int token, int event, uint32_t raw_cp) {
     TermBackend *b = d->backend;
     if (!token && !raw_cp) return;
+    if (token == TK_ESCAPE && !raw_cp)
+        raw_cp = 0x1b;                  /* the guest's, as in SDL (Ctrl-C quits) */
     if (event != 3 && raw_cp)
         gemu_display_push_raw(d, raw_cp);
-    if (token == TK_ESCAPE) {
-        if (event == 1) d->quit = true;
-        return;
-    }
     uint64_t until = now_ms() + b->hold_ms;
     for (int i = 0; i < b->n_bindings; i++) {
         if (b->bindings[i].key != token) continue;
@@ -489,9 +487,9 @@ static uint32_t term_do_poll(GemuDisplay *d) {
         }
         if (off < n) {
             /* Partial sequence: stash and retry next poll.  A lone ESC with
-             * nothing following is the Escape key → quit. */
+             * nothing following is the Escape key. */
             if (n - off == 1 && buf[off] == 0x1B && r <= 0) {
-                d->quit = true;
+                term_token(d, TK_ESCAPE, 0);
             } else {
                 int keep = n - off;
                 if (keep > (int)sizeof(b->pend)) keep = (int)sizeof(b->pend);

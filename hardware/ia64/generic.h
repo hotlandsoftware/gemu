@@ -6,11 +6,13 @@
 #include <stdint.h>
 
 /*
- * Generic Itanium PC - a from-scratch GEMU test platform, not modeling any
- * real machine. Its firmware is our own (reference/gemu-efi), written and
- * grown alongside the emulator, so each new CPU/device feature can be
- * exercised by a small purpose-built test before being trusted against
- * unmodified, undocumented real-hardware firmware (HP i2000's).
+ * Generic Itanium PC - a GEMU test platform, not modeling any real machine.
+ * Its firmware is GEMU EFI (firmware/ia64-efi), built in and used when no
+ * -bios is given, or QEMU's ia64-firmware.bin (-bios), the ia64-vpc
+ * machine's.  Both run on the ia64-vpc platform: PCI configuration through
+ * ECAM, the standard VGA's BARs, the NVRAM and RTC windows (the
+ * GENERIC_QEMU_* addresses below).  Any other -bios image is a flash ROM,
+ * top-aligned under 4 GiB as the map shows.
  *
  * Physical memory map:
  *
@@ -36,20 +38,8 @@
  *                      | architected reset vector)|
  *   0x0000000100000000 +--------------------------+
  *
- * Unlike i2000, there's no legacy IA-32 real-mode reset path to model: our
- * own firmware starts directly in native IA-64 mode at the reset vector,
- * and VGA is exposed as ordinary memory-mapped registers rather than the
- * sparse legacy-I/O port encoding real x86-derived firmware expects.
- *
- * The keyboard and CD-ROM controllers are likewise deliberately NOT modeled
- * on real PC hardware (no i8042 scancode protocol, no ATAPI/IDE task file
- * registers) - our own firmware is the only code that will ever touch them
- * directly, matching how a real EFI system works anyway: OS loaders go
- * through firmware-provided protocols (EFI_SIMPLE_TEXT_INPUT_PROTOCOL,
- * EFI_BLOCK_IO_PROTOCOL), never raw controller registers. Modeling the
- * simplest thing that could work leaves more of the session for the boot
- * manager logic itself instead of protocol-accuracy busywork we don't need
- * yet.
+ * Unlike i2000, there's no legacy IA-32 real-mode reset path to model:
+ * the firmware starts in native IA-64 mode.
  */
 
 #define GENERIC_RAM_MAX      0x80000000ull                       /* 2 GiB */
@@ -146,9 +136,12 @@ typedef struct {
     PciAudioModel   sound;         /* -soundhw: CS4281 (default), AC'97 or none */
     /* -boot, as QEMU's: [order=]DRIVES[,once=DRIVES][,menu=on|off]
      * [,strict=on|off][,reboot-timeout=MS][,splash=..][,splash-time=..];
-     * c is the first hard disk, d the first CD-ROM.  NULL = the
-     * firmware's own order (its NVRAM's BootOrder, then the CD). */
+     * c is the first hard disk, d the first CD-ROM (GEMU EFI: a the
+     * floppy).  NULL = the firmware's own order (GEMU EFI: disk, CD-ROM,
+     * floppy; QEMU's: its NVRAM's BootOrder, then the CD). */
     const char     *boot;
+    /* No -bios: run GEMU EFI (firmware/ia64-efi), not a loaded image. */
+    bool            builtin_firmware;
 } GenericConfig;
 
 typedef struct Ia64GenericState Ia64GenericState;

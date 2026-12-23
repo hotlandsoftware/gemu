@@ -40,6 +40,7 @@ static void generic_run_to(Ia64GenericState *s, uint64_t tb) {
 
 static void run_to(Ia64GenericState *s, uint64_t tb) { generic_run_to(s, tb); }
 void generic_ia64_core_checks(GenericConfig *c, const char *fw);
+static void generic_ia64_efi_checks(const GenericConfig *c);
 
 static void hash(const char *label, const void *p, size_t n) {
     uint8_t d[GEMU_SHA256_DIGEST_LEN];
@@ -113,7 +114,10 @@ int main(int argc, char **argv) {
         CHECK(!s->halted);
         ia64_generic_destroy(s);
     }
-    if (argc < 2) generic_ia64_core_checks(&c, fw);
+    if (argc < 2) {
+        generic_ia64_core_checks(&c, fw);
+        generic_ia64_efi_checks(&c);
+    }
     fprintf(rep, "generic_ia64_core: %u checks passed\n", checks);
     return 0;
 }
@@ -156,6 +160,61 @@ void generic_ia64_core_checks(GenericConfig *c, const char *fw) {
     CHECK(!memcmp(s->ram, t->ram, (size_t)s->ram_size) && !memcmp(s->fb, t->fb, sizeof s->fb) &&
           s->cpu->ip == t->cpu->ip && s->cpu->ninsts == t->cpu->ninsts);
     free(a);
+    ia64_generic_destroy(t);
+    ia64_generic_destroy(s);
+}
+
+/* GEMU EFI's screen row holding `text`, or -1. */
+static int efi_row(Ia64GenericState *s, const char *text) {
+    char row[128];
+    for (unsigned r = 0; gemu_efi_screen_row(s->efi, r, row, sizeof row); r++)
+        if (strstr(row, text)) return (int)r;
+    return -1;
+}
+
+static void efi_keys(Ia64GenericState *s, const uint32_t *keys, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        CHECK(generic_key_queue(s, keys[i]));
+    generic_ps2_feed(s);
+}
+
+/* Without -bios: the built-in GEMU EFI on the standard VGA, the machine's
+ * keys going to it, its menu's reset and power off, its save state. */
+static void generic_ia64_efi_checks(const GenericConfig *c) {
+    GenericConfig e = *c;
+    e.builtin_firmware = true;
+    Ia64GenericState *s = ia64_generic_create(&e), *t = ia64_generic_create(&e);
+    CHECK(s && s->efi && s->qemu_firmware && generic_vbe_enabled(&s->vbe));
+    CHECK(!generic_cpu_runs(s) && gemu_efi_owns_keyboard(s->efi));
+    const uint32_t *px = generic_render_frame(s);
+    CHECK(s->pic_w == 800 && s->pic_h == 600 && (px[0] & 0xFFFFFF) == 0x0000AA);
+    CHECK(efi_row(s, "GEMU EFI Boot Manager") == 0 && efi_row(s, "Machine     generic-ia64") > 0);
+    CHECK(efi_row(s, "Booting in 5 seconds (Hard Drive, CD-ROM, Floppy)") > 0);
+    /* keys through the machine's queue: no PS/2 bytes, the menu moves */
+    static const uint32_t down_enter[] = { 0xff54, '\r' };
+    efi_keys(s, down_enter, 2);
+    CHECK(i8042_empty(&s->kbc) && efi_row(s, "Back to the main menu") > 0);
+    /* the state carries the firmware: another machine shows the same */
+    uint8_t *a;
+    size_t na;
+    CHECK(gemu_machine_save_state(s->core->machine, &a, &na));
+    static const uint32_t esc[] = { 0x1b };
+    efi_keys(s, esc, 1);
+    CHECK(efi_row(s, "Back to the main menu") < 0);
+    CHECK(gemu_machine_load_state(s->core->machine, a, na));
+    CHECK(efi_row(s, "Back to the main menu") > 0);
+    CHECK(gemu_machine_load_state(t->core->machine, a, na));
+    CHECK(efi_row(t, "Back to the main menu") > 0);
+    free(a);
+    /* Reset System and Power Off ask the machine */
+    static const uint32_t to_reset[] = { 0x1b, 0xff54, '\r' };
+    efi_keys(s, to_reset, 3);
+    CHECK(s->reset_requested && !s->poweroff_requested);
+    generic_machine_reset(s);
+    CHECK(!s->reset_requested && efi_row(s, "Booting in 5 seconds") > 0);
+    static const uint32_t to_off[] = { 0xff57, '\r' };
+    efi_keys(s, to_off, 2);
+    CHECK(s->poweroff_requested);
     ia64_generic_destroy(t);
     ia64_generic_destroy(s);
 }

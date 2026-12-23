@@ -78,7 +78,8 @@ static const GemuArgsDef def = {
         "  -rom FILE       Load firmware flash image (top-aligned, max 4 MiB)\n"
         "  -rom DIR|ZIP    Scan for known firmware by SHA-256\n"
         "  -bios FILE      Use FILE as the firmware (as QEMU's -bios); with\n"
-        "                  -rom DIR the folder still supplies option ROMs\n"
+        "                  -rom DIR the folder still supplies option ROMs;\n"
+        "                  generic-ia64 without one runs its built-in GEMU EFI\n"
         "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512)\n"
         "  -nvram FILE     Load and save the firmware's NVRAM in FILE: i2000's\n"
         "                  flash configuration database and RTC battery RAM\n"
@@ -86,14 +87,16 @@ static const GemuArgsDef def = {
         "                  generic's EFI variables (default: generic-ia64.nvram;\n"
         "                  'none' keeps them in memory only)\n"
         "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
-        "        [,reboot-timeout=MS]\n"
-        "                  generic-ia64 only, as QEMU's: boot c (the hard disk) or\n"
-        "                  d (the CD-ROM) first, then the next letter when that\n"
-        "                  finds nothing; once= for the first boot only; menu=on\n"
-        "                  opens the firmware's EFI shell; strict=on tries only\n"
-        "                  the letters given; reboot-timeout reboots after MS\n"
-        "                  when nothing booted. Without it: the firmware's own\n"
-        "                  boot order (its NVRAM), then the CD-ROM\n"
+        "        [,reboot-timeout=MS][,splash-time=MS]\n"
+        "                  generic-ia64 only, as QEMU's: boot c (the hard disk),\n"
+        "                  d (the CD-ROM) or a (the floppy) first, then the next\n"
+        "                  letter when that finds nothing; once= for the first\n"
+        "                  boot only; strict=on tries only the letters given;\n"
+        "                  reboot-timeout reboots after MS when nothing booted.\n"
+        "                  GEMU EFI boots after a 5 s countdown (splash-time=MS\n"
+        "                  sets it, menu=off skips it); default order c, d, a.\n"
+        "                  QEMU's firmware: menu=on opens its EFI shell; default\n"
+        "                  its own boot order (its NVRAM), then the CD-ROM\n"
         "  -rtc base=utc|localtime|DATE\n"
         "                  i2000 only: where the clock starts at power-on: the\n"
         "                  host's local time (default, as Windows expects), UTC,\n"
@@ -523,6 +526,7 @@ int ia64_setup(int argc, char *argv[]) {
             .mouse_enabled = cfg.mouse_enabled,
             .nvram = cfg.nvram,
             .boot = boot_spec,
+            .builtin_firmware = !rom_arg,
             .nic = cfg.nic,
             .sound = cfg.sound,
         };
@@ -537,8 +541,7 @@ int ia64_setup(int argc, char *argv[]) {
             ia64_generic_destroy(g);
             return 1;
         }
-        if (!rom_arg || !ia64_generic_load_firmware(g, rom_arg)) {
-            fprintf(stderr, "gemu: generic needs a firmware image (-bios FILE)\n");
+        if (rom_arg && !ia64_generic_load_firmware(g, rom_arg)) {
             ia64_generic_destroy(g);
             return 1;
         }

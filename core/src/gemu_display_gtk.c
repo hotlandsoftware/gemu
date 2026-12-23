@@ -151,11 +151,6 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
         return TRUE;
     }
 
-    if (down && ev->keyval == GDK_KEY_Escape) {
-        d->quit = true;
-        return TRUE;
-    }
-
     /* The raw queue (VP-601 mode, terminals) gets every typed character,
      * bound to an action or not. */
     if (down) {
@@ -170,6 +165,8 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer ud) {
             gemu_display_push_raw(d, '\t');
         else if (ev->keyval == GDK_KEY_Delete)
             gemu_display_push_raw(d, 0x7f);
+        else if (ev->keyval == GDK_KEY_Escape)        /* the guest's, as in SDL */
+            gemu_display_push_raw(d, 0x1b);
     }
 
     uint32_t bits = keyval_to_bits(b, ev->keyval);

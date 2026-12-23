@@ -3,8 +3,8 @@
  * in Qt 6 Widgets, for desktops built on Qt (KDE Plasma).  The same window
  * menus (qt6_menu.cpp), picture (video_qt6.cpp), dialogs - About, Open, a
  * list to pick from, the Input bindings (input_dialog_qt6.cpp) - and the
- * same keys: Esc quits, Ctrl+Alt+1..9 switch monitors, a monitor can have
- * a window of its own.
+ * same keys: Esc goes to the guest, Ctrl+Alt+1..9 switch monitors, a
+ * monitor can have a window of its own.
  *
  * There is no Qt main loop: the machine runs its own and calls poll() once
  * a frame, which runs Qt's waiting events.  A dialog is modal (exec()): the
@@ -267,10 +267,6 @@ static bool on_key(QtBackend *b, QKeyEvent *ev) {
         gemu_display_select_head(d, ev->key() - Qt::Key_1);
         return true;
     }
-    if (down && ev->key() == Qt::Key_Escape) {
-        d->quit = true;
-        return true;
-    }
 
     /* The raw queue (VP-601 mode, terminals) gets every typed character,
      * bound to an action or not - repeats too, as typing does */
@@ -281,6 +277,7 @@ static bool on_key(QtBackend *b, QKeyEvent *ev) {
         else if (k == Qt::Key_Backspace)                gemu_display_push_raw(d, '\b');
         else if (k == Qt::Key_Tab)                      gemu_display_push_raw(d, '\t');
         else if (k == Qt::Key_Delete)                   gemu_display_push_raw(d, 0x7f);
+        else if (k == Qt::Key_Escape)                   gemu_display_push_raw(d, 0x1b);
         else if (!text.isEmpty()) {
             uint32_t cp = text.toUcs4().value(0);
             if (cp >= 0x20 && cp != 0x7f) gemu_display_push_raw(d, cp);

@@ -193,7 +193,7 @@ static uint32_t caca_do_poll(GemuDisplay *d) {
     while (caca_get_event(b->dp, CACA_EVENT_KEY_PRESS, &ev, 0) != 0) {
         int key = caca_get_event_key_ch(&ev);
 
-        if (key == CACA_KEY_ESCAPE || key == 3 /* Ctrl-C */) {
+        if (key == 3 /* Ctrl-C */) {
             d->quit = true;
             continue;
         }
@@ -210,6 +210,8 @@ static uint32_t caca_do_poll(GemuDisplay *d) {
             gemu_display_push_raw(d, '\t');
         else if (key == CACA_KEY_DELETE)
             gemu_display_push_raw(d, 0x7f);
+        else if (key == CACA_KEY_ESCAPE)       /* the guest's, as in SDL */
+            gemu_display_push_raw(d, 0x1b);
 
         for (int i = 0; i < b->n_bindings; i++) {
             if (key == b->bindings[i].key)

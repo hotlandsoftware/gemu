@@ -311,6 +311,8 @@ GemuVideoGtk *gemu_video_gtk_create(const GemuVideoGtkSpec *spec) {
     /* For API compat - some callers expect a drawing_area widget */
     v->drawing_area = v->gl_area;
 
+    /* Open at the picture's size (the scale's), not the GL area's minimum. */
+    gtk_window_set_default_size(GTK_WINDOW(v->window), v->window_width, v->window_height);
     gtk_widget_show_all(v->window);
     gemu_video_gtk_poll();
 
@@ -333,8 +335,9 @@ void gemu_video_gtk_set_menubar(GemuVideoGtk *v, GtkWidget *bar) {
     gtk_box_pack_start(GTK_BOX(v->vbox), bar, FALSE, FALSE, 0);
     gtk_box_reorder_child(GTK_BOX(v->vbox), bar, 0);
     gtk_widget_show_all(bar);
-    resize_picture(v, gtk_widget_get_allocated_width(v->gl_area),
-                      gtk_widget_get_allocated_height(v->gl_area));
+    /* The window's first size: the GL area may not have its allocation
+     * yet (it would still be its minimum), so the size asked for. */
+    resize_picture(v, v->window_width, v->window_height);
     gemu_video_gtk_poll();
 }
 
