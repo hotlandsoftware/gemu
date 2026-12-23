@@ -290,11 +290,14 @@ void vga_ibm_render(const VgaIbm *v, uint32_t *argb, int fb_w, int fb_h,
         if (ox < 0) ox = 0;
         if (oy < 0) oy = 0;
 
+        /* The CRTC start address (0C/0D) is where the screen begins, in
+         * cells: Linux's vgacon scrolls by moving it, not by copying. */
+        uint32_t start = ((uint32_t)v->crtc[0x0C] << 8) | v->crtc[0x0D];
         for (int row = 0; row < rows; row++) {
             for (int col = 0; col < cols; col++) {
-                uint32_t off = (uint32_t)(row * cols + col);
-                uint8_t ch_code = off < 0x10000 ? v->vram[0][off] : 0;
-                uint8_t attr = off < 0x10000 ? v->vram[1][off] : 0x07;
+                uint32_t off = (start + (uint32_t)(row * cols + col)) & 0xFFFF;
+                uint8_t ch_code = v->vram[0][off];
+                uint8_t attr = v->vram[1][off];
                 uint32_t fg = palette_argb(v, attr & 0xF);
                 /* attr 0x10 bit 3: bit 7 blinks; otherwise 16 backgrounds */
                 uint32_t bg = palette_argb(v, (attr >> 4) & (v->attr[0x10] & 8 ? 0x7 : 0xF));

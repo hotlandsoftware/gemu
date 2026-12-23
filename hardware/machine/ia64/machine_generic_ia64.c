@@ -91,6 +91,7 @@ struct Ia64GenericState {
     uint8_t  *ram;
     uint64_t  ram_size;
     bool      warned_lost_write;
+    bool      warned_pib_mode;      /* an interrupt block mode not modelled */
     uint8_t   rom[GENERIC_ROM_SIZE];
     char      rom_file[512];
     bool      rom_loaded;
@@ -1540,6 +1541,27 @@ static inline void ram_store(uint8_t *p, uint64_t v, unsigned size) {
     }
 }
 
+/* The processor interrupt block: an 8-byte store at (id << 12 | eid << 4)
+ * interrupts that processor - vector in bits 7:0, delivery mode in 10:8
+ * (0 INT, 2 PMI, 4 NMI, 5 INIT, 7 ExtINT).  Linux sends itself one at boot
+ * (check_sal_cache_flush) and waits for it; stores for other processors
+ * find none here.  Reads are 0. */
+static void generic_pib_write(Ia64GenericState *s, uint64_t addr, uint64_t val) {
+    uint64_t off = addr - GENERIC_PIB_BASE, lid = s->cpu->cr[MERCED_CR_LID];
+    if (((off >> 12) & 0xFF) != ((lid >> 24) & 0xFF) ||
+        ((off >> 4) & 0xFF) != ((lid >> 16) & 0xFF))
+        return;
+    unsigned mode = (unsigned)((val >> 8) & 7);
+    if (mode == 0) {
+        merced_raise_external(s->cpu, (uint8_t)val);
+    } else if (mode == 7) {
+        merced_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
+    } else if (!s->warned_pib_mode) {
+        s->warned_pib_mode = true;
+        fprintf(stderr, "generic-ia64: interrupt block delivery mode %u not modelled\n", mode);
+    }
+}
+
 static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
     Ia64GenericState *s = ud;
     uint32_t voff;
@@ -1553,6 +1575,8 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         if (addr + size <= ram_fast_max && !generic_in_vga_hole(addr, size))
             return ram_load(s->ram + addr, size);
     }
+    if (addr >= GENERIC_PIB_BASE && addr + size <= GENERIC_PIB_BASE + GENERIC_PIB_SIZE)
+        return 0;
     if (s->qemu_firmware && addr >= GENERIC_QEMU_PCI_ECAM_BASE &&
         addr + size <= GENERIC_QEMU_PCI_ECAM_BASE + GENERIC_QEMU_PCI_ECAM_SIZE)
         return qemu_pci_cfg_read(s, addr, size);
@@ -1684,6 +1708,10 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
             ram_store(s->ram + addr, val, size);
             return;
         }
+    }
+    if (addr >= GENERIC_PIB_BASE && addr + size <= GENERIC_PIB_BASE + GENERIC_PIB_SIZE) {
+        if (size == 8) generic_pib_write(s, addr, val);
+        return;
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_PCI_ECAM_BASE &&
         addr + size <= GENERIC_QEMU_PCI_ECAM_BASE + GENERIC_QEMU_PCI_ECAM_SIZE) {
@@ -1979,8 +2007,12 @@ static void vga_ix(Ia64GenericState *s, uint16_t port, uint8_t i, uint8_t v) {
 }
 
 /* 80x25 colour text (mode 3, 8x16 cells), as a PC's VGA BIOS leaves it -
- * the values QEMU's ia64 firmware programs at ExitBootServices. */
-static void generic_vga_text_mode(Ia64GenericState *s) {
+ * the values QEMU's ia64 firmware programs at ExitBootServices - or the
+ * same with cols x rows cells (8 dots wide), the firmware console's size,
+ * when the OS was told that is its console (Linux's vgacon, from ELILO). */
+static void generic_vga_text_mode(Ia64GenericState *s, unsigned cols, unsigned rows) {
+    if (cols < 40 || cols > 132 || rows < 12 || rows > 60 || (cols == 80 && rows == 25))
+        cols = 80, rows = 25;
     static const uint8_t seq[] = { 0x03, 0x01, 0x03, 0x00, 0x02 };
     static const uint8_t crtc[] = {
         0x5f, 0x4f, 0x50, 0x82, 0x55, 0x81, 0xbf, 0x1f, 0x00, 0x4f, 0x0d, 0x0e, 0x00,
@@ -2012,6 +2044,14 @@ static void generic_vga_text_mode(Ia64GenericState *s) {
     for (uint8_t i = 0; i < sizeof seq; i++) vga_ix(s, 0x3C4, i, seq[i]);
     vga_ix(s, 0x3D4, 0x11, crtc[0x11] & 0x7F);
     for (uint8_t i = 0; i < sizeof crtc; i++) vga_ix(s, 0x3D4, i, crtc[i]);
+    if (cols != 80 || rows != 25) {
+        unsigned vde = rows * 16 - 1;                       /* display ends */
+        vga_ix(s, 0x3D4, 0x01, (uint8_t)(cols - 1));
+        vga_ix(s, 0x3D4, 0x12, (uint8_t)vde);
+        vga_ix(s, 0x3D4, 0x07, (uint8_t)((crtc[7] & ~0x42) | (vde >> 8 & 1) << 1 |
+                                          (vde >> 9 & 1) << 6));
+        vga_ix(s, 0x3D4, 0x13, (uint8_t)(cols / 2));        /* the row pitch, in words */
+    }
     for (uint8_t i = 0; i < sizeof gfx; i++) vga_ix(s, 0x3CE, i, gfx[i]);
     for (uint8_t i = 0; i < sizeof attr; i++) {
         vga_ibm_io_read(&s->vga, 0x3DA);
@@ -2025,7 +2065,7 @@ static void generic_vga_text_mode(Ia64GenericState *s) {
     }
     vga_ibm_io_read(&s->vga, 0x3DA);
     vga_ibm_io_write(&s->vga, 0x3C0, 0x20);                 /* the palette on: display */
-    for (uint32_t cell = 0; cell < 80 * 25; cell++) {       /* B8000: blank, light grey */
+    for (uint32_t cell = 0; cell < cols * rows; cell++) {   /* B8000: blank, light grey */
         vga_ibm_mem_write(&s->vga, cell * 2, ' ');
         vga_ibm_mem_write(&s->vga, cell * 2 + 1, 0x07);
     }
@@ -2034,10 +2074,10 @@ static void generic_vga_text_mode(Ia64GenericState *s) {
 /* The OS took the console: off with the firmware's DISPI framebuffer and
  * the standard VGA in text mode, as OS loaders (Windows Setup's) expect to
  * find it; the OS's boot video reprograms it as it likes. */
-static void generic_efi_exit_boot(void *ud) {
+static void generic_efi_exit_boot(void *ud, unsigned cols, unsigned rows) {
     Ia64GenericState *s = ud;
     generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE, 0);
-    generic_vga_text_mode(s);
+    generic_vga_text_mode(s, cols, rows);
 }
 
 static bool generic_efi_translate(void *ud, uint64_t va, uint64_t *pa) {

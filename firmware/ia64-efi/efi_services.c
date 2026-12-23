@@ -577,7 +577,9 @@ void bs_exit_boot_services(GemuEfi *e, EfiCall *c) {
     if (c->a[1] != r->map_key) { c->status = EFI_INVALID_PARAMETER; return; }
     r->exited = 1;
     fprintf(stderr, "GEMU EFI: ExitBootServices: the OS has the machine\n");
-    if (e->p.exit_boot) e->p.exit_boot(e->p.ud);
+    if (e->p.exit_boot)
+        e->p.exit_boot(e->p.ud, e->st.con_asked ? efi_con_cols(e) : 0,
+                       e->st.con_asked ? efi_con_rows(e) : 0);
     c->status = EFI_SUCCESS;
 }
 
@@ -1098,6 +1100,7 @@ void con_out_query_mode(GemuEfi *e, EfiCall *c) {
     if (m >= CON_MODES || !con_modes[m].cols) { c->status = EFI_UNSUPPORTED; return; }
     efi_wr(e, c->a[2], con_modes[m].cols, 8);
     efi_wr(e, c->a[3], con_modes[m].rows, 8);
+    e->st.con_asked = 1;            /* the geometry goes to the OS (ELILO's) */
     c->status = EFI_SUCCESS;
 }
 
@@ -1105,6 +1108,7 @@ void con_out_set_mode(GemuEfi *e, EfiCall *c) {
     uint64_t m = c->a[1];
     if (m >= CON_MODES || !con_modes[m].cols) { c->status = EFI_UNSUPPORTED; return; }
     con_set_mode(e, (unsigned)m);
+    e->st.con_asked = 1;
     c->status = EFI_SUCCESS;
 }
 
@@ -1230,7 +1234,7 @@ bool efi_run_init(GemuEfi *e) {
         pal = efi_alloc_pages(e, EFI_ALLOC_ANY, EfiPalCode, 2, 0);
         if (!pal || !efi_mem(e, pal, 0x2000)) return false;
         memset(efi_mem(e, pal, 0x2000), 0, 0x2000);
-        efi_ia64_pal_stub(efi_mem(e, pal, 0x10), e->p.pal_break);
+        efi_ia64_pal_stub(efi_mem(e, pal, 0x30), e->p.pal_break);
         if (e->p.code_written) e->p.code_written(e->p.ud, pal, 0x2000);
         sal = at;
         at += efi_ia64_sal_stub(efi_mem(e, at, 0x10), e->p.sal_break);

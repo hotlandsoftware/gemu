@@ -336,6 +336,7 @@ bool efi_image_launch(GemuEfi *e, uint64_t image) {
     EfiRun *r = &e->st.run;
     r->launch_image = image;
     r->n_starts = 0;
+    e->st.con_asked = 0;            /* what this boot's loader asks */
     GemuEfiCpuStart s = { r->launch, r->stack_top, r->bsp, r->ivt };
     e->p.cpu_start(e->p.ud, &s);
     e->st.phase = EFI_PHASE_IMAGE;

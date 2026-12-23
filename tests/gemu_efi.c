@@ -733,7 +733,13 @@ static bool fake_translate(void *ud, uint64_t va, uint64_t *pa) {
     return true;
 }
 static unsigned exit_boots;
-static void fake_exit_boot(void *ud) { (void)ud; exit_boots++; }
+static unsigned exit_cols = 99, exit_rows = 99;
+static void fake_exit_boot(void *ud, unsigned cols, unsigned rows) {
+    (void)ud;
+    exit_boots++;
+    exit_cols = cols;
+    exit_rows = rows;
+}
 static uint8_t nvram[GEMU_EFI_NVRAM_MAX];
 static size_t nvram_len;
 static unsigned nvram_writes;
@@ -871,6 +877,7 @@ static void test_os_handover(void) {
     CHECK(regs[16] == ev_exit && regs[17] == 0xC0DE && !exit_boots);
     CHECK(svc(EFI_SVC_ExitBootServices, image, key, 0, 0, 0, true) == EFI_SUCCESS);
     CHECK(!last_retry && !regs[10] && exit_boots == 1);
+    CHECK(exit_cols == 0 && exit_rows == 0);   /* never asked: a PC's text mode */
 
     /* SetVirtualAddressMap: the runtime regions at VOFF + pa; the call
      * itself comes with the OS's (virtual) pointer to the map. */
@@ -1032,6 +1039,39 @@ static void test_menu_options(void) {
 }
 
 /* With a mouse on the 8042's aux port, the DSDT lists it. */
+/* A loader that asked the console's mode (ELILO, which hands it to Linux)
+ * leaves the display in that text geometry */
+static void test_handover_console(void) {
+    GemuEfiPlatform p = boot_platform;
+    p.exit_boot = fake_exit_boot;
+    p.hw = (GemuEfiHardware){ .local_sapic = 0xFEE00000, .io_sapic = 0x80110000,
+                              .acpi_pm_port = 0x2000, .sci_irq = 9, .ps2 = true };
+    make_disk();
+    memset(ram, 0, RAM_SIZE);
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+    CHECK(gemu_efi_cpu_runs(efi));
+    svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+    uint64_t image = regs[2];
+    regs[33] = regs[34] = 0;
+    svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+    const uint64_t sc = 0x200000;
+    CHECK(SVC(ConOutQueryMode, 0, 2, sc, sc + 8, 0) == EFI_SUCCESS);
+    CHECK(m64(sc) == 100 && m64(sc + 8) == 37);
+    le(ram + sc + 0x100, 0x3000, 8);
+    CHECK(SVC(GetMemoryMap, sc + 0x100, sc + 0x1000, sc + 0x108, sc + 0x110, sc + 0x118)
+          == EFI_SUCCESS);
+    exit_boots = 0;
+    CHECK(SVC(ExitBootServices, image, m64(sc + 0x108), 0, 0, 0) == EFI_SUCCESS);
+    CHECK(exit_boots == 1 && exit_cols == 100 && exit_rows == 37);
+    free(disk);
+    disk = NULL;
+}
+
 static void test_acpi_mouse(void) {
     GemuEfiPlatform p = boot_platform;
     p.hw = (GemuEfiHardware){ .local_sapic = 0xFEE00000, .io_sapic = 0x80110000,
@@ -1068,6 +1108,7 @@ int main(void) {
     test_os_handover();
     test_menu_options();
     test_acpi_mouse();
+    test_handover_console();
     gemu_efi_destroy(efi);
     efi = NULL;
     printf("gemu_efi: %u checks passed\n", checks);

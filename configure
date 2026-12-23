@@ -552,6 +552,8 @@ TESTS = [
          cflags='-Werror'),
     dict(name='i2000_memory', family='ia64', kind='program', src='tests/i2000_memory.c'),
     dict(name='merced_jit', family='ia64', kind='program', src='tests/merced_jit.c'),
+    dict(name='gemu_efi_cpu', family='ia64', kind='program',
+         src='tests/gemu_efi_cpu.c', cflags='-Werror'),
     dict(name='lsi53c895a', family='ia64', kind='program', src='tests/lsi53c895a.c'),
     dict(name='merced_msr', family='ia64', kind='program', src='tests/merced_msr.c'),
     dict(name='nes_core', family='mos', kind='program', src='tests/nes_core.c',

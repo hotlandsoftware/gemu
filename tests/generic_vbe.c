@@ -184,6 +184,23 @@ static void test_legacy(void) {
     CHECK(vga_ibm_mem_read(&vga, (80 + 7) * 2) == 'B' && vga_ibm_mem_read(&vga, (80 + 7) * 2 + 1) == 0x1E);
     call(0x0601, 0x0700, 0x0000, 0x184F, 0, NULL);             /* scroll up a line */
     CHECK(vga_ibm_mem_read(&vga, 7 * 2) == 'B' && vga_ibm_mem_read(&vga, 0) == ' ');
+    {
+        /* The screen starts at the CRTC start address (0C/0D), in cells:
+         * Linux's vgacon scrolls by moving it.  A white full block three
+         * rows down is the top-left cell once the start is row 3. */
+        static uint8_t font[256 * 16];
+        static uint32_t fb[640 * 400];
+        memset(font + 0xDB * 16, 0xFF, 16);
+        vga_ibm_mem_write(&vga, 3 * 80 * 2, 0xDB);
+        vga_ibm_mem_write(&vga, 3 * 80 * 2 + 1, 0x0F);
+        vga_ibm_render(&vga, fb, 640, 400, font);
+        uint32_t at_zero = fb[0];
+        vga.crtc[0x0C] = 0x00;
+        vga.crtc[0x0D] = 3 * 80;
+        vga_ibm_render(&vga, fb, 640, 400, font);
+        CHECK(fb[0] != at_zero && fb[0] == fb[640 * 15 + 7] && fb[0] != fb[640 * 16]);
+        vga.crtc[0x0D] = 0;
+    }
     call(0x1A00, 0, 0, 0, 0, r);
     CHECK(r[0] == 0x001A && r[1] == 0x0008);
     call(0x1010, 0x0005, 0x0203, 0x0100, 0, NULL);             /* DAC 5 = 1,2,3 */

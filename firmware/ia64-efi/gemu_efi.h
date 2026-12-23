@@ -144,8 +144,11 @@ typedef struct {
     void      (*code_written)(void *ud, uint64_t addr, uint64_t len);
     /* The OS called ExitBootServices: the console is its now, so the
      * machine puts the display back the way the OS expects to find it
-     * (plain VGA rather than the firmware's framebuffer).  May be NULL. */
-    void      (*exit_boot)(void *ud);
+     * (plain VGA rather than the firmware's framebuffer): text of
+     * cols x rows, the console mode its loader was told it had (ELILO hands
+     * that to Linux), or 0 x 0 if it never asked - a PC's 80x25 (Windows
+     * expects that).  May be NULL. */
+    void      (*exit_boot)(void *ud, unsigned cols, unsigned rows);
     /* The physical address a data access to `va` reaches now (the
      * processor's translation as it stands, physical if that is off),
      * without faulting it; false if it isn't mapped.  For the runtime

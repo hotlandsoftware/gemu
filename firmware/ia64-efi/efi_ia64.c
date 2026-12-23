@@ -95,9 +95,20 @@ static uint64_t i_cmp_ltu(unsigned p1, unsigned p2, unsigned r2, unsigned r3) { 
     return F(0xD, 37, 4) | F(p2, 27, 6) | F(r3, 20, 7) | F(r2, 13, 7) | F(p1, 6, 6);
 }
 static uint64_t i_rfi(void) { return F(0x08, 27, 6); }               /* B8 */
+static uint64_t i_extr(unsigned r1, unsigned r3, unsigned pos, unsigned len) {  /* I11, signed */
+    return i_extr_u(r1, r3, pos, len) | F(1, 13, 1);
+}
+/* r1 = (r2 << count) + r3, count 1-4 */
+static uint64_t i_shladd(unsigned r1, unsigned r2, unsigned count, unsigned r3) {  /* A2 */
+    return F(8, 37, 4) | F(4, 29, 4) | F(count - 1, 27, 2) | F(r3, 20, 7) | F(r2, 13, 7) |
+           F(r1, 6, 7);
+}
 static uint64_t qp(unsigned p, uint64_t insn) { return insn | F(p, 0, 6); }
+#define CR_IPSR 16
+#define CR_IIP  19
 #define CR_ITIR 21
 #define CR_IFA  20
+#define CR_IIM  24
 
 #define AR_PFS 64
 
@@ -177,12 +188,22 @@ unsigned efi_ia64_launch_routine(uint8_t *at, uint64_t addr) {
     return 0x70;
 }
 
-/* PAL_PROC and SAL_PROC: the machine's breaks, then back to the caller
- * (PAL's static calls come with br.call or a plain branch, so br b0). */
+/* PAL_PROC: the machine's break, then back to the caller as real PAL
+ * returns, by the procedure's calling convention (its index, r28):
+ * static ones (1-255) with br b0, leaving the register frame alone - the
+ * caller set b0 and branched (Linux 2.6's ia64_pal_call_static, Windows);
+ * stacked ones (256-511) with br.ret, for a caller that came by br.call
+ * gets its frame back from ar.pfs only that way (Linux's
+ * ia64_pal_call_stacked; a br b0 left it in the call's empty frame, its
+ * locals gone).  Uses r2 and p6/p7, scratch in both conventions. */
 unsigned efi_ia64_pal_stub(uint8_t *at, uint64_t imm) {
-    put(at, T_MIB_S, i_break_m(imm), NOP_I, F(0x20, 27, 6));    /* br.cond b0 */
-    return 0x10;
+    put(at + 0x00, T_MII_S, i_break_m(imm), i_extr_u(2, 28, 8, 56), NOP_I);
+    put(at + 0x10, T_MII_S, i_cmp_eq(6, 7, 0, 2), NOP_I, NOP_I);       /* p6: static */
+    put(at + 0x20, T_MBB_S, NOP_M, qp(6, F(0x20, 27, 6)), qp(7, i_br_ret(0)));
+    return 0x30;
 }
+
+/* SAL_PROC: the machine's break, then br.ret (an ordinary call) */
 unsigned efi_ia64_sal_stub(uint8_t *at, uint64_t imm) {
     put(at, T_MIB_S, i_break_m(imm), NOP_I, i_br_ret(0));
     return 0x10;
@@ -221,9 +242,27 @@ static void put_alt_tlb(uint8_t *at, bool data, uint64_t ram_top, unsigned repor
     put(at + 0xB0, T_MIB_S, NOP_M, NOP_I, i_rfi());
 }
 
+/* Speculation: a chk.s or chk.a whose recovery code must run.  Itanium
+ * doesn't branch there itself but raises this vector (SDM vol. 2, 5.8.5),
+ * and the handler takes the branch, as an OS's does: IIM holds the chk's
+ * 21-bit bundle offset, from the faulting bundle (IIP), and the target is
+ * slot 0.  OS loaders' compiled code uses chk (Debian's ELILO does).
+ * Bank-0 r16-r19 only. */
+static void put_speculation(uint8_t *at) {
+    put(at + 0x00, T_MII_S, i_mov_from_cr(17, CR_IIM), NOP_I, NOP_I);
+    put(at + 0x10, T_MII_S, i_mov_from_cr(16, CR_IPSR), i_extr(17, 17, 0, 21), NOP_I);
+    put(at + 0x20, T_MII_S, i_mov_from_cr(18, CR_IIP), NOP_I, NOP_I);
+    put_movl(at + 0x30, 19, ~(UINT64_C(3) << 41));              /* all but ipsr.ei */
+    put(at + 0x40, T_MII_S, i_shladd(18, 17, 4, 18), i_logic(0, 16, 16, 19), NOP_I);
+    put(at + 0x50, T_MII_S, i_mov_to_cr(CR_IIP, 18), NOP_I, NOP_I);
+    put(at + 0x60, T_MII_S, i_mov_to_cr(CR_IPSR, 16), NOP_I, NOP_I);
+    put(at + 0x70, T_MIB_S, NOP_M, NOP_I, i_rfi());
+}
+
 /* The interruption vector table (32 KB, 32 KB aligned): 20 vectors of 0x400
  * bytes, then 48 of 0x100; each tells the firmware which one it was - but
- * the alternate TLB misses (3, 4) first map region 0 one-to-one. */
+ * the alternate TLB misses (3, 4) first map region 0 one-to-one, and
+ * Speculation (27) branches to the recovery code. */
 void efi_ia64_ivt(uint8_t *at, uint64_t ram_top) {
     memset(at, 0, 0x8000);
     for (unsigned v = 0; v < 68; v++) {
@@ -232,6 +271,9 @@ void efi_ia64_ivt(uint8_t *at, uint64_t ram_top) {
         if (v == 3 || v == 4) {
             report = 12;
             put_alt_tlb(p, v == 4, ram_top, report);
+        } else if (v == 27) {
+            report = 8;   /* not reached */
+            put_speculation(p);
         }
         put(p + 16 * report, T_M_MI_S, i_adds(2, EFI_ROUTINE_VECTOR + v, 0),
             i_break_m(GEMU_EFI_BREAK), NOP_I);

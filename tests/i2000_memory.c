@@ -1419,6 +1419,57 @@ static void check_epc(unsigned scenario, bool fast) {
     merced_destroy(cpu);
 }
 
+/* The bundle holding an epc was fetched through an ITC entry that is gone
+ * by the time the epc executes (a VHPT walk's insert evicts it without
+ * serializing, and the fetch caches keep the bundle).  With no walk to
+ * find it again, the epc takes the Instruction TLB fault the fetch would
+ * have, at its own slot, and does not run unpromoted: Linux's gate page
+ * then faulted on the privileged rsm after its epc and Debian's udevd
+ * died, stalling the installer for udevadm settle's 180 seconds. */
+static void check_epc_evicted(bool fast) {
+    const __uint128_t nop = UINT64_C(0x08000000);
+    const __uint128_t epc = UINT64_C(0x10) << 27;
+    TestPredicateFixture fixture = {.bundle = {
+        0x11 | (nop << 5) | (nop << 46) | (epc << 87),
+    }};
+    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+                     .fetch = test_predicate_read, .write = handoff_write};
+    Merced *cpu = merced_create(&bus);
+    if (!cpu) { failures++; return; }
+    const unsigned rid = 5;
+    cpu->ip = 0x1000;
+    cpu->cr[2] = 0x8000;                       /* IVA */
+    cpu->cr[72] = UINT64_C(1) << 16;           /* ITV masked */
+    cpu->rr[0] = ((uint64_t)rid << 8) | (13 << 2);   /* VHPT walker off */
+    cpu->itc[0] = (MercedTlbEntry){
+        .va_start = 0, .va_end = 0x1fff, .pfn_base = 0, .rid = rid, .ps = 13,
+        .valid = 1, .itir = 13 << 2,
+        .pte = 1 | (UINT64_C(1) << 5) | (UINT64_C(7) << 9),   /* AR 7, PL 0 */
+    };
+    cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44) | (UINT64_C(1) << 36) |
+               (UINT64_C(3) << 32);
+    cpu->ar[64] = UINT64_C(3) << 62;           /* ar.pfs.ppl 3 */
+    bool ok = handoff_step(cpu, fast) == MERCED_OK;   /* fetches the bundle */
+    /* Evicted as a walker's insert does it: the entry and its soft-TLB
+     * copies go, the bundle being executed stays fetched. */
+    cpu->itc[0].valid = 0;
+    merced_flush_translation_cache(cpu);
+    cpu->bundle_cache_translation_valid = true;
+    for (unsigned i = 0; i < 2; i++)
+        ok &= handoff_step(cpu, fast) == MERCED_OK;
+    unsigned cpl = (unsigned)((cpu->psr >> 32) & 3);
+    unsigned iri = (unsigned)((cpu->cr[16] >> 41) & 3);
+    if (!ok || cpu->nfaults != 1 || cpu->ip != 0x8c00 ||
+        cpu->cr[19] != 0x1000 || iri != 2 || ((cpu->cr[16] >> 32) & 3) != 3) {
+        fprintf(stderr, "epc after eviction %s: ip=%016" PRIx64 " cpl=%u "
+                "faults=%" PRIu64 " iip=%016" PRIx64 " ipsr.ri=%u\n",
+                fast ? "fast" : "slow", cpu->ip, cpl, cpu->nfaults,
+                cpu->cr[19], iri);
+        failures++;
+    }
+    merced_destroy(cpu);
+}
+
 typedef struct {
     __uint128_t bundle;
     unsigned reads;
@@ -6890,6 +6941,7 @@ int main(void) {
             check_region7_translation(fast, scenario);
         for (unsigned scenario = 0; scenario < 7; scenario++)
             check_epc(scenario, fast);
+        check_epc_evicted(fast);
         check_predicate_irq_pipeline(fast, false);
         check_predicate_irq_pipeline(fast, true);
         const unsigned predicate_rrbs[] = {0, 1, 17, 47};

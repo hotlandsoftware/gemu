@@ -186,7 +186,8 @@ typedef struct {
     uint8_t  driver_at, driver_running;         /* 1 running, 2 returned */
     uint8_t  pad3;
     uint16_t boot_pick;                         /* the menu's Boot####, + 1: 0 none */
-    uint8_t  pad4[6];
+    uint8_t  con_asked;                         /* the boot asked the console's mode */
+    uint8_t  pad4[5];
     EfiRun   run;
 } EfiState;
 #define EFI_STATE_MAGIC 0x34494645u             /* "EFI4" */

@@ -4649,6 +4649,14 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
                 if (!qp) return MERCED_OK;
                 m->cr[CR_IIM] = imm;
+                /* The private firmware breaks below (0x100000-0x1000FF) are
+                 * answered only at privilege 0, where firmware runs.  From
+                 * user code the same immediates are the OS's: break 0x100000
+                 * is Linux's system call, which taken as a PAL call made
+                 * every one "succeed" without reaching the kernel (Debian's
+                 * installer died in its first exit_group). */
+                bool fw_break = ((m->psr >> PSR_CPL_SHIFT) & 3) == 0 &&
+                                (imm & ~UINT64_C(0xFF)) == UINT64_C(0x100000);
                 /* QEMU's IA-64 firmware enters the host FPSWA emulator with
                  * a private break.  Its startup self-test deliberately calls
                  * the interface with eight null arguments and expects the
@@ -4657,7 +4665,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                  * currently executes floating-point instructions itself, so
                  * satisfy this probe while retaining architectural break
                  * delivery for every non-private immediate. */
-                if (imm == UINT64_C(0x100001)) {
+                if (fw_break && imm == UINT64_C(0x100001)) {
                     gr_write(m, 8, UINT64_MAX, 0);
                     gr_write(m, 9, UINT64_C(5) << 56, 0);
                     gr_write(m, 10, 0, 0);
@@ -4672,7 +4680,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                  * resume the interrupted probe instead, making the optional
                  * firmware self-test report unsupported without wedging the
                  * entire EFI implementation in its own IVT. */
-                if (imm == UINT64_C(0x100002) &&
+                if (fw_break && imm == UINT64_C(0x100002) &&
                     (m->ip & ~UINT64_C(0x7FFF)) == UINT64_C(0x10000) &&
                     m->cr[CR_IIP] != 0) {
                     psr_trans_log(m, m->cr[CR_IPSR], "firmware-debug-bypass");
@@ -4693,10 +4701,9 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                  * IVA+0x2C00, which is unmapped/empty, and double-faults.
                  * So answer the call here (see pal_dispatch) and resume at
                  * the trampoline's own br.many b0 instead of faulting. */
-                if (imm == UINT64_C(0x100000))
+                if (fw_break && imm == UINT64_C(0x100000))
                     return pal_dispatch(m);
-                if ((imm & ~UINT64_C(0xFF)) == UINT64_C(0x100000) &&
-                    m->bus.firmware_call &&
+                if (fw_break && m->bus.firmware_call &&
                     m->bus.firmware_call(m->bus.ud, m, imm))
                     return MERCED_OK;
                 if (getenv("BREAK_DEBUG")) {
@@ -5158,6 +5165,17 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
     case 0x24: {                                    /* mov r1=cr3 */
         unsigned cr3 = (unsigned)bits(raw, 20, 7);
         uint64_t v = m->cr[cr3];
+        if (cr3 >= CR_IRR0 && cr3 < CR_IRR0 + 4) {
+            /* IRR0-3 are the pending vectors (a timer interrupt waiting
+             * included), 64 to a register: Linux polls one for the IPI it
+             * sends itself at boot (check_sal_cache_flush). */
+            v = 0;
+            for (unsigned i = 0; i < 8; i++)
+                v |= (uint64_t)m->external_pending[(cr3 - CR_IRR0) * 8 + i] << (i * 8);
+            unsigned tv = (unsigned)(m->cr[CR_ITV] & 0xFF);
+            if (m->timer_pending && tv >> 6 == cr3 - CR_IRR0)
+                v |= UINT64_C(1) << (tv & 63);
+        }
         if (cr3 == CR_IVR) {
             /* Reading ivr reports and acknowledges the pending vector. */
             int ext = ext_highest_unmasked(m);
@@ -6052,11 +6070,23 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                  * own page has execute/promote rights (TLB.ar = 7). */
                 const MercedTlbEntry *e = itlb_entry(m, m->ip);
                 /* The fetch caches can outlive the ITC entry the epc's page
-                 * came through (evicted since); the processor fetched it
-                 * through a translation, so walk for it again rather than
-                 * miss the promotion (HP-UX's syscall gateway page). */
-                if (!e && vhpt_walk(m, m->ip, true) == VHPT_HIT)
+                 * came through (a VHPT walk's insert evicts it without
+                 * serializing); the processor fetched it through a
+                 * translation, so translate the fetch again rather than
+                 * miss the promotion (HP-UX's syscall gateway page).  When
+                 * the walk can't find it either - Linux's VHPT page itself
+                 * unmapped - this is the Instruction TLB fault that fetch
+                 * would have taken: the OS inserts the gate page and the
+                 * epc runs again (Debian's udevd died of the Privileged
+                 * Operation fault from the rsm after an unpromoted epc). */
+                if (!e) {
+                    uint64_t pa;
+                    MercedStatus st;
+                    if (!va_translate(m, m->ip & ~UINT64_C(0xF), true, false,
+                                      ISR_X, &pa, &st))
+                        return st;
                     e = itlb_entry(m, m->ip);
+                }
                 if (e && ((e->pte >> PTE_AR_SHIFT) & 7) == 7) {
                     unsigned pl = (unsigned)((e->pte >> PTE_PL_SHIFT) & 3);
                     if (pl < cpl)

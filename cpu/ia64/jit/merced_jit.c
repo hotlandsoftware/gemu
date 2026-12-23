@@ -1428,7 +1428,8 @@ static bool mj_chk_s(const MercedTbEntry *tb, unsigned s) {
 }
 
 /* mov r1 = cr3 (M43, major 1 x6 24h) other than cr.ivr, whose read
- * acknowledges an interrupt, and mov r1 = psr (x6 25h): exec_m_sys() copies
+ * acknowledges an interrupt, or cr.irr0-3, built from the pending vectors,
+ * and mov r1 = psr (x6 25h): exec_m_sys() copies
  * the register after the privilege check.  1: cr, 2: psr. */
 static unsigned mj_movfrom_kind(const MercedTbEntry *tb, unsigned s) {
     if (tb->kind[s] != SLOT_EXEC || bundle_units[tb->tmpl][s] != 'M')
@@ -1437,7 +1438,9 @@ static unsigned mj_movfrom_kind(const MercedTbEntry *tb, unsigned s) {
     if (bits(raw, 37, 4) != 1 || bits(raw, 33, 3) != 0)
         return 0;
     unsigned x6 = (unsigned)bits(raw, 27, 6);
-    if (x6 == 0x24 && bits(raw, 20, 7) != CR_IVR) return 1;
+    unsigned cr = (unsigned)bits(raw, 20, 7);
+    if (x6 == 0x24 && cr != CR_IVR && (cr < CR_IRR0 || cr >= CR_IRR0 + 4))
+        return 1;   /* (cr.ivr acknowledges, cr.irr0-3 are built: interpreted) */
     if (x6 == 0x25) return 2;
     return 0;
 }

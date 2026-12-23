@@ -90,6 +90,11 @@
 #define GENERIC_QEMU_UART_BASE 0x00000047F0000000ull
 #define GENERIC_QEMU_UART_SIZE 0x8u
 
+/* The processor interrupt block's delivery region (the local SAPIC block
+ * GEMU EFI's MADT names): a CPU interrupts one by storing to it. */
+#define GENERIC_PIB_BASE      0x00000000FEE00000ull
+#define GENERIC_PIB_SIZE      0x100000ull
+
 /* Minimal Intel 82093-style I/O SAPIC.  IA-64 Windows requires one during
  * HAL phase one even before any routed PCI interrupt is enabled. */
 #define GENERIC_IOSAPIC_BASE  0x0000000080110000ull
