@@ -1,4 +1,5 @@
 #include "generic.h"
+#include "generic_vbe.h"
 #include "merced.h"
 #include "merced_state.h"
 #include "vga_ibm_state.h"
@@ -61,6 +62,9 @@
 #define GENERIC_QEMU_RTC_BASE UINT64_C(0x00000000ffef0000)
 #define GENERIC_QEMU_RTC_SIZE UINT64_C(0x0000000000002000)
 
+#define GENERIC_KEY_RING 256
+#define GENERIC_KEY_PRESS   0x80000000u   /* key_ring: hold the key down */
+#define GENERIC_KEY_RELEASE 0x40000000u   /*           let it go (else a tap) */
 #define HALT_TRACE_LINES 32
 #define HALT_CALL_LINES 32
 #define GENERIC_COM1_PORT 0x3F8u
@@ -96,9 +100,13 @@ struct Ia64GenericState {
 
     VgaIbm    vga;
     uint32_t  fb[FB_W * FB_H];
-    /* With the QEMU firmware fb is the guest's GOP framebuffer; once the OS
-     * programs the legacy VGA (Windows Setup's text mode) that is drawn
-     * here instead.  Derived each frame, not state. */
+    /* With the QEMU firmware the standard VGA's frame buffer and VESA
+     * modes (generic_vbe.h) are vbe_vram; its picture is drawn into
+     * vbe_out, the legacy VGA's (Windows Setup's text mode) into vga_out.
+     * Derived each frame, not state. */
+    GenericVbe vbe;
+    uint8_t  *vbe_vram;
+    uint32_t *vbe_out;
     uint32_t  vga_out[GENERIC_VGA_MAX_W * GENERIC_VGA_MAX_H];
     int       pic_w, pic_h;     /* the picture last rendered (window size) */
 
@@ -158,8 +166,8 @@ struct Ia64GenericState {
     /* Host side, not state: */
     bool        mouse_enabled;
     uint32_t    keys_held;                    /* ps2_host_actions held */
-    uint32_t    key_ring[64];                 /* typed keys, paced into the keyboard */
-    uint8_t     key_head, key_tail;
+    uint32_t    key_ring[GENERIC_KEY_RING];   /* typed keys, paced into the keyboard */
+    unsigned    key_head, key_tail;
     uint64_t    key_next_tb;
     int         mouse_dx, mouse_dy;           /* motion not yet reported (PS/2 y up) */
     bool        mouse_left, mouse_right;
@@ -615,14 +623,17 @@ static void generic_ps2_reset(Ia64GenericState *s) {
     s->mouse_left = s->mouse_right = false;
 }
 
-/* A typed key (ASCII, or a keysym from the monitor): queued, and tapped on
- * the keyboard no faster than a quick typist - Windows' keyboard class
- * driver drops keys past its 100-event buffer otherwise. */
-static void generic_key_queue(Ia64GenericState *s, uint32_t keysym) {
-    uint8_t next = (uint8_t)((s->key_tail + 1) % 64);
-    if (next == s->key_head) return;
+/* A typed key (ASCII, or a keysym from the monitor), or with
+ * GENERIC_KEY_PRESS/RELEASE a key held down or let go (sendkey's
+ * modifiers): queued, and sent to the keyboard no faster than a quick
+ * typist - Windows' keyboard class driver drops keys past its 100-event
+ * buffer otherwise.  False if the queue is full. */
+static bool generic_key_queue(Ia64GenericState *s, uint32_t keysym) {
+    unsigned next = (s->key_tail + 1) % GENERIC_KEY_RING;
+    if (next == s->key_head) return false;
     s->key_ring[s->key_tail] = keysym;
     s->key_tail = next;
+    return true;
 }
 
 #define GENERIC_KEY_TAP_TICKS (UINT64_C(200000000) / 50)   /* 20 ms of the 200 MHz ITC */
@@ -631,7 +642,13 @@ static void generic_ps2_feed(Ia64GenericState *s) {
     while (s->key_head != s->key_tail && ps2_keyboard_room(&s->kbd) >= 12 &&
            now >= s->key_next_tb) {
         uint32_t k = s->key_ring[s->key_head];
-        s->key_head = (uint8_t)((s->key_head + 1) % 64);
+        s->key_head = (s->key_head + 1) % GENERIC_KEY_RING;
+        if (k & (GENERIC_KEY_PRESS | GENERIC_KEY_RELEASE)) {
+            ps2_keyboard_key(&s->kbd, k & ~(GENERIC_KEY_PRESS | GENERIC_KEY_RELEASE),
+                             (k & GENERIC_KEY_PRESS) != 0);
+            s->key_next_tb = now + GENERIC_KEY_TAP_TICKS;
+            continue;
+        }
         ps2_keyboard_tap(&s->kbd, k);
         /* A tapped capital brings its own Shift make/break: re-assert a
          * Shift the user is still holding. */
@@ -696,6 +713,11 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         if (pci_audio_io_access(&s->audio, false, (uint16_t)port, size, &v))
             return v;
     }
+    if (s->qemu_firmware) {
+        uint64_t v;
+        if (generic_vbe_io(&s->vbe, false, (uint16_t)port, size, &v))
+            return v;
+    }
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
@@ -755,6 +777,8 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
     if (s->nic_enabled && e100_io_access(&s->nic, true, (uint16_t)port, size, &val))
         return;
     if (pci_audio_io_access(&s->audio, true, (uint16_t)port, size, &val))
+        return;
+    if (s->qemu_firmware && generic_vbe_io(&s->vbe, true, (uint16_t)port, size, &val))
         return;
     if (port >= 0x3B0 && port + size <= 0x3E0) {
         for (unsigned i = 0; i < size; i++)
@@ -1122,6 +1146,10 @@ static void generic_machine_reset(Ia64GenericState *s);
 static void generic_boot_poll(Ia64GenericState *s) {
     if (s->in_firmware && ((s->cpu->psr >> 36) & 1)) {
         s->in_firmware = false;
+        /* Windows' x86 BIOS emulator takes its copy of the interrupt table
+         * later; the firmware clears the start of memory as it begins. */
+        if (s->qemu_firmware)
+            generic_vbe_install_vector(s->ram);
         if (s->boot_once[0]) s->boot_once_used = true;
         generic_boot_apply(s);
     }
@@ -1344,6 +1372,11 @@ static inline bool generic_in_vga_hole(uint64_t addr, unsigned size) {
  * VGA hole, unless memory watches want every access through bus_write(). */
 static uint8_t *generic_direct_page(void *ud, uint64_t pa_page, uint16_t *slow_off) {
     Ia64GenericState *s = ud;
+    if (!s->direct_ram_off && s->qemu_firmware && pa_page >= GENERIC_QEMU_VGA_FB_BASE &&
+        pa_page + 0x1000 <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE) {
+        *slow_off = 0xFFFF;             /* the frame buffer: plain memory */
+        return s->vbe_vram + (pa_page - GENERIC_QEMU_VGA_FB_BASE);
+    }
     if (s->direct_ram_off || pa_page + 0x1000 > s->ram_size ||
         pa_page + 0x1000 > GENERIC_IOSAPIC_BASE ||
         (pa_page >= 0xA0000 && pa_page < 0xC0000))
@@ -1360,6 +1393,37 @@ static bool vga_mem_window(Ia64GenericState *s, uint64_t addr, unsigned size,
         return false;
     *voff = (uint32_t)(addr - base);
     return true;
+}
+
+/* The standard VGA's VESA window at A0000 while a DISPI mode is on. */
+static uint8_t *generic_vbe_bank(Ia64GenericState *s, uint64_t addr, unsigned size) {
+    if (!s->qemu_firmware || addr < 0xA0000 || addr >= 0xB0000)
+        return NULL;
+    uint8_t *p = generic_vbe_window(&s->vbe, addr);
+    return p && generic_vbe_window(&s->vbe, addr + size - 1) == p + size - 1 ? p : NULL;
+}
+
+/* The standard VGA's register BAR, as QEMU lays it out: the VGA ports
+ * 3C0h-3DFh at 400h, the DISPI registers at 500h. */
+static uint64_t generic_vga_mmio_read(Ia64GenericState *s, uint32_t off, unsigned size) {
+    uint64_t v = 0;
+    if (off >= 0x400 && off + size <= 0x420) {
+        for (unsigned i = 0; i < size; i++)
+            v |= (uint64_t)vga_ibm_io_read(&s->vga, (uint16_t)(0x3C0 + off - 0x400 + i)) << (i * 8);
+    } else if (off >= 0x500 && off + size <= 0x500 + 2 * (GENERIC_DISPI_VIDEO_MEMORY_64K + 1) &&
+               size == 2 && !(off & 1)) {
+        v = generic_vbe_dispi_read(&s->vbe, (off - 0x500) / 2);
+    }
+    return v;
+}
+
+static void generic_vga_mmio_write(Ia64GenericState *s, uint32_t off, uint64_t val, unsigned size) {
+    if (off >= 0x400 && off + size <= 0x420) {
+        for (unsigned i = 0; i < size; i++)
+            vga_ibm_io_write(&s->vga, (uint16_t)(0x3C0 + off - 0x400 + i), (uint8_t)(val >> (i * 8)));
+    } else if (off >= 0x500 && off + size <= 0x500 + 2 * GENERIC_DISPI_NREGS && size == 2 && !(off & 1)) {
+        generic_vbe_dispi_write(&s->vbe, (off - 0x500) / 2, (uint16_t)val);
+    }
 }
 
 /* The ACPI PM block (the firmware's ports 2000h-200Fh): PM1 status/enable,
@@ -1465,14 +1529,11 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         return 0;
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
-        addr + size <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE) {
-        uint64_t v = 0;
-        memcpy(&v, (uint8_t *)s->fb + (addr - GENERIC_QEMU_VGA_FB_BASE), size);
-        return v;
-    }
+        addr + size <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE)
+        return ram_load(s->vbe_vram + (addr - GENERIC_QEMU_VGA_FB_BASE), size);
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
-        return 0;
+        return generic_vga_mmio_read(s, (uint32_t)(addr - GENERIC_QEMU_VGA_MMIO_BASE), size);
     if (s->lsi_enabled) {
         uint64_t v;
         if (lsi53c895a_mem_access(&s->lsi, false, addr, size, &v))
@@ -1510,6 +1571,9 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         }
         return 0;
     }
+    uint8_t *bank = generic_vbe_bank(s, addr, size);
+    if (bank)
+        return ram_load(bank, size);
     if (vga_mem_window(s, addr, size, &voff)) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
@@ -1597,12 +1661,14 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
         addr + size <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE) {
-        memcpy((uint8_t *)s->fb + (addr - GENERIC_QEMU_VGA_FB_BASE), &val, size);
+        ram_store(s->vbe_vram + (addr - GENERIC_QEMU_VGA_FB_BASE), val, size);
         return;
     }
     if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
-        addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
+        addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE) {
+        generic_vga_mmio_write(s, (uint32_t)(addr - GENERIC_QEMU_VGA_MMIO_BASE), val, size);
         return;
+    }
     if (s->lsi_enabled && lsi53c895a_mem_access(&s->lsi, true, addr, size, &val))
         return;
     if (s->nic_enabled && e100_mem_access(&s->nic, true, addr, size, &val))
@@ -1638,6 +1704,11 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
             if (reg == 0x10 + 14 * 2 && ide_intrq(&s->ide))
                 generic_raise_irq(s, 14);
         }
+        return;
+    }
+    uint8_t *bank = generic_vbe_bank(s, addr, size);
+    if (bank) {
+        ram_store(bank, val, size);
         return;
     }
     if (vga_mem_window(s, addr, size, &voff)) {
@@ -1747,6 +1818,7 @@ bool ia64_generic_load_firmware(Ia64GenericState *s, const char *path) {
         snprintf(s->rom_file, sizeof(s->rom_file), "%s", path);
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
+        generic_vbe_install_rom(s->ram);
         gemu_monitor_register_rom(s->monitor, (uint32_t)QEMU_IA64_FW_BASE,
                                   (uint32_t)len, path);
         return true;
@@ -1779,9 +1851,9 @@ static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
 }
 
 /* The picture to show: our firmware draws through the legacy VGA; the
- * QEMU firmware draws into its GOP framebuffer (fb) until the OS sets a
- * legacy VGA mode - Windows' HAL and Setup do, and write B8000/A0000 - after
- * which the VGA is what's on screen. */
+ * QEMU firmware draws in a DISPI mode (its GOP), and so does Windows in a
+ * VESA mode; otherwise the legacy VGA's mode - Windows' HAL and Setup set
+ * one, and write B8000/A0000 - is what's on screen. */
 static const uint32_t *generic_render_frame(Ia64GenericState *s) {
     s->pic_w = FB_W;
     s->pic_h = FB_H;
@@ -1789,8 +1861,14 @@ static const uint32_t *generic_render_frame(Ia64GenericState *s) {
         vga_ibm_render(&s->vga, s->fb, FB_W, FB_H, vgafont16);
         return s->fb;
     }
+    unsigned vw, vh;
+    if (generic_vbe_scanout(&s->vbe, s->vbe_out, &vw, &vh)) {
+        s->pic_w = (int)vw;
+        s->pic_h = (int)vh;
+        return s->vbe_out;
+    }
     if (!vga_ibm_mode_set(&s->vga))
-        return s->fb;
+        return (const uint32_t *)s->vbe_vram;     /* FB_W x FB_H x 32 */
     int w, h;
     vga_ibm_picture_size(&s->vga, &w, &h);
     s->pic_w = w < 64 ? 64 : w > GENERIC_VGA_MAX_W ? GENERIC_VGA_MAX_W : w;
@@ -1863,35 +1941,119 @@ static GemuMonCmd generic_cmd_input(GemuMonitor *mon, const char *args, void *ud
     gemu_monitor_printf(mon, "mouse: attached=%d streaming=%d host motion=(%d,%d) "
                         "keys queued=%u held=%08x\n",
                         s->mouse_enabled, s->mouse.streaming, s->mouse_dx, s->mouse_dy,
-                        (unsigned)((s->key_tail - s->key_head + 64) % 64), s->keys_held);
+                        (s->key_tail - s->key_head + GENERIC_KEY_RING) % GENERIC_KEY_RING, s->keys_held);
     return GEMU_MON_NONE;
+}
+
+/* Key names for "key" and "sendkey" (QEMU's, and a few more): ASCII, or
+ * X11 keysyms for keys without it. */
+static const struct { const char *name; uint32_t keysym; } generic_key_names[] = {
+    { "enter", '\r' }, { "ret", '\r' }, { "space", ' ' }, { "spc", ' ' },
+    { "escape", 0x1b }, { "esc", 0x1b }, { "tab", '\t' }, { "backspace", '\b' },
+    { "delete", 0xffff }, { "insert", 0xff63 }, { "home", 0xff50 }, { "end", 0xff57 },
+    { "pgup", 0xff55 }, { "pgdn", 0xff56 }, { "menu", 0xff67 },
+    { "up", 0xff52 }, { "down", 0xff54 }, { "left", 0xff51 }, { "right", 0xff53 },
+    { "f1", 0xffbe }, { "f2", 0xffbf }, { "f3", 0xffc0 }, { "f4", 0xffc1 },
+    { "f5", 0xffc2 }, { "f6", 0xffc3 }, { "f7", 0xffc4 }, { "f8", 0xffc5 },
+    { "f9", 0xffc6 }, { "f10", 0xffc7 }, { "f11", 0xffc8 }, { "f12", 0xffc9 },
+    { "minus", '-' }, { "equal", '=' }, { "comma", ',' }, { "dot", '.' },
+    { "slash", '/' }, { "backslash", '\\' }, { "semicolon", ';' },
+    { "apostrophe", '\'' }, { "grave_accent", '`' },
+    { "bracket_left", '[' }, { "bracket_right", ']' },
+};
+
+/* Modifiers for combos such as "ctrl-alt-delete" and "shift-f10". */
+static const struct { const char *name; uint32_t keysym; } generic_mod_names[] = {
+    { "shift", 0xffe1 }, { "shift_r", 0xffe2 }, { "ctrl", 0xffe3 },
+    { "ctrl_r", 0xffe4 }, { "alt", 0xffe9 }, { "alt_r", 0xffea },
+    { "altgr", 0xffea }, { "meta_l", 0xffeb }, { "meta_r", 0xffec },
+    { "win", 0xffeb },
+};
+
+/* A key name or single character (len bytes of name); 0 if neither. */
+static uint32_t generic_lookup_key(const char *name, size_t len) {
+    for (size_t i = 0; i < sizeof generic_key_names / sizeof generic_key_names[0]; i++)
+        if (strlen(generic_key_names[i].name) == len &&
+            strncmp(name, generic_key_names[i].name, len) == 0)
+            return generic_key_names[i].keysym;
+    return len == 1 ? (unsigned char)name[0] : 0;
+}
+
+static uint32_t generic_lookup_mod(const char *name, size_t len) {
+    for (size_t i = 0; i < sizeof generic_mod_names / sizeof generic_mod_names[0]; i++)
+        if (strlen(generic_mod_names[i].name) == len &&
+            strncmp(name, generic_mod_names[i].name, len) == 0)
+            return generic_mod_names[i].keysym;
+    return 0;
 }
 
 static GemuMonCmd generic_cmd_key(GemuMonitor *mon, const char *args, void *ud) {
     Ia64GenericState *s = ud;
-    const char *arg = args;
-    /* The PS/2 keyboard, as typed in the window: a character or a key name
-     * (X11 keysyms for those without ASCII). */
-    static const struct { const char *name; uint32_t keysym; } names[] = {
-        { "enter", '\r' }, { "ret", '\r' }, { "space", ' ' }, { "spc", ' ' },
-        { "escape", 0x1b }, { "esc", 0x1b }, { "tab", '\t' }, { "backspace", '\b' },
-        { "delete", 0xffff }, { "insert", 0xff63 }, { "home", 0xff50 }, { "end", 0xff57 },
-        { "pgup", 0xff55 }, { "pgdn", 0xff56 },
-        { "up", 0xff52 }, { "down", 0xff54 }, { "left", 0xff51 }, { "right", 0xff53 },
-        { "f1", 0xffbe }, { "f2", 0xffbf }, { "f3", 0xffc0 }, { "f4", 0xffc1 },
-        { "f5", 0xffc2 }, { "f6", 0xffc3 }, { "f7", 0xffc4 }, { "f8", 0xffc5 },
-        { "f9", 0xffc6 }, { "f10", 0xffc7 }, { "f11", 0xffc8 }, { "f12", 0xffc9 },
-    };
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (strcmp(arg, names[i].name) == 0) {
-            generic_key_queue(s, names[i].keysym);
-            return GEMU_MON_NONE;
-        }
-    if (arg[0] != '\0' && arg[1] == '\0')
-        generic_key_queue(s, (uint8_t)arg[0]);
+    /* The PS/2 keyboard, as typed in the window: a character or a key name. */
+    uint32_t k = *args ? generic_lookup_key(args, strlen(args)) : 0;
+    if (k)
+        generic_key_queue(s, k);
     else
         gemu_monitor_printf(mon, "usage: key <character|enter|space|escape|tab|f1-f12|"
                             "up|down|left|right|...>\n");
+    return GEMU_MON_NONE;
+}
+
+/* "mod-mod-key": the modifiers held down around a tap of the key.  False
+ * (nothing queued) unless every part before the last '-' is a modifier and
+ * the last a key, so text with dashes in it is typed as it is. */
+static bool generic_send_combo(Ia64GenericState *s, const char *tok) {
+    uint32_t mods[8];
+    unsigned nmods = 0;
+    const char *p = tok;
+    for (const char *dash; (dash = strchr(p, '-')) && dash[1]; p = dash + 1) {
+        uint32_t m = generic_lookup_mod(p, (size_t)(dash - p));
+        if (!m || nmods == sizeof mods / sizeof mods[0])
+            return false;
+        mods[nmods++] = m;
+    }
+    uint32_t key = generic_lookup_key(p, strlen(p));
+    if (!nmods || !key)
+        return false;
+    for (unsigned i = 0; i < nmods; i++)
+        generic_key_queue(s, mods[i] | GENERIC_KEY_PRESS);
+    generic_key_queue(s, key);
+    for (unsigned i = nmods; i-- > 0; )
+        generic_key_queue(s, mods[i] | GENERIC_KEY_RELEASE);
+    return true;
+}
+
+/* monitor "sendkey KEYS...": QEMU's combos (ctrl-alt-delete, shift-f10),
+ * key names (ret, esc, f8, ...), a lone modifier (alt, win), or text. */
+static GemuMonCmd generic_cmd_sendkey(GemuMonitor *mon, const char *args, void *ud) {
+    Ia64GenericState *s = ud;
+    if (!*args) {
+        gemu_monitor_printf(mon, "usage: sendkey <keys|text>...  e.g. sendkey ret, "
+                                 "sendkey ctrl-alt-delete, sendkey shift-f10, "
+                                 "sendkey desk.cpl ret\n");
+        return GEMU_MON_NONE;
+    }
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", args);
+    bool full = false;
+    for (char *tok = strtok(buf, " \t"); tok && !full; tok = strtok(NULL, " \t")) {
+        if (generic_send_combo(s, tok))
+            continue;
+        uint32_t k = generic_lookup_key(tok, strlen(tok));
+        uint32_t m = generic_lookup_mod(tok, strlen(tok));
+        if (strlen(tok) > 1 && k)
+            full = !generic_key_queue(s, k);
+        else if (m)
+            full = !generic_key_queue(s, m | GENERIC_KEY_PRESS) ||
+                   !generic_key_queue(s, m | GENERIC_KEY_RELEASE);
+        else
+            for (const char *c = tok; *c && !full; c++)
+                full = !generic_key_queue(s, (unsigned char)*c);
+    }
+    unsigned after = (s->key_tail - s->key_head + GENERIC_KEY_RING) % GENERIC_KEY_RING;
+    if (full || after == GENERIC_KEY_RING - 1)
+        gemu_monitor_printf(mon, "sendkey: keyboard queue full (%u keys queued; "
+                                 "try again shortly)\n", after);
     return GEMU_MON_NONE;
 }
 
@@ -2021,6 +2183,7 @@ static void generic_monitor_setup(Ia64GenericState *s) {
     gemu_monitor_bind(mon, "history",    generic_cmd_history, s);
     gemu_monitor_bind(mon, "calls",      generic_cmd_calls, s);
     gemu_monitor_bind(mon, "key",        generic_cmd_key, s);
+    gemu_monitor_bind(mon, "sendkey",    generic_cmd_sendkey, s);
     gemu_monitor_bind(mon, "input",      generic_cmd_input, s);
     gemu_monitor_bind(mon, "regpoke",    generic_cmd_regpoke, s);
     gemu_monitor_bind(mon, "dump",       generic_cmd_dump, s);
@@ -2108,6 +2271,7 @@ GENERIC_DEVICE_TYPE(generic_board_type, "generic-board",
 GENERIC_DEVICE_TYPE(generic_ram_type, "generic-ram", "main memory");
 GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) processor");
 GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
+GENERIC_DEVICE_TYPE(generic_vbe_type, "generic-vbe", "standard VGA's VESA modes");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
 GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
@@ -2150,6 +2314,19 @@ static GemuDevice *generic_part(Ia64GenericState *s, const GemuDeviceType *type,
     return gemu_device_add(s->core->machine, type, name, NULL, NULL);
 }
 
+/* The standard VGA's VESA side: registers, the INT 10h call in progress, VRAM. */
+static bool generic_vbe_state_add(GemuDevice *d, GenericVbe *v) {
+    return GEMU_STATE_MEMBER(d, "", v, index) && GEMU_STATE_MEMBER(d, "", v, dispi) &&
+           GEMU_STATE_MEMBER(d, "", v, req) && GEMU_STATE_MEMBER(d, "", v, res) &&
+           GEMU_STATE_MEMBER(d, "", v, ran) && GEMU_STATE_MEMBER(d, "", v, in_n) &&
+           GEMU_STATE_MEMBER(d, "", v, out_n) && GEMU_STATE_MEMBER(d, "", v, out_pos) &&
+           GEMU_STATE_MEMBER(d, "", v, in) && GEMU_STATE_MEMBER(d, "", v, out) &&
+           GEMU_STATE_MEMBER(d, "", v, mode) && GEMU_STATE_MEMBER(d, "", v, vbe_mode) &&
+           GEMU_STATE_MEMBER(d, "", v, cursor_row) && GEMU_STATE_MEMBER(d, "", v, cursor_col) &&
+           GEMU_STATE_MEMBER(d, "", v, cursor_start) && GEMU_STATE_MEMBER(d, "", v, cursor_end) &&
+           gemu_state_add(d, "vram", v->vram, 1, GENERIC_VBE_VRAM_SIZE);
+}
+
 static bool generic_state_register(Ia64GenericState *s) {
     GenericCore *c = s->core;
     bool ok = generic_board_state(s, c->board) && merced_state_add(c->cpu, s->cpu);
@@ -2157,6 +2334,8 @@ static bool generic_state_register(Ia64GenericState *s) {
           gemu_state_add(c->ram, "ram", s->ram, 1, (size_t)s->ram_size);
     ok &= (c->vga = generic_part(s, &generic_vga_type, "vga")) &&
           vga_ibm_state_add(c->vga, "", &s->vga);
+    GemuDevice *vbe;
+    ok &= (vbe = generic_part(s, &generic_vbe_type, "vbe")) && generic_vbe_state_add(vbe, &s->vbe);
     ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
           ins8250_state_add(c->com1, "", &s->uart);
     GemuDevice *d;
@@ -2384,6 +2563,14 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     }
     memset(s->rom, 0xFF, sizeof(s->rom));
     vga_ibm_reset(&s->vga);
+    s->vbe_vram = calloc(1, GENERIC_VBE_VRAM_SIZE);
+    s->vbe_out = calloc((size_t)GENERIC_VBE_MAX_W * GENERIC_VBE_MAX_H, sizeof *s->vbe_out);
+    if (!s->vbe_vram || !s->vbe_out) {
+        fprintf(stderr, "gemu: cannot allocate video memory\n");
+        ia64_generic_destroy(s);
+        return NULL;
+    }
+    generic_vbe_init(&s->vbe, &s->vga, s->vbe_vram, (uint32_t)GENERIC_QEMU_VGA_FB_BASE);
     s->mouse_enabled = cfg->mouse_enabled;
     generic_ps2_reset(s);
     /* -nvram FILE, or the default in the config directory; "none" keeps
@@ -2502,6 +2689,8 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     /* The drive table owns the drives; just stop them calling back here. */
     gemu_drive_set_change_cb(s->cdrom, NULL, NULL);
     atapi_cdrom_free(&s->cd);
+    free(s->vbe_vram);
+    free(s->vbe_out);
     free(s->ram);
     free(s);
 }
@@ -2512,10 +2701,12 @@ static void generic_machine_reset(Ia64GenericState *s) {
     if (s->qemu_firmware) {
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
+        generic_vbe_install_rom(s->ram);
     } else {
         merced_reset(s->cpu);
     }
     vga_ibm_reset(&s->vga);
+    generic_vbe_reset(&s->vbe);
     generic_ps2_reset(s);
     if (s->lsi_enabled) {
         lsi53c895a_reset(&s->lsi);

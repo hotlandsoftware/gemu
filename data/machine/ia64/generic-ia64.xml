@@ -7,6 +7,7 @@
     <part name="cpu" type="generic-merced"/>
     <part name="ram" type="generic-ram"/>
     <part name="vga" type="generic-vga"/>
+    <part name="vbe" type="generic-vbe"/>
     <part name="com1" type="generic-com1"/>
     <part name="ide" type="generic-ide" optional="yes"/>
     <part name="lsi" type="lsi53c895a" optional="yes"/>

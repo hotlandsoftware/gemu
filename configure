@@ -150,6 +150,7 @@ FAMILY_SRC = {
         'jit/jit_mem.c', 'jit/jit_backend_x64.c',   # only the IA-64 JIT emits host code
         'hardware/machine/ia64/machine_i2000.c',
         'hardware/machine/ia64/machine_generic_ia64.c',
+        'hardware/machine/ia64/generic_vbe.c',
         'hardware/device/audio/pci_audio.c',
         'hardware/device/audio/pci_audio_mon.c',
         'hardware/device/audio/pci_audio_state.c',
@@ -518,6 +519,9 @@ TESTS = [
          links=['vga/multi/rage128.c', 'vga/multi/rage128_gui.c',
                 'vga/multi/rage128_cce.c', 'vga/multi/rage128_regs.c',
                 'vga/multi/vga.c', 'vga/multi/vgafont16.c']),
+    dict(name='generic_vbe', family='ia64', kind='device', src='tests/generic_vbe.c',
+         links=['hardware/machine/ia64/generic_vbe.c', 'vga/multi/vga_ibm.c'],
+         cflags='-Werror'),
     dict(name='stdvga', family='ia64', kind='device', src='tests/stdvga.c',
          links=['vga/multi/stdvga.c', 'vga/multi/vga.c', 'vga/multi/vgafont16.c'],
          cflags='-Werror'),
