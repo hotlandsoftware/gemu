@@ -39,6 +39,15 @@ const uint8_t efi_guid_global[16] =
     G(0x8BE4DF61, 0x93CA, 0x11D2, 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C);
 const uint8_t efi_guid_sal[16] =
     G(0xEB9D2D32, 0x2D88, 0x11D3, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D);
+static const uint8_t guid_acpi20[16] =
+    G(0x8868E871, 0xE4F1, 0x11D3, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81);
+static const uint8_t guid_acpi10[16] =
+    G(0xEB9D2D30, 0x2D88, 0x11D3, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D);
+static const uint8_t guid_fpswa[16] =             /* c41b6531-97b9-11d3-9a29-0090273fc14d */
+    { 0x31, 0x65, 0x1B, 0xC4, 0xB9, 0x97, 0xD3, 0x11,
+      0x9A, 0x29, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D };
+static const uint8_t guid_smbios[16] =
+    G(0xEB9D2D31, 0x2D88, 0x11D3, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D);
 
 static const char *const service_names[] = {
 #define X(name, fn) #name,
@@ -527,6 +536,7 @@ void bs_exit_boot_services(GemuEfi *e, EfiCall *c) {
     if (c->a[1] != r->map_key) { c->status = EFI_INVALID_PARAMETER; return; }
     r->exited = 1;
     fprintf(stderr, "GEMU EFI: ExitBootServices: the OS has the machine\n");
+    if (e->p.exit_boot) e->p.exit_boot(e->p.ud);
     c->status = EFI_SUCCESS;
 }
 
@@ -643,15 +653,75 @@ void rt_get_time(GemuEfi *e, EfiCall *c) {
     c->status = EFI_SUCCESS;
 }
 
-void rt_set_virtual_map(GemuEfi *e, EfiCall *c) {
-    (void)e;
-    fprintf(stderr, "GEMU EFI: SetVirtualAddressMap isn't supported yet (stage 3)\n");
-    c->status = EFI_UNSUPPORTED;
+/* A runtime address as the OS now sees it (pa itself outside the map). */
+static bool to_virtual(EfiRun *r, uint64_t pa, uint64_t *va) {
+    for (unsigned i = 0; i < r->n_vmap; i++)
+        if (pa - r->vmap[i].pa < r->vmap[i].size) {
+            *va = r->vmap[i].va + (pa - r->vmap[i].pa);
+            return true;
+        }
+    return false;
 }
 
+/* Rewrite the pointer stored at pa (8 bytes) for the virtual map. */
+static void convert_at(GemuEfi *e, uint64_t pa) {
+    uint64_t v = efi_rd(e, pa, 8), va;
+    if (v && to_virtual(&e->st.run, EFI_PHYS(v), &va)) efi_wr(e, pa, va, 8);
+}
+
+/* SetVirtualAddressMap(MapSize, DescriptorSize, Version, VirtualMap): the
+ * OS gives the runtime regions virtual addresses and from now on calls the
+ * runtime services through them, with its own virtual pointers.  The
+ * firmware's own pointers the OS follows move with it: the services'
+ * function descriptors, the runtime services table, the system table's
+ * pointers, the FPSWA interface.  The SAL system table and the
+ * configuration tables keep physical addresses, as the OS maps them itself. */
+void rt_set_virtual_map(GemuEfi *e, EfiCall *c) {
+    EfiRun *r = &e->st.run;
+    uint64_t size = c->a[0], dsize = c->a[1];
+    if (r->virtual_mode || !r->exited) { c->status = EFI_UNSUPPORTED; return; }
+    if (dsize < 40 || c->a[2] != 1 || size % dsize || !efi_mem_ok(e, c->a[3], size)) {
+        c->status = EFI_INVALID_PARAMETER;
+        return;
+    }
+    unsigned n = 0;
+    for (uint64_t off = 0; off < size; off += dsize) {
+        uint64_t d = c->a[3] + off;
+        if (!(efi_rd(e, d + 32, 8) >> 63)) continue;            /* not EFI_MEMORY_RUNTIME */
+        if (n == EFI_MAX_VMAP) { c->status = EFI_OUT_OF_RESOURCES; return; }
+        r->vmap[n].pa = efi_rd(e, d + 8, 8);
+        r->vmap[n].va = efi_rd(e, d + 16, 8);
+        r->vmap[n].size = efi_rd(e, d + 24, 8) * EFI_PAGE;
+        n++;
+    }
+    r->n_vmap = (uint8_t)n;
+    r->virtual_mode = 1;
+    e->xlate = false;           /* the rest is the firmware's own, physical */
+    for (unsigned s = 0; s < EFI_SVC_COUNT; s++) convert_at(e, r->desc + (uint64_t)s * 16);
+    for (unsigned i = 0; i < 11; i++) convert_at(e, r->rt + 24 + 8 * i);
+    efi_table_crc(e, r->rt);
+    convert_at(e, r->systab + 24);                              /* FirmwareVendor */
+    convert_at(e, r->systab + 88);                              /* RuntimeServices */
+    convert_at(e, r->systab + 112);                             /* ConfigurationTable */
+    efi_table_crc(e, r->systab);
+    if (r->fpswa) {
+        convert_at(e, r->fpswa + 16);                           /* the entry, then */
+        convert_at(e, r->fpswa + 8);                            /* its descriptor */
+    }
+    c->status = EFI_SUCCESS;
+}
+
+/* ConvertPointer(DebugDisposition, Address): for drivers converting their
+ * own pointers - here only while SetVirtualAddressMap's map holds. */
 void rt_convert_pointer(GemuEfi *e, EfiCall *c) {
-    (void)e;
-    c->status = EFI_UNSUPPORTED;
+    EfiRun *r = &e->st.run;
+    if (!r->n_vmap) { c->status = EFI_UNSUPPORTED; return; }
+    if (!efi_mem_ok(e, c->a[1], 8)) { c->status = EFI_INVALID_PARAMETER; return; }
+    uint64_t v = efi_rd(e, c->a[1], 8), va;
+    if (!v && (c->a[0] & 1)) { c->status = EFI_SUCCESS; return; }   /* EFI_OPTIONAL_PTR */
+    if (!to_virtual(r, EFI_PHYS(v), &va)) { c->status = EFI_NOT_FOUND; return; }
+    efi_wr(e, c->a[1], va, 8);
+    c->status = EFI_SUCCESS;
 }
 
 void rt_next_high_monotonic(GemuEfi *e, EfiCall *c) {
@@ -988,10 +1058,10 @@ static bool sal_table(GemuEfi *e, uint64_t pal, uint64_t sal) {
     memcpy(p + 4, &len, 4);
     p[8] = 0x00; p[9] = 0x03;                   /* revision 3.0 */
     p[10] = 3;                                  /* entries */
-    p[16] = 0x00; p[17] = 0x01;                 /* SAL_A 1.0 */
-    p[18] = 0x00; p[19] = 0x01;                 /* SAL_B 1.0 */
-    memcpy(p + 20, "GEMU", 4);
-    snprintf((char *)p + 52, 32, "%s", e->p.machine ? e->p.machine : "IA-64");
+    p[20] = 0x00; p[21] = 0x01;                 /* SAL_A 1.0 */
+    p[22] = 0x00; p[23] = 0x01;                 /* SAL_B 1.0 */
+    memcpy(p + 24, "GEMU", 4);                  /* OEM, then the product */
+    snprintf((char *)p + 56, 32, "%s", e->p.machine ? e->p.machine : "IA-64");
     uint8_t *d = p + 96;
     d[0] = 0;                                   /* entry point descriptor */
     memcpy(d + 8, &pal, 8);
@@ -1028,7 +1098,7 @@ bool efi_run_init(GemuEfi *e) {
     uint8_t *m = efi_mem(e, code, code_size);
     if (!m) return false;
     memset(m, 0, code_size);
-    efi_ia64_ivt(efi_mem(e, r->ivt, 0x8000));
+    efi_ia64_ivt(efi_mem(e, r->ivt, 0x8000), e->p.ram_size);
     for (unsigned s = 0; s < EFI_SVC_COUNT; s++)
         efi_ia64_thunk(efi_mem(e, r->code + (uint64_t)s * EFI_THUNK_SIZE, EFI_THUNK_SIZE), s);
     r->start_image = r->code + (uint64_t)EFI_SVC_COUNT * EFI_THUNK_SIZE;
@@ -1037,12 +1107,20 @@ bool efi_run_init(GemuEfi *e) {
     at += efi_ia64_launch_routine(efi_mem(e, at, 0x70), at);
     r->ret_stub = at;
     at += efi_ia64_ret_stub(efi_mem(e, at, 0x10));
-    uint64_t pal = 0, sal = 0;
+    uint64_t pal = 0, sal = 0, fpswa = 0;
     if (e->p.pal_break && e->p.sal_break) {
-        pal = at;
-        at += efi_ia64_pal_stub(efi_mem(e, at, 0x10), e->p.pal_break);
+        /* PAL_PROC in a PAL code region of its own: the OS maps it. */
+        pal = efi_alloc_pages(e, EFI_ALLOC_ANY, EfiPalCode, 2, 0);
+        if (!pal || !efi_mem(e, pal, 0x2000)) return false;
+        memset(efi_mem(e, pal, 0x2000), 0, 0x2000);
+        efi_ia64_pal_stub(efi_mem(e, pal, 0x10), e->p.pal_break);
+        if (e->p.code_written) e->p.code_written(e->p.ud, pal, 0x2000);
         sal = at;
         at += efi_ia64_sal_stub(efi_mem(e, at, 0x10), e->p.sal_break);
+    }
+    if (e->p.fpswa_break) {                     /* same shape: break.m, br.ret */
+        fpswa = at;
+        at += efi_ia64_sal_stub(efi_mem(e, at, 0x10), e->p.fpswa_break);
     }
     if (at > code + code_size) return false;
     if (e->p.code_written) e->p.code_written(e->p.ud, code, code_size);
@@ -1095,6 +1173,18 @@ bool efi_run_init(GemuEfi *e) {
     r->conin_handle = r->conout_handle = efi_new_handle(e);
     efi_install(e, r->conin_handle, efi_guid_text_in, r->conin);
     efi_install(e, r->conout_handle, efi_guid_text_out, r->conout);
+    if (fpswa) {
+        /* FPSWA: { revision 1.0, reserved, the entry's descriptor }, in
+         * runtime data with the descriptor after it (the OS keeps both),
+         * on a handle of its own as the loader finds it by protocol. */
+        uint64_t iface = r->fpswa = r->systab + 0x300, h = efi_new_handle(e);
+        efi_wr(e, iface, 0x00010000, 4);
+        efi_wr(e, iface + 4, 0, 4);
+        efi_wr(e, iface + 8, iface + 16, 8);
+        efi_wr(e, iface + 16, fpswa, 8);
+        efi_wr(e, iface + 24, 0, 8);
+        if (!h || !efi_install(e, h, guid_fpswa, iface)) return false;
+    }
     /* The console as it is: mode 2, the whole screen (mode 0 is 80x25). */
     r->con_visible = 0;
     r->con_mode = 2;
@@ -1107,7 +1197,7 @@ bool efi_run_init(GemuEfi *e) {
     efi_wr(e, st + 8, 0x0001000A, 4);                           /* EFI 1.10 */
     efi_wr(e, st + 12, 120, 4);
     efi_wr(e, st + 24, r->vendor, 8);
-    efi_wr(e, st + 32, 0x00020000, 4);                          /* GEMU EFI 0.2 */
+    efi_wr(e, st + 32, 0x00030000, 4);                          /* GEMU EFI 0.3 */
     efi_wr(e, st + 40, r->conin_handle, 8);
     efi_wr(e, st + 48, r->conin, 8);
     efi_wr(e, st + 56, r->conout_handle, 8);
@@ -1128,6 +1218,11 @@ bool efi_run_init(GemuEfi *e) {
     r->bsp = bsp;
 
     if (pal && !sal_table(e, pal, sal)) return false;
+    /* The machine described: ACPI (2.0, and 1.0's pointer to it), SMBIOS. */
+    uint64_t rsdp = efi_acpi_build(e), smbios = rsdp ? efi_smbios_build(e) : 0;
+    if (rsdp && (!config_add(e, guid_acpi20, rsdp) || !config_add(e, guid_acpi10, rsdp)))
+        return false;
+    if (smbios && !config_add(e, guid_smbios, smbios)) return false;
     efi_scan_devices(e);
     efi_disk_init(e);
     static const char lang[] = "eng";
@@ -1164,7 +1259,11 @@ bool gemu_efi_call(GemuEfi *e, uint64_t imm) {
     c.sp = reg(e, 12);
     c.is_retry = reg(e, 9) == EFI_RETRY;
     c.status = EFI_UNSUPPORTED;
+    /* The OS's runtime calls pass its pointers, virtual once it has turned
+     * translation on. */
+    e->xlate = e->st.run.exited && id >= EFI_SVC_GetTime && id < EFI_SVC_GetTime + 11;
     service_fns[id](e, &c);
+    e->xlate = false;
     static int trace = -1;
     if (trace < 0) trace = getenv("GEMU_EFI_TRACE") != NULL;
     if (trace && !(c.retry || c.is_retry))

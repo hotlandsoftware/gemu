@@ -61,6 +61,42 @@ typedef struct {
 /* break.m GEMU_EFI_BREAK: the firmware's services, the service in r2. */
 #define GEMU_EFI_BREAK UINT64_C(0x100010)
 
+/* Address space that isn't RAM, for the memory map an OS loader gets. */
+typedef enum {
+    GEMU_EFI_REGION_RESERVED,   /* RAM the OS must leave alone (low memory) */
+    GEMU_EFI_REGION_MMIO,       /* device registers */
+    GEMU_EFI_REGION_MMIO_RUNTIME, /* ... that the runtime services use too */
+    GEMU_EFI_REGION_IO_PORTS,   /* the memory-mapped I/O port space */
+} GemuEfiRegionKind;
+
+typedef struct {
+    uint64_t base, size;
+    GemuEfiRegionKind kind;
+} GemuEfiRegion;
+
+/* The machine's hardware, as the OS is told of it: the memory map's other
+ * regions, and the ACPI and SMBIOS tables.  A zero means "none". */
+#define GEMU_EFI_MAX_REGIONS 16
+typedef struct {
+    GemuEfiRegion region[GEMU_EFI_MAX_REGIONS];
+    unsigned n_region;
+    unsigned cpus;              /* processor objects (1 enabled: the boot CPU) */
+    uint64_t local_sapic;       /* the processors' interrupt block */
+    uint64_t io_sapic;          /* one I/O SAPIC, its interrupts from GSI 0 */
+    uint16_t acpi_pm_port;      /* PM1 event (+4 control, +8 timer, +0xC reset) */
+    uint8_t  sci_irq;
+    uint8_t  reset_value;       /* written to acpi_pm_port + 0xC to reset */
+    uint64_t pci_ecam;          /* bus 0's configuration space; buses 0-255 */
+    uint64_t pci_io_size;       /* the root bridge's I/O ports, from 0 */
+    uint64_t pci_mem_base, pci_mem_size;
+    unsigned pci_slots;         /* routed devices 0..slots-1: INTA-D of device */
+    unsigned pci_gsi;           /*   d go to GSI pci_gsi + (d + pin) % 4 */
+    bool     ps2;               /* an 8042: ports 60/64, IRQs 1 and 12 */
+    uint64_t uart;              /* a memory-mapped 16550 */
+    uint8_t  uart_irq;
+    const char *vendor, *product;   /* SMBIOS: "GEMU", "generic-ia64" */
+} GemuEfiHardware;
+
 /* What the machine provides.  Callbacks get `ud`; any may be NULL (the
  * firmware then does without: no screen, no devices, ...). */
 typedef struct {
@@ -105,10 +141,25 @@ typedef struct {
     /* Code was written to guest RAM [addr, addr+len): drop what the
      * processor cached of it.  May be NULL. */
     void      (*code_written)(void *ud, uint64_t addr, uint64_t len);
+    /* The OS called ExitBootServices: the console is its now, so the
+     * machine puts the display back the way the OS expects to find it
+     * (plain VGA rather than the firmware's framebuffer).  May be NULL. */
+    void      (*exit_boot)(void *ud);
+    /* The physical address a data access to `va` reaches now (the
+     * processor's translation as it stands, physical if that is off),
+     * without faulting it; false if it isn't mapped.  For the runtime
+     * services, which the OS calls with its own virtual pointers.  NULL:
+     * pointers are taken as physical. */
+    bool      (*translate)(void *ud, uint64_t va, uint64_t *pa);
     /* PAL and SAL: the break.m immediates the machine answers as PAL_PROC
      * (static calls, returning with br b0) and SAL_PROC (br.ret), for the
      * SAL system table's entry points; 0 if it has none. */
     uint64_t  pal_break, sal_break;
+    /* The break.m immediate the processor answers as the floating-point
+     * software assist (FPSWA, the OS's handler for FP faults it can't
+     * finish), called with br.ret; 0: no FPSWA protocol. */
+    uint64_t  fpswa_break;
+    GemuEfiHardware hw;
 } GemuEfiPlatform;
 
 /* QEMU's -boot, parsed by the machine. */

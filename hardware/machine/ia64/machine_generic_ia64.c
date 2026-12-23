@@ -1972,6 +1972,17 @@ static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t
     return gemu_drive_read(d, lba * bs, buf, (size_t)(count * bs));
 }
 
+/* The OS took the console: off with the firmware's DISPI framebuffer, so
+ * the standard VGA (which the OS's boot video programs itself) shows. */
+static void generic_efi_exit_boot(void *ud) {
+    Ia64GenericState *s = ud;
+    generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE, 0);
+}
+
+static bool generic_efi_translate(void *ud, uint64_t va, uint64_t *pa) {
+    return merced_probe_data_pa(((Ia64GenericState *)ud)->cpu, va, pa);
+}
+
 static void generic_efi_reset(void *ud) {
     ((Ia64GenericState *)ud)->reset_requested = true;
 }
@@ -1995,8 +2006,39 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
         .device_write = generic_efi_device_write,
         .cpu_start = generic_efi_cpu_start, .cpu_get = generic_efi_cpu_get,
         .cpu_set = generic_efi_cpu_set, .code_written = generic_efi_code_written,
+        .exit_boot = generic_efi_exit_boot, .translate = generic_efi_translate,
         .pal_break = UINT64_C(0x100000),        /* Merced's own PAL (pal_dispatch) */
         .sal_break = UINT64_C(0x100005),        /* generic_firmware_call */
+        .fpswa_break = UINT64_C(0x100001),      /* the core's FPSWA (merced.c) */
+        /* The ia64-vpc layout, as qemu-system-ia64's firmware describes it
+         * to Windows: low memory kept (the x86 emulator's vectors, the VBE
+         * stub at C0000), the device windows, the 8042, COM1's MMIO alias. */
+        .hw = {
+            .region = {
+                { 0, 0xA0000, GEMU_EFI_REGION_RESERVED },
+                { 0xA0000, 0x20000, GEMU_EFI_REGION_MMIO },
+                { GENERIC_IOSAPIC_BASE, GENERIC_IOSAPIC_SIZE, GEMU_EFI_REGION_MMIO },
+                { GENERIC_VGA_IO_BASE, 0x11000000, GEMU_EFI_REGION_MMIO }, /* to D0FFFFFF */
+                { 0xFEE00000, 0x200000, GEMU_EFI_REGION_MMIO },           /* local SAPIC */
+                { GENERIC_QEMU_PCI_ECAM_BASE, GENERIC_QEMU_PCI_ECAM_SIZE,
+                  GEMU_EFI_REGION_MMIO_RUNTIME },
+                { GENERIC_QEMU_UART_BASE, GENERIC_QEMU_UART_SIZE, GEMU_EFI_REGION_MMIO },
+                { GENERIC_LEGACY_IO_BASE, GENERIC_LEGACY_IO_SPARSE_SIZE,
+                  GEMU_EFI_REGION_IO_PORTS },
+            },
+            .n_region = 8,
+            .cpus = 4,
+            .local_sapic = 0xFEE00000,
+            .io_sapic = GENERIC_IOSAPIC_BASE,
+            .acpi_pm_port = 0x2000, .sci_irq = 9, .reset_value = 1,
+            .pci_ecam = GENERIC_QEMU_PCI_ECAM_BASE,
+            .pci_io_size = 0x1000000,
+            .pci_mem_base = 0xC1000000, .pci_mem_size = 0x10000000,
+            .pci_slots = 7, .pci_gsi = GENERIC_LSI_GSI,
+            .ps2 = true,
+            .uart = GENERIC_QEMU_UART_BASE, .uart_irq = 4,
+            .vendor = "GEMU", .product = "generic-ia64",
+        },
     };
     GemuEfiBootOptions b = {
         .menu = s->boot_menu_given ? s->boot_menu : -1,
@@ -2007,6 +2049,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
     snprintf(b.order, sizeof b.order, "%s", s->boot_order);
     snprintf(b.once, sizeof b.once, "%s", s->boot_once);
     if (!(s->efi = gemu_efi_create(&p, &b))) return false;
+    s->serial_enabled = true;           /* COM1 is described: as with QEMU's firmware */
     generic_vpc_setup(s);
     s->rom_loaded = true;
     snprintf(s->rom_file, sizeof s->rom_file, "(built-in GEMU EFI)");

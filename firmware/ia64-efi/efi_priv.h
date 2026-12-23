@@ -3,7 +3,7 @@
 #include "gemu_efi.h"
 #include <stdarg.h>
 
-#define EFI_VERSION "0.2"
+#define EFI_VERSION "0.3"
 
 #define EFI_COLS (GEMU_EFI_SCREEN_W / 8)        /* the 8x16 font: 100 x 37 */
 #define EFI_ROWS (GEMU_EFI_SCREEN_H / 16)
@@ -61,6 +61,7 @@ typedef enum {
 #define EFI_MAX_BLK     32
 #define EFI_MAX_FILES   48
 #define EFI_MAX_CONFIG  16
+#define EFI_MAX_VMAP    16      /* runtime regions SetVirtualAddressMap maps */
 #define EFI_MAX_STARTS  8
 #define EFI_VAR_STORE   32768
 #define EFI_KEY_QUEUE   32
@@ -135,6 +136,7 @@ typedef struct {
     uint64_t handles, events, files, blks, vendor, launch, start_image, ret_stub, ivt;
     uint64_t stack_top, bsp, pool, pool_left, pool_type, sal_table;
     uint64_t conin_handle, conout_handle;
+    uint64_t fpswa;             /* the FPSWA interface; 0: none */
     EfiMapEntry map[EFI_MAX_MAP];
     uint8_t  handle_live[EFI_MAX_HANDLES];
     EfiProto protos[EFI_MAX_PROTOS];
@@ -143,6 +145,11 @@ typedef struct {
     EfiBlk   blk[EFI_MAX_BLK];
     EfiFile  file[EFI_MAX_FILES];
     EfiStart starts[EFI_MAX_STARTS];
+    /* SetVirtualAddressMap: where the OS put the runtime regions */
+    uint8_t  virtual_mode;      /* it was called (once only) */
+    uint8_t  n_vmap;
+    uint8_t  pad_vmap[6];
+    struct { uint64_t pa, va, size; } vmap[EFI_MAX_VMAP];
     uint8_t  vars[EFI_VAR_STORE];
 } EfiRun;
 
@@ -169,7 +176,7 @@ typedef struct {
     uint8_t  pad2[2];
     EfiRun   run;
 } EfiState;
-#define EFI_STATE_MAGIC 0x32494645u             /* "EFI2" */
+#define EFI_STATE_MAGIC 0x33494645u             /* "EFI3" */
 
 struct GemuEfi {
     GemuEfiPlatform    p;
@@ -179,6 +186,8 @@ struct GemuEfi {
     uint32_t *fb;
     unsigned  stride;
     uint64_t  last_ns;          /* the clock at the last poll; 0 = not yet */
+    bool      xlate;            /* in a runtime call from the OS: guest
+                                 * pointers are virtual (p.translate) */
     unsigned  n_dev;
     GemuEfiDevice dev[EFI_MAX_DEVICES];
     unsigned  dev_index[EFI_MAX_DEVICES];   /* the platform's number for each */
@@ -211,6 +220,11 @@ void efi_enter_menu(GemuEfi *e, bool countdown);
 /* The image the boot manager started returned (status) or failed: its
  * messages, then a key for the menu. */
 void efi_import_options(GemuEfi *e);
+
+/* efi_acpi.c: the ACPI tables (their RSDP) and SMBIOS (its entry point),
+ * from the platform's hardware; 0 if there's none or no room. */
+uint64_t efi_acpi_build(GemuEfi *e);
+uint64_t efi_smbios_build(GemuEfi *e);
 void efi_boot_ended(GemuEfi *e, const char *why);
 /* Start the image at `path` on blk k with these load options: true if the
  * processor now runs it. */
@@ -328,7 +342,7 @@ unsigned efi_ia64_launch_routine(uint8_t *at, uint64_t addr);
 unsigned efi_ia64_ret_stub(uint8_t *at);
 unsigned efi_ia64_pal_stub(uint8_t *at, uint64_t imm);
 unsigned efi_ia64_sal_stub(uint8_t *at, uint64_t imm);
-void     efi_ia64_ivt(uint8_t *at);             /* 32 KB */
+void     efi_ia64_ivt(uint8_t *at, uint64_t ram_top);    /* 32 KB */
 /* A movl's 64-bit immediate in a bundle (PE IA64_IMM64 relocations). */
 uint64_t efi_ia64_movl_get(const uint8_t *bundle);
 void     efi_ia64_movl_set(uint8_t *bundle, uint64_t v);

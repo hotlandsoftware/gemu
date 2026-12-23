@@ -24,6 +24,7 @@ enum {
     T_M_MI_S = 0x0B,            /* M ; MI ;; */
     T_MIB_S = 0x11,             /* MIB ;; */
     T_MBB_S = 0x13,             /* MBB ;; */
+    T_MLX_S = 0x05,             /* MLX ;; */
 };
 
 static const uint64_t NOP_M = UINT64_C(1) << 27;       /* M48: x4 = 1 */
@@ -65,6 +66,32 @@ static uint64_t i_br_cond(unsigned qp, int64_t bundles) {
     uint64_t d = (uint64_t)bundles;
     return F(4, 37, 4) | F(d >> 20, 36, 1) | F(d, 13, 20) | F(qp, 0, 6);
 }
+
+/* For the TLB-miss handler: */
+static uint64_t i_mov_from_cr(unsigned r1, unsigned cr) {           /* M33 */
+    return F(1, 37, 4) | F(0x24, 27, 6) | F(cr, 20, 7) | F(r1, 6, 7);
+}
+static uint64_t i_mov_to_cr(unsigned cr, unsigned r2) {             /* M32 */
+    return F(1, 37, 4) | F(0x2C, 27, 6) | F(cr, 20, 7) | F(r2, 13, 7);
+}
+static uint64_t i_itc(bool data, unsigned r2) {                     /* M41 */
+    return F(1, 37, 4) | F(data ? 0x2E : 0x2F, 27, 6) | F(r2, 13, 7);
+}
+static uint64_t i_extr_u(unsigned r1, unsigned r3, unsigned pos, unsigned len) {  /* I11 */
+    return F(5, 37, 4) | F(1, 34, 2) | F(len - 1, 27, 6) | F(r3, 20, 7) | F(pos, 14, 6) |
+           F(r1, 6, 7);
+}
+static uint64_t i_logic(unsigned x2b, unsigned r1, unsigned r2, unsigned r3) {  /* A1 */
+    return F(8, 37, 4) | F(3, 29, 4) | F(x2b, 27, 2) | F(r3, 20, 7) | F(r2, 13, 7) |
+           F(r1, 6, 7);
+}
+static uint64_t i_cmp_ltu(unsigned p1, unsigned p2, unsigned r2, unsigned r3) {  /* A6 */
+    return F(0xD, 37, 4) | F(p2, 27, 6) | F(r3, 20, 7) | F(r2, 13, 7) | F(p1, 6, 6);
+}
+static uint64_t i_rfi(void) { return F(0x08, 27, 6); }               /* B8 */
+static uint64_t qp(unsigned p, uint64_t insn) { return insn | F(p, 0, 6); }
+#define CR_ITIR 21
+#define CR_IFA  20
 
 #define AR_PFS 64
 
@@ -140,15 +167,48 @@ unsigned efi_ia64_ret_stub(uint8_t *at) {
     return 0x10;
 }
 
+static void put_movl(uint8_t *at, unsigned r1, uint64_t v) {          /* X2 */
+    put(at, T_MLX_S, NOP_M, 0, F(6, 37, 4) | F(r1, 6, 7));
+    efi_ia64_movl_set(at, v);
+}
+
+/* Alternate instruction / data TLB miss in region 0: an identity 4 MB
+ * page - write-back below ram_top, uncached above (devices) - as OS
+ * loaders expect of the firmware when they turn translation on but still
+ * use physical pointers (Windows' ia64ldr does).  Other regions go to the
+ * firmware's report.  Uses the bank-0 registers r16-r21 and p6-p9. */
+static void put_alt_tlb(uint8_t *at, bool data, uint64_t ram_top, unsigned report_bundle) {
+    put(at + 0x00, T_MII_S, i_mov_from_cr(16, CR_IFA), NOP_I, NOP_I);
+    put(at + 0x10, T_MII_S, NOP_M, i_extr_u(17, 16, 61, 3), NOP_I);
+    put(at + 0x20, T_MII_S, i_cmp_eq(7, 6, 0, 17), NOP_I, NOP_I);  /* p6: not region 0 */
+    put_movl(at + 0x30, 18, UINT64_C(0x0003FFFFFFC00000));      /* PPN of a 4 MB page */
+    put_movl(at + 0x40, 19, ram_top);
+    put(at + 0x50, T_MIB_S, i_logic(0, 18, 16, 18), NOP_I,
+        qp(6, i_br_cond(0, (int64_t)report_bundle - 5)));
+    put(at + 0x60, T_MII_S, i_cmp_ltu(8, 9, 18, 19), NOP_I, NOP_I);
+    put(at + 0x70, T_MII_S, qp(8, i_adds(20, 0x661, 0)),          /* P, WB, A, D, RWX */
+        qp(9, i_adds(20, 0x671, 0)), i_adds(21, 22 << 2, 0));     /* UC; itir: 4 MB */
+    put(at + 0x80, T_MII_S, i_logic(2, 18, 18, 20), NOP_I, NOP_I);
+    put(at + 0x90, T_MII_S, i_mov_to_cr(CR_ITIR, 21), NOP_I, NOP_I);
+    put(at + 0xA0, T_MII_S, i_itc(data, 18), NOP_I, NOP_I);
+    put(at + 0xB0, T_MIB_S, NOP_M, NOP_I, i_rfi());
+}
+
 /* The interruption vector table (32 KB, 32 KB aligned): 20 vectors of 0x400
- * bytes, then 48 of 0x100; each tells the firmware which one it was. */
-void efi_ia64_ivt(uint8_t *at) {
+ * bytes, then 48 of 0x100; each tells the firmware which one it was - but
+ * the alternate TLB misses (3, 4) first map region 0 one-to-one. */
+void efi_ia64_ivt(uint8_t *at, uint64_t ram_top) {
     memset(at, 0, 0x8000);
     for (unsigned v = 0; v < 68; v++) {
         uint8_t *p = at + (v < 20 ? v * 0x400u : 0x5000u + (v - 20) * 0x100u);
-        put(p, T_M_MI_S, i_adds(2, EFI_ROUTINE_VECTOR + v, 0), i_break_m(GEMU_EFI_BREAK),
-            NOP_I);
-        put_spin(p + 16);
+        unsigned report = 0;
+        if (v == 3 || v == 4) {
+            report = 12;
+            put_alt_tlb(p, v == 4, ram_top, report);
+        }
+        put(p + 16 * report, T_M_MI_S, i_adds(2, EFI_ROUTINE_VECTOR + v, 0),
+            i_break_m(GEMU_EFI_BREAK), NOP_I);
+        put_spin(p + 16 * report + 16);
     }
 }
 

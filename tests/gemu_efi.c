@@ -304,7 +304,7 @@ static void test_boot_options(void) {
 static void test_shell(void) {
     start(NULL);
     tap(K_ENTER);
-    CHECK(find("GEMU EFI Shell version 0.2") == 0);
+    CHECK(find("GEMU EFI Shell version 0.3") == 0);
     CHECK(has("Device mapping table"));
     CHECK(has("blk0 : Hard Drive SCSI disk (ID 0), 64 MB"));
     CHECK(has("blk1 : CD-ROM     SCSI CD-ROM (ID 2), no medium"));
@@ -312,7 +312,7 @@ static void test_shell(void) {
     run_ms(10000);
     CHECK(!has("Booting from"));                            /* no countdown here */
     type("ver\r");
-    CHECK(has("GEMU EFI version 0.2 on test-machine, Itanium (Merced)"));
+    CHECK(has("GEMU EFI version 0.3 on test-machine, Itanium (Merced)"));
     type("foo bar\r");
     CHECK(has("'foo' is not a command. Type help for the list."));
     type("verx");
@@ -643,7 +643,7 @@ static void test_boot(void) {
         found |= type == EfiLoaderData && base <= sc && sc + 0x4000 <= last_end;
         if (base == IMAGE_BASE) CHECK(type == EfiLoaderCode && pages == 2);
     }
-    CHECK(found && covered == 0xA0000 - 0x1000 + RAM_SIZE - 0x100000);
+    CHECK(found && covered == 0xA0000 - 0x2000 + RAM_SIZE - 0x100000);
     CHECK(SVC(AllocatePool, EfiLoaderData, 100, sc + 8, 0, 0) == EFI_SUCCESS);
     uint64_t pool = m64(sc + 8);
     CHECK(pool && pool + 100 <= RAM_SIZE);
@@ -722,6 +722,123 @@ static void test_boot(void) {
     disk = NULL;
 }
 
+/* ── Handing the machine to an OS ─────────────────────────────────────── */
+
+/* The OS's view after SetVirtualAddressMap: everything at VOFF + pa. */
+#define VOFF UINT64_C(0xE000000080000000)
+static bool fake_translate(void *ud, uint64_t va, uint64_t *pa) {
+    (void)ud;
+    if (va < VOFF || va - VOFF >= RAM_SIZE) return false;
+    *pa = va - VOFF;
+    return true;
+}
+static unsigned exit_boots;
+static void fake_exit_boot(void *ud) { (void)ud; exit_boots++; }
+
+static uint8_t sum8(uint64_t a, unsigned n) {
+    uint8_t s = 0;
+    while (n--) s += ram[a++];
+    return s;
+}
+static uint64_t config_find(uint64_t st, uint32_t d1) {
+    for (uint64_t i = 0, n = m64(st + 104), t = m64(st + 112); i < n; i++)
+        if (rd_le(ram + t + 24 * i, 4) == d1) return m64(t + 24 * i + 16);
+    return 0;
+}
+static bool table_crc_ok(uint64_t t) {
+    uint32_t len = (uint32_t)rd_le(ram + t + 12, 4), crc = (uint32_t)rd_le(ram + t + 16, 4);
+    le(ram + t + 16, 0, 4);
+    bool ok = efi_crc32(ram + t, len, 0) == crc;
+    le(ram + t + 16, crc, 4);
+    return ok;
+}
+
+static void test_os_handover(void) {
+    GemuEfiPlatform p = boot_platform;
+    p.fpswa_break = 0x100001;
+    p.translate = fake_translate;
+    p.exit_boot = fake_exit_boot;
+    p.hw = (GemuEfiHardware){
+        .region = { { 0x0, 0xA0000, GEMU_EFI_REGION_RESERVED },
+                    { 0xFEE00000, 0x200000, GEMU_EFI_REGION_MMIO },
+                    { 0x7FF0000000, 0x10000000, GEMU_EFI_REGION_MMIO_RUNTIME } },
+        .n_region = 3, .cpus = 2, .local_sapic = 0xFEE00000, .io_sapic = 0x80110000,
+        .acpi_pm_port = 0x2000, .sci_irq = 9, .reset_value = 1,
+        .pci_ecam = 0x7FF0000000, .pci_io_size = 0x1000000,
+        .pci_mem_base = 0xC1000000, .pci_mem_size = 0x10000000, .pci_slots = 7, .pci_gsi = 16,
+        .ps2 = true, .vendor = "GEMU", .product = "test-machine",
+    };
+    memset(ram, 0, RAM_SIZE);
+    make_disk();
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+    CHECK(gemu_efi_cpu_runs(efi));
+    svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+    uint64_t image = regs[2];
+    regs[33] = regs[34] = 0;
+    svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+    uint64_t st = regs[3], rt = m64(st + 88);
+
+    /* ACPI 2.0: the RSDP (both checksums), its XSDT, the FADT and MADT. */
+    uint64_t rsdp = config_find(st, 0x8868E871);
+    CHECK(rsdp && rsdp == config_find(st, 0xEB9D2D30) && config_find(st, 0xEB9D2D31));
+    CHECK(!memcmp(ram + rsdp, "RSD PTR ", 8) && !sum8(rsdp, 20) && !sum8(rsdp, 36));
+    uint64_t xsdt = m64(rsdp + 24);
+    CHECK(!memcmp(ram + xsdt, "XSDT", 4) && !sum8(xsdt, (unsigned)rd_le(ram + xsdt + 4, 4)));
+    bool facp = false, apic = false;
+    for (uint64_t e = xsdt + 36; e < xsdt + rd_le(ram + xsdt + 4, 4); e += 8) {
+        uint64_t t = m64(e);
+        CHECK(!sum8(t, (unsigned)rd_le(ram + t + 4, 4)));
+        facp |= !memcmp(ram + t, "FACP", 4);
+        apic |= !memcmp(ram + t, "APIC", 4);
+    }
+    CHECK(facp && apic);
+
+    /* FPSWA: revision 1.0 and a descriptor whose entry is the break stub. */
+    static const uint8_t fpswa_d4[8] = { 0x9a, 0x29, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d };
+    uint64_t sc = 0x200000, guid = sc + 0x100;
+    put_guid(guid, 0xc41b6531, 0x97b9, 0x11d3, fpswa_d4);
+    le(ram + sc, 64, 8);
+    CHECK(SVC(LocateHandle, 2, guid, 0, sc, sc + 0x40) == EFI_SUCCESS && m64(sc) == 8);
+    CHECK(SVC(HandleProtocol, m64(sc + 0x40), guid, sc + 8, 0, 0) == EFI_SUCCESS);
+    uint64_t fpswa = m64(sc + 8), fpswa_entry = m64(m64(fpswa + 8));
+    CHECK(rd_le(ram + fpswa, 4) == 0x10000 && fpswa_entry && !(fpswa_entry & 15));
+
+    /* ExitBootServices with the map's key; the machine hears of it. */
+    le(ram + sc, 0x3000, 8);
+    CHECK(SVC(GetMemoryMap, sc, sc + 0x1000, sc + 8, sc + 16, sc + 24) == EFI_SUCCESS);
+    uint64_t key = m64(sc + 8), dsz = m64(sc + 16), msize = m64(sc);
+    CHECK(SVC(ExitBootServices, image, key + 1, 0, 0, 0) == EFI_INVALID_PARAMETER && !exit_boots);
+    CHECK(SVC(ExitBootServices, image, key, 0, 0, 0) == EFI_SUCCESS && exit_boots == 1);
+
+    /* SetVirtualAddressMap: the runtime regions at VOFF + pa; the call
+     * itself comes with the OS's (virtual) pointer to the map. */
+    unsigned runtime = 0;
+    for (uint64_t d = sc + 0x1000; d < sc + 0x1000 + msize; d += dsz)
+        if (m64(d + 32) >> 63) { le(ram + d + 16, m64(d + 8) + VOFF, 8); runtime++; }
+    CHECK(runtime >= 3);
+    uint64_t gettime_desc = m64(rt + 24), gettime_entry = m64(gettime_desc);
+    CHECK(SVC(SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0) == EFI_SUCCESS);
+    CHECK(SVC(SetVirtualAddressMap, msize, dsz, 1, VOFF + sc + 0x1000, 0) == EFI_UNSUPPORTED);
+    CHECK(m64(st + 88) == VOFF + rt && m64(rt + 24) == VOFF + gettime_desc);
+    CHECK(m64(gettime_desc) == VOFF + gettime_entry && m64(m64(fpswa + 8) - VOFF) == VOFF + fpswa_entry);
+    CHECK(table_crc_ok(st) && table_crc_ok(rt));
+
+    /* The OS's runtime calls: its pointers are virtual. */
+    CHECK(SVC(GetTime, VOFF + sc + 0x100, 0, 0, 0, 0) == EFI_SUCCESS);
+    CHECK(rd_le(ram + sc + 0x100, 2) == 2001 && ram[sc + 0x102] == 6);
+    CHECK(SVC(GetTime, sc + 0x100, 0, 0, 0, 0) == EFI_INVALID_PARAMETER);   /* unmapped */
+    uint64_t ptr = sc + 0x200;
+    le(ram + ptr, gettime_entry, 8);
+    CHECK(SVC(ConvertPointer, 0, VOFF + ptr, 0, 0, 0) == EFI_SUCCESS && m64(ptr) == VOFF + gettime_entry);
+    free(disk);
+    disk = NULL;
+}
+
 int main(void) {
     test_menu();
     test_countdown();
@@ -733,6 +850,7 @@ int main(void) {
     test_clock();
     test_state();
     test_boot();
+    test_os_handover();
     gemu_efi_destroy(efi);
     efi = NULL;
     printf("gemu_efi: %u checks passed\n", checks);

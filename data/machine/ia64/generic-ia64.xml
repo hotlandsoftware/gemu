@@ -14,7 +14,7 @@
     <part name="lsi" type="lsi53c895a" optional="yes"/>
     <part name="kbc" type="generic-8042"/>
     <part name="keyboard" type="ps2-keyboard"/>
-    <part name="mouse" type="ps2-mouse"/>
+    <part name="mouse" type="ps2-mouse" optional="yes"/>
     <part name="lan" type="e100" optional="yes"/>
     <part name="audio" type="pci-audio" optional="yes"/>
 </machine>

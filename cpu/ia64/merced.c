@@ -6905,6 +6905,13 @@ bool merced_ia32_read(Merced *m, uint64_t va, unsigned size,
 
 /* An instruction fetch's translation, then plain physical fetches: the IA-32
  * decoder translates each page once per instruction (merced_ia32.c fetch()). */
+/* Where a data access to va goes now (PSR.dt, the TLBs, the VHPT), probed
+ * the way the debug helpers do: a miss is reported, never delivered. */
+bool merced_probe_data_pa(Merced *m, uint64_t va, uint64_t *pa) {
+    MercedStatus st;
+    return va_translate(m, va, false, true, 0, pa, &st);
+}
+
 bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa) {
     MercedStatus st;
     return va_translate(m, va, true, false, ISR_X, pa, &st);

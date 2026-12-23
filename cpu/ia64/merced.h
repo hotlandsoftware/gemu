@@ -453,6 +453,9 @@ MercedStatus merced_ia32_step(Merced *m);
 /* Print (to stderr) which NT PE image and export a guest VA lies in. */
 void merced_nt_identify(Merced *m, uint64_t va);
 bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa);
+/* The physical address a data access to va reaches now, without faulting
+ * the guest: false if the translation isn't there. */
+bool merced_probe_data_pa(Merced *m, uint64_t va, uint64_t *pa);
 uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size);
 /* The host bytes of the RAM page holding pa when the machine maps it
  * directly (merced_set_direct_ram()), else NULL: fetch from them instead. */
