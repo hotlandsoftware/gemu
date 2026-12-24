@@ -308,6 +308,15 @@ void jit_sari(JitBackend *b, JitReg d, JitReg a, unsigned n) {
     if (n) x64_sar_ri(&b->buf, R(d), (uint8_t)n);
 }
 
+/* shl/shr/sar r64, cl: the count is JIT_T1 (RCX) */
+static void x64_shift_cl(JitBackend *b, unsigned ext, JitReg d, JitReg a) {
+    jit_mov(b, d, a);
+    x64_op_rr(&b->buf, 1, 0xD3, -1, (int)ext, R(d), false);
+}
+void jit_shlv(JitBackend *b, JitReg d, JitReg a) { x64_shift_cl(b, 4, d, a); }
+void jit_shrv(JitBackend *b, JitReg d, JitReg a) { x64_shift_cl(b, 5, d, a); }
+void jit_sarv(JitBackend *b, JitReg d, JitReg a) { x64_shift_cl(b, 7, d, a); }
+
 void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t imm) {
     x64_imul_rri(&b->buf, R(d), R(a), imm);
 }
@@ -476,6 +485,9 @@ void jit_opi(JitBackend *b, JitOp o, JitReg d, JitReg a, int64_t i)
 void jit_shli(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a; (void)n; NOHOST() }
 void jit_shri(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a; (void)n; NOHOST() }
 void jit_sari(JitBackend *b, JitReg d, JitReg a, unsigned n) { (void)d; (void)a; (void)n; NOHOST() }
+void jit_shlv(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
+void jit_shrv(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
+void jit_sarv(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }
 void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t i) { (void)d; (void)a; (void)i; NOHOST() }
 void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c) { (void)d; (void)a; (void)c; NOHOST() }
 void jit_not(JitBackend *b, JitReg d, JitReg a) { (void)d; (void)a; NOHOST() }

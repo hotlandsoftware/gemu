@@ -48,6 +48,7 @@ typedef struct Merced Merced;
 #define MERCED_N_ITR      64
 #define MERCED_N_DTR      64
 #define MERCED_N_TC       512  /* per side; amortize software VHPT refills */
+#define MERCED_TC_HASH_BITS 10 /* MercedTcIndex buckets */
 #define MERCED_TRACE_HISTORY 512
 /* Instruction history is opt-in because recording it in merced_step() costs
  * throughput on every guest slot.  MERCED_TRACE_HISTORY=1 enables the cheap
@@ -112,6 +113,21 @@ typedef struct {
     uint64_t itir, pte;         /* raw insert values, for debugging */
 } MercedTlbEntry;
 
+/* An exact index over one 512-entry TC table: valid entries chained by
+ * (region ID, page number, page size), plus the page sizes in use, so a
+ * lookup or an insert's overlap check probes a few buckets instead of
+ * scanning the table.  The CPU keeps it in step with every TC change it
+ * makes; code that writes m->itc / m->dtc directly must call
+ * merced_tlb_changed() before running the CPU again. */
+typedef struct {
+    uint16_t head[1u << MERCED_TC_HASH_BITS];  /* first slot + 1, 0 = none */
+    uint16_t next[MERCED_N_TC];                /* next slot + 1 in the chain */
+    uint16_t ps_count[64];
+    uint64_t ps_mask;                          /* page sizes in use */
+    uint8_t  ok;        /* 0: rebuild before use */
+    uint8_t  linear;    /* entries the index can't represent: scan instead */
+} MercedTcIndex;
+
 struct Merced {
     MercedBus bus;
 
@@ -173,6 +189,7 @@ struct Merced {
      * instead of returning stale data - no invalidation bookkeeping needed
      * anywhere a TR/TC entry gets inserted or purged. */
     uint32_t itr_hint, dtr_hint, itc_hint, dtc_hint;
+    MercedTcIndex itc_ix, dtc_ix;   /* exact TC lookup index: derived, not state */
     /* Count of TLB entries (across itr/dtr/itc/dtc combined) currently
      * carrying pending_purge=1. ptc.* marks entries pending; srlz.d/srlz.i/
      * rfi complete them. Purges are architecturally rare, but completion
@@ -217,6 +234,10 @@ struct Merced {
      * ALAT (populated only by advanced loads, architecturally rare) is
      * empty, which is the common case. */
     uint32_t alat_valid_mask;
+    /* Bit (pa >> 6) & 63 of each 64-byte line a valid entry covers, or a
+     * superset: a store to a line whose bit is clear can't hit the ALAT.
+     * Zero whenever alat_valid_mask is.  Derived, not state. */
+    uint64_t alat_lines;
     /* Interval-timer external interrupt: edge-latched when ar.itc crosses
      * cr.itm, delivered at the next instruction boundary if psr.i is set,
      * acknowledged (cleared) by a cr.ivr read. Real firmware relies on this
@@ -356,6 +377,8 @@ void    merced_destroy(Merced *m);
 void    merced_reset(Merced *m);
 /* Drop host-only decoded/translated code after restoring guest state. */
 void    merced_flush_translation_cache(Merced *m);
+/* After writing m->itc / m->dtc entries directly (tests, state load). */
+void    merced_tlb_changed(Merced *m);
 /* Select a machine-supplied ITC clock.  The default remains one tick per
  * interpreted slot for deterministic tests and standalone CPU users. */
 void    merced_set_external_itc(Merced *m, bool enabled);

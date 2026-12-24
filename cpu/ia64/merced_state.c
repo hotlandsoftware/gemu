@@ -142,6 +142,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
     ok &= GEMU_STATE_TABLE(d, "dtr", m->dtr, tlb_fields);
     ok &= GEMU_STATE_TABLE(d, "itc", m->itc, tlb_fields);
     ok &= GEMU_STATE_TABLE(d, "dtc", m->dtc, tlb_fields);
+    merced_tlb_changed(m);              /* the TC index is derived */
     M(itc_next);
     M(dtc_next);
     M(itr_hint);
@@ -159,6 +160,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
     M(bundle_cache_slots);
     ok &= GEMU_STATE_TABLE(d, "alat", m->alat, alat_fields);
     M(alat_valid_mask);
+    m->alat_lines = ~UINT64_C(0);       /* derived: exact again at the next store check */
     M(timer_pending);
     M(external_pending);
     M(ext_pending_count);

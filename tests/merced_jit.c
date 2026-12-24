@@ -105,7 +105,20 @@ static unsigned rpr(void) { return rn(64); }
 /* A-unit instruction (valid in M and I slots) */
 static uint64_t gen_alu(void) {
     unsigned qp = rqp();
-    switch (rn(12)) {
+    switch (rn(14)) {
+    case 12: {                                  /* A6 eq/ne and A7 parallel */
+        unsigned tb = rn(2), ta = tb ? rn(2) : 1;
+        unsigned r2 = tb && rn(4) ? 0 : rsrc();     /* A7 wants r0 */
+        return F(0xC + rn(3),37,4) | F(tb,36,1) | F(rn(2),34,2) | F(ta,33,1) |
+               F(rpr(),27,6) | F(rsrc(),20,7) | F(r2,13,7) | F(rn(2),12,1) |
+               F(rpr(),6,6) | F(qp,0,6);
+    }
+    case 13: {                                  /* A8 eq/ne parallel imm */
+        unsigned imm = rn(256);
+        return F(0xC + rn(3),37,4) | F(imm >> 7,36,1) | F(2 + rn(2),34,2) |
+               F(1,33,1) | F(rpr(),27,6) | F(rsrc(),20,7) | F(imm,13,7) |
+               F(rn(2),12,1) | F(rpr(),6,6) | F(qp,0,6);
+    }
     case 9:                                     /* A1 addp4 */
         return F(8,37,4) | F(2,29,4) | F(rsrc(),20,7) | F(rsrc(),13,7) |
                F(rdst(),6,7) | F(qp,0,6);
@@ -162,7 +175,23 @@ static uint64_t gen_alu(void) {
 /* I-unit-only instructions, including native bit fields and transfers. */
 static uint64_t gen_i(void) {
     unsigned qp = rqp();
-    switch (rn(12)) {
+    switch (rn(15)) {
+    case 12: {                                  /* mov pr = r2, mask17 */
+        unsigned mask = rn(1u << 17);
+        return F(3,33,3) | F(mask >> 16,36,1) | F(mask >> 8,24,8) |
+               F(rsrc(),13,7) | F(mask >> 1,6,7) | F(qp,0,6);
+    }
+    case 13: {                                  /* mov pr.rot = imm44 */
+        uint64_t imm = rnd();
+        return F(2,33,3) | F(imm >> 27,36,1) | F(imm,6,27) | F(qp,0,6);
+    }
+    case 14: {                                  /* shl, shr.u, shr (I7/I5) */
+        static const uint8_t x2bc[][2] = { {0,1}, {0,0}, {2,0} };
+        unsigned k = rn(3);
+        return F(7,37,4) | F(1,36,1) | F(1,33,1) | F(x2bc[k][1],30,2) |
+               F(x2bc[k][0],28,2) | F(rsrc(),20,7) | F(rsrc(),13,7) |
+               F(rdst(),6,7) | F(qp,0,6);
+    }
     case 10: {                                  /* chk.s.i r2, a few bundles on */
         unsigned imm = 1 + rn(4);
         return F(1,33,3) | F(imm >> 7,20,13) | F(rsrc(),13,7) | F(imm,6,7) |
@@ -221,9 +250,19 @@ static uint64_t gen_i(void) {
 static uint64_t gen_m(void) {
     unsigned qp = rqp();
     unsigned base = alat_mode ? 3 : 2 + rn(2);
-    unsigned pick = rn(19);
+    unsigned pick = rn(20);
     if (alat_mode && rn(2)) pick = 11 + rn(2);
     switch (pick) {
+    case 19: {                                  /* M16 cmpxchg, xchg, fetchadd */
+        static const uint8_t x6s[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+                                       0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+                                       0x12, 0x13, 0x16, 0x17 };
+        unsigned x6 = x6s[rn(16)];
+        /* x = 3 with x6 <= 3 are the M21 check loads */
+        return F(4,37,4) | F(x6,30,6) | F(rn(4),28,2) | F(1,27,1) |
+               F(base,20,7) | (x6 >= 0x12 ? F(rn(8),13,3) : F(rsrc(),13,7)) |
+               F(rdst(),6,7) | F(qp,0,6);
+    }
     case 18: {                                  /* mov r1 = cr3 / mov r1 = psr */
         static const unsigned crs[] = { 0, 1, 2, 8, 16, 17, 20, 21, 64, 66, 72, 65 };
         unsigned cr = crs[rn(rn(8) ? 11 : 12)];     /* cr.ivr now and then */
@@ -617,6 +656,9 @@ static void normalize(Merced *m) {
     m->bundle_cache_tmpl = 0;
     memset(m->bundle_cache_slots, 0, sizeof(m->bundle_cache_slots));
     m->itr_hint = m->dtr_hint = m->itc_hint = m->dtc_hint = 0;
+    m->alat_lines = 0;          /* a derived filter: either engine may tighten it */
+    memset(&m->itc_ix, 0, sizeof(m->itc_ix));   /* derived lookup index */
+    memset(&m->dtc_ix, 0, sizeof(m->dtc_ix));
     /* An FP register's tail padding isn't state: a register built in a
      * local and returned or copied by value (the FMA fast path) carries
      * whatever the host compiler left there - garbage with mingw on
@@ -999,6 +1041,7 @@ static int system_sync_cases(void) {
                 MercedTlbEntry *t = pending == 4 ? &m->dtc[0] : &m->itc[0];
                 t->valid = t->pending_purge = 1;
                 m->tlb_purge_pending = 1;
+                merced_tlb_changed(m);
             }
             uint64_t raw = (form == 2 ? F(0x30,27,6)
                                      : F(form == 0 ? 6 : 7,27,4) | F(1 << 14,6,21)) | 1;
@@ -1113,6 +1156,7 @@ static int purge_count_cases(void) {
             arrays[a][0].va_end = arrays[a][0].va_start + 0xFFF;
             m->tlb_purge_pending += arrays[a][0].pending_purge;
         }
+        merced_tlb_changed(m);
         m->ip = CODE_BASE;
         m->cr[20] = DATA_BASE + 0x8000; /* IFA: new, nonoverlapping mapping */
         m->cr[21] = 12 << 2;           /* ITIR */

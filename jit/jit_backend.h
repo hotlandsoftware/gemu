@@ -105,6 +105,10 @@ void jit_opi(JitBackend *b, JitOp op, JitReg d, JitReg a, int64_t imm);
 void jit_shli(JitBackend *b, JitReg d, JitReg a, unsigned n);
 void jit_shri(JitBackend *b, JitReg d, JitReg a, unsigned n);
 void jit_sari(JitBackend *b, JitReg d, JitReg a, unsigned n);
+/* d = a shifted by JIT_T1's low 6 bits (d must not be JIT_T1) */
+void jit_shlv(JitBackend *b, JitReg d, JitReg a);
+void jit_shrv(JitBackend *b, JitReg d, JitReg a);
+void jit_sarv(JitBackend *b, JitReg d, JitReg a);
 void jit_muli(JitBackend *b, JitReg d, JitReg a, int32_t imm);
 void jit_mul(JitBackend *b, JitReg d, JitReg a, JitReg c);     /* low 64 bits */
 void jit_not(JitBackend *b, JitReg d, JitReg a);

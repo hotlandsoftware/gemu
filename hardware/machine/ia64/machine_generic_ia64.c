@@ -6,6 +6,7 @@
 #include "vga_ibm_state.h"
 #include "serial/ins8250_state.h"
 #include "storage/ide_state.h"
+#include "gemu/dev/bench.h"
 #include "gemu/dev/device.h"
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/state.h"
@@ -90,6 +91,7 @@ struct Ia64GenericState {
 
     uint8_t  *ram;
     uint64_t  ram_size;
+    uint64_t  efi_clk_ns, efi_clk_tb, efi_clk_host;     /* generic_efi_clock() off host time */
     bool      warned_lost_write;
     bool      warned_pib_mode;      /* an interrupt block mode not modelled */
     uint8_t   rom[GENERIC_ROM_SIZE];
@@ -1880,9 +1882,28 @@ static uint32_t *generic_efi_screen(void *ud, unsigned w, unsigned h, unsigned *
     return (uint32_t *)s->vbe_vram;
 }
 
+static bool generic_cpu_runs(const Ia64GenericState *s);
+static bool generic_host_time(const Ia64GenericState *s);
+
+/* GEMU EFI's clock.  Under GEMU_CPI or a benchmark window the time base
+ * follows the instruction count, and so does the firmware's time while the
+ * processor runs - a loader's Stall() and timer events then take the same
+ * instructions every run; at the menu (no processor) it is host time. */
 static uint64_t generic_efi_clock(void *ud) {
-    (void)ud;
-    return gemu_host_ns();
+    Ia64GenericState *s = ud;
+    uint64_t now = gemu_host_ns();
+    if (generic_host_time(s))
+        return now;
+    uint64_t tb = merced_get_time_base(s->cpu);
+    if (!s->efi_clk_ns)
+        s->efi_clk_ns = now;
+    else if (generic_cpu_runs(s))
+        s->efi_clk_ns += (tb - s->efi_clk_tb) * (UINT64_C(1000000000) / GENERIC_ITC_HZ);
+    else
+        s->efi_clk_ns += now - s->efi_clk_host;
+    s->efi_clk_tb = tb;
+    s->efi_clk_host = now;
+    return s->efi_clk_ns;
 }
 
 static uint64_t generic_efi_time(void *ud) {
@@ -2676,6 +2697,8 @@ typedef struct GenericCore {
     unsigned      slot_ticks;
     bool          host_time;    /* follow host time (not GEMU_CPI) */
     uint64_t      rtc_epoch;    /* seconds since 1970 at time base 0 */
+    GemuBench    *bench;        /* GEMU_PROFILE: slots per second, hot code */
+    uint64_t      prof_busy_ns, prof_skip, prof_last_ns;  /* GEMU_PROFILE: running, idle skips */
 } GenericCore;
 
 static uint64_t generic_ns(const Ia64GenericState *s) {
@@ -2875,6 +2898,11 @@ static void generic_run_slice(Ia64GenericState *s) {
  * at most `limit` ticks (the rest of the run), and the run loop sleeps
  * until real time catches up.  GEMU_IDLE_SKIP=0 turns it off. */
 static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
+    GemuBench *bench = s->core->bench;
+    if (gemu_profile_on(bench)) {               /* GEMU_PROFILE=1: a line a second */
+        gemu_profile_sample(bench, s->cpu->ip, false);
+        gemu_profile_tick(bench);
+    }
     if (s->idle_skip < 0) {
         const char *e = getenv("GEMU_IDLE_SKIP");
         s->idle_skip = !e || strcmp(e, "0") != 0;
@@ -2906,6 +2934,7 @@ static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
     if (delta > GENERIC_ITC_HZ) delta = GENERIC_ITC_HZ;
     if (delta > limit) delta = limit;
     if (delta) merced_advance_itc(cpu, delta);
+    s->core->prof_skip += delta;
 }
 
 static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
@@ -2918,14 +2947,48 @@ static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
         merced_advance_itc(s->cpu, pay);
         c->owed -= pay;
     }
-    if (!s->halted && merced_get_time_base(s->cpu) - start < budget)
+    if (!s->halted && merced_get_time_base(s->cpu) - start < budget) {
+        bool prof = gemu_profile_on(c->bench);
+        uint64_t t0 = prof ? gemu_host_ns() : 0;
         generic_run_slice(s);
+        if (prof) {             /* how much of the wall the processor ran, and skipped */
+            uint64_t t1 = gemu_host_ns();
+            c->prof_busy_ns += t1 - t0;
+            if (!c->prof_last_ns) c->prof_last_ns = t1;
+            if (t1 - c->prof_last_ns >= UINT64_C(1000000000)) {
+                fprintf(stderr, "profile-time: busy %5.1f%%, idle-skipped %.0f ms of guest time\n",
+                        100.0 * (double)c->prof_busy_ns / (double)(t1 - c->prof_last_ns),
+                        (double)c->prof_skip * 1e3 / GENERIC_ITC_HZ);
+                c->prof_busy_ns = c->prof_skip = 0;
+                c->prof_last_ns = t1;
+            }
+        }
+    }
     return merced_get_time_base(s->cpu) - start;
 }
 
 static uint64_t generic_cpu_elapsed(void *ud) {
     Ia64GenericState *s = ud;
     return merced_get_time_base(s->cpu) - s->core->run_tb;
+}
+
+/* GEMU_PROFILE and the benchmark window GEMU_BENCH_WARMUP..GEMU_BENCH_NINSTS
+ * (gemu/dev/bench.h), counted in slots.  A window runs the time base off the
+ * instruction count (as GEMU_CPI=1), so the guest takes the same path however
+ * fast the host is; with GEMU_FIXED_TIME pinning the clock too, the IP and
+ * RAM fingerprint at its end shows a speed-up left emulation exactly as it
+ * was. */
+static uint64_t generic_bench_count(void *ud) { return ((Ia64GenericState *)ud)->cpu->ninsts; }
+static uint64_t generic_bench_pc(void *ud) { return ((Ia64GenericState *)ud)->cpu->ip; }
+static void generic_bench_report(void *ud, FILE *f, double per_sec) {
+    Ia64GenericState *s = ud;
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (uint64_t i = 0; i + 8 <= s->ram_size; i += 8) {
+        uint64_t w;
+        memcpy(&w, s->ram + i, 8);
+        h = (h ^ w) * UINT64_C(0x100000001b3);
+    }
+    fprintf(f, " bundles/sec=%.0f ip=%016" PRIX64 " ram=%016" PRIX64, per_sec / 3.0, s->cpu->ip, h);
 }
 
 static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
@@ -2955,9 +3018,18 @@ static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
     static const GemuExecutorOps cpu_ops = {
         .run = generic_cpu_run, .elapsed = generic_cpu_elapsed,
     };
-    if (!(c->exec = gemu_executor_new(c->cpu, GENERIC_ITC_HZ, &cpu_ops, s)) ||
+    static const GemuBenchOps bench_ops = {
+        .unit = "slots", .count = generic_bench_count, .pc = generic_bench_pc,
+        .report = generic_bench_report,
+    };
+    GemuBenchOps ops = bench_ops;
+    ops.ud = s;
+    if (!(c->bench = gemu_bench_new(&ops)) ||
+        !(c->exec = gemu_executor_new(c->cpu, GENERIC_ITC_HZ, &cpu_ops, s)) ||
         !gemu_machine_start(c->machine))
         return false;
+    if (gemu_bench_target(c->bench))            /* a window: time from the slot count */
+        c->host_time = false;
     gemu_monitor_attach_machine(s->monitor, c->machine, NULL);
     return true;
 }
@@ -2965,10 +3037,15 @@ static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
 static void generic_core_free(Ia64GenericState *s) {
     if (!s->core) return;
     gemu_machine_free(s->core->machine);
+    gemu_bench_free(s->core->bench);
     free(s->core);
     s->core = NULL;
 }
 
+
+static bool generic_host_time(const Ia64GenericState *s) {
+    return !s->core || s->core->host_time;
+}
 
 /* The processor runs, unless GEMU EFI is at its menu or shell (in the host). */
 static bool generic_cpu_runs(const Ia64GenericState *s) {
@@ -3266,6 +3343,8 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
             generic_ps2_feed(s);
             if (s->efi) gemu_efi_poll(s->efi);
             if (generic_cpu_runs(s)) generic_frame(s);
+            if (gemu_bench_check(s->core->bench))
+                exit(0);
         }
         if (s->reset_requested)
             generic_machine_reset(s);

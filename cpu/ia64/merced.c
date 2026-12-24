@@ -198,10 +198,21 @@ static uint64_t gr_read(Merced *m, unsigned r, uint8_t *nat) {
  * here by their physical number. */
 #define ALAT_FP_KEY 128u
 
+/* alat_lines bits for the bytes [pa, pa + size) */
+static inline uint64_t alat_line_bits(uint64_t pa, unsigned size) {
+    uint64_t last = pa + (size ? size - 1 : 0);
+    return (UINT64_C(1) << ((pa >> 6) & 63)) | (UINT64_C(1) << ((last >> 6) & 63));
+}
+
 static inline void alat_set_valid(Merced *m, unsigned i, bool v) {
     m->alat[i].valid = v;
-    if (v) m->alat_valid_mask |= (uint32_t)1u << i;
-    else   m->alat_valid_mask &= ~((uint32_t)1u << i);
+    if (v) {
+        m->alat_valid_mask |= (uint32_t)1u << i;
+        m->alat_lines |= alat_line_bits(m->alat[i].phys_addr, m->alat[i].size);
+    } else {
+        m->alat_valid_mask &= ~((uint32_t)1u << i);
+        if (!m->alat_valid_mask) m->alat_lines = 0;
+    }
 }
 
 static void alat_invalidate_reg(Merced *m, unsigned reg) {
@@ -224,8 +235,9 @@ static void alat_invalidate_stacked(Merced *m) {
     }
 }
 
+/* Also makes alat_lines exact for the entries left. */
 static void alat_invalidate_store(Merced *m, uint64_t pa, unsigned size) {
-    uint64_t end = pa + size;
+    uint64_t end = pa + size, lines = 0;
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
         unsigned i = (unsigned)__builtin_ctz(bits_left);
@@ -233,7 +245,10 @@ static void alat_invalidate_store(Merced *m, uint64_t pa, unsigned size) {
         uint64_t aend = m->alat[i].phys_addr + m->alat[i].size;
         if (m->alat[i].phys_addr < end && pa < aend)
             alat_set_valid(m, i, false);
+        else
+            lines |= alat_line_bits(m->alat[i].phys_addr, m->alat[i].size);
     }
+    m->alat_lines = lines;
 }
 
 static void alat_set(Merced *m, unsigned reg, uint64_t pa, unsigned size) {
@@ -424,13 +439,146 @@ static const MercedTlbEntry *tlb_search(const MercedTlbEntry *t, int n,
     return NULL;
 }
 
+/* ── TC index (MercedTcIndex) ─────────────────────────────────────────── */
+
+#define TC_PAYLOAD_MASK ((UINT64_C(1) << 61) - 1)
+
+static inline uint64_t tc_vpn(uint64_t va, unsigned ps) {
+    return (va & TC_PAYLOAD_MASK) >> ps;
+}
+
+static inline unsigned tc_bucket(uint32_t rid, uint64_t vpn, unsigned ps) {
+    uint64_t k = (vpn ^ ((uint64_t)rid << 40) ^ ((uint64_t)ps << 34)) *
+                 UINT64_C(0x9E3779B97F4A7C15);
+    return (unsigned)(k >> (64 - MERCED_TC_HASH_BITS));
+}
+
+static inline MercedTcIndex *tc_ix(Merced *m, const MercedTlbEntry *t) {
+    return t == m->itc ? &m->itc_ix : t == m->dtc ? &m->dtc_ix : NULL;
+}
+
+/* Can the index represent entry e: one naturally aligned page of 2^ps
+ * bytes below the payload boundary (what tlb_insert() makes)? */
+static inline bool tc_ix_regular(const MercedTlbEntry *e) {
+    if (e->ps >= 61) return false;
+    uint64_t start = e->va_start & TC_PAYLOAD_MASK, size = UINT64_C(1) << e->ps;
+    return !(start & (size - 1)) &&
+           (e->va_end & TC_PAYLOAD_MASK) == start + size - 1 &&
+           (e->va_end >> 61) == (e->va_start >> 61);
+}
+
+static void tc_ix_link(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
+    const MercedTlbEntry *e = &t[i];
+    if (!tc_ix_regular(e)) { x->linear = 1; return; }
+    unsigned b = tc_bucket(e->rid, tc_vpn(e->va_start, e->ps), e->ps);
+    x->next[i] = x->head[b];
+    x->head[b] = (uint16_t)(i + 1);
+    if (!x->ps_count[e->ps]++) x->ps_mask |= UINT64_C(1) << e->ps;
+}
+
+/* Before valid entry i stops being valid or changes its tag. */
+static void tc_ix_unlink(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
+    const MercedTlbEntry *e = &t[i];
+    if (!x || !x->ok || x->linear || !e->valid) return;
+    unsigned b = tc_bucket(e->rid, tc_vpn(e->va_start, e->ps), e->ps);
+    uint16_t *p = &x->head[b];
+    while (*p && *p != i + 1) p = &x->next[*p - 1];
+    if (!*p) { x->ok = 0; return; }       /* not where it should be: rebuild */
+    *p = x->next[i];
+    if (!--x->ps_count[e->ps]) x->ps_mask &= ~(UINT64_C(1) << e->ps);
+}
+
+/* After entry i became valid with a new tag. */
+static void tc_ix_add(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
+    if (x && x->ok && !x->linear) tc_ix_link(x, t, i);
+}
+
+/* The slots of valid entries for rid that overlap the payload range
+ * [va, va + len), into out; or -1 when the index can't answer cheaply (a
+ * scan must). */
+static int tc_ix_overlaps(const MercedTcIndex *x, const MercedTlbEntry *t,
+                          uint32_t rid, uint64_t va, uint64_t len,
+                          uint16_t *out) {
+    if (x->linear || len == 0 || len > (UINT64_C(1) << 61)) return -1;
+    uint64_t s = va & TC_PAYLOAD_MASK, e = s + len - 1;
+    if (e > TC_PAYLOAD_MASK) return -1;                  /* wraps */
+    uint64_t probes = 0;
+    for (uint64_t mk = x->ps_mask; mk; mk &= mk - 1) {
+        unsigned ps = (unsigned)__builtin_ctzll(mk);
+        probes += (e >> ps) - (s >> ps) + 1;
+        if (probes > 64) return -1;
+    }
+    int n = 0;
+    for (uint64_t mk = x->ps_mask; mk; mk &= mk - 1) {
+        unsigned ps = (unsigned)__builtin_ctzll(mk);
+        for (uint64_t vpn = s >> ps; vpn <= e >> ps; vpn++)
+            for (unsigned j = x->head[tc_bucket(rid, vpn, ps)]; j; j = x->next[j - 1]) {
+                const MercedTlbEntry *c = &t[j - 1];
+                if (c->valid && c->rid == rid && c->ps == ps &&
+                    tc_vpn(c->va_start, ps) == vpn)
+                    out[n++] = (uint16_t)(j - 1);
+            }
+    }
+    return n;
+}
+
+static void tc_ix_rebuild(MercedTcIndex *x, const MercedTlbEntry *t) {
+    memset(x, 0, sizeof(*x));
+    x->ok = 1;
+    uint16_t hits[MERCED_N_TC];
+    for (unsigned i = 0; i < MERCED_N_TC && !x->linear; i++) {
+        const MercedTlbEntry *e = &t[i];
+        if (!e->valid) continue;
+        /* lookups rely on valid entries of one region ID not overlapping
+         * (tlb_insert() purges): a table that breaks it is scanned */
+        if (tc_ix_regular(e) &&
+            tc_ix_overlaps(x, t, e->rid, e->va_start, UINT64_C(1) << e->ps, hits) != 0)
+            x->linear = 1;
+        tc_ix_link(x, t, i);
+    }
+}
+
+void merced_tlb_changed(Merced *m) {
+    m->itc_ix.ok = m->dtc_ix.ok = 0;
+}
+
+/* tlb_search() over a 512-entry TC table, through its index: valid TC
+ * entries never overlap for one region ID (an insert purges the
+ * overlapping ones, tlb_insert()), so the entry found is the scan's. */
+static const MercedTlbEntry *tc_search(Merced *m, const MercedTlbEntry *t,
+                                       uint32_t rid, uint64_t va, uint32_t *hint) {
+    uint64_t payload = va & TC_PAYLOAD_MASK;
+    if (*hint < MERCED_N_TC) {
+        const MercedTlbEntry *e = &t[*hint];
+        if (e->valid && e->rid == rid && payload >= (e->va_start & TC_PAYLOAD_MASK) &&
+            payload <= (e->va_end & TC_PAYLOAD_MASK))
+            return e;
+    }
+    MercedTcIndex *x = tc_ix(m, t);
+    if (!x->ok) tc_ix_rebuild(x, t);
+    if (x->linear) return tlb_search(t, MERCED_N_TC, rid, va, hint);
+    for (uint64_t mk = x->ps_mask; mk; mk &= mk - 1) {
+        unsigned ps = (unsigned)__builtin_ctzll(mk);
+        uint64_t vpn = payload >> ps;
+        for (unsigned j = x->head[tc_bucket(rid, vpn, ps)]; j; j = x->next[j - 1]) {
+            const MercedTlbEntry *e = &t[j - 1];
+            if (e->valid && e->rid == rid && e->ps == ps &&
+                tc_vpn(e->va_start, ps) == vpn) {
+                *hint = j - 1;
+                return e;
+            }
+        }
+    }
+    return NULL;
+}
+
 /* The instruction TLB entry (TR first, then TC) translating va, if any. */
 static const MercedTlbEntry *itlb_entry(Merced *m, uint64_t va) {
     uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
     const MercedTlbEntry *e = tlb_search(m->itr, MERCED_N_ITR, rid, va,
                                          &m->itr_hint);
     if (!e)
-        e = tlb_search(m->itc, MERCED_N_TC, rid, va, &m->itc_hint);
+        e = tc_search(m, m->itc, rid, va, &m->itc_hint);
     return e;
 }
 
@@ -1398,7 +1546,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
                    ifetch ? MERCED_N_ITR : MERCED_N_DTR, rid, lookup_va,
                    ifetch ? &m->itr_hint : &m->dtr_hint);
     if (!e)
-        e = tlb_search(ifetch ? m->itc : m->dtc, MERCED_N_TC, rid, lookup_va,
+        e = tc_search(m, ifetch ? m->itc : m->dtc, rid, lookup_va,
                        ifetch ? &m->itc_hint : &m->dtc_hint);
     if (!e && !ifetch && (m->cr[CR_IVA] >> 61) == 0) {
         /* Merced-style unified behavior: the i2000 firmware maps its 4 MiB
@@ -1411,7 +1559,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
          * whose data references must fall through to the KSEG alias below. */
         e = tlb_search(m->itr, MERCED_N_ITR, rid, lookup_va, &m->itr_hint);
         if (!e)
-            e = tlb_search(m->itc, MERCED_N_TC, rid, lookup_va, &m->itc_hint);
+            e = tc_search(m, m->itc, rid, lookup_va, &m->itc_hint);
     }
     /* Before ExitBootServices, the SAL environment owns the IVT and services
      * loader translation misses with identity mappings, including the 460GX
@@ -1446,7 +1594,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
         if (walk == VHPT_HIT) {
             /* Walk succeeded and installed a TC entry exactly as software's
              * itc.d/itc.i would have - re-search to pick it up. */
-            e = tlb_search(ifetch ? m->itc : m->dtc, MERCED_N_TC,
+            e = tc_search(m, ifetch ? m->itc : m->dtc,
                            rid, lookup_va, ifetch ? &m->itc_hint : &m->dtc_hint);
         } else if (walk == VHPT_NOT_PRESENT) {
             if (spec && (silent_probe || spec_defers(m, VEC_PAGE_NOT_PRESENT))) return false;
@@ -1721,6 +1869,15 @@ typedef struct {
     MercedXlateEntry xlate[MERCED_XLATE_ENTRIES];
     uint32_t xlate_generation;
     uint32_t tc_epoch[1 + 2 * MERCED_N_TC];   /* [0] stays 0 */
+    /* translation_generation is (tgen_base << 5) | tgen_code(psr): the base
+     * advances at an instruction serialization only when a translation could
+     * have changed since it last did (tlb_serialize_instruction()); the low
+     * bits are the PSR fields instruction translation depends on, so a block
+     * checked at one privilege level is never taken as checked at another. */
+    uint32_t tgen_base;
+    uint32_t itc_epochs;                /* tc_epoch[] increments of ITC slots */
+    uint32_t ser_xgen, ser_epochs;      /* xlate_generation, itc_epochs at the last advance */
+    uint64_t ser_iva;
     /* Attribute of the currently executing fetch and of the CPU's bundle
      * cache. Host-only, like the decoded/JIT translations that retain it. */
     bool fetch_ed, bundle_ed;
@@ -1814,6 +1971,16 @@ static inline unsigned tb_page_index(uint64_t pa) {
                       (MERCED_TB_PAGE_SLOTS - 1));
 }
 
+/* translation_generation for the current PSR (see MercedTranslationCache):
+ * called wherever a fetch translation is checked or recorded. */
+static inline void tgen_update(Merced *m, MercedTranslationCache *tc) {
+    uint64_t psr = m->psr;
+    uint32_t code = (uint32_t)((psr >> PSR_CPL_SHIFT) & 3) |
+                    ((psr & PSR_IT) ? 4u : 0) | ((psr & PSR_PK) ? 8u : 0) |
+                    ((psr & PSR_IA) ? 16u : 0);
+    tc->translation_generation = tc->tgen_base << 5 | code;
+}
+
 static void tb_flush(Merced *m) {
     MercedTranslationCache *tc = m->translation_cache;
     if (!tc) return;
@@ -1821,7 +1988,8 @@ static void tb_flush(Merced *m) {
     memset(tc, 0, sizeof(*tc));
     tc->jit = jit;
     mj_flush(jit);
-    tc->translation_generation = 1;
+    tc->tgen_base = 1;
+    tc->translation_generation = 1u << 5;   /* tgen_update() fills in the PSR */
     tc->xlate_generation = 1;
     m->bundle_cache_translation_valid = false;
 }
@@ -1833,6 +2001,8 @@ static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot) {
     MercedTranslationCache *tc = m->translation_cache;
     if (!tc) return;
     tc->tc_epoch[tc_slot_src(m, slot)]++;
+    if (slot >= m->itc && slot < m->itc + MERCED_N_TC)
+        tc->itc_epochs++;               /* fetch translates through the ITC only */
     mj_htlb_invalidate(m, slot->va_start, slot->va_end);
 }
 
@@ -1953,7 +2123,7 @@ static void phys_write_effects(Merced *m, uint64_t pa, uint64_t v, unsigned size
     /* All CPU-visible stores can collide with an advanced load, including
      * semaphore, FP, and RSE spill stores. Advanced loads are rare, so the
      * ALAT is usually empty - skip the scan entirely in that case. */
-    if (m->alat_valid_mask)
+    if (m->alat_lines && (m->alat_lines & alat_line_bits(pa, size)))
         alat_invalidate_store(m, pa, size);
     /* Self-modifying code: a store that overlaps the cached bundle's
      * physical bytes must not let a later slot re-read the stale cache. */
@@ -2866,7 +3036,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         if (m->psr & PSR_DT) {
             uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
             const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
-            if (!e) e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (e && (e->pte & PTE_PRESENT) && ((e->pte >> PTE_MA_SHIFT) & 7) != 0)
                 return deliver_fault(m, VEC_UNSUPPORTED, ISR_R | ISR_W, va, true);
         }
@@ -3346,24 +3516,54 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
      * one kept the caches empty.  A TR insert still flushes everything. */
     MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
     MercedTlbEntry *other = instruction ? m->dtc : m->itc;
+    MercedTcIndex *tx = tc_ix(m, tc), *ox = tc_ix(m, other);
+    if (!tx->ok) tc_ix_rebuild(tx, tc);
+    if (!ox->ok) tc_ix_rebuild(ox, other);
+    uint16_t hits[MERCED_N_TC];
+    int nhits;
     if (!tc_slot_src(m, e)) {
         xlate_flush(m);
     } else {
         tc_slot_retire(m, e);
-        for (unsigned i = 0; i < MERCED_N_TC; i++)
-            if (other[i].valid && other[i].rid == rid &&
-                tlb_payload_overlaps(other[i].va_start, other[i].va_end,
-                                     new_start, new_len))
-                tc_slot_retire(m, &other[i]);
+        /* (the index finds exactly the scan's entries; retiring is
+         * order-independent) */
+        nhits = tc_ix_overlaps(ox, other, rid, new_start, new_len, hits);
+        if (nhits >= 0) {
+            for (int k = 0; k < nhits; k++)
+                if (tlb_payload_overlaps(other[hits[k]].va_start, other[hits[k]].va_end,
+                                         new_start, new_len))
+                    tc_slot_retire(m, &other[hits[k]]);
+        } else {
+            for (unsigned i = 0; i < MERCED_N_TC; i++)
+                if (other[i].valid && other[i].rid == rid &&
+                    tlb_payload_overlaps(other[i].va_start, other[i].va_end,
+                                         new_start, new_len))
+                    tc_slot_retire(m, &other[i]);
+        }
     }
-    for (unsigned i = 0; i < MERCED_N_TC; i++) {
+    nhits = tc_ix_overlaps(tx, tc, rid, new_start, new_len, hits);
+    if (nhits < 0) {
+        nhits = 0;
+        for (unsigned i = 0; i < MERCED_N_TC; i++)
+            if (tc[i].valid && tc[i].rid == rid)
+                hits[nhits++] = (uint16_t)i;
+    }
+    for (int k = 0; k < nhits; k++) {
+        unsigned i = hits[k];
         if (&tc[i] != e && tc[i].valid && tc[i].rid == rid &&
             tlb_payload_overlaps(tc[i].va_start, tc[i].va_end,
                                  new_start, new_len)) {
             tc_slot_retire(m, &tc[i]);
+            tc_ix_unlink(tx, tc, i);
             tc[i].valid = 0;
         }
     }
+    /* the slot itself, when it's a TC entry: out under its old tag */
+    MercedTlbEntry *etab = e >= m->itc && e < m->itc + MERCED_N_TC ? m->itc :
+                           e >= m->dtc && e < m->dtc + MERCED_N_TC ? m->dtc : NULL;
+    MercedTcIndex *ex = etab ? tc_ix(m, etab) : NULL;
+    unsigned eslot = etab ? (unsigned)(e - etab) : 0;
+    if (ex) tc_ix_unlink(ex, etab, eslot);
     /* TC occupancy and PTE.p are distinct architectural state.  A VHPT
      * walk may cache a non-present translation; subsequent references hit
      * that TC entry and raise Page Not Present.  Conflating P=0 with an
@@ -3382,6 +3582,7 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     e->ps = (uint8_t)ps;
     e->itir = itir;
     e->pte = pte;
+    if (ex) tc_ix_add(ex, etab, eslot);
     static unsigned mmu_debug_inserts;
     if (getenv("MERCED_MMU_DEBUG") && mmu_debug_inserts++ < 2048) {
         const char *kind = instruction ? "ITC" : "DTC";
@@ -3507,7 +3708,7 @@ static int vhpt_entry_pa(Merced *m, uint64_t entry_va, uint64_t *pa) {
     uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
     const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR, rid, entry_va,
                                          &m->dtr_hint);
-    if (!e) e = tlb_search(m->dtc, MERCED_N_TC, rid, entry_va, &m->dtc_hint);
+    if (!e) e = tc_search(m, m->dtc, rid, entry_va, &m->dtc_hint);
     if (!e) return VHPT_ENTRY_TLB_MISS;
 
     /*
@@ -3774,6 +3975,7 @@ static void tlb_complete_pending(Merced *m, MercedTlbEntry *t, int n) {
     for (int i = 0; i < n; i++) {
         if (!t[i].pending_purge) continue;
         t[i].pending_purge = 0;
+        tc_ix_unlink(tc_ix(m, t), t, (unsigned)i);
         t[i].valid = 0;
         m->tlb_purge_pending--;
         xlate_flush(m);
@@ -3797,12 +3999,34 @@ static void tlb_serialize_instruction(Merced *m) {
      * Dropping it here lets merced_step() reuse the PA within a bundle while
      * preserving those architectural visibility rules. */
     m->bundle_cache_translation_valid = false;
+    if (m->tlb_purge_pending) {
+        tlb_complete_pending(m, m->itr, MERCED_N_ITR);
+        tlb_complete_pending(m, m->itc, MERCED_N_TC);
+    }
+    /* The decoded and translated code re-checks its fetch translations
+     * (translation_generation) only if one could have changed: a TLB entry,
+     * region or protection key register (xlate_generation), an ITC slot
+     * (itc_epochs; fetch never uses the DTC) or IVA - or always, while firmware owns the IVT and
+     * with it translations the soft TLB doesn't cache (xlate_cacheable()).
+     * Windows serializes at every rfi; re-checking every block's fetch after
+     * each was most of the dispatcher's time.  The PSR fields are in the
+     * generation's low bits (tgen_update()). */
     MercedTranslationCache *tc = m->translation_cache;
-    if (tc && ++tc->translation_generation == 0)
-        tb_flush(m);
-    if (!m->tlb_purge_pending) return;
-    tlb_complete_pending(m, m->itr, MERCED_N_ITR);
-    tlb_complete_pending(m, m->itc, MERCED_N_TC);
+    if (!tc) return;
+    uint64_t iva = m->cr[CR_IVA];
+    bool firmware_ivt = iva == 0 || iva == UINT64_C(0x00010000) ||
+                        iva == UINT64_C(0xFFF80000);
+    if (firmware_ivt || tc->ser_xgen != tc->xlate_generation ||
+        tc->ser_epochs != tc->itc_epochs || tc->ser_iva != iva) {
+        if (++tc->tgen_base >= (UINT32_C(1) << 27)) {
+            tb_flush(m);
+            return;
+        }
+        tc->ser_xgen = tc->xlate_generation;
+        tc->ser_epochs = tc->itc_epochs;
+        tc->ser_iva = iva;
+    }
+    tgen_update(m, tc);
 }
 
 /* ── RSE backing store ───────────────────────────────────────────────────── */
@@ -4732,6 +4956,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 if (qp) {
                     memset(m->alat, 0, sizeof(m->alat));
                     m->alat_valid_mask = 0;
+                    m->alat_lines = 0;
                 }
                 return MERCED_OK;
             case 0x12:                              /* invala.e r */
@@ -5018,11 +5243,11 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
             const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR,
                                                   rid, va, &m->dtr_hint);
-            if (!e) e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (!e) {
                 int walk = vhpt_walk(m, va, false);
                 if (walk == VHPT_HIT)
-                    e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+                    e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
                 else if (walk == VHPT_NOT_PRESENT)
                     return deliver_fault(m, VEC_PAGE_NOT_PRESENT,
                                          probe_isr, va, true);
@@ -5059,7 +5284,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
             const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR,
                                                   rid, va, &m->dtr_hint);
-            if (!e) e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (!e)
                 return deliver_fault(m, (m->psr & PSR_IC)
                                            ? VEC_ALT_DTLB : VEC_NESTED_DTLB,
@@ -5125,10 +5350,10 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         const MercedTlbEntry *e =
             tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
         if (!e)
-            e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
         if ((!e || !(e->pte & PTE_PRESENT)) &&
             (m->psr & PSR_DT) && vhpt_walk(m, va, false) == VHPT_HIT)
-            e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
 
         /* TAK returns the translation's protection key where ITIR and the
          * PKRs hold it, bits 31:8 - HP-UX's _dkey_miss compares it with a
@@ -5318,7 +5543,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
             const MercedTlbEntry *e =
                 tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
-            if (!e) e = tlb_search(m->dtc, MERCED_N_TC, rid, va, &m->dtc_hint);
+            if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (e && (e->pte & PTE_PRESENT) &&
                 ((e->pte >> PTE_MA_SHIFT) & 7) == PTE_MA_NATPAGE)
                 return deliver_fault(m, VEC_NAT,
@@ -5340,6 +5565,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             return deliver_fault(m, VEC_NAT, UINT64_C(0x10), 0, false);
         memset(m->itc, 0, sizeof(m->itc));
         memset(m->dtc, 0, sizeof(m->dtc));
+        merced_tlb_changed(m);
         /* ptc.e erases the TCs, but leaves pending TR purges intact. */
         m->tlb_purge_pending = 0;
         for (unsigned i = 0; i < MERCED_N_ITR; i++)
@@ -7783,7 +8009,7 @@ MercedStatus merced_step(Merced *m) {
         slots[1] = m->bundle_cache_slots[1];
         slots[2] = m->bundle_cache_slots[2];
     } else if (!uncached && tb && tb->valid && tb->va == bundle_va &&
-        tb->translation_generation == tc->translation_generation &&
+        (tgen_update(m, tc), tb->translation_generation == tc->translation_generation) &&
         tb->code_generation == tc->page_generation[tb_page_index(tb->pa)]) {
         pa = tb->pa;
         edtc->fetch_ed = edtc->bundle_ed = tb->code_ed;
@@ -8367,6 +8593,7 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
         }
     } else {
         tb = &tc->entry[tb_index(bundle_va)];
+        tgen_update(m, tc);
         if (!(tb->valid && tb->va == bundle_va &&
               tb->translation_generation == tc->translation_generation &&
               tb->code_generation == tc->page_generation[tb_page_index(tb->pa)]))

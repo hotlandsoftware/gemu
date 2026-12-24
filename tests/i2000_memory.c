@@ -1446,6 +1446,7 @@ static void check_epc_evicted(bool fast) {
         .valid = 1, .itir = 13 << 2,
         .pte = 1 | (UINT64_C(1) << 5) | (UINT64_C(7) << 9),   /* AR 7, PL 0 */
     };
+    merced_tlb_changed(cpu);
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44) | (UINT64_C(1) << 36) |
                (UINT64_C(3) << 32);
     cpu->ar[64] = UINT64_C(3) << 62;           /* ar.pfs.ppl 3 */
@@ -1453,6 +1454,7 @@ static void check_epc_evicted(bool fast) {
     /* Evicted as a walker's insert does it: the entry and its soft-TLB
      * copies go, the bundle being executed stays fetched. */
     cpu->itc[0].valid = 0;
+    merced_tlb_changed(cpu);
     merced_flush_translation_cache(cpu);
     cpu->bundle_cache_translation_valid = true;
     for (unsigned i = 0; i < 2; i++)
@@ -1612,6 +1614,7 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
         .rid=5, .ps=12, .valid=1, .itir=12 << 2,
         .pte=0x1000 | 1 | (1 << 5) | (3 << 9) | ((uint64_t)ed << 52),
     };
+    merced_tlb_changed(cpu);
     cpu->itr[0] = (MercedTlbEntry){
         .va_start=0x2000, .va_end=0x2fff, .pfn_base=0x2000,
         .rid=5, .ps=12, .valid=1, .itir=12 << 2,
@@ -1640,7 +1643,10 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
         }
         cpu->ip = 0x1000;
         cpu->gr_static[10] = phase ? 0x3001 : 0x3000;
-        if (phase == 1) cpu->itc[0].valid = 0; /* simulate capacity eviction */
+        if (phase == 1) {                  /* simulate capacity eviction */
+            cpu->itc[0].valid = 0;
+            merced_tlb_changed(cpu);
+        }
         if (phase == 2) cpu->bundle_cache_valid = false;
         unsigned reads = fixture.reads;
         uint64_t faults = cpu->nfaults;
