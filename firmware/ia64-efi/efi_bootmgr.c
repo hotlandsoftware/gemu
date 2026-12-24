@@ -559,7 +559,7 @@ static void efi_boot(GemuEfi *e, int pick, const uint8_t *seq, unsigned n, bool 
     efi_scan_devices(e);
     efi_run_init(e);                    /* memory, tables, partitions; false: can't boot */
     if (n > sizeof e->st.boot_seq) n = sizeof e->st.boot_seq;
-    memcpy(e->st.boot_seq, seq, n);
+    if (n) memcpy(e->st.boot_seq, seq, n);      /* seq is NULL for a Boot#### */
     e->st.boot_n = (uint8_t)n;
     e->st.boot_auto = automatic;
     e->st.driver_at = 0;

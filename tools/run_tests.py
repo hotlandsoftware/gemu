@@ -34,6 +34,30 @@ def headless_env():
     return env
 
 
+def crash_backtrace(exe, work, extra_args, env):
+    """The test run again under lldb or gdb, if there is one: its backtrace
+    at the crash, as output lines (b"" without a debugger)."""
+    exe = str(Path(exe).resolve())
+    if shutil.which("lldb"):
+        cmd = ["lldb", "--batch", "-o", "run", "-k", "bt", "-k", "quit 1", "--", exe]
+    elif shutil.which("gdb"):
+        cmd = ["gdb", "-q", "-batch", "-ex", "run", "-ex", "bt", "--args", exe]
+    else:
+        return b""
+    try:
+        proc = subprocess.run([*cmd, *extra_args], cwd=work, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=120)
+        out = proc.stdout
+    except (subprocess.TimeoutExpired, OSError) as e:
+        out = getattr(e, "stdout", None) or b""
+    lines = out.decode(errors="replace").splitlines()
+    # the frames, not the test's own output again
+    frames = [l for l in lines if l.lstrip().startswith(("frame #", "* frame #", "#"))
+              or "stop reason" in l or "received signal" in l]
+    return ("\n--- backtrace (%s) ---\n%s\n" % (cmd[0], "\n".join(frames[:40]))).encode()
+
+
 def run_one(exe, work_root, timeout, extra_args, env):
     name = Path(exe).stem
     work = Path(tempfile.mkdtemp(prefix=name + "-", dir=work_root))
@@ -49,6 +73,8 @@ def run_one(exe, work_root, timeout, extra_args, env):
         ok, output = proc.returncode in (0, EXIT_SKIPPED), proc.stdout
         status = ("skipped" if proc.returncode == EXIT_SKIPPED else
                   "ok" if ok else f"FAILED (exit {proc.returncode})")
+        if proc.returncode < 0:         # a crash: where, for CI logs
+            output += crash_backtrace(exe, work, extra_args, env)
     except subprocess.TimeoutExpired as e:
         ok, output = False, e.stdout or b""
         status = f"FAILED (timed out after {timeout} s)"

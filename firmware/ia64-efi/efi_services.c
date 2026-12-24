@@ -48,6 +48,10 @@ static const uint8_t guid_acpi10[16] =
 static const uint8_t guid_fpswa[16] =             /* c41b6531-97b9-11d3-9a29-0090273fc14d */
     { 0x31, 0x65, 0x1B, 0xC4, 0xB9, 0x97, 0xD3, 0x11,
       0x9A, 0x29, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D };
+static const uint8_t guid_gop[16] =
+    G(0x9042A9DE, 0x23DC, 0x4A38, 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A);
+static const uint8_t guid_uga_draw[16] =
+    G(0x982C298B, 0xF4FA, 0x41CB, 0xB8, 0x38, 0x77, 0xAA, 0x68, 0x8F, 0xB8, 0x39);
 static const uint8_t guid_smbios[16] =
     G(0xEB9D2D31, 0x2D88, 0x11D3, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D);
 
@@ -1002,6 +1006,14 @@ void rt_set_variable(GemuEfi *e, EfiCall *c) {
 static const struct { uint8_t cols, rows; } con_modes[] = { { 80, 25 }, { 0, 0 }, { 100, 37 } };
 #define CON_MODES 3
 
+/* A text mode is there if the screen's mode holds it (640x480: 80x25 only). */
+static bool con_mode_ok(const GemuEfi *e, uint64_t m) {
+    unsigned w, h;
+    if (m >= CON_MODES || !con_modes[m].cols) return false;
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    return con_modes[m].cols * 8u <= w && con_modes[m].rows * 16u <= h;
+}
+
 static void con_mode_update(GemuEfi *e) {
     EfiRun *r = &e->st.run;
     uint64_t m = r->con_mode_addr;
@@ -1097,7 +1109,7 @@ void con_out_test_string(GemuEfi *e, EfiCall *c) { (void)e; c->status = EFI_SUCC
 
 void con_out_query_mode(GemuEfi *e, EfiCall *c) {
     uint64_t m = c->a[1];
-    if (m >= CON_MODES || !con_modes[m].cols) { c->status = EFI_UNSUPPORTED; return; }
+    if (!con_mode_ok(e, m)) { c->status = EFI_UNSUPPORTED; return; }
     efi_wr(e, c->a[2], con_modes[m].cols, 8);
     efi_wr(e, c->a[3], con_modes[m].rows, 8);
     e->st.con_asked = 1;            /* the geometry goes to the OS (ELILO's) */
@@ -1106,7 +1118,7 @@ void con_out_query_mode(GemuEfi *e, EfiCall *c) {
 
 void con_out_set_mode(GemuEfi *e, EfiCall *c) {
     uint64_t m = c->a[1];
-    if (m >= CON_MODES || !con_modes[m].cols) { c->status = EFI_UNSUPPORTED; return; }
+    if (!con_mode_ok(e, m)) { c->status = EFI_UNSUPPORTED; return; }
     con_set_mode(e, (unsigned)m);
     e->st.con_asked = 1;
     c->status = EFI_SUCCESS;
@@ -1140,6 +1152,177 @@ void con_out_enable_cursor(GemuEfi *e, EfiCall *c) {
     e->st.run.con_visible = c->a[1] != 0;
     efi_con_cursor(e, e->st.run.con_visible);
     con_mode_update(e);
+    c->status = EFI_SUCCESS;
+}
+
+/* ── The screen: Graphics Output and UGA Draw ─────────────────────────
+ * One block of boot services data on the console's handle:
+ *   +0    EFI_GRAPHICS_OUTPUT_PROTOCOL  QueryMode SetMode Blt Mode
+ *   +32   its mode: MaxMode Mode Info SizeOfInfo FrameBufferBase FrameBufferSize
+ *   +72   each mode's information, 40 bytes apart (36 used)
+ *   +232  EFI_UGA_DRAW_PROTOCOL  GetMode SetMode Blt
+ * Pixels are the frame buffer's 32 bits: blue, green, red, reserved. */
+#define GOP_MODE      32u
+#define GOP_INFO      72u
+#define GOP_INFO_STEP 40u
+#define GOP_INFO_SIZE 36u
+#define GOP_UGA       232u
+#define GOP_SIZE      256u
+
+static uint64_t gop_block(GemuEfi *e) {
+    return e->st.run.conout_handle ? efi_find_proto(e, e->st.run.conout_handle, guid_gop) : 0;
+}
+
+/* Mode m's EFI_GRAPHICS_OUTPUT_MODE_INFORMATION at addr. */
+static void gop_info(GemuEfi *e, uint64_t addr, unsigned m) {
+    unsigned w, h, stride;
+    efi_gfx_size(m, &w, &h);
+    efi_gfx_pixels(e, &stride);
+    efi_wr(e, addr, 0, 4);                              /* Version */
+    efi_wr(e, addr + 4, w, 4);
+    efi_wr(e, addr + 8, h, 4);
+    efi_wr(e, addr + 12, 1, 4);         /* PixelBlueGreenRedReserved8BitPerColor */
+    for (unsigned i = 0; i < 4; i++) efi_wr(e, addr + 16 + 4 * i, 0, 4);
+    efi_wr(e, addr + 32, m == efi_gfx_mode(e) && stride ? stride : w, 4);
+}
+
+/* The protocol's Mode as the screen is now. */
+static void gop_update(GemuEfi *e, uint64_t g) {
+    unsigned m = efi_gfx_mode(e), w, h, stride;
+    efi_gfx_size(m, &w, &h);
+    efi_gfx_pixels(e, &stride);
+    uint64_t info = g + GOP_INFO + (uint64_t)m * GOP_INFO_STEP;
+    gop_info(e, info, m);
+    efi_wr(e, g + GOP_MODE, EFI_GFX_MODES, 4);
+    efi_wr(e, g + GOP_MODE + 4, m, 4);
+    efi_wr(e, g + GOP_MODE + 8, info, 8);
+    efi_wr(e, g + GOP_MODE + 16, GOP_INFO_SIZE, 8);
+    efi_wr(e, g + GOP_MODE + 24, e->p.screen_base, 8);
+    efi_wr(e, g + GOP_MODE + 32, (uint64_t)(stride ? stride : w) * h * 4, 8);
+}
+
+/* Installed on the console's handle when the guest can see the screen. */
+static bool gop_install(GemuEfi *e) {
+    EfiRun *r = &e->st.run;
+    if (!e->p.screen_base || !e->fb) return true;
+    uint64_t g = efi_alloc_fw(e, GOP_SIZE, EfiBootServicesData);
+    if (!g) return false;
+    efi_wr(e, g, efi_fn(e, EFI_SVC_GopQueryMode), 8);
+    efi_wr(e, g + 8, efi_fn(e, EFI_SVC_GopSetMode), 8);
+    efi_wr(e, g + 16, efi_fn(e, EFI_SVC_GopBlt), 8);
+    efi_wr(e, g + 24, g + GOP_MODE, 8);
+    for (unsigned m = 0; m < EFI_GFX_MODES; m++)
+        gop_info(e, g + GOP_INFO + (uint64_t)m * GOP_INFO_STEP, m);
+    efi_wr(e, g + GOP_UGA, efi_fn(e, EFI_SVC_UgaGetMode), 8);
+    efi_wr(e, g + GOP_UGA + 8, efi_fn(e, EFI_SVC_UgaSetMode), 8);
+    efi_wr(e, g + GOP_UGA + 16, efi_fn(e, EFI_SVC_UgaBlt), 8);
+    gop_update(e, g);
+    return efi_install(e, r->conout_handle, guid_gop, g) &&
+           efi_install(e, r->conout_handle, guid_uga_draw, g + GOP_UGA);
+}
+
+/* Switch modes for SetMode: the screen cleared, the protocol's Mode updated. */
+static uint64_t gop_switch(GemuEfi *e, unsigned m) {
+    if (!efi_gfx_set(e, m, false)) return EFI_DEVICE_ERROR;
+    uint64_t g = gop_block(e);
+    if (g) gop_update(e, g);
+    return EFI_SUCCESS;
+}
+
+void gop_query_mode(GemuEfi *e, EfiCall *c) {
+    uint64_t m = c->a[1] & 0xFFFFFFFFu;
+    if (m >= EFI_GFX_MODES || !c->a[2] || !c->a[3]) { c->status = EFI_INVALID_PARAMETER; return; }
+    uint64_t info = efi_alloc_pool(e, EfiBootServicesData, GOP_INFO_SIZE);
+    if (!info) { c->status = EFI_OUT_OF_RESOURCES; return; }
+    gop_info(e, info, (unsigned)m);
+    efi_wr(e, c->a[2], GOP_INFO_SIZE, 8);
+    efi_wr(e, c->a[3], info, 8);
+    c->status = EFI_SUCCESS;
+}
+
+void gop_set_mode(GemuEfi *e, EfiCall *c) {
+    uint64_t m = c->a[1] & 0xFFFFFFFFu;
+    c->status = m < EFI_GFX_MODES ? gop_switch(e, (unsigned)m) : EFI_UNSUPPORTED;
+}
+
+void uga_get_mode(GemuEfi *e, EfiCall *c) {
+    if (!c->a[1] || !c->a[2] || !c->a[3] || !c->a[4]) { c->status = EFI_INVALID_PARAMETER; return; }
+    unsigned w, h;
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    efi_wr(e, c->a[1], w, 4);
+    efi_wr(e, c->a[2], h, 4);
+    efi_wr(e, c->a[3], 32, 4);
+    efi_wr(e, c->a[4], 60, 4);
+    c->status = EFI_SUCCESS;
+}
+
+void uga_set_mode(GemuEfi *e, EfiCall *c) {
+    uint32_t w = (uint32_t)c->a[1], h = (uint32_t)c->a[2], depth = (uint32_t)c->a[3],
+             refresh = (uint32_t)c->a[4];
+    c->status = EFI_UNSUPPORTED;
+    if (depth != 32 || (refresh && refresh != 60)) return;
+    for (unsigned m = 0; m < EFI_GFX_MODES; m++) {
+        unsigned mw, mh;
+        efi_gfx_size(m, &mw, &mh);
+        if (mw == w && mh == h) { c->status = gop_switch(e, m); return; }
+    }
+}
+
+/* Blt (GOP's and UGA's alike): This, BltBuffer, operation, source x/y,
+ * destination x/y, width, then height and Delta (the buffer's bytes a
+ * row; 0: width x 4) on the stack.  Operations: 0 fill the video
+ * rectangle with BltBuffer's first pixel, 1 video to buffer, 2 buffer to
+ * video, 3 video to video (overlap allowed). */
+void gop_blt(GemuEfi *e, EfiCall *c) {
+    unsigned stride, w, h;
+    uint32_t *fb = efi_gfx_pixels(e, &stride);
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    uint64_t buf = c->a[1], op = c->a[2], sx = c->a[3], sy = c->a[4], dx = c->a[5],
+             dy = c->a[6], bw = c->a[7];
+    uint64_t bh = efi_rd(e, c->sp + 16, 8), delta = efi_rd(e, c->sp + 24, 8);
+    c->status = EFI_INVALID_PARAMETER;
+    if (!fb || op > 3 || !bw || !bh || bw > w || bh > h) return;
+    if (!delta) delta = bw * 4;
+#define VIDEO_FITS(x, y) ((x) <= w - bw && (y) <= h - bh)
+    /* The buffer's row `y`, from column `x`: NULL if outside guest RAM. */
+#define BUF_ROW(x, y) ((x) > 0xFFFFFFu || (y) > 0xFFFFFFu || delta > 0xFFFFFFFFu ? NULL \
+        : efi_mem(e, buf + ((y) * delta) + (x) * 4, bw * 4))
+    switch (op) {
+    case 0: {
+        if (!VIDEO_FITS(dx, dy) || !efi_mem_ok(e, buf, 4)) return;
+        uint32_t px = (uint32_t)efi_rd(e, buf, 4);
+        for (uint64_t y = 0; y < bh; y++) {
+            uint32_t *row = fb + (dy + y) * stride + dx;
+            for (uint64_t x = 0; x < bw; x++) row[x] = px;
+        }
+        break;
+    }
+    case 1:
+        if (!VIDEO_FITS(sx, sy)) return;
+        for (uint64_t y = 0; y < bh; y++) {
+            uint8_t *row = BUF_ROW(dx, dy + y);
+            if (!row) return;
+            memcpy(row, fb + (sy + y) * stride + sx, bw * 4);
+        }
+        break;
+    case 2:
+        if (!VIDEO_FITS(dx, dy)) return;
+        for (uint64_t y = 0; y < bh; y++) {
+            const uint8_t *row = BUF_ROW(sx, sy + y);
+            if (!row) return;
+            memcpy(fb + (dy + y) * stride + dx, row, bw * 4);
+        }
+        break;
+    default:
+        if (!VIDEO_FITS(sx, sy) || !VIDEO_FITS(dx, dy)) return;
+        for (uint64_t i = 0; i < bh; i++) {
+            uint64_t y = dy > sy ? bh - 1 - i : i;     /* moving down: bottom first */
+            memmove(fb + (dy + y) * stride + dx, fb + (sy + y) * stride + sx, bw * 4);
+        }
+        break;
+    }
+#undef VIDEO_FITS
+#undef BUF_ROW
     c->status = EFI_SUCCESS;
 }
 
@@ -1294,6 +1477,7 @@ bool efi_run_init(GemuEfi *e) {
     r->conin_handle = r->conout_handle = efi_new_handle(e);
     efi_install(e, r->conin_handle, efi_guid_text_in, r->conin);
     efi_install(e, r->conout_handle, efi_guid_text_out, r->conout);
+    if (!gop_install(e)) return false;
     if (fpswa) {
         /* FPSWA: { revision 1.0, reserved, the entry's descriptor }, in
          * runtime data with the descriptor after it (the OS keeps both),
@@ -1357,6 +1541,9 @@ void efi_run_stop(GemuEfi *e) {
     EfiRun *r = &e->st.run;
     r->active = 0;
     e->st.cols = e->st.rows = 0;
+    /* Back from an image that picked a screen mode: the firmware's own. */
+    if (!r->exited && efi_gfx_mode(e) != EFI_GFX_DEFAULT)
+        efi_gfx_set(e, EFI_GFX_DEFAULT, true);
 }
 
 /* ── The call ─────────────────────────────────────────────────────────── */

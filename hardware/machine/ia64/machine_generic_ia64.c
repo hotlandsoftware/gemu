@@ -2135,6 +2135,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
                                                      : "Itanium (Merced)",
         .ram_size = s->ram_size,
         .screen = generic_efi_screen, .clock_ns = generic_efi_clock,
+        .screen_base = GENERIC_QEMU_VGA_FB_BASE,    /* the standard VGA's FB BAR */
         .unix_time = generic_efi_time,
         .device_count = generic_efi_device_count, .device_info = generic_efi_device_info,
         .device_read = generic_efi_device_read,

@@ -107,9 +107,15 @@ typedef struct {
     uint64_t    ram_size;       /* bytes */
 
     /* The console: a w x h framebuffer of 0x00RRGGBB pixels to draw in,
-     * shown from now on; its pixels, with *stride pixels from one row to
-     * the next.  NULL: no screen. */
+     * shown from now on and cleared to black; its pixels, with *stride
+     * pixels from one row to the next.  w x h is 800x600, or a mode an
+     * image picks through the Graphics Output Protocol: 640x480, 1024x768
+     * or 1280x1024.  NULL: no screen. */
     uint32_t *(*screen)(void *ud, unsigned w, unsigned h, unsigned *stride);
+    /* Where the guest sees those pixels (a linear frame buffer's physical
+     * address), for the Graphics Output and UGA Draw protocols; 0: the
+     * guest can't, and there are no such protocols. */
+    uint64_t  screen_base;
     /* A monotonic clock in nanoseconds (the countdown, the shell's timers),
      * and the time of day in seconds since 1970 UTC (`date`, `time`). */
     uint64_t  (*clock_ns)(void *ud);

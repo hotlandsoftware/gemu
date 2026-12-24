@@ -12,14 +12,58 @@ static const uint32_t efi_palette[16] = {
     0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
 };
 
+/* ── The screen's modes ─────────────────────────────────────────────── */
+
+static const struct { uint16_t w, h; } efi_gfx_modes[EFI_GFX_MODES] = {
+    { 640, 480 }, { GEMU_EFI_SCREEN_W, GEMU_EFI_SCREEN_H }, { 1024, 768 }, { 1280, 1024 },
+};
+
+unsigned efi_gfx_mode(const GemuEfi *e) {
+    return e->st.gfx_mode && e->st.gfx_mode <= EFI_GFX_MODES ? e->st.gfx_mode - 1u
+                                                            : EFI_GFX_DEFAULT;
+}
+
+void efi_gfx_size(unsigned mode, unsigned *w, unsigned *h) {
+    if (mode >= EFI_GFX_MODES) mode = EFI_GFX_DEFAULT;
+    *w = efi_gfx_modes[mode].w;
+    *h = efi_gfx_modes[mode].h;
+}
+
+/* The row length is kept in the state: after a save state is loaded the
+ * machine's frame buffer is already in the mode, and asking the platform
+ * again would clear it. */
+uint32_t *efi_gfx_pixels(GemuEfi *e, unsigned *stride) {
+    *stride = e->st.gfx_stride ? e->st.gfx_stride : e->stride;
+    return e->fb;
+}
+
+bool efi_gfx_set(GemuEfi *e, unsigned mode, bool redraw) {
+    if (mode >= EFI_GFX_MODES || !e->p.screen) return false;
+    unsigned stride = 0;
+    uint32_t *fb = e->p.screen(e->p.ud, efi_gfx_modes[mode].w, efi_gfx_modes[mode].h, &stride);
+    if (!fb) return false;
+    e->fb = fb;
+    e->stride = stride;
+    e->st.gfx_mode = mode == EFI_GFX_DEFAULT ? 0 : (uint8_t)(mode + 1u);
+    e->st.gfx_stride = (uint16_t)stride;
+    if (redraw) efi_con_redraw(e);
+    return true;
+}
+
+/* ── The console ──────────────────────────────────────────────────────── */
+
 static void efi_con_draw(GemuEfi *e, unsigned row, unsigned col) {
-    if (!e->fb) return;
+    unsigned stride, w, h;
+    uint32_t *fb = efi_gfx_pixels(e, &stride);
+    if (!fb) return;
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    if ((col + 1u) * FONT_WIDTH > w || (row + 1u) * FONT_HEIGHT > h) return;
     uint16_t cell = e->st.cells[row][col];
     const uint8_t *glyph = vgafont16 + (cell & 0xFF) * FONT_HEIGHT;
     uint32_t fg = efi_palette[(cell >> 8) & 15], bg = efi_palette[(cell >> 12) & 15];
     bool cursor = e->st.cursor_on && row == e->st.row && col == e->st.col;
-    uint32_t *px = e->fb + (size_t)row * FONT_HEIGHT * e->stride + (size_t)col * FONT_WIDTH;
-    for (unsigned y = 0; y < FONT_HEIGHT; y++, px += e->stride) {
+    uint32_t *px = fb + (size_t)row * FONT_HEIGHT * stride + (size_t)col * FONT_WIDTH;
+    for (unsigned y = 0; y < FONT_HEIGHT; y++, px += stride) {
         uint8_t bits = cursor && y >= FONT_HEIGHT - 3 && y < FONT_HEIGHT - 1 ? 0xFF : glyph[y];
         for (unsigned x = 0; x < FONT_WIDTH; x++)
             px[x] = bits & (0x80 >> x) ? fg : bg;
@@ -32,17 +76,22 @@ void efi_con_redraw(GemuEfi *e) {
             efi_con_draw(e, r, c);
 }
 
-/* The console's size: ConOut's mode while an image runs, else the screen. */
+/* The console's size: ConOut's mode while an image runs, else the screen;
+ * no more than the screen's mode holds. */
 unsigned efi_con_cols(const GemuEfi *e) {
-    return e->st.cols && e->st.cols <= EFI_COLS ? e->st.cols : EFI_COLS;
+    unsigned w, h, n = e->st.cols && e->st.cols <= EFI_COLS ? e->st.cols : EFI_COLS;
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    return n < w / FONT_WIDTH ? n : w / FONT_WIDTH;
 }
 unsigned efi_con_rows(const GemuEfi *e) {
-    return e->st.rows && e->st.rows <= EFI_ROWS ? e->st.rows : EFI_ROWS;
+    unsigned w, h, n = e->st.rows && e->st.rows <= EFI_ROWS ? e->st.rows : EFI_ROWS;
+    efi_gfx_size(efi_gfx_mode(e), &w, &h);
+    return n < h / FONT_HEIGHT ? n : h / FONT_HEIGHT;
 }
 
 void efi_con_init(GemuEfi *e) {
-    e->fb = e->p.screen ? e->p.screen(e->p.ud, GEMU_EFI_SCREEN_W, GEMU_EFI_SCREEN_H,
-                                      &e->stride) : NULL;
+    e->fb = NULL;
+    efi_gfx_set(e, EFI_GFX_DEFAULT, false);
     e->st.attr = EFI_NORMAL;
     e->st.cursor_on = 0;
     efi_con_clear(e);

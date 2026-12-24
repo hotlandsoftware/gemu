@@ -1059,15 +1059,153 @@ static void test_handover_console(void) {
     uint64_t image = regs[2];
     regs[33] = regs[34] = 0;
     svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
-    const uint64_t sc = 0x200000;
+    const uint64_t sc = 0x200000, con = m64(regs[3] + 56);
     CHECK(SVC(ConOutQueryMode, 0, 2, sc, sc + 8, 0) == EFI_SUCCESS);
     CHECK(m64(sc) == 100 && m64(sc + 8) == 37);
+    {   /* no screen_base: no Graphics Output */
+        static const uint8_t gop_d4[8] = { 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A };
+        put_guid(sc + 0x200, 0x9042A9DE, 0x23DC, 0x4A38, gop_d4);
+        CHECK(SVC(HandleProtocol, con, sc + 0x200, sc + 0x210, 0, 0) == EFI_UNSUPPORTED);
+        static const uint8_t out_d4[8] = { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B };
+        put_guid(sc + 0x300, 0x387477C2, 0x69C7, 0x11D2, out_d4);  /* the handle is right */
+        CHECK(SVC(HandleProtocol, con, sc + 0x300, sc + 0x210, 0, 0) == EFI_SUCCESS);
+    }
     le(ram + sc + 0x100, 0x3000, 8);
     CHECK(SVC(GetMemoryMap, sc + 0x100, sc + 0x1000, sc + 0x108, sc + 0x110, sc + 0x118)
           == EFI_SUCCESS);
     exit_boots = 0;
     CHECK(SVC(ExitBootServices, image, m64(sc + 0x108), 0, 0, 0) == EFI_SUCCESS);
     CHECK(exit_boots == 1 && exit_cols == 100 && exit_rows == 37);
+    free(disk);
+    disk = NULL;
+}
+
+/* The Graphics Output and UGA Draw protocols, on a screen of any mode. */
+static uint32_t gfx_fb[1280 * 1024];
+static unsigned gfx_w, gfx_h;
+static uint32_t *gfx_screen(void *ud, unsigned w, unsigned h, unsigned *stride) {
+    (void)ud;
+    if (w > 1280 || h > 1024) return NULL;
+    memset(gfx_fb, 0, sizeof gfx_fb);                   /* cleared, as DISPI does */
+    gfx_w = w;
+    gfx_h = h;
+    *stride = w;
+    return gfx_fb;
+}
+
+/* A service with eight register arguments and two more on the stack
+ * (Blt's height and Delta, at sp+16 and sp+24). */
+static uint64_t svc10(unsigned id, const uint64_t a[10]) {
+    regs[2] = id;
+    regs[9] = 0;
+    regs[12] = cpu_at.sp;
+    for (unsigned i = 0; i < 8; i++) regs[32 + i] = a[i];
+    CHECK(cpu_at.sp + 32 <= RAM_SIZE);
+    le(ram + cpu_at.sp + 16, a[8], 8);
+    le(ram + cpu_at.sp + 24, a[9], 8);
+    CHECK(gemu_efi_call(efi, GEMU_EFI_BREAK));
+    return regs[8];
+}
+#define BLT(op, buf, sx, sy, dx, dy, w, h, delta) \
+    svc10(EFI_SVC_GopBlt, (const uint64_t[10]){ gop, buf, op, sx, sy, dx, dy, w, h, delta })
+
+static void test_gop(void) {
+    GemuEfiPlatform p = boot_platform;
+    p.screen = gfx_screen;
+    p.screen_base = 0xC4000000;
+    make_disk();
+    memset(ram, 0, RAM_SIZE);
+    gemu_efi_destroy(efi);
+    efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+        .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+    CHECK(efi);
+    gemu_efi_reset(efi);
+    gemu_efi_poll(efi);
+    CHECK(gemu_efi_cpu_runs(efi) && gfx_w == 800 && gfx_h == 600);
+    svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+    uint64_t image = regs[2];
+    regs[33] = regs[34] = 0;
+    svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+    uint64_t st = regs[3], con = m64(st + 56), bs = m64(st + 96);
+    thunks = m64(m64(bs + 24));
+    const uint64_t sc = 0x200000;
+    static const uint8_t gop_d4[8] = { 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A };
+    static const uint8_t uga_d4[8] = { 0xB8, 0x38, 0x77, 0xAA, 0x68, 0x8F, 0xB8, 0x39 };
+    put_guid(sc, 0x9042A9DE, 0x23DC, 0x4A38, gop_d4);
+    put_guid(sc + 0x10, 0x982C298B, 0xF4FA, 0x41CB, uga_d4);
+
+    /* On the console's handle: the protocol, its mode as the screen is. */
+    CHECK(SVC(HandleProtocol, con, sc, sc + 0x20, 0, 0) == EFI_SUCCESS);
+    uint64_t gop = m64(sc + 0x20), mode = m64(gop + 24);
+    CHECK(svc_of(m64(gop)) == EFI_SVC_GopQueryMode && svc_of(m64(gop + 8)) == EFI_SVC_GopSetMode &&
+          svc_of(m64(gop + 16)) == EFI_SVC_GopBlt);
+    CHECK(rd_le(ram + mode, 4) == 4 && rd_le(ram + mode + 4, 4) == 1);
+    uint64_t info = m64(mode + 8);
+    CHECK(rd_le(ram + info + 4, 4) == 800 && rd_le(ram + info + 8, 4) == 600 &&
+          rd_le(ram + info + 12, 4) == 1 && rd_le(ram + info + 32, 4) == 800);
+    CHECK(m64(mode + 16) == 36 && m64(mode + 24) == 0xC4000000 && m64(mode + 32) == 800 * 600 * 4);
+
+    /* QueryMode: each mode's information in pool. */
+    CHECK(SVC(GopQueryMode, gop, 3, sc + 0x30, sc + 0x38, 0) == EFI_SUCCESS);
+    CHECK(m64(sc + 0x30) == 36 && rd_le(ram + m64(sc + 0x38) + 4, 4) == 1280 &&
+          rd_le(ram + m64(sc + 0x38) + 8, 4) == 1024);
+    CHECK(SVC(GopQueryMode, gop, 4, sc + 0x30, sc + 0x38, 0) == EFI_INVALID_PARAMETER);
+
+    /* SetMode: the screen switched and cleared, Mode follows; a text mode
+     * the screen can't hold is gone. */
+    CHECK(SVC(ConOutQueryMode, 0, 2, sc + 0x40, sc + 0x48, 0) == EFI_SUCCESS);
+    CHECK(SVC(GopSetMode, gop, 0, 0, 0, 0) == EFI_SUCCESS && gfx_w == 640 && gfx_h == 480);
+    CHECK(rd_le(ram + mode + 4, 4) == 0 && m64(mode + 32) == 640 * 480 * 4 &&
+          rd_le(ram + m64(mode + 8) + 4, 4) == 640);
+    CHECK(SVC(ConOutQueryMode, 0, 2, sc + 0x40, sc + 0x48, 0) == EFI_UNSUPPORTED);
+    CHECK(SVC(ConOutQueryMode, 0, 0, sc + 0x40, sc + 0x48, 0) == EFI_SUCCESS);
+    CHECK(SVC(GopSetMode, gop, 4, 0, 0, 0) == EFI_UNSUPPORTED && gfx_w == 640);
+    CHECK(SVC(GopSetMode, gop, 2, 0, 0, 0) == EFI_SUCCESS && gfx_w == 1024 && gfx_h == 768);
+
+    /* Blt: fill, buffer to video, video to buffer, video to video. */
+    const uint64_t buf = sc + 0x1000;
+    le(ram + buf, 0x00123456, 4);
+    CHECK(BLT(0, buf, 0, 0, 10, 20, 5, 3, 0) == EFI_SUCCESS);
+    CHECK(gfx_fb[20 * 1024 + 10] == 0x123456 && gfx_fb[22 * 1024 + 14] == 0x123456);
+    CHECK(gfx_fb[23 * 1024 + 10] == 0 && gfx_fb[20 * 1024 + 15] == 0 && gfx_fb[20 * 1024 + 9] == 0);
+    for (unsigned i = 0; i < 4; i++) le(ram + buf + 0x100 + 4 * i, 0xA0 + i, 4);
+    CHECK(BLT(2, buf + 0x100, 0, 0, 100, 50, 2, 2, 8) == EFI_SUCCESS);      /* 2x2, Delta 8 */
+    CHECK(gfx_fb[50 * 1024 + 100] == 0xA0 && gfx_fb[50 * 1024 + 101] == 0xA1 &&
+          gfx_fb[51 * 1024 + 100] == 0xA2 && gfx_fb[51 * 1024 + 101] == 0xA3);
+    CHECK(BLT(2, buf + 0x100, 1, 1, 200, 60, 1, 1, 8) == EFI_SUCCESS);      /* from (1,1) */
+    CHECK(gfx_fb[60 * 1024 + 200] == 0xA3);
+    CHECK(BLT(1, buf + 0x200, 100, 50, 1, 0, 2, 2, 16) == EFI_SUCCESS);     /* to (1,0) */
+    CHECK(rd_le(ram + buf + 0x204, 4) == 0xA0 && rd_le(ram + buf + 0x208, 4) == 0xA1 &&
+          rd_le(ram + buf + 0x214, 4) == 0xA2 && rd_le(ram + buf + 0x218, 4) == 0xA3);
+    for (unsigned i = 0; i < 3; i++) le(ram + buf + 0x300 + 4 * i, 0xB0 + i, 4);
+    CHECK(BLT(2, buf + 0x300, 0, 0, 0, 0, 1, 3, 4) == EFI_SUCCESS);         /* a column */
+    CHECK(BLT(3, 0, 0, 0, 0, 1, 1, 3, 0) == EFI_SUCCESS);                   /* down one */
+    CHECK(gfx_fb[0] == 0xB0 && gfx_fb[1024] == 0xB0 && gfx_fb[2 * 1024] == 0xB1 &&
+          gfx_fb[3 * 1024] == 0xB2);
+    CHECK(BLT(0, buf, 0, 0, 10, 20, 0, 3, 0) == EFI_INVALID_PARAMETER);     /* no width */
+    CHECK(BLT(0, buf, 0, 0, 1020, 20, 5, 1, 0) == EFI_INVALID_PARAMETER);   /* off the right */
+    CHECK(BLT(3, 0, 0, 765, 0, 0, 1, 4, 0) == EFI_INVALID_PARAMETER);       /* off the bottom */
+    CHECK(BLT(4, buf, 0, 0, 0, 0, 1, 1, 0) == EFI_INVALID_PARAMETER);
+
+    /* UGA Draw: the same screen, by resolution. */
+    CHECK(SVC(HandleProtocol, con, sc + 0x10, sc + 0x28, 0, 0) == EFI_SUCCESS);
+    uint64_t uga = m64(sc + 0x28);
+    CHECK(svc_of(m64(uga)) == EFI_SVC_UgaGetMode && svc_of(m64(uga + 16)) == EFI_SVC_UgaBlt);
+    CHECK(SVC(UgaGetMode, uga, sc + 0x50, sc + 0x54, sc + 0x58, sc + 0x5C) == EFI_SUCCESS);
+    CHECK(rd_le(ram + sc + 0x50, 4) == 1024 && rd_le(ram + sc + 0x54, 4) == 768 &&
+          rd_le(ram + sc + 0x58, 4) == 32 && rd_le(ram + sc + 0x5C, 4) == 60);
+    CHECK(SVC(UgaSetMode, uga, 800, 600, 16, 60) == EFI_UNSUPPORTED);
+    CHECK(SVC(UgaSetMode, uga, 800, 500, 32, 60) == EFI_UNSUPPORTED);
+    CHECK(SVC(UgaSetMode, uga, 1280, 1024, 32, 0) == EFI_SUCCESS && gfx_w == 1280);
+    CHECK(rd_le(ram + mode + 4, 4) == 3);
+
+    /* The image returns: the firmware's own screen again, its text on it. */
+    CHECK(SVC(GopSetMode, gop, 0, 0, 0, 0) == EFI_SUCCESS && gfx_w == 640);
+    svc(EFI_ROUTINE_LAUNCH_DONE, 0, 0, 0, 0, 0, false);
+    CHECK(!gemu_efi_cpu_runs(efi) && gfx_w == 800 && gfx_h == 600);
+    bool drawn = false;
+    for (unsigned i = 0; i < 800 * 600 && !drawn; i++) drawn = gfx_fb[i] != 0;
+    CHECK(drawn);
     free(disk);
     disk = NULL;
 }
@@ -1109,6 +1247,7 @@ int main(void) {
     test_menu_options();
     test_acpi_mouse();
     test_handover_console();
+    test_gop();
     gemu_efi_destroy(efi);
     efi = NULL;
     printf("gemu_efi: %u checks passed\n", checks);

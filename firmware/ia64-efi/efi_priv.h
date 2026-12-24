@@ -187,7 +187,9 @@ typedef struct {
     uint8_t  pad3;
     uint16_t boot_pick;                         /* the menu's Boot####, + 1: 0 none */
     uint8_t  con_asked;                         /* the boot asked the console's mode */
-    uint8_t  pad4[5];
+    uint8_t  gfx_mode;                          /* the screen's mode + 1: 0 the default */
+    uint16_t gfx_stride;                        /* its pixels a row; 0: as the platform said */
+    uint8_t  pad4[2];
     EfiRun   run;
 } EfiState;
 #define EFI_STATE_MAGIC 0x34494645u             /* "EFI4" */
@@ -228,6 +230,19 @@ void efi_con_cursor(GemuEfi *e, bool on);
 unsigned efi_con_cols(const GemuEfi *e);
 unsigned efi_con_rows(const GemuEfi *e);
 void efi_con_putc16(GemuEfi *e, uint16_t ch);       /* a CHAR16, as ConOut gets it */
+/* The screen's modes (the Graphics Output Protocol's, 32 bits a pixel):
+ * 640x480, 800x600 (the firmware's own, EFI_GFX_DEFAULT), 1024x768,
+ * 1280x1024.  The console's cells are drawn from the top left, as many as
+ * the mode holds. */
+#define EFI_GFX_MODES   4u
+#define EFI_GFX_DEFAULT 1u
+unsigned efi_gfx_mode(const GemuEfi *e);
+void     efi_gfx_size(unsigned mode, unsigned *w, unsigned *h);
+/* Switch the screen to `mode` (cleared): false if there's no screen.  With
+ * redraw the console is drawn again on it. */
+bool     efi_gfx_set(GemuEfi *e, unsigned mode, bool redraw);
+/* The screen's pixels and their row length, for drawing into (NULL: none). */
+uint32_t *efi_gfx_pixels(GemuEfi *e, unsigned *stride);
 
 /* efi_bootmgr.c */
 void efi_scan_devices(GemuEfi *e);
@@ -328,7 +343,10 @@ enum {
     X(FileRead, file_read) X(FileWrite, file_write) X(FileGetPosition, file_get_position) \
     X(FileSetPosition, file_set_position) X(FileGetInfo, file_get_info) \
     X(FileSetInfo, file_set_info) X(FileFlush, bs_success) \
-    X(ImageUnload, bs_unsupported)
+    X(ImageUnload, bs_unsupported) \
+    /* the screen: Graphics Output, UGA Draw */ \
+    X(GopQueryMode, gop_query_mode) X(GopSetMode, gop_set_mode) X(GopBlt, gop_blt) \
+    X(UgaGetMode, uga_get_mode) X(UgaSetMode, uga_set_mode) X(UgaBlt, gop_blt)
 
 typedef struct {
     uint64_t a[8];              /* in0-in7 */
