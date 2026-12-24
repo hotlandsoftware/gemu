@@ -374,8 +374,8 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
+          #- arch: x86_64
+            #runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
 
     steps:
