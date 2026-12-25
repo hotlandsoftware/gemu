@@ -629,7 +629,33 @@ static void test_icache_fill_order(void) {
     merced_destroy(cpu);
 }
 
+/* ── CPUID identity (-cpu ...,family= etc.) ─────────────────────────────── */
+
+static void test_cpuid_identity(void) {
+    Merced *cpu = new_cpu(false);
+    /* The defaults: "GenuineIntel", family 7 model 0 revision 0, number 4. */
+    CHECK_EQ(cpu->cpuid[0], UINT64_C(0x49656E69756E6547));     /* "GenuineI" */
+    CHECK_EQ(cpu->cpuid[1], UINT64_C(0x000000006C65746E));     /* "ntel" */
+    CHECK_EQ(cpu->cpuid[3], UINT64_C(0x07000004));
+    merced_set_cpu_revision(cpu, 6);
+    merced_set_cpu_family(cpu, 0x1F);
+    merced_set_cpu_model(cpu, 2);
+    merced_set_cpu_archrev(cpu, 1);
+    merced_set_cpu_vendor(cpu, "ABCDEFGHIJKLMNOPQRS");          /* cut to 16 */
+    CHECK_EQ(cpu->cpuid[3], UINT64_C(0x011F020604));
+    CHECK_EQ(cpu->cpuid[0], UINT64_C(0x4847464544434241));
+    CHECK_EQ(cpu->cpuid[1], UINT64_C(0x504F4E4D4C4B4A49));
+    merced_reset(cpu);                                          /* all survive */
+    CHECK_EQ(cpu->cpuid[3], UINT64_C(0x011F020604));
+    CHECK_EQ(cpu->cpuid[1], UINT64_C(0x504F4E4D4C4B4A49));
+    merced_set_cpu_vendor(cpu, "AMD");
+    CHECK_EQ(cpu->cpuid[0], UINT64_C(0x444D41));
+    CHECK_EQ(cpu->cpuid[1], 0);
+    merced_destroy(cpu);
+}
+
 int main(void) {
+    test_cpuid_identity();
     test_storage();
     test_plain_model_off();
     test_busy();

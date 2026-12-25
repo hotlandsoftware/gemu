@@ -50,6 +50,9 @@ typedef struct {
     int                n_machines;
     const GemuDevDesc *cpus;            /* NULL / n_cpus=0 → -cpu not listed */
     int                n_cpus;
+    bool               cpu_props;       /* -cpu NAME,PROP=VALUE,...: only NAME
+                                         * is checked here, the core parses
+                                         * the rest */
     const GemuDevDesc *accels;          /* -accel engines, first = default;
                                          * NULL → only "interpreter" */
     int                n_accels;

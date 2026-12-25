@@ -2296,12 +2296,27 @@ static MercedStatus mhalt(Merced *m, const char *fmt, ...) {
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
+/* cpuid[0..1] and cpuid[3] from the identity fields (see merced.h):
+ * the vendor's bytes in order, then {number 4, revision, model, family,
+ * archrev}. */
+static void cpuid_build(Merced *m) {
+    uint64_t w[2] = { 0, 0 };
+    for (unsigned i = 0; i < 16; i++)
+        w[i / 8] |= (uint64_t)(uint8_t)m->cpu_vendor[i] << (i % 8 * 8);
+    m->cpuid[0] = w[0];
+    m->cpuid[1] = w[1];
+    m->cpuid[3] = ((uint64_t)m->cpu_archrev << 32) | ((uint64_t)m->cpu_family << 24) |
+                  ((uint64_t)m->cpu_model << 16) | ((uint64_t)m->cpu_revision << 8) | 4;
+}
+
 Merced *merced_create(const MercedBus *bus) {
     Merced *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->translation_cache = calloc(1, sizeof(MercedTranslationCache));
     if (!m->translation_cache) { free(m); return NULL; }
     m->bus = *bus;
+    m->cpu_family = 7;                         /* Itanium */
+    memcpy(m->cpu_vendor, "GenuineIntel", 12);
     watch_init();
     merced_reset(m);
     return m;
@@ -2321,6 +2336,9 @@ void merced_reset(Merced *m) {
     uint64_t time_base = m->time_base;
     uint8_t cpu_revision = m->cpu_revision;
     uint8_t cpu_model = m->cpu_model;
+    uint8_t cpu_family = m->cpu_family, cpu_archrev = m->cpu_archrev;
+    char cpu_vendor[sizeof m->cpu_vendor];
+    memcpy(cpu_vendor, m->cpu_vendor, sizeof cpu_vendor);
     bool ia32_int10_shim = m->ia32_int10_shim;
     unsigned slot_cycles = m->slot_cycles;
     unsigned ia32_io_cycles = m->ia32_io_cycles;
@@ -2334,6 +2352,9 @@ void merced_reset(Merced *m) {
     m->time_base = time_base;
     m->cpu_revision = cpu_revision;
     m->cpu_model = cpu_model;
+    m->cpu_family = cpu_family;
+    m->cpu_archrev = cpu_archrev;
+    memcpy(m->cpu_vendor, cpu_vendor, sizeof cpu_vendor);
     m->ia32_int10_shim = ia32_int10_shim;
     m->clock_ratio_code = clock_ratio_code;
     m->clock_ratio_strapped = clock_ratio_strapped;
@@ -2355,11 +2376,11 @@ void merced_reset(Merced *m) {
      * division sequences round every .s1 FMA intermediate to single
      * precision, corrupting even SETUPLDR's 40/40 memory-map calculation. */
     m->ar[AR_FPSR] = UINT64_C(0x0009804c0270033f);
-    /* CPUID: "GenuineIntel". cpuid[3] is the version register:
-     * {number 7:0, revision 15:8, model 23:16, family 31:24, archrev 39:32}
-     * = archrev 0, family 7 (Itanium), model cpu_model (0 = Merced,
-     * 1 = McKinley/Itanium 2), rev cpu_revision, number 4 (cpuid[0..4]
-     * implemented).
+    /* CPUID: the vendor ("GenuineIntel") in cpuid[0..1]; cpuid[3] is the
+     * version register: {number 7:0, revision 15:8, model 23:16, family
+     * 31:24, archrev 39:32} = archrev 0, family 7 (Itanium) or 0x1F
+     * (Itanium 2), model 0, rev cpu_revision, number 4 (cpuid[0..4]
+     * implemented) - see cpuid_build().
      *
      * The model and revision (stepping) values are machine-configurable
      * (see merced_set_cpu_model()/merced_set_cpu_revision()) because
@@ -2367,11 +2388,8 @@ void merced_reset(Merced *m) {
      * Windows for Itanium (SETUPLDR.EFI) refuses to proceed on anything it
      * reads as "pre-B3 stepping" - real historical behavior, not an
      * emulator bug - so the machines expose revision 6 (Merced C0). */
-    memcpy(&m->cpuid[0], "GenuineI", 8);
-    memcpy(&m->cpuid[1], "ntel\0\0\0\0", 8);
+    cpuid_build(m);
     m->cpuid[2] = 0;
-    m->cpuid[3] = (7ull << 24) | ((uint64_t)m->cpu_model << 16) |
-                  ((uint64_t)m->cpu_revision << 8) | 4;
     m->cpuid[4] = 0;
     m->cr[CR_LID] = 0;               /* cpu 0 */
     strcpy(m->halt_msg, "never ran");
@@ -2379,12 +2397,29 @@ void merced_reset(Merced *m) {
 
 void merced_set_cpu_revision(Merced *m, uint8_t revision) {
     m->cpu_revision = revision;
-    m->cpuid[3] = (m->cpuid[3] & ~0xFF00ull) | ((uint64_t)revision << 8);
+    cpuid_build(m);
 }
 
 void merced_set_cpu_model(Merced *m, uint8_t model) {
     m->cpu_model = model;
-    m->cpuid[3] = (m->cpuid[3] & ~0xFF0000ull) | ((uint64_t)model << 16);
+    cpuid_build(m);
+}
+
+void merced_set_cpu_family(Merced *m, uint8_t family) {
+    m->cpu_family = family;
+    cpuid_build(m);
+}
+
+void merced_set_cpu_archrev(Merced *m, uint8_t archrev) {
+    m->cpu_archrev = archrev;
+    cpuid_build(m);
+}
+
+void merced_set_cpu_vendor(Merced *m, const char *vendor) {
+    memset(m->cpu_vendor, 0, sizeof m->cpu_vendor);
+    for (size_t i = 0; i < sizeof m->cpu_vendor && vendor[i]; i++)
+        m->cpu_vendor[i] = vendor[i];
+    cpuid_build(m);
 }
 
 void merced_set_cycles_per_slot(Merced *m, unsigned cycles) {

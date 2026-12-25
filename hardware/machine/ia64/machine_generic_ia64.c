@@ -3066,6 +3066,15 @@ static void generic_frame(Ia64GenericState *s) {
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
+/* -cpu ...,vendor=,family=,model=,stepping=,archrev= (cpu_id.h). */
+static void generic_apply_cpu_id(Merced *m, const Ia64CpuId *id) {
+    if (id->vendor[0])   merced_set_cpu_vendor(m, id->vendor);
+    if (id->has_family)  merced_set_cpu_family(m, id->family);
+    if (id->has_model)   merced_set_cpu_model(m, id->model);
+    if (id->has_stepping) merced_set_cpu_revision(m, id->stepping);
+    if (id->has_archrev) merced_set_cpu_archrev(m, id->archrev);
+}
+
 Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     Ia64GenericState *s = calloc(1, sizeof(*s));
     if (s) {
@@ -3123,7 +3132,8 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     s->cpu->ia32_int10_shim = true;   /* no video BIOS ROM to dispatch to */
     merced_set_ia32_io_cycles(s->cpu, GENERIC_IA32_IO_CYCLES);
     if (cfg->cpu && strcmp(cfg->cpu, "mckinley") == 0)
-        merced_set_cpu_model(s->cpu, 1);
+        merced_set_cpu_family(s->cpu, 0x1F);     /* Itanium 2, model 0: McKinley */
+    generic_apply_cpu_id(s->cpu, &cfg->cpu_id);
 
     s->monitor = gemu_monitor_create();
     generic_monitor_setup(s);

@@ -309,10 +309,20 @@ struct Merced {
      * monitor's "reset" command, or a machine's own reset handling). */
     uint8_t  cpu_revision;
 
-    /* cpuid[3] model field (bits 23:16) - 0 = Merced (Itanium), 1 =
-     * McKinley (Itanium 2). Set via merced_set_cpu_model(); survives
+    /* cpuid[3] model field (bits 23:16): 0 for Merced, and for McKinley
+     * within the Itanium 2 family. Set via merced_set_cpu_model(); survives
      * merced_reset() the same way cpu_revision does. */
     uint8_t  cpu_model;
+
+    /* The rest of the identity: cpuid[3]'s family (bits 31:24, 7 = Itanium,
+     * 0x1F = Itanium 2) and architecture revision (39:32), and the vendor
+     * string in cpuid[0..1] (16 bytes, NUL-padded). merced_create() makes
+     * them 7, 0 and "GenuineIntel"; the setters below change them and they
+     * survive merced_reset(). Configuration, not saved: cpuid[] itself is
+     * (merced_state.c), so a state keeps what it was saved with. */
+    uint8_t  cpu_family;
+    uint8_t  cpu_archrev;
+    char     cpu_vendor[16];
 
     /* A machine with no video BIOS ROM sets this to have `int 10h` from
      * IA-32 code serviced by a built-in text-mode shim instead of being
@@ -405,10 +415,17 @@ uint64_t merced_get_time_base(const Merced *m);
  * what's known about which values work where. */
 void    merced_set_cpu_revision(Merced *m, uint8_t revision);
 
-/* Overrides the family model Windows/firmware sees in cpuid[3]'s model
- * field (bits 23:16): 0 = Merced (Itanium), 1 = McKinley (Itanium 2).
- * Takes effect immediately and persists across merced_reset(). */
+/* Overrides the model Windows/firmware sees in cpuid[3]'s model field
+ * (bits 23:16). Takes effect immediately and persists across
+ * merced_reset(). */
 void    merced_set_cpu_model(Merced *m, uint8_t model);
+
+/* The same for cpuid[3]'s family (bits 31:24) and architecture revision
+ * (39:32), and for the vendor string in cpuid[0..1]: at most 16 bytes, the
+ * rest NUL (a longer one is cut to 16). */
+void    merced_set_cpu_family(Merced *m, uint8_t family);
+void    merced_set_cpu_archrev(Merced *m, uint8_t archrev);
+void    merced_set_cpu_vendor(Merced *m, const char *vendor);
 
 /* Sets the board's clock-ratio strap (4 bits). Takes effect immediately and
  * persists across merced_reset(). */

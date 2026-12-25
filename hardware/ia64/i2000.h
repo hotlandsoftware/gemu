@@ -2,6 +2,7 @@
 
 #include "gemu/display.h"
 #include "audio/pci_audio.h"
+#include "cpu_id.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -55,6 +56,7 @@ typedef struct {
     bool            mouse_enabled; /* -device mouse (i2000 only) */
     struct GemuNic *nic;            /* the onboard 82559 LAN (gemu/net.h), NULL = -nic none */
     bool            jit;            /* -accel jit (default) vs interpreter */
+    Ia64CpuId       cpu_id;         /* -cpu merced,family=... overrides */
     PciAudioModel   sound;          /* -soundhw: onboard CS4281 or alternate */
     /* Option ROMs found by -rom DIR (SHA-256 matched), or NULL. */
     const char     *video_rom;      /* the display card's video BIOS */

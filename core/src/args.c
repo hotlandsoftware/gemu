@@ -656,8 +656,18 @@ bool gemu_args_parse(int argc, char **argv,
                 fprintf(stderr, "%s: -cpu not supported\n", def->prog);
                 return false;
             }
-            if (!dev_validate(def->prog, "-cpu", def->cpus, def->n_cpus, v))
+            const char *comma = def->cpu_props ? strchr(v, ',') : NULL;
+            if (comma) {                    /* check just the name */
+                char name[64];
+                size_t len = (size_t)(comma - v);
+                if (len >= sizeof name) len = sizeof name - 1;
+                memcpy(name, v, len);
+                name[len] = '\0';
+                if (!dev_validate(def->prog, "-cpu", def->cpus, def->n_cpus, name))
+                    return false;
+            } else if (!dev_validate(def->prog, "-cpu", def->cpus, def->n_cpus, v)) {
                 return false;
+            }
             out->cpu = v;
             continue;
         }

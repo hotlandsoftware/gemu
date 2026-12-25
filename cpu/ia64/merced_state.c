@@ -101,6 +101,9 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
      *                       debug history, not machine state
      *   call_history, call_history_next
      *                       debug history, not machine state
+     *   cpu_family, cpu_archrev, cpu_vendor
+     *                       configuration (-cpu ...,family= etc.): cpuid[]
+     *                       holds what they produced and is saved
      *   translation_cache   host pointer: the decoded/JIT code cache, dropped
      *                       with merced_flush_translation_cache() after a load
      */

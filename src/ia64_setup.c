@@ -39,7 +39,9 @@ static const GemuDevDesc machines[] = {
 };
 
 static const GemuDevDesc cpus[] = {
-    { "merced",   "Intel Itanium (Merced) [preliminary]" },
+    { "merced",   "Intel Itanium (Merced) [working]" },
+    { "mckinley", "Intel Itanium 2 (McKinley): the Merced core with Itanium 2's CPUID,"
+                  " generic-ia64 only [partial]" },
 };
 
 static const GemuDevDesc vgas[] = {
@@ -58,6 +60,7 @@ static const GemuArgsDef def = {
     .n_machines   = (int)(sizeof machines / sizeof *machines),
     .cpus         = cpus,
     .n_cpus       = (int)(sizeof cpus / sizeof *cpus),
+    .cpu_props    = true,
     .accels       = accels,
     .n_accels     = (int)(sizeof accels / sizeof *accels),
     .vgas         = vgas,
@@ -104,6 +107,14 @@ static const GemuArgsDef def = {
         "                  or a date such as 2006-06-17T16:01:21 or 2006-06-17;\n"
         "                  it runs on from there. A time set in the guest lasts\n"
         "                  until it powers off, as with QEMU\n"
+        "  -cpu NAME[,vendor=STR][,family=N][,model=N][,stepping=N][,archrev=N]\n"
+        "                  What the processor reports in its CPUID registers,\n"
+        "                  over NAME's own (merced: GenuineIntel, family 7,\n"
+        "                  model 0, stepping 6 = C0, archrev 0; mckinley:\n"
+        "                  family 0x1F). N is 0-255, decimal or 0x hex; vendor\n"
+        "                  is up to 16 characters; revision= is stepping=.\n"
+        "                  Only the reported identity changes: the core is a\n"
+        "                  Merced either way\n"
         "  -microprogram F Run an architectural microprogram on a bare core\n"
         "                  and print the resulting state (conformance testing;\n"
         "                  see tools/ia64_conformance.py)\n"
@@ -119,6 +130,74 @@ static const GemuArgsDef def = {
         "  ./bin/gemu -M i2000 -rom roms/bios130.BIN -cdrom disc.iso\n"
         "  ./bin/gemu -M i2000 -rom roms/ -m 1G -display sdl\n",
 };
+
+/* ── -cpu NAME,PROP=VALUE,... ─────────────────────────────────────────────── */
+
+/* NAME has been checked against cpus[] by the shared parser: copy it to
+ * name and the properties to id. */
+static bool parse_cpu(const char *spec, char *name, size_t name_len, Ia64CpuId *id) {
+    memset(id, 0, sizeof *id);
+    const char *p = strchr(spec, ',');
+    size_t len = p ? (size_t)(p - spec) : strlen(spec);
+    if (len >= name_len) len = name_len - 1;
+    memcpy(name, spec, len);
+    name[len] = '\0';
+    while (p) {
+        const char *prop = p + 1;
+        p = strchr(prop, ',');
+        size_t plen = p ? (size_t)(p - prop) : strlen(prop);
+        const char *eq = memchr(prop, '=', plen);
+        if (!eq || eq == prop || eq + 1 == prop + plen) {
+            fprintf(stderr, "gemu: -cpu: expected PROP=VALUE, got '%.*s'\n", (int)plen, prop);
+            return false;
+        }
+        size_t klen = (size_t)(eq - prop), vlen = plen - klen - 1;
+        const char *val = eq + 1;
+        if (klen == 6 && !strncmp(prop, "vendor", 6)) {
+            if (vlen > 16) {
+                fprintf(stderr, "gemu: -cpu: vendor is at most 16 characters\n");
+                return false;
+            }
+            for (size_t i = 0; i < vlen; i++)
+                if (val[i] < 0x20 || val[i] > 0x7E) {
+                    fprintf(stderr, "gemu: -cpu: vendor must be printable ASCII\n");
+                    return false;
+                }
+            memcpy(id->vendor, val, vlen);
+            id->vendor[vlen] = '\0';
+            continue;
+        }
+        char num[16];
+        char *end;
+        if (vlen >= sizeof num) vlen = sizeof num - 1;
+        memcpy(num, val, vlen);
+        num[vlen] = '\0';
+        unsigned long v = strtoul(num, &end, 0);
+        bool bad = *end || num[0] == '-' || v > 255;
+#define PROP(key, field, flag) \
+        else if (klen == sizeof key - 1 && !strncmp(prop, key, klen)) { \
+            if (bad) { \
+                fprintf(stderr, "gemu: -cpu: %s must be 0-255, got '%s'\n", key, num); \
+                return false; \
+            } \
+            id->field = (uint8_t)v; \
+            id->flag = true; \
+        }
+        if (0) {}
+        PROP("family", family, has_family)
+        PROP("model", model, has_model)
+        PROP("stepping", stepping, has_stepping)
+        PROP("revision", stepping, has_stepping)
+        PROP("archrev", archrev, has_archrev)
+        else {
+            fprintf(stderr, "gemu: -cpu: unknown property '%.*s' (vendor, family, model,"
+                    " stepping, archrev)\n", (int)klen, prop);
+            return false;
+        }
+#undef PROP
+    }
+    return true;
+}
 
 /* ── Memory size parsing ─────────────────────────────────────────────────── */
 
@@ -312,11 +391,16 @@ int ia64_setup(int argc, char *argv[]) {
         }
     }
 
-    if (args.cpu && strcmp(args.cpu, "merced") != 0 &&
-        strcmp(args.cpu, "mckinley") != 0) {
-        fprintf(stderr, "gemu: unknown ia64 CPU '%s' (use -cpu ? to list)\n", args.cpu);
+    char cpu_name[32] = "merced";
+    Ia64CpuId cpu_id = {0};
+    if (args.cpu && !parse_cpu(args.cpu, cpu_name, sizeof cpu_name, &cpu_id))
+        return 1;
+    if (strcmp(cpu_name, "mckinley") == 0 && strcmp(alias, "generic-ia64") != 0) {
+        fprintf(stderr, "gemu: the %s is a Merced machine: -cpu mckinley is for generic-ia64"
+                " (-cpu merced,family=... changes what its CPU reports)\n", alias);
         return 1;
     }
+    cfg.cpu_id = cpu_id;
 
     /* Both machines have a PS/2 mouse port, so like a real machine they come
      * with a mouse attached; -device none (or -nodefaults) leaves it off,
@@ -521,7 +605,8 @@ int ia64_setup(int argc, char *argv[]) {
             .display_scale = cfg.display_scale,
             .no_shutdown = cfg.no_shutdown,
             .jit = cfg.jit,
-            .cpu = args.cpu,
+            .cpu = cpu_name,
+            .cpu_id = cpu_id,
             .serial_spec = serial_spec,
             .menu_disabled = cfg.menu_disabled,
             .mouse_enabled = cfg.mouse_enabled,

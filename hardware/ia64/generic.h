@@ -2,6 +2,7 @@
 
 #include "gemu/display.h"
 #include "audio/pci_audio.h"
+#include "cpu_id.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -119,6 +120,7 @@ typedef struct {
      * default (-hda is scsi0-hd0, -cdrom scsi0-cd2, on the LSI53C895A);
      * if=ide index=2 is the CD-ROM on the CMD646-compatible IDE port. */
     const char     *cpu;        /* NULL or "merced" (default), "mckinley" */
+    Ia64CpuId       cpu_id;     /* -cpu NAME,family=... overrides */
     /* -serial SPEC: attach a 16550-style COM1 UART (port 0x3F8, inside
      * the legacy I/O window - see GENERIC_LEGACY_IO_BASE) to a host
      * transport, for a real Windows kernel debugger (WinDbg/KD) to

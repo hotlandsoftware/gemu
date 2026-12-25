@@ -3862,7 +3862,7 @@ static void i2000_smbus_init(Ia64I2000State *s) {
     i2c_bus_init(&s->smbus, "IFB SMBus");
     ItaniumPirom pirom = {
         .sspec = "SL4LT", .production = true,
-        .cpuid3 = (s->cpu->cpuid[3] & ~UINT64_C(0xff00)) | UINT64_C(6) << 8,
+        .cpuid3 = s->cpu->cpuid[3],                 /* the part fitted: C0 unless -cpu said */
         .max_core_mhz = 733, .max_bus_mhz = 133, .l3_kb = 2048,
         .tap_devices = 3, .scratch_present = true,
     };
@@ -3969,6 +3969,15 @@ static void i2000_devices_reset(Ia64I2000State *s, bool warm) {
         i460gx_warm_reset(&s->chipset);
     else
         i460gx_reset(&s->chipset);
+}
+
+/* -cpu ...,vendor=,family=,model=,stepping=,archrev= (cpu_id.h). */
+static void i2000_apply_cpu_id(Merced *m, const Ia64CpuId *id) {
+    if (id->vendor[0])   merced_set_cpu_vendor(m, id->vendor);
+    if (id->has_family)  merced_set_cpu_family(m, id->family);
+    if (id->has_model)   merced_set_cpu_model(m, id->model);
+    if (id->has_stepping) merced_set_cpu_revision(m, id->stepping);
+    if (id->has_archrev) merced_set_cpu_archrev(m, id->archrev);
 }
 
 Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
@@ -4121,6 +4130,7 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
     /* PAL's MSR command port and cache arrays (merced_msr.c, merced_cache.c). */
     merced_set_msr_model(s->cpu, true);
     merced_set_cpu_revision(s->cpu, 6);             /* Merced C0 */
+    i2000_apply_cpu_id(s->cpu, &cfg->cpu_id);
     merced_set_ia32_io_cycles(s->cpu, I2000_IA32_IO_CYCLES);
     bool jit = cfg->jit &&
                merced_set_accel(s->cpu, MERCED_ACCEL_JIT) == MERCED_ACCEL_JIT;
