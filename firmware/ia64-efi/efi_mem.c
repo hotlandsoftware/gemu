@@ -179,7 +179,16 @@ void efi_mem_init(GemuEfi *e) {
         uint64_t s = (base + MAP_ALIGN - 1) & ~(MAP_ALIGN - 1);
         uint64_t end = (base + size) & ~(MAP_ALIGN - 1);
         if (end > e->p.ram_size) end = e->p.ram_size & ~(MAP_ALIGN - 1);
-        if (s == 0) s = MAP_ALIGN;          /* page 0 stays out: NULL */
+        if (s == 0 && end > MAP_ALIGN && r->n_map < EFI_MAX_MAP) {
+            /* Page 0 is never handed out (it is NULL), but it is described,
+             * as reserved: Windows' HAL only lets VideoPortInt10 reach the
+             * video BIOS when the map has an entry that starts at 0. */
+            unsigned at = 0;
+            while (at < r->n_map && r->map[at].start < s) at++;
+            map_insert(r, at, (EfiMapEntry){ EfiReservedMemoryType, 0, 0, MAP_ALIGN / EFI_PAGE,
+                                             RAM_ATTR });
+            s = MAP_ALIGN;
+        }
         if (end <= s || r->n_map >= EFI_MAX_MAP) continue;
         unsigned at = 0;
         while (at < r->n_map && r->map[at].start < s) at++;

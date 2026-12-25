@@ -190,6 +190,10 @@ static void dsdt_body(GemuEfi *e, Aml *a) {
     memcpy(r, bus, sizeof bus);
     n += sizeof bus;
     if (hw->pci_io_size) n += res_qword(r + n, 1, 0x0C, 0x03, 0, hw->pci_io_size);
+    /* A VGA claims the legacy frame buffer window: without it in the
+     * bridge's windows Windows can't give the PCI VGA its resources (Code
+     * 12) and falls back to the 16-colour VgaSave driver. */
+    if (hw->pci_vga_window) n += res_qword(r + n, 0, 0x0C, 0x01, 0xA0000, 0x20000);
     if (hw->pci_mem_size) n += res_qword(r + n, 0, 0x0C, 0x01, hw->pci_mem_base, hw->pci_mem_size);
     aml_crs(a, r, n);
     /* _PRT: device d's INTA-D to GSI pci_gsi + (d + pin) % 4 */

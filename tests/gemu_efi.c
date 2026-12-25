@@ -622,7 +622,7 @@ static void test_boot(void) {
     CHECK(!memcmp(ram + m64(config + 16), "SST_", 4));
 
     /* Memory: pages, the map, pool. */
-    uint64_t scratch_ptr = 0x1000;                          /* a page the map leaves out */
+    uint64_t scratch_ptr = 0x1000;                          /* page 0: reserved, never allocated */
     CHECK(SVC(AllocatePages, EFI_ALLOC_ANY, EfiLoaderData, 4, scratch_ptr, 0) == EFI_SUCCESS);
     uint64_t sc = m64(scratch_ptr);
     CHECK(sc && !(sc & 0xFFF) && sc + 0x4000 <= RAM_SIZE);
@@ -642,8 +642,9 @@ static void test_boot(void) {
         covered += pages * 4096;
         found |= type == EfiLoaderData && base <= sc && sc + 0x4000 <= last_end;
         if (base == IMAGE_BASE) CHECK(type == EfiLoaderCode && pages == 2);
+        if (i == 0) CHECK(base == 0 && type == EfiReservedMemoryType);   /* HAL wants page 0 described */
     }
-    CHECK(found && covered == 0xA0000 - 0x2000 + RAM_SIZE - 0x100000);
+    CHECK(found && covered == 0xA0000 + RAM_SIZE - 0x100000);   /* page 0 too, reserved */
     CHECK(SVC(AllocatePool, EfiLoaderData, 100, sc + 8, 0, 0) == EFI_SUCCESS);
     uint64_t pool = m64(sc + 8);
     CHECK(pool && pool + 100 <= RAM_SIZE);

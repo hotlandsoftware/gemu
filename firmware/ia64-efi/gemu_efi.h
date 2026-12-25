@@ -89,6 +89,7 @@ typedef struct {
     uint64_t pci_ecam;          /* bus 0's configuration space; buses 0-255 */
     uint64_t pci_io_size;       /* the root bridge's I/O ports, from 0 */
     uint64_t pci_mem_base, pci_mem_size;
+    bool pci_vga_window;        /* the root bridge also decodes A0000-BFFFF (a VGA on it) */
     unsigned pci_slots;         /* routed devices 0..slots-1: INTA-D of device */
     unsigned pci_gsi;           /*   d go to GSI pci_gsi + (d + pin) % 4 */
     bool     ps2;               /* an 8042: ports 60/64, IRQs 1 and 12 */

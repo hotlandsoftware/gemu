@@ -2177,6 +2177,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
             .region = {
                 { 0, 0xA0000, GEMU_EFI_REGION_RESERVED },
                 { 0xA0000, 0x20000, GEMU_EFI_REGION_MMIO },
+                { 0xC0000, 0x40000, GEMU_EFI_REGION_MMIO },   /* option ROMs: HAL maps the VGA BIOS from it */
                 { GENERIC_IOSAPIC_BASE, GENERIC_IOSAPIC_SIZE, GEMU_EFI_REGION_MMIO },
                 { GENERIC_VGA_IO_BASE, 0x11000000, GEMU_EFI_REGION_MMIO }, /* to D0FFFFFF */
                 { 0xFEE00000, 0x200000, GEMU_EFI_REGION_MMIO },           /* local SAPIC */
@@ -2186,7 +2187,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
                 { GENERIC_LEGACY_IO_BASE, GENERIC_LEGACY_IO_SPARSE_SIZE,
                   GEMU_EFI_REGION_IO_PORTS },
             },
-            .n_region = 8,
+            .n_region = 9,
             .cpus = 4,
             .local_sapic = 0xFEE00000,
             .io_sapic = GENERIC_IOSAPIC_BASE,
@@ -2194,6 +2195,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
             .pci_ecam = GENERIC_QEMU_PCI_ECAM_BASE,
             .pci_io_size = 0x1000000,
             .pci_mem_base = 0xC1000000, .pci_mem_size = 0x10000000,
+            .pci_vga_window = true,
             .pci_slots = 7, .pci_gsi = GENERIC_LSI_GSI,
             .ps2 = true, .ps2_mouse = s->mouse_enabled,
             .uart = GENERIC_QEMU_UART_BASE, .uart_irq = 4,
