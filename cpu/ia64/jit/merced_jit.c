@@ -73,9 +73,9 @@
  * that (64 MiB) in the same time. */
 #define MJ_MAX_BUNDLES 8
 #define MJ_MAX_SLOTS   (MJ_MAX_BUNDLES * 3)
-#define MJ_CODE_SIZE   (256u << 20)    /* address space; pages fill as used */
-#define MJ_HASH_BITS   18
-#define MJ_JMP_CACHE   4096         /* direct-mapped front of the hash */
+#define MJ_CODE_SIZE   (512u << 20)    /* address space; pages fill as used */
+#define MJ_HASH_BITS   20
+#define MJ_JMP_CACHE   65536        /* direct-mapped front of the hash */
 #define MJ_HASH_SIZE   (1u << MJ_HASH_BITS)
 #define MJ_TAIL_SIZE   65536        /* buckets of budget-shortened blocks */
 
@@ -135,7 +135,7 @@ typedef struct {
  * recently has a number (mj_ctx_sync()); entries record the number current
  * when they were filled, so one compare checks them all.  Numbers are
  * never reused: equal numbers mean equal contexts. */
-#define MJ_CTX_RECENT 4
+#define MJ_CTX_RECENT 32
 typedef struct {
     uint64_t psr_key, iva, rr[8];
     uint32_t gen, id;
@@ -154,11 +154,18 @@ typedef struct MercedJit {
     MjCtx ctx_recent[MJ_CTX_RECENT];
     uint64_t alat_pa;       /* an inline access's physical address, for the ALAT helpers */
     uint64_t mem_host;      /* an inline load's host address across a helper call */
+    /* ITC ticks per slot natively executed (mj_account()): slot_cycles, or 0
+     * when the host drives the ITC.  Set by mj_run(): only the run loops
+     * change either, between runs. */
+    uint64_t itc_step;
     /* Block chaining (mj_gen_chain()): set by mj_run() before each entry.
      * chain_left is how many more slots may run before the caller's budget
      * or the ITM deadline.  Its decrease counts slots from completed blocks
      * in the chain; the final block's return value accounts for the rest. */
     uint32_t chain_left;
+    /* How much a helper lowered chain_left to a new ITM deadline (it wrote
+     * cr.itm or ar.itc): not slots run. */
+    uint32_t chain_bias;
     JitBackend *be;         /* host code buffer (jit/jit_backend.h) */
     MercedJitBlock *hash[MJ_HASH_SIZE];
     /* The last block entered at each (hashed) IP: most entries hit here
@@ -244,7 +251,9 @@ static inline unsigned mj_tail_index(uint64_t ip, uint64_t key, unsigned n) {
 }
 
 static inline unsigned mj_jmp_index(uint64_t ip) {
-    return (unsigned)(((ip >> 4) ^ (ip >> 16) ^ (ip << 2)) & (MJ_JMP_CACHE - 1));
+    /* multiplicative: an XOR of shifted IPs maps many pairs of addresses
+     * within one image to the same entry */
+    return (unsigned)((ip * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (MJ_JMP_CACHE - 1);
 }
 
 static inline MercedJit *mj_of(Merced *m) {
@@ -487,12 +496,27 @@ static bool mj_mem_desc(const MercedTbEntry *tb, unsigned s, MjMem *d) {
     return true;
 }
 
+static MercedJitBlock *mj_chain_dynamic(Merced *m, MercedJit *j,
+                                        MercedTranslationCache *tc,
+                                        unsigned k, bool native);
+static uint32_t mj_chain_left(const Merced *m, unsigned budget);
+
+/* A helper slot i that ran ends its block: continue in the block at the new
+ * IP when mj_chain_dynamic() admits it (its host code), else 1 - leave. */
+static uintptr_t mj_slot_leave(Merced *m, MercedJit *j,
+                               MercedTranslationCache *tc, unsigned i) {
+    MercedJitBlock *next = mj_chain_dynamic(m, j, tc, i + 1, false);
+    return next ? (uintptr_t)next->code : 1;
+}
+
 /* Block slot `i` through fast_slot(), the interpreter's own per-slot code.
- * Returns 0 to continue with the next slot, or 1 to leave the block (the
- * slot halted or redirected IP, or changed something the rest of the block
- * was translated or admitted under).  With `fill`, a plain load or store
- * that completed refills the host TLB for its page. */
-static inline unsigned mj_slot_common(Merced *m, MercedJitBlock *b,
+ * Returns 0 to continue with the next slot, 1 to leave the block (the slot
+ * halted, or it redirected IP or changed something the rest of the block
+ * was translated or admitted under and no block at the new IP may run now)
+ * or the host code of the block to continue in (mj_slot_leave()).  With
+ * `fill`, a plain load or store that completed refills the host TLB for
+ * its page. */
+static inline uintptr_t mj_slot_common(Merced *m, MercedJitBlock *b,
                                       unsigned i, bool fill) {
     MercedTranslationCache *tc = m->translation_cache;
     MercedJit *j = tc->jit;
@@ -544,8 +568,15 @@ static inline unsigned mj_slot_common(Merced *m, MercedJitBlock *b,
         j->status = st;
         return 1;
     }
+    /* The chain may not cross an ITM deadline the slot moved closer: its
+     * budget counts from this block's first slot. */
+    uint64_t lim = (uint64_t)mj_chain_left(m, UINT32_MAX) + i + 1;
+    if (lim < j->chain_left) {
+        j->chain_bias += j->chain_left - (uint32_t)lim;
+        j->chain_left = (uint32_t)lim;
+    }
     if (redirected)
-        return 1;
+        return mj_slot_leave(m, j, tc, i);
     if (fill && m->nfaults == faults) {
         MjMem d = {0};                          /* lfetch.fault: a read */
         mj_mem_desc(tb, slot, &d);
@@ -553,22 +584,22 @@ static inline unsigned mj_slot_common(Merced *m, MercedJitBlock *b,
         else mj_htlb_fill(m, j, va, d.store);
     }
     if (i + 1 == b->n_slots)
-        return 1;
+        return mj_slot_leave(m, j, tc, i);
 
     /* Is the rest of the block still admissible? */
     tgen_update(m, tc);
     if (tc->exit_request || j->flush_pending || mj_extras(m) ||
         mj_key(m) != b->key ||
-        tc->translation_generation != b->tgen ||
+        tc->tgen_r[b->va >> 61] != b->tgen ||
         tc->page_generation[tb_page_index(b->pa)] != b->code_gen ||
         mj_irq_blocks(m) ||
         mj_timer_in_window(m, b->n_slots - (i + 1)))
-        return 1;
+        return mj_slot_leave(m, j, tc, i);
     mj_ctx_sync(m, j);
     return 0;
 }
 
-static unsigned mj_slot(Merced *m, MercedJitBlock *b, unsigned i) {
+static uintptr_t mj_slot(Merced *m, MercedJitBlock *b, unsigned i) {
     return mj_slot_common(m, b, i, false);
 }
 
@@ -576,7 +607,7 @@ static unsigned mj_slot(Merced *m, MercedJitBlock *b, unsigned i) {
  * (fcmp, fclass) and FPSR status - nothing a block is admitted under - and
  * leave the block only by faulting or branching (fchkf), which redirect.
  * So none of mj_slot_common()'s re-checks can fire after one. */
-static unsigned mj_slot_fp(Merced *m, MercedJitBlock *b, unsigned i) {
+static uintptr_t mj_slot_fp(Merced *m, MercedJitBlock *b, unsigned i) {
     MercedTranslationCache *tc = m->translation_cache;
     MercedJit *j = tc->jit;
     const MercedJitSlot *js = &b->slots[i];
@@ -595,7 +626,7 @@ static unsigned mj_slot_fp(Merced *m, MercedJitBlock *b, unsigned i) {
         j->status = st;
         return 1;
     }
-    return redirected || i + 1 == b->n_slots;
+    return redirected || i + 1 == b->n_slots ? mj_slot_leave(m, j, tc, i) : 0;
 }
 
 static bool mj_sal_shim_bundle(uint64_t bva);
@@ -628,8 +659,12 @@ static MercedJitBlock *mj_chain_dynamic(Merced *m, MercedJit *j,
         *jc = blk;
     }
     tgen_update(m, tc);                 /* a br.ret may have lowered the privilege */
+    /* A helper may have moved the timer deadline (cr.itm, ar.itc) since
+     * chain_left was set. */
+    if (!native && blk->n_slots && mj_timer_in_window(m, blk->n_slots))
+        return NULL;
     if (!blk->n_slots || (uint64_t)blk->n_slots + k > j->chain_left ||
-        blk->tgen != tc->translation_generation ||
+        blk->tgen != tc->tgen_r[ip >> 61] ||
         blk->code_gen != tc->page_generation[blk->pgidx])
         return NULL;
     j->chain_left -= k;
@@ -739,7 +774,7 @@ static uintptr_t mj_ibr_fast(Merced *m, MercedJitBlock *b, unsigned i) {
     return mj_branch_done(m, j, tc, js, i);
 }
 
-static unsigned mj_slot_fill(Merced *m, MercedJitBlock *b, unsigned i) {
+static uintptr_t mj_slot_fill(Merced *m, MercedJitBlock *b, unsigned i) {
     return mj_slot_common(m, b, i, true);
 }
 
@@ -1027,15 +1062,12 @@ static void mj_pr_clear(MJGen *g, unsigned p) {
 static void mj_account(MJGen *g, unsigned k) {
     JitBackend *b = g->b;
     if (!k) return;
-    JitLabel skip = jit_label(b);
     jit_addi_env(b, MOFF(ninsts), (int32_t)k);
-    jit_ld_env(b, JIT_T4, MOFF(external_itc), 1);
-    jit_bri(b, JIT_NE, JIT_T4, 0, 32, skip);
-    jit_ld_env(b, JIT_T4, MOFF(slot_cycles), 4);
+    /* += 0 under an external ITC */
+    jit_ld_abs(b, JIT_T4, &g->j->itc_step, 8);
     if (k != 1) jit_muli(b, JIT_T4, JIT_T4, (int32_t)k);
     jit_add_env(b, MOFF(ar) + 8 * AR_ITC, JIT_T4);
     jit_add_env(b, MOFF(time_base), JIT_T4);
-    jit_bind(b, skip);
 }
 
 /* Leave the block after slot index `idx`, which executed natively (or after
@@ -1057,8 +1089,7 @@ static void mj_gen_chain(MJGen *g, unsigned k, uint64_t next_ip) {
     MercedJit *j = g->j;
     MercedTranslationCache *tc = j->tc;
     JitLabel no = jit_label(b);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->jmp_cache[mj_jmp_index(next_ip)]);
-    jit_ld(b, JIT_T0, JIT_T4, 0, 8);
+    jit_ld_abs(b, JIT_T0, &j->jmp_cache[mj_jmp_index(next_ip)], 8);
     jit_bri(b, JIT_EQ, JIT_T0, 0, 64, no);
     jit_ld(b, JIT_T1, JIT_T0, BOFF(va), 8);
     jit_movi(b, JIT_T2, next_ip);
@@ -1070,39 +1101,27 @@ static void mj_gen_chain(MJGen *g, unsigned k, uint64_t next_ip) {
     jit_ld(b, JIT_T1, JIT_T0, BOFF(n_slots), 4);
     jit_bri(b, JIT_EQ, JIT_T1, 0, 32, no);
     jit_opi(b, JIT_ADD, JIT_T1, JIT_T1, k);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->chain_left);
-    jit_ld(b, JIT_T2, JIT_T4, 0, 4);
+    jit_ld_abs(b, JIT_T2, &j->chain_left, 4);
     jit_br(b, JIT_GTU, JIT_T1, JIT_T2, 64, no);
     /* translation and code generations */
     jit_ld(b, JIT_T1, JIT_T0, BOFF(tgen), 4);
-    jit_movi(b, JIT_T3, (uint64_t)(uintptr_t)&tc->translation_generation);
-    jit_ld(b, JIT_T3, JIT_T3, 0, 4);
+    jit_ld_abs(b, JIT_T3, &tc->tgen_r[next_ip >> 61], 4);
     jit_br(b, JIT_NE, JIT_T1, JIT_T3, 32, no);
     jit_ld(b, JIT_T1, JIT_T0, BOFF(pgidx), 4);
-    jit_shli(b, JIT_T1, JIT_T1, 2);
-    jit_movi(b, JIT_T3, (uint64_t)(uintptr_t)tc->page_generation);
-    jit_op(b, JIT_ADD, JIT_T1, JIT_T1, JIT_T3);
-    jit_ld(b, JIT_T1, JIT_T1, 0, 4);
+    jit_lea_abs(b, JIT_T3, tc->page_generation);
+    jit_ldx(b, JIT_T1, JIT_T3, JIT_T1, 4, 4);
     jit_ld(b, JIT_T3, JIT_T0, BOFF(code_gen), 4);
     jit_br(b, JIT_NE, JIT_T1, JIT_T3, 32, no);
     /* commit: chain_left -= k, what mj_run() does per
      * entry (idle-detection store count, the fetch's ITLB.ed), then go */
     jit_opi(b, JIT_SUB, JIT_T2, JIT_T2, k);
-    jit_st(b, JIT_T4, 0, JIT_T2, 4);
+    jit_st_abs(b, &j->chain_left, JIT_T2, 4);
     jit_ld(b, JIT_T1, JIT_T0, BOFF(stores), 1);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->dirty);
-    jit_ld(b, JIT_T2, JIT_T4, 0, 8);
-    jit_op(b, JIT_ADD, JIT_T2, JIT_T2, JIT_T1);
-    jit_st(b, JIT_T4, 0, JIT_T2, 8);
+    jit_add_abs(b, &j->dirty, JIT_T1);
     jit_ld(b, JIT_T1, JIT_T0, BOFF(code_ed), 1);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&tc->fetch_ed);
-    jit_st(b, JIT_T4, 0, JIT_T1, 1);
-    if (mj_stats_on) {
-        jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->stats.chained);
-        jit_ld(b, JIT_T2, JIT_T4, 0, 8);
-        jit_opi(b, JIT_ADD, JIT_T2, JIT_T2, 1);
-        jit_st(b, JIT_T4, 0, JIT_T2, 8);
-    }
+    jit_st_abs(b, &tc->fetch_ed, JIT_T1, 1);
+    if (mj_stats_on)
+        jit_addi_abs(b, &j->stats.chained, 1);
     jit_ld(b, JIT_T0, JIT_T0, BOFF(code), 8);
     jit_jmp_body(b, JIT_T0);
     jit_bind(b, no);
@@ -1923,10 +1942,14 @@ static void mj_gen_call(MJGen *g, const MercedJitBlock *blk, unsigned i,
         jit_bind(b, cont);
         return;
     }
+    JitLabel leave = jit_label(b);
     jit_call(b, fill ? (const void *)mj_slot_fill
                      : fp ? (const void *)mj_slot_fp : (const void *)mj_slot,
              (uintptr_t)blk, i);
-    jit_bri(b, JIT_EQ, JIT_T0, 0, 32, cont);      /* mj_slot() is unsigned */
+    jit_bri(b, JIT_EQ, JIT_T0, 0, 64, cont);
+    jit_bri(b, JIT_EQ, JIT_T0, 1, 64, leave);
+    jit_jmp_body(b, JIT_T0);                      /* mj_slot_leave() chained */
+    jit_bind(b, leave);
     jit_reti(b, i + 1);
     jit_bind(b, cont);
 }
@@ -2086,7 +2109,7 @@ static void mj_gen_htlb(MJGen *g, MercedJit *j, unsigned size, bool write,
     jit_shri(b, JIT_T2, JIT_T0, 12);
     jit_opi(b, JIT_AND, JIT_T2, JIT_T2, MJ_HTLB_SIZE - 1);
     jit_shli(b, JIT_T2, JIT_T2, 6);                     /* sizeof(MjTlbEntry) */
-    jit_movi(b, JIT_T1, (uint64_t)(uintptr_t)&j->htlb[write ? MJ_HTLB_SIZE : 0]);
+    jit_lea_abs(b, JIT_T1, &j->htlb[write ? MJ_HTLB_SIZE : 0]);
     jit_op(b, JIT_ADD, JIT_T2, JIT_T2, JIT_T1);
     /* tag: page | access.  At a firmware IP, firmware_identity_pa() may
      * claim the SAL window and region 4's low 4 GiB (xlate_cacheable()): an
@@ -2103,8 +2126,7 @@ static void mj_gen_htlb(MJGen *g, MercedJit *j, unsigned size, bool write,
     (void)size;
     /* translation context: PSR key, region registers, IVA, soft-TLB
      * generation (mj_ctx_sync()) */
-    jit_movi(b, JIT_T1, (uint64_t)(uintptr_t)&j->ctx);
-    jit_ld(b, JIT_T1, JIT_T1, 0, 4);
+    jit_ld_abs(b, JIT_T1, &j->ctx, 4);
     jit_ld(b, JIT_T4, JIT_T2, TOFF(ctx), 4);
     jit_br(b, JIT_NE, JIT_T1, JIT_T4, 32, miss);
     /* host address */
@@ -2201,6 +2223,11 @@ static uintptr_t mj_alat_ld_check(Merced *m, uintptr_t a, uintptr_t unused) {
     return 1;
 }
 
+#define FOFF(field) ((int32_t)offsetof(MercedFpReg, field))
+static void mj_fr_offset(MJGen *g, unsigned f);
+static void mj_gen_store_effects(MJGen *g, MercedTranslationCache *tc,
+                                 unsigned size);
+
 /* fast_op()'s FOP_LD / FOP_ST, inline when the host TLB hits. */
 /* stf.spill / ldf.fill: the 16-byte access inline when the host TLB hits,
  * with the register conversion in mj_fp_spill() / mj_fp_fill(). */
@@ -2221,18 +2248,84 @@ static void mj_gen_fpmem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     jit_opi(b, JIT_AND, JIT_T1, JIT_T0, 15);            /* 16-byte aligned */
     jit_bri(b, JIT_NE, JIT_T1, 0, 64, miss);
     mj_gen_htlb(g, j, 16, d->store, miss);
+    /* Little-endian with the bank enabled (and, for a fill, no FP entry in
+     * the ALAT to invalidate): the conversion inline.  Otherwise the
+     * helpers do it and report a disabled bank. */
+    JitLabel helper = jit_label(b), joined = jit_label(b);
+    {
+        unsigned freg = d->store ? (unsigned)bits(tb->slots[s], 13, 7)
+                                 : (unsigned)bits(tb->slots[s], 6, 7);
+        unsigned banks = fp_banks_used('M', tb->slots[s]);
+        uint64_t stop = PSR_BE | ((banks & 1u) ? PSR_DFL : 0) |
+                        ((banks & 2u) ? PSR_DFH : 0);
+        jit_ld_env(b, JIT_T4, MOFF(psr), 8);
+        jit_opi(b, JIT_AND, JIT_T4, JIT_T4, (int64_t)stop);
+        jit_bri(b, JIT_NE, JIT_T4, 0, 64, helper);
+        if (d->store) {
+            /* mj_fp_spill(): T1 = significand word, T4 = sign|exponent */
+            if (freg == 0) {
+                jit_movi(b, JIT_T1, 0);
+                jit_movi(b, JIT_T4, 0);
+            } else if (freg == 1) {
+                jit_movi(b, JIT_T1, UINT64_C(0x8000000000000000));
+                jit_movi(b, JIT_T4, 0xFFFF);
+            } else {
+                JitLabel nat = jit_label(b), img = jit_label(b);
+                mj_fr_offset(g, freg);
+                jit_ld_envx(b, JIT_T4, MOFF(fr) + FOFF(nat), JIT_T5, 1, 1);
+                jit_bri(b, JIT_NE, JIT_T4, 0, 32, nat);
+                jit_ld_envx(b, JIT_T1, MOFF(fr) + FOFF(sig), JIT_T5, 1, 8);
+                jit_ld_envx(b, JIT_T4, MOFF(fr) + FOFF(exp), JIT_T5, 1, 4);
+                jit_ld_envx(b, JIT_T5, MOFF(fr) + FOFF(sign), JIT_T5, 1, 1);
+                jit_shli(b, JIT_T5, JIT_T5, 17);
+                jit_op(b, JIT_OR, JIT_T4, JIT_T4, JIT_T5);
+                jit_jmp(b, img);
+                jit_bind(b, nat);                       /* NaTVal's image */
+                jit_movi(b, JIT_T1, 0);
+                jit_movi(b, JIT_T4, 0x1FFFE);
+                jit_bind(b, img);
+            }
+            jit_st(b, JIT_T3, 0, JIT_T1, 8);
+            jit_st(b, JIT_T3, 8, JIT_T4, 8);
+            mj_gen_store_effects(g, tc, 16);
+        } else {
+            jit_ld_env(b, JIT_T4, MOFF(alat_fp_mask), 4);
+            jit_bri(b, JIT_NE, JIT_T4, 0, 32, helper);
+            if (freg >= 2) {                            /* fr_write() drops f0/f1 */
+                JitLabel no_nat = jit_label(b);
+                jit_ld(b, JIT_T1, JIT_T3, 0, 8);        /* significand */
+                jit_ld(b, JIT_T4, JIT_T3, 8, 8);        /* sign|exponent */
+                mj_fr_offset(g, freg);
+                jit_st_envx(b, MOFF(fr) + FOFF(sig), JIT_T5, 1, JIT_T1, 8);
+                jit_opi(b, JIT_AND, JIT_T0, JIT_T4, 0x1FFFF);
+                jit_st_envx(b, MOFF(fr) + FOFF(exp), JIT_T5, 1, JIT_T0, 4);
+                jit_shri(b, JIT_T2, JIT_T4, 17);
+                jit_opi(b, JIT_AND, JIT_T2, JIT_T2, 1);     /* sign */
+                /* NaTVal: positive, exponent 0x1FFFE, significand 0 */
+                jit_bri(b, JIT_NE, JIT_T2, 0, 64, no_nat);
+                jit_bri(b, JIT_NE, JIT_T0, 0x1FFFE, 64, no_nat);
+                jit_bri(b, JIT_NE, JIT_T1, 0, 64, no_nat);
+                jit_movi(b, JIT_T2, 0x100);
+                jit_bind(b, no_nat);
+                /* sign, nat, padding = 0: the whole last word */
+                jit_st_envx(b, MOFF(fr) + FOFF(sign), JIT_T5, 1, JIT_T2, 4);
+            }
+        }
+        if (d->x & LDST_INC_REG) mj_gr_read(g, r2, JIT_S1, JIT_S0);
+        jit_jmp(b, joined);
+    }
+    jit_bind(b, helper);
     jit_opi(b, JIT_AND, JIT_T1, JIT_T0, 0xFFF);         /* pa */
     jit_ld(b, JIT_T4, JIT_T2, TOFF(pa_page), 8);
     jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T4);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->alat_pa);
-    jit_st(b, JIT_T4, 0, JIT_T1, 8);
+    jit_st_abs(b, &j->alat_pa, JIT_T1, 8);
     /* the host address for the helper (entries are whole direct pages) */
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->mem_host);
-    jit_st(b, JIT_T4, 0, JIT_T3, 8);
+    jit_st_abs(b, &j->mem_host, JIT_T3, 8);
     if (d->x & LDST_INC_REG) mj_gr_read(g, r2, JIT_S1, JIT_S0);
     jit_call(b, d->store ? (const void *)mj_fp_spill : (const void *)mj_fp_fill,
              tb->slots[s], 0);
     jit_bri(b, JIT_NE, JIT_T0, 0, 32, miss);            /* FP bank disabled */
+    jit_bind(b, joined);
     if (d->x & (LDST_INC_IMM | LDST_INC_REG)) {
         mj_gr_read(g, r3, JIT_T0, JIT_T1);
         if (d->x & LDST_INC_IMM) {
@@ -2245,11 +2338,8 @@ static void mj_gen_fpmem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     }
     if (d->store) {                     /* into this block's own page: leave */
         JitLabel same = jit_label(b);
-        jit_movi(b, JIT_T1, (uint64_t)(uintptr_t)
-                 &tc->page_generation[tb_page_index(blk->pa)]);
-        jit_ld(b, JIT_T1, JIT_T1, 0, 4);
-        jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&blk->code_gen);
-        jit_ld(b, JIT_T4, JIT_T4, 0, 4);
+        jit_ld_abs(b, JIT_T1, &tc->page_generation[tb_page_index(blk->pa)], 4);
+        jit_ld_abs(b, JIT_T4, &blk->code_gen, 4);
         jit_br(b, JIT_EQ, JIT_T1, JIT_T4, 32, same);
         mj_exit(g, i, 1, bva, true, tb->stop[s], mj_next_ip(js, tb));
         jit_bind(b, same);
@@ -2282,7 +2372,7 @@ static void mj_gen_store_effects(MJGen *g, MercedTranslationCache *tc,
      * Windows keeps advanced loads live nearly all the time, so this
      * can't be a reason to leave the inline path. */
     JitLabel no_alat = jit_label(b);
-    /* an aligned store of up to 8 bytes is within one 64-byte line, and
+    /* an aligned store of up to 16 bytes is within one 64-byte line, and
      * pa's bits 11:6 are va's */
     jit_ld_env(b, JIT_T1, MOFF(alat_lines), 8);
     jit_shri(b, JIT_T4, JIT_T0, 6);
@@ -2293,8 +2383,7 @@ static void mj_gen_store_effects(MJGen *g, MercedTranslationCache *tc,
     jit_opi(b, JIT_AND, JIT_T1, JIT_T0, 0xFFF);
     jit_ld(b, JIT_T4, JIT_T2, TOFF(pa_page), 8);
     jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T4);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&tc->jit->alat_pa);
-    jit_st(b, JIT_T4, 0, JIT_T1, 8);
+    jit_st_abs(b, &tc->jit->alat_pa, JIT_T1, 8);
     jit_call(b, (const void *)mj_alat_store, size, 0);
     jit_mov(b, JIT_T0, JIT_S0);
     jit_mov(b, JIT_T2, JIT_S1);
@@ -2303,10 +2392,11 @@ static void mj_gen_store_effects(MJGen *g, MercedTranslationCache *tc,
     JitLabel no_bc = jit_label(b);
     jit_ld(b, JIT_T1, JIT_T2, TOFF(pgidx), 4);
     jit_shli(b, JIT_T1, JIT_T1, 2);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)tc->page_generation);
+    jit_lea_abs(b, JIT_T4, tc->page_generation);
     jit_op(b, JIT_ADD, JIT_T1, JIT_T1, JIT_T4);
     jit_ld(b, JIT_T4, JIT_T1, 0, 4);
-    jit_opi(b, JIT_ADD, JIT_T4, JIT_T4, 1);
+    /* phys_write_effects() once per 8-byte write */
+    jit_opi(b, JIT_ADD, JIT_T4, JIT_T4, size > 8 ? 2 : 1);
     jit_st(b, JIT_T1, 0, JIT_T4, 4);
     jit_ld_env(b, JIT_T1, MOFF(bundle_cache_valid), 1);
     jit_bri(b, JIT_EQ, JIT_T1, 0, 32, no_bc);
@@ -2330,11 +2420,8 @@ static void mj_gen_store_samepage(MJGen *g, MercedTranslationCache *tc,
     const MercedJitSlot *js = &blk->slots[i];
     const MercedTbEntry *tb = &blk->tbs[js->bundle];
     JitLabel same = jit_label(b);
-    jit_movi(b, JIT_T1, (uint64_t)(uintptr_t)
-             &tc->page_generation[tb_page_index(blk->pa)]);
-    jit_ld(b, JIT_T1, JIT_T1, 0, 4);
-    jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&blk->code_gen);
-    jit_ld(b, JIT_T4, JIT_T4, 0, 4);
+    jit_ld_abs(b, JIT_T1, &tc->page_generation[tb_page_index(blk->pa)], 4);
+    jit_ld_abs(b, JIT_T4, &blk->code_gen, 4);
     jit_br(b, JIT_EQ, JIT_T1, JIT_T4, 32, same);
     mj_exit(g, i, g->pending + 1, js->ip & ~UINT64_C(0xF), true,
             tb->stop[js->slot], mj_next_ip(js, tb));
@@ -2475,15 +2562,12 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
         jit_opi(b, JIT_AND, JIT_T1, JIT_T0, 0xFFF);
         jit_ld(b, JIT_T4, JIT_T2, TOFF(pa_page), 8);
         jit_op(b, JIT_OR, JIT_T1, JIT_T1, JIT_T4);
-        jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->alat_pa);
-        jit_st(b, JIT_T4, 0, JIT_T1, 8);
-        jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->mem_host);
-        jit_st(b, JIT_T4, 0, JIT_T3, 8);
+        jit_st_abs(b, &j->alat_pa, JIT_T1, 8);
+        jit_st_abs(b, &j->mem_host, JIT_T3, 8);
         jit_call(b, (const void *)mj_alat_ld_check,
                  r1 | size << 8 | (unsigned)d.clear << 16 | (unsigned)d.set << 17, 0);
         jit_bri(b, JIT_EQ, JIT_T0, 0, 32, no_write);
-        jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->mem_host);
-        jit_ld(b, JIT_T3, JIT_T4, 0, 8);
+        jit_ld_abs(b, JIT_T3, &j->mem_host, 8);
         jit_ld(b, JIT_T1, JIT_T3, 0, size);
         if (be) jit_bswap(b, JIT_T1, JIT_T1, size);
         MJFacts before_write = g->facts;
@@ -2512,8 +2596,7 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
             jit_opi(b, JIT_AND, JIT_T5, JIT_T0, 0xFFF);
             jit_ld(b, JIT_T4, JIT_T2, TOFF(pa_page), 8);
             jit_op(b, JIT_OR, JIT_T5, JIT_T5, JIT_T4);
-            jit_movi(b, JIT_T4, (uint64_t)(uintptr_t)&j->alat_pa);
-            jit_st(b, JIT_T4, 0, JIT_T5, 8);
+            jit_st_abs(b, &j->alat_pa, JIT_T5, 8);
         }
         mj_gr_write(g, r1, JIT_T1, JIT_NREGS);
         if (adv)                        /* ld.a / ld.sa: exec_mem()'s alat_set() */
@@ -2563,8 +2646,6 @@ static void mj_gen_mem(MJGen *g, MercedJit *j, const MercedJitBlock *blk,
     jit_bind(b, done);
     mj_end_skip(g, skip);
 }
-
-#define FOFF(field) ((int32_t)offsetof(MercedFpReg, field))
 
 /* T5 = byte offset of FR[f] in m->fr (fr_phys(): f >= 32 rotates by
  * rrb.fr, below 96 except after software writes CFM - hence two wraps). */
@@ -3458,7 +3539,7 @@ static MercedJitBlock *mj_translate(Merced *m, MercedJit *j, uint64_t ip,
         if (mj_slot_stores(bundle_units[tb->tmpl][slots[i].slot], tb->slots[slots[i].slot]))
             blk->stores = true;
     }
-    blk->tgen = tc->translation_generation;
+    blk->tgen = tc_tgen(m, tc, blk->va);
     blk->pgidx = tb_page_index(pa_bundle);
     blk->code_gen = tc->page_generation[blk->pgidx];
 
@@ -3673,7 +3754,7 @@ static MJEnter mj_enter(Merced *m, MercedTranslationCache *tc, MercedJit *j,
         return MJ_INTERPRET;
 
     /* Instruction-fetch translation, as merced_step() would find it. */
-    if (!blk || blk->tgen != tc->translation_generation) {
+    if (!blk || blk->tgen != tc->tgen_r[ip >> 61]) {
         uint64_t pa;
         const MercedTbEntry *tbe = &tc->entry[tb_index(bva)];
         if (m->bundle_cache_valid && m->bundle_cache_translation_valid &&
@@ -3681,7 +3762,7 @@ static MJEnter mj_enter(Merced *m, MercedTranslationCache *tc, MercedJit *j,
             pa = m->bundle_cache_pa;
             tc->fetch_ed = tc->bundle_ed;
         } else if (tbe->valid && tbe->va == bva &&
-                   tbe->translation_generation == tc->translation_generation &&
+                   tbe->translation_generation == tc->tgen_r[bva >> 61] &&
                    tbe->code_generation ==
                        tc->page_generation[tb_page_index(tbe->pa)]) {
             pa = tbe->pa;
@@ -3695,7 +3776,7 @@ static MJEnter mj_enter(Merced *m, MercedTranslationCache *tc, MercedJit *j,
         if (blk) {
             j->stats.retranslate++;
             if (blk->pa == pa) {
-                blk->tgen = tc->translation_generation;
+                blk->tgen = tc->tgen_r[ip >> 61];
                 blk->code_ed = tc->fetch_ed;
             } else {
                 mj_unlink(j, blk);
@@ -3769,6 +3850,7 @@ static MercedStatus mj_run(Merced *m, MercedTranslationCache *tc,
     unsigned n = 0;
     MercedStatus st = MERCED_OK;
     tc->exit_request = false;
+    j->itc_step = m->external_itc ? 0 : m->slot_cycles;
     while (n < max_slots) {
         MercedJitBlock *blk = NULL;
         MJEnter how = stop_mask ? MJ_INTERPRET
@@ -3780,9 +3862,10 @@ static MercedStatus mj_run(Merced *m, MercedTranslationCache *tc,
             mj_ctx_sync(m, j);
             bool stores = blk->stores;
             j->chain_left = stop_hi > stop_lo ? 0 : mj_chain_left(m, max_slots - n);
+            j->chain_bias = 0;
             uint32_t chain_start = j->chain_left;
             unsigned k = (unsigned)blk->code(m);
-            k += chain_start - j->chain_left;
+            k += chain_start - j->chain_left - j->chain_bias;
             j->in_block = false;
             if (j->flush_pending)
                 mj_flush(j);
@@ -3929,6 +4012,9 @@ MercedAccel merced_set_accel(Merced *m, MercedAccel accel) {
         }
         j->tc = tc;
         tc->jit = j;
+        /* generated code addresses MercedJit (and the translation cache,
+         * when it is near) from a base register */
+        jit_backend_set_base(j->be, j);
         if (getenv("MERCED_JIT_STATS") && !mj_stats_jit) {
             mj_stats_on = true;
             static bool registered;

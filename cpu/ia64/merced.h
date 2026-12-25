@@ -238,6 +238,10 @@ struct Merced {
      * superset: a store to a line whose bit is clear can't hit the ALAT.
      * Zero whenever alat_valid_mask is.  Derived, not state. */
     uint64_t alat_lines;
+    /* The alat_valid_mask bits of entries for FP registers (reg >=
+     * ALAT_FP_KEY): exact.  Derived, not state.  Code that writes alat[]
+     * or alat_valid_mask directly calls merced_alat_changed(). */
+    uint32_t alat_fp_mask;
     /* Interval-timer external interrupt: edge-latched when ar.itc crosses
      * cr.itm, delivered at the next instruction boundary if psr.i is set,
      * acknowledged (cleared) by a cr.ivr read. Real firmware relies on this
@@ -379,6 +383,7 @@ void    merced_reset(Merced *m);
 void    merced_flush_translation_cache(Merced *m);
 /* After writing m->itc / m->dtc entries directly (tests, state load). */
 void    merced_tlb_changed(Merced *m);
+void    merced_alat_changed(Merced *m);   /* after writing alat[] directly */
 /* Select a machine-supplied ITC clock.  The default remains one tick per
  * interpreted slot for deterministic tests and standalone CPU users. */
 void    merced_set_external_itc(Merced *m, bool enabled);

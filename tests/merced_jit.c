@@ -777,6 +777,7 @@ static int block_fact_cases(void) {
                 m->alat[0].phys_addr = DATA_BASE;
                 m->alat[0].size = 8;
                 m->alat_valid_mask = 1;
+                merced_alat_changed(m);
                 put_bundle(c + 0x10, 0x01, F(4,37,4) | F(0x27,30,6) |
                            F(2,20,7) | F(36,6,7), NOP_MI, NOP_MI);
                 put_bundle(c + 0x20, 0x01, a4_adds(40, 1, 0), NOP_MI, NOP_MI);

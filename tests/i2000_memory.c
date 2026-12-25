@@ -1043,6 +1043,7 @@ static void check_fp_check_load(unsigned x6, unsigned form, unsigned scenario,
     cpu->alat[0].size = 8;
     cpu->alat[0].valid = 1;
     cpu->alat_valid_mask = 1;
+    merced_alat_changed(cpu);
 #define FP_EXPECT(actual, expected, what) \
     fpcheck_expect((actual), (expected), (what), x6, form, scenario, fast)
     FP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "decode-cache warmup nop");
@@ -1524,6 +1525,7 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
     cpu->alat[0].size = 4;
     cpu->alat[0].valid = 1;
     cpu->alat_valid_mask = 1;
+    merced_alat_changed(cpu);
     if (debug) {
         cpu->psr |= UINT64_C(1) << 24;
         cpu->dbr[0] = 0x2002;

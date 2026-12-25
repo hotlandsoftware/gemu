@@ -18,6 +18,7 @@
 
 /* ── Field helpers ───────────────────────────────────────────────────────── */
 
+
 static inline uint64_t bits(uint64_t v, unsigned lo, unsigned w) {
     return (v >> lo) & ((w >= 64) ? ~0ull : ((1ull << w) - 1));
 }
@@ -209,10 +210,27 @@ static inline void alat_set_valid(Merced *m, unsigned i, bool v) {
     if (v) {
         m->alat_valid_mask |= (uint32_t)1u << i;
         m->alat_lines |= alat_line_bits(m->alat[i].phys_addr, m->alat[i].size);
+        if (m->alat[i].reg >= ALAT_FP_KEY)
+            m->alat_fp_mask |= (uint32_t)1u << i;
+        else
+            m->alat_fp_mask &= ~((uint32_t)1u << i);
     } else {
         m->alat_valid_mask &= ~((uint32_t)1u << i);
+        m->alat_fp_mask &= ~((uint32_t)1u << i);
         if (!m->alat_valid_mask) m->alat_lines = 0;
     }
+}
+
+void merced_alat_changed(Merced *m) {
+    uint64_t lines = 0;
+    uint32_t fp = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (!(m->alat_valid_mask & ((uint32_t)1u << i))) continue;
+        lines |= alat_line_bits(m->alat[i].phys_addr, m->alat[i].size);
+        if (m->alat[i].reg >= ALAT_FP_KEY) fp |= (uint32_t)1u << i;
+    }
+    m->alat_lines = lines;
+    m->alat_fp_mask = fp;
 }
 
 static void alat_invalidate_reg(Merced *m, unsigned reg) {
@@ -253,15 +271,15 @@ static void alat_invalidate_store(Merced *m, uint64_t pa, unsigned size) {
 
 static void alat_set(Merced *m, unsigned reg, uint64_t pa, unsigned size) {
     alat_invalidate_reg(m, reg);
-    for (unsigned i = 0; i < 32; i++) {
-        if (!m->alat[i].valid) {
-            m->alat[i].phys_addr = pa;
-            m->alat[i].size = (uint8_t)size;
-            m->alat[i].reg = (uint8_t)reg;
-            alat_set_valid(m, i, true);
-            return;
-        }
-    }
+    /* the lowest free entry (alat_valid_mask mirrors the valid flags);
+     * a full ALAT takes no new entry */
+    uint32_t free_mask = ~m->alat_valid_mask;
+    if (!free_mask) return;
+    unsigned i = (unsigned)__builtin_ctz(free_mask);
+    m->alat[i].phys_addr = pa;
+    m->alat[i].size = (uint8_t)size;
+    m->alat[i].reg = (uint8_t)reg;
+    alat_set_valid(m, i, true);
 }
 
 static bool alat_check(Merced *m, unsigned reg, uint64_t pa, unsigned size,
@@ -1845,11 +1863,17 @@ enum { LDST_SIZE = 0x0F, LDST_INC_IMM = 0x10, LDST_INC_REG = 0x20 };
  * page per entry (IA-64's smallest page), so ordinary loads and stores skip
  * the TR/TC scans.  Entries are keyed by page, access kind, the PSR bits the
  * permission checks read and the region register; anything else that can
- * change a translation (TR inserts, purges, PKR writes) bumps
+ * change a translation (PKR writes, large TR changes) bumps
  * xlate_generation, which invalidates every entry at once.  An entry made
  * from a TC slot also records the slot and its epoch: a TC insert retires
- * just the slots it evicts or overlaps (tc_slot_retire()). */
+ * just the slots it evicts or overlaps (tc_slot_retire()).  A TR insert or
+ * a purge changes translations only in its own range: it advances the
+ * generations of the 8 KiB buckets the range covers (xlate_drop_range()),
+ * which each entry records for its page.  Windows swaps a data TR at every
+ * context switch. */
 #define MERCED_XLATE_ENTRIES 4096u
+#define XLATE_BUCKETS 1024u     /* 8 KiB buckets of the VA payload, hashed */
+#define XLATE_BUCKET_MAX 64u    /* a range covering more flushes everything */
 
 typedef struct {
     uint64_t tag;        /* page VA | kind | XLATE_TAG_VALID */
@@ -1858,6 +1882,7 @@ typedef struct {
     uint64_t pa_page;
     uint32_t generation;
     uint32_t src_epoch;  /* tc_epoch[src] when made */
+    uint32_t bgen;       /* xlate_bgen[] of its page's bucket when made */
     uint16_t src;        /* 0: not from a TC slot; 1 + ITC slot; 1 + N_TC + DTC slot */
     bool code_ed;
 } MercedXlateEntry;
@@ -1865,18 +1890,28 @@ typedef struct {
 typedef struct {
     MercedTbEntry entry[MERCED_TB_ENTRIES];
     uint32_t page_generation[MERCED_TB_PAGE_SLOTS];
-    uint32_t translation_generation;
+    /* translation_generation per region (tc_tgen()), for the current PSR:
+     * kept by tgen_update() for translated code to read */
+    uint32_t tgen_r[8];
     MercedXlateEntry xlate[MERCED_XLATE_ENTRIES];
     uint32_t xlate_generation;
+    uint32_t xlate_bgen[XLATE_BUCKETS];
     uint32_t tc_epoch[1 + 2 * MERCED_N_TC];   /* [0] stays 0 */
-    /* translation_generation is (tgen_base << 5) | tgen_code(psr): the base
-     * advances at an instruction serialization only when a translation could
-     * have changed since it last did (tlb_serialize_instruction()); the low
-     * bits are the PSR fields instruction translation depends on, so a block
-     * checked at one privilege level is never taken as checked at another. */
-    uint32_t tgen_base;
-    uint32_t itc_epochs;                /* tc_epoch[] increments of ITC slots */
-    uint32_t ser_xgen, ser_epochs;      /* xlate_generation, itc_epochs at the last advance */
+    /* A fetch translation_generation is (tgen_base[region] << 5) |
+     * tgen_code(psr): the base advances at an instruction serialization
+     * only when a translation in the region could have changed since it last
+     * did (tlb_serialize_instruction()); the low bits are the PSR fields
+     * instruction translation depends on, so a block checked at one
+     * privilege level is never taken as checked at another. */
+    uint32_t tgen_base[8];
+    uint32_t tgen_code;                 /* tgen_r[]'s low bits; ~0: refill them */
+    uint32_t fetch_rgen[8], ser_rgen[8]; /* region register writes, per region */
+    /* xlate_flush()es that could change an instruction fetch's
+     * translation: not those for a data TR or DTC change alone (fetch looks
+     * only at the ITRs and ITC), such as Windows' kernel-stack DTR swap at
+     * every context switch. */
+    uint32_t fetch_xgen;
+    uint32_t ser_fxgen;                 /* fetch_xgen at the last advance */
     uint64_t ser_iva;
     /* Attribute of the currently executing fetch and of the CPU's bundle
      * cache. Host-only, like the decoded/JIT translations that retain it. */
@@ -1971,14 +2006,26 @@ static inline unsigned tb_page_index(uint64_t pa) {
                       (MERCED_TB_PAGE_SLOTS - 1));
 }
 
-/* translation_generation for the current PSR (see MercedTranslationCache):
- * called wherever a fetch translation is checked or recorded. */
+static inline uint32_t tgen_code(uint64_t psr) {
+    return (uint32_t)((psr >> PSR_CPL_SHIFT) & 3) |
+           ((psr & PSR_IT) ? 4u : 0) | ((psr & PSR_PK) ? 8u : 0) |
+           ((psr & PSR_IA) ? 16u : 0);
+}
+
+/* The translation_generation a fetch at va is checked or recorded at, for
+ * the current PSR (see MercedTranslationCache). */
+static inline uint32_t tc_tgen(const Merced *m, const MercedTranslationCache *tc,
+                               uint64_t va) {
+    return tc->tgen_base[va >> 61] << 5 | tgen_code(m->psr);
+}
+
+/* tgen_r[] for the current PSR: called before translated code's checks. */
 static inline void tgen_update(Merced *m, MercedTranslationCache *tc) {
-    uint64_t psr = m->psr;
-    uint32_t code = (uint32_t)((psr >> PSR_CPL_SHIFT) & 3) |
-                    ((psr & PSR_IT) ? 4u : 0) | ((psr & PSR_PK) ? 8u : 0) |
-                    ((psr & PSR_IA) ? 16u : 0);
-    tc->translation_generation = tc->tgen_base << 5 | code;
+    uint32_t code = tgen_code(m->psr);
+    if (code == tc->tgen_code) return;
+    tc->tgen_code = code;
+    for (unsigned r = 0; r < 8; r++)
+        tc->tgen_r[r] = tc->tgen_base[r] << 5 | code;
 }
 
 static void tb_flush(Merced *m) {
@@ -1988,10 +2035,29 @@ static void tb_flush(Merced *m) {
     memset(tc, 0, sizeof(*tc));
     tc->jit = jit;
     mj_flush(jit);
-    tc->tgen_base = 1;
-    tc->translation_generation = 1u << 5;   /* tgen_update() fills in the PSR */
+    for (unsigned r = 0; r < 8; r++)
+        tc->tgen_base[r] = 1;
+    tc->tgen_code = ~0u;                    /* tgen_update() fills in tgen_r[] */
     tc->xlate_generation = 1;
     m->bundle_cache_translation_valid = false;
+}
+
+/* An instruction TLB entry for `rid` went: fetches in the regions that map
+ * rid re-check their translations at the next instruction serialization.
+ * An entry no region maps goes everywhere: Windows switches a user region
+ * to a process's RID and can run its code before serializing, so blocks a
+ * region checked earlier must already be due a re-check then (as when
+ * every TLB change re-checked every region). */
+static void fetch_rid_changed(Merced *m, uint32_t rid) {
+    MercedTranslationCache *tc = m->translation_cache;
+    if (!tc) return;
+    bool mapped = false;
+    for (unsigned r = 0; r < 8; r++)
+        if (((m->rr[r] >> 8) & 0xFFFFFF) == rid) {
+            tc->fetch_rgen[r]++;
+            mapped = true;
+        }
+    if (!mapped) tc->fetch_xgen++;
 }
 
 /* The translations cached from TC slot `slot` (soft TLB, JIT host TLB) are
@@ -2002,17 +2068,43 @@ static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot) {
     if (!tc) return;
     tc->tc_epoch[tc_slot_src(m, slot)]++;
     if (slot >= m->itc && slot < m->itc + MERCED_N_TC)
-        tc->itc_epochs++;               /* fetch translates through the ITC only */
+        fetch_rid_changed(m, slot->rid);    /* fetch translates through the ITC only */
     mj_htlb_invalidate(m, slot->va_start, slot->va_end);
 }
 
-/* Drop every soft-TLB entry: a TLB entry, PKR or region register changed. */
-static void xlate_flush(Merced *m) {
+/* Drop every soft-TLB entry: a data TR or DTC entry changed. */
+static void xlate_flush_data(Merced *m) {
     MercedTranslationCache *tc = m->translation_cache;
     if (tc && ++tc->xlate_generation == 0) {
         memset(tc->xlate, 0, sizeof(tc->xlate));
         tc->xlate_generation = 1;
     }
+}
+
+/* The data translations of [va_start, va_end] (any region with any region
+ * ID) may have changed: drop the soft-TLB and host-TLB entries that cache
+ * them.  Fetch translations are the caller's (fetch_rid_changed()). */
+static void xlate_drop_range(Merced *m, uint64_t va_start, uint64_t va_end) {
+    MercedTranslationCache *tc = m->translation_cache;
+    if (!tc) return;
+    uint64_t s = (va_start & TC_PAYLOAD_MASK) >> 13, e = (va_end & TC_PAYLOAD_MASK) >> 13;
+    if (e < s || e - s >= XLATE_BUCKET_MAX) {
+        xlate_flush_data(m);
+        return;
+    }
+    for (uint64_t b = s; b <= e; b++)
+        if (++tc->xlate_bgen[b & (XLATE_BUCKETS - 1)] == 0)
+            memset(tc->xlate, 0, sizeof(tc->xlate));    /* no entry may match an old value */
+    mj_htlb_invalidate(m, va_start, va_end);
+}
+
+/* ... and have translated code re-check its fetch translations at the next
+ * instruction serialization: any other TLB entry, a PKR or region register
+ * changed. */
+static void xlate_flush(Merced *m) {
+    MercedTranslationCache *tc = m->translation_cache;
+    xlate_flush_data(m);
+    if (tc) tc->fetch_xgen++;
 }
 
 #define XLATE_TAG_VALID   UINT64_C(0x800)
@@ -2065,12 +2157,17 @@ static MercedXlateEntry *xlate_slot(Merced *m, uint64_t va, uint64_t kind) {
                       (MERCED_XLATE_ENTRIES - 1)];
 }
 
+static inline unsigned xlate_bucket(uint64_t va) {
+    return (unsigned)(((va & TC_PAYLOAD_MASK) >> 13) & (XLATE_BUCKETS - 1));
+}
+
 static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa) {
     MercedTranslationCache *tc = m->translation_cache;
     if (!tc) return false;
     const MercedXlateEntry *x = xlate_slot(m, va, kind);
     if (x->tag == ((va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID) &&
         x->generation == tc->xlate_generation &&
+        x->bgen == tc->xlate_bgen[xlate_bucket(va)] &&
         x->src_epoch == tc->tc_epoch[x->src] &&
         x->psr_key == (m->psr & XLATE_PSR_KEY) &&
         x->rr == m->rr[va >> 61]) {
@@ -2097,6 +2194,7 @@ static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
     MercedXlateEntry *x = xlate_slot(m, va, kind);
     x->tag = (va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID;
     x->generation = tc->xlate_generation;
+    x->bgen = tc->xlate_bgen[xlate_bucket(va)];
     x->src = (uint16_t)tc_slot_src(m, src);
     x->src_epoch = tc->tc_epoch[x->src];
     x->psr_key = m->psr & XLATE_PSR_KEY;
@@ -3522,7 +3620,8 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     uint16_t hits[MERCED_N_TC];
     int nhits;
     if (!tc_slot_src(m, e)) {
-        xlate_flush(m);
+        if (instruction) xlate_flush(m);
+        else xlate_drop_range(m, new_start, new_end);
     } else {
         tc_slot_retire(m, e);
         /* (the index finds exactly the scan's entries; retiring is
@@ -3616,12 +3715,16 @@ static void tlb_cache_replaced_tr(Merced *m, const MercedTlbEntry *tr,
     MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
     uint32_t *next = instruction ? &m->itc_next : &m->dtc_next;
     MercedTlbEntry *dst = &tc[(*next)++ % MERCED_N_TC];
+    if (dst->valid)
+        tc_slot_retire(m, dst);         /* its cached translations go */
     if (dst->pending_purge)
         m->tlb_purge_pending--;
     *dst = *tr;
     if (dst->pending_purge)
         m->tlb_purge_pending++;
-    xlate_flush(m);
+    merced_tlb_changed(m);              /* the TC index is rebuilt lazily */
+    if (instruction) xlate_flush(m);
+    else xlate_drop_range(m, tr->va_start, tr->va_end);
 }
 
 /* Reads a VHPT hash-table slot's home address. VHPT reads are always data
@@ -3978,7 +4081,9 @@ static void tlb_complete_pending(Merced *m, MercedTlbEntry *t, int n) {
         tc_ix_unlink(tc_ix(m, t), t, (unsigned)i);
         t[i].valid = 0;
         m->tlb_purge_pending--;
-        xlate_flush(m);
+        xlate_drop_range(m, t[i].va_start, t[i].va_end);
+        if (!(t == m->dtr || t == m->dtc))
+            fetch_rid_changed(m, t[i].rid);     /* fetch looks only at ITR/ITC */
     }
 }
 
@@ -4004,28 +4109,40 @@ static void tlb_serialize_instruction(Merced *m) {
         tlb_complete_pending(m, m->itc, MERCED_N_TC);
     }
     /* The decoded and translated code re-checks its fetch translations
-     * (translation_generation) only if one could have changed: a TLB entry,
-     * region or protection key register (xlate_generation), an ITC slot
-     * (itc_epochs; fetch never uses the DTC) or IVA - or always, while firmware owns the IVT and
-     * with it translations the soft TLB doesn't cache (xlate_cacheable()).
-     * Windows serializes at every rfi; re-checking every block's fetch after
-     * each was most of the dispatcher's time.  The PSR fields are in the
-     * generation's low bits (tgen_update()). */
+     * (translation_generation) only if one could have changed, and per
+     * region: everywhere for an ITR insert, a protection key register, ptc.e
+     * (fetch_xgen) or IVA - or always, while firmware owns the IVT and with
+     * it translations the soft TLB doesn't cache (xlate_cacheable()); in one
+     * region for its region register (fetch_rgen[]) or an ITR/ITC entry of
+     * its RID that went (fetch_rid_changed()).  Data TR/TC changes don't
+     * count: fetch never uses them.  Windows serializes at every rfi and
+     * swaps a data TR and the user regions at each context switch;
+     * re-checking every block's fetch after those was most of the
+     * dispatcher's time.  The PSR fields are in the generation's low bits
+     * (tgen_update()). */
     MercedTranslationCache *tc = m->translation_cache;
     if (!tc) return;
     uint64_t iva = m->cr[CR_IVA];
     bool firmware_ivt = iva == 0 || iva == UINT64_C(0x00010000) ||
                         iva == UINT64_C(0xFFF80000);
-    if (firmware_ivt || tc->ser_xgen != tc->xlate_generation ||
-        tc->ser_epochs != tc->itc_epochs || tc->ser_iva != iva) {
-        if (++tc->tgen_base >= (UINT32_C(1) << 27)) {
+    bool all = firmware_ivt || tc->ser_fxgen != tc->fetch_xgen ||
+               tc->ser_iva != iva;
+    bool changed = false;
+    for (unsigned r = 0; r < 8; r++) {
+        /* a region register write changes only its region's translations */
+        if (!all && tc->ser_rgen[r] == tc->fetch_rgen[r]) continue;
+        if (++tc->tgen_base[r] >= (UINT32_C(1) << 27)) {
             tb_flush(m);
             return;
         }
-        tc->ser_xgen = tc->xlate_generation;
-        tc->ser_epochs = tc->itc_epochs;
+        tc->ser_rgen[r] = tc->fetch_rgen[r];
+        changed = true;
+    }
+    if (all) {
+        tc->ser_fxgen = tc->fetch_xgen;
         tc->ser_iva = iva;
     }
+    if (changed) tc->tgen_code = ~0u;
     tgen_update(m, tc);
 }
 
@@ -4957,6 +5074,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     memset(m->alat, 0, sizeof(m->alat));
                     m->alat_valid_mask = 0;
                     m->alat_lines = 0;
+                    m->alat_fp_mask = 0;
                 }
                 return MERCED_OK;
             case 0x12:                              /* invala.e r */
@@ -5101,11 +5219,20 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             : (v & UINT64_C(0xFFFFFFFF000000F0)) != 0;
         if (bad)
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
-        xlate_flush(m);
         if (x6 == 0) {
+            /* Windows rewrites the region registers at each context switch,
+             * often with the values they hold: that changes no translation. */
+            if (m->rr[idx >> 61 & 7] == v)
+                return MERCED_OK;
+            /* Soft-TLB entries (and the JIT's host-TLB contexts) are keyed
+             * by the region register value, so none needs dropping: one
+             * made for another value stays unused until it is back. */
+            MercedTranslationCache *tcx = m->translation_cache;
+            if (tcx) tcx->fetch_rgen[idx >> 61 & 7]++;
             m->rr[idx >> 61 & 7] = v;      /* the index is GR[r3] bits 63:61 */
             return MERCED_OK;
         }
+        xlate_flush(m);
         unsigned i = (unsigned)(idx & 15);
         /* Merced invalidates the older copy of a valid key another register
          * already holds, and keeps the one being written. */
@@ -8009,7 +8136,7 @@ MercedStatus merced_step(Merced *m) {
         slots[1] = m->bundle_cache_slots[1];
         slots[2] = m->bundle_cache_slots[2];
     } else if (!uncached && tb && tb->valid && tb->va == bundle_va &&
-        (tgen_update(m, tc), tb->translation_generation == tc->translation_generation) &&
+        tb->translation_generation == tc_tgen(m, tc, bundle_va) &&
         tb->code_generation == tc->page_generation[tb_page_index(tb->pa)]) {
         pa = tb->pa;
         edtc->fetch_ed = edtc->bundle_ed = tb->code_ed;
@@ -8089,7 +8216,7 @@ MercedStatus merced_step(Merced *m) {
             tb->slots[1] = slots[1];
             tb->slots[2] = slots[2];
             tb->tmpl = (uint8_t)tmpl;
-            tb->translation_generation = tc->translation_generation;
+            tb->translation_generation = tc_tgen(m, tc, bundle_va);
             tb->code_generation = tc->page_generation[tb_page_index(pa)];
             tb_decode(tb);
             tb->valid = true;
@@ -8593,9 +8720,8 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
         }
     } else {
         tb = &tc->entry[tb_index(bundle_va)];
-        tgen_update(m, tc);
         if (!(tb->valid && tb->va == bundle_va &&
-              tb->translation_generation == tc->translation_generation &&
+              tb->translation_generation == tc_tgen(m, tc, bundle_va) &&
               tb->code_generation == tc->page_generation[tb_page_index(tb->pa)]))
             return merced_step(m);
     }

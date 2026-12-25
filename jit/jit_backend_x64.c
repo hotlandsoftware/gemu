@@ -5,9 +5,10 @@
  *   env  RBX  (callee-saved, loaded from the first argument)
  *   T0 RAX  T1 RCX  T2 RDX  T3 R8  T4 R9  T5 R10  (caller-saved)
  *   S0 R13  S1 R14                                 (callee-saved)
- *   R11 is the backend's own scratch register.
+ *   R11 is the backend's own scratch register; R15 holds the base address
+ *   (jit_backend_set_base()) the jit_*_abs() operations address from.
  *
- * Frame: the prologue pushes RBX, R13 and R14 and reserves 32 bytes,
+ * Frame: the prologue pushes RBX, R13, R14 and R15 and reserves 40 bytes,
  * which keeps RSP 16-byte aligned at calls and provides the Win64 shadow
  * space.  Every jit_reti() jumps to a shared epilogue.
  */
@@ -21,6 +22,8 @@
 
 #define SCR X64_R11
 #define ENV X64_RBX
+#define BASE X64_R15
+#define FRAME 40
 
 static const int host_reg[JIT_NREGS] = {
     [JIT_T0] = X64_RAX, [JIT_T1] = X64_RCX, [JIT_T2] = X64_RDX,
@@ -38,6 +41,7 @@ struct JitBackend {
     uint8_t *entry;
     JitLabel epilogue;
     size_t body_off;                /* prologue length: the same for every function */
+    uintptr_t base;                 /* in BASE in every function; 0: none */
     size_t *label_pos;              /* SIZE_MAX until bound */
     unsigned n_labels, cap_labels;
     Fixup *fixups;
@@ -67,6 +71,10 @@ void jit_backend_free(JitBackend *b) {
 
 void jit_backend_reset(JitBackend *b) {
     x64_init(&b->buf, b->mem, b->size);
+}
+
+void jit_backend_set_base(JitBackend *b, const void *base) {
+    b->base = (uintptr_t)base;
 }
 
 size_t jit_backend_used(const JitBackend *b) {
@@ -127,7 +135,9 @@ static void cmp_rr(JitBackend *b, JitReg a, JitReg c, unsigned bits) {
 }
 
 static void cmp_ri(JitBackend *b, JitReg a, int64_t imm, unsigned bits) {
-    if (bits == 32) {
+    if (imm == 0) {     /* test a, a: the flags cmp a, 0 would set */
+        x64_op_rr(&b->buf, bits == 64, 0x85, -1, R(a), R(a), false);
+    } else if (bits == 32) {
         x64_alu_ri32(&b->buf, X64_CMP, R(a), (int32_t)imm);
     } else if (imm == (int32_t)imm) {
         x64_alu_ri(&b->buf, X64_CMP, R(a), (int32_t)imm);
@@ -180,8 +190,10 @@ void jit_begin(JitBackend *b) {
     x64_push(x, X64_RBX);
     x64_push(x, X64_R13);
     x64_push(x, X64_R14);
-    x64_alu_ri(x, X64_SUB, X64_RSP, 32);
+    x64_push(x, BASE);
+    x64_alu_ri(x, X64_SUB, X64_RSP, FRAME);
     x64_mov_rr(x, ENV, X64_ARG0);
+    if (b->base) x64_mov_imm(x, BASE, b->base);
     b->body_off = (size_t)(x->p - b->entry);
     b->epilogue = jit_label(b);
 }
@@ -198,7 +210,8 @@ void jit_jmp_body(JitBackend *b, JitReg fn) {
 JitFn jit_end(JitBackend *b) {
     X64Buf *x = &b->buf;
     jit_bind(b, b->epilogue);
-    x64_alu_ri(x, X64_ADD, X64_RSP, 32);
+    x64_alu_ri(x, X64_ADD, X64_RSP, FRAME);
+    x64_pop(x, BASE);
     x64_pop(x, X64_R14);
     x64_pop(x, X64_R13);
     x64_pop(x, X64_RBX);
@@ -445,6 +458,51 @@ void jit_st(JitBackend *b, JitReg base, int32_t disp, JitReg s, unsigned size) {
     store(&b->buf, R(base), X64_NOREG, 1, disp, R(s), size);
 }
 
+void jit_ldx(JitBackend *b, JitReg d, JitReg base, JitReg idx, unsigned scale,
+             unsigned size) {
+    load(&b->buf, R(d), R(base), R(idx), scale, 0, size);
+}
+
+/* [BASE + disp] when addr is within reach of the base, else [SCR] */
+static int32_t abs_mem(JitBackend *b, const void *addr, int *reg) {
+    intptr_t d = (intptr_t)((uintptr_t)addr - b->base);
+    if (b->base && d == (int32_t)d) {
+        *reg = BASE;
+        return (int32_t)d;
+    }
+    x64_mov_imm(&b->buf, SCR, (uint64_t)(uintptr_t)addr);
+    *reg = SCR;
+    return 0;
+}
+
+void jit_ld_abs(JitBackend *b, JitReg d, const void *addr, unsigned size) {
+    int r; int32_t disp = abs_mem(b, addr, &r);
+    load(&b->buf, R(d), r, X64_NOREG, 1, disp, size);
+}
+
+void jit_st_abs(JitBackend *b, const void *addr, JitReg s, unsigned size) {
+    int r; int32_t disp = abs_mem(b, addr, &r);
+    store(&b->buf, r, X64_NOREG, 1, disp, R(s), size);
+}
+
+void jit_add_abs(JitBackend *b, const void *addr, JitReg s) {
+    int r; int32_t disp = abs_mem(b, addr, &r);
+    x64_alu_mr(&b->buf, X64_ADD, r, disp, R(s));
+}
+
+void jit_addi_abs(JitBackend *b, const void *addr, int32_t imm) {
+    int r; int32_t disp = abs_mem(b, addr, &r);
+    x64_alu_mi(&b->buf, X64_ADD, r, disp, imm);
+}
+
+void jit_lea_abs(JitBackend *b, JitReg d, const void *addr) {
+    intptr_t disp = (intptr_t)((uintptr_t)addr - b->base);
+    if (b->base && disp == (int32_t)disp)
+        x64_lea(&b->buf, R(d), BASE, (int32_t)disp);
+    else
+        x64_mov_imm(&b->buf, R(d), (uint64_t)(uintptr_t)addr);
+}
+
 #else /* !GEMU_JIT_X64: no backend on this host; jit_backend_new() fails */
 
 #include <stdio.h>
@@ -453,6 +511,7 @@ const char *jit_backend_name(void) { return "none"; }
 JitBackend *jit_backend_new(size_t bytes) { (void)bytes; return NULL; }
 void jit_backend_free(JitBackend *b) { (void)b; }
 void jit_backend_reset(JitBackend *b) { (void)b; }
+void jit_backend_set_base(JitBackend *b, const void *p) { (void)b; (void)p; }
 size_t jit_backend_used(const JitBackend *b) { (void)b; return 0; }
 
 /* Unreachable without a backend. */
@@ -511,5 +570,14 @@ void jit_ld(JitBackend *b, JitReg d, JitReg r, int32_t o, unsigned s)
     { (void)d; (void)r; (void)o; (void)s; NOHOST() }
 void jit_st(JitBackend *b, JitReg r, int32_t o, JitReg v, unsigned s)
     { (void)r; (void)o; (void)v; (void)s; NOHOST() }
+void jit_ld_abs(JitBackend *b, JitReg d, const void *p, unsigned s)
+    { (void)d; (void)p; (void)s; NOHOST() }
+void jit_ldx(JitBackend *b, JitReg d, JitReg r, JitReg x, unsigned k, unsigned s)
+    { (void)d; (void)r; (void)x; (void)k; (void)s; NOHOST() }
+void jit_st_abs(JitBackend *b, const void *p, JitReg r, unsigned s)
+    { (void)p; (void)r; (void)s; NOHOST() }
+void jit_add_abs(JitBackend *b, const void *p, JitReg r) { (void)p; (void)r; NOHOST() }
+void jit_addi_abs(JitBackend *b, const void *p, int32_t i) { (void)p; (void)i; NOHOST() }
+void jit_lea_abs(JitBackend *b, JitReg d, const void *p) { (void)d; (void)p; NOHOST() }
 
 #endif

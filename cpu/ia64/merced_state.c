@@ -160,7 +160,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
     M(bundle_cache_slots);
     ok &= GEMU_STATE_TABLE(d, "alat", m->alat, alat_fields);
     M(alat_valid_mask);
-    m->alat_lines = ~UINT64_C(0);       /* derived: exact again at the next store check */
+    merced_alat_changed(m);             /* alat_lines, alat_fp_mask are derived */
     M(timer_pending);
     M(external_pending);
     M(ext_pending_count);

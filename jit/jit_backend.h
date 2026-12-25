@@ -62,6 +62,10 @@ typedef enum {
 JitBackend *jit_backend_new(size_t bytes);
 void        jit_backend_free(JitBackend *b);
 void        jit_backend_reset(JitBackend *b);
+/* A host address the backend may keep in a register for the jit_*_abs()
+ * operations, so that data near it needs no 64-bit constant.  Set it before
+ * emitting the first function (or after jit_backend_reset()). */
+void        jit_backend_set_base(JitBackend *b, const void *base);
 size_t      jit_backend_used(const JitBackend *b);   /* bytes emitted */
 const char *jit_backend_name(void);
 
@@ -139,6 +143,16 @@ void jit_st_envxi(JitBackend *b, int32_t off, JitReg idx, unsigned scale,
 void jit_add_env(JitBackend *b, int32_t off, JitReg s);
 void jit_addi_env(JitBackend *b, int32_t off, int32_t imm);
 
+/* any host address, cheapest near jit_backend_set_base()'s */
+void jit_ld_abs(JitBackend *b, JitReg d, const void *addr, unsigned size);
+void jit_st_abs(JitBackend *b, const void *addr, JitReg s, unsigned size);
+void jit_add_abs(JitBackend *b, const void *addr, JitReg s);    /* 64-bit += */
+void jit_addi_abs(JitBackend *b, const void *addr, int32_t imm);
+void jit_lea_abs(JitBackend *b, JitReg d, const void *addr);    /* d = addr */
+
 /* base + disp, any host address */
 void jit_ld(JitBackend *b, JitReg d, JitReg base, int32_t disp, unsigned size);
 void jit_st(JitBackend *b, JitReg base, int32_t disp, JitReg s, unsigned size);
+/* d = *(base + idx * scale) */
+void jit_ldx(JitBackend *b, JitReg d, JitReg base, JitReg idx, unsigned scale,
+             unsigned size);
