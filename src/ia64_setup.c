@@ -49,7 +49,7 @@ static const GemuDevDesc vgas[] = {
 
 /* The first entry is the default. */
 static const GemuDevDesc accels[] = {
-    { "jit",         "Translate IA-64 code to host code (x86-64 hosts) [default]" },
+    { "jit",         "Translate IA-64 code to host code [default]" },
     { "interpreter", "Interpret one instruction slot at a time" },
 };
 
@@ -76,58 +76,33 @@ static const GemuArgsDef def = {
     .block_default_if = GEMU_DRIVE_IF_IDE,
     .net_devices      = true,
     .extra_help =
-        "\nIA64 options:\n"
-        "  -rom FILE       Load firmware flash image (top-aligned, max 4 MiB)\n"
-        "  -rom DIR|ZIP    Scan for known firmware by SHA-256\n"
-        "  -bios FILE      Use FILE as the firmware (as QEMU's -bios); with\n"
-        "                  -rom DIR the folder still supplies option ROMs;\n"
-        "                  generic-ia64 without one runs its built-in GEMU EFI\n"
-        "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512)\n"
-        "  -nvram FILE     Load and save the firmware's NVRAM in FILE: i2000's\n"
-        "                  flash configuration database and RTC battery RAM\n"
-        "                  (default: i2000-<firmware hash>.nvram in the config dir),\n"
-        "                  generic's EFI variables (default: generic-ia64-efi.nvram\n"
-        "                  with GEMU EFI, generic-ia64.nvram with -bios;\n"
-        "                  'none' keeps them in memory only)\n"
+        "\nia64 options:\n"
+        "  -rom FILE       load firmware flash image (top-aligned, max 4 MiB)\n"
+        "  -rom DIR|ZIP    scan for known firmware by SHA-256\n"
+        "  -bios FILE      use FILE as firmware\n"
+        "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512m)\n"
+        "  -nvram FILE     Load and save the firmware's NVRAM in FILE\n"
         "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
         "        [,reboot-timeout=MS][,splash-time=MS]\n"
-        "                  generic-ia64 only, as QEMU's: boot c (the hard disk),\n"
-        "                  d (the CD-ROM) or a (the floppy) first, then the next\n"
-        "                  letter when that finds nothing; once= for the first\n"
-        "                  boot only; strict=on tries only the letters given;\n"
-        "                  reboot-timeout reboots after MS when nothing booted.\n"
-        "                  GEMU EFI boots after a 5 s countdown (splash-time=MS\n"
-        "                  sets it, menu=off skips it); default order c, d, a.\n"
-        "                  QEMU's firmware: menu=on opens its EFI shell; default\n"
-        "                  its own boot order (its NVRAM), then the CD-ROM\n"
+        "                  set boot order as a string of drive letters\n"
         "  -rtc base=utc|localtime|DATE\n"
-        "                  i2000 only: where the clock starts at power-on: the\n"
-        "                  host's local time (default, as Windows expects), UTC,\n"
-        "                  or a date such as 2006-06-17T16:01:21 or 2006-06-17;\n"
-        "                  it runs on from there. A time set in the guest lasts\n"
-        "                  until it powers off, as with QEMU\n"
+        "                  where the clock starts at power on, i.e. \n"
+        "                  2006-06-17T16:01:21 or 2006-06-17\n"
+        "                  default is host time\n"
         "  -cpu NAME[,vendor=STR][,family=N][,model=N][,stepping=N][,archrev=N]\n"
-        "                  What the processor reports in its CPUID registers,\n"
+        "                  what the processor reports in its CPUID registers,\n"
         "                  over NAME's own (merced: GenuineIntel, family 7,\n"
         "                  model 0, stepping 6 = C0, archrev 0; mckinley:\n"
         "                  family 0x1F). N is 0-255, decimal or 0x hex; vendor\n"
         "                  is up to 16 characters; revision= is stepping=.\n"
-        "                  Only the reported identity changes: the core is a\n"
-        "                  Merced either way\n"
-        "  -microprogram F Run an architectural microprogram on a bare core\n"
-        "                  and print the resulting state (conformance testing;\n"
-        "                  see tools/ia64_conformance.py)\n"
+        "  -microprogram F run an architectural microprogram on a bare core\n"
+        "                  and print the resulting state\n"
         "  -serial tcp:HOST:PORT\n"
-        "                  generic machine only: attach COM1 to a listening\n"
-        "                  TCP socket (a clean full-duplex byte stream, for\n"
-        "                  a real Windows kernel debugger to connect to)\n"
-        "\nThe SDL display is a front panel: CPU state, POST code, unhandled\n"
-        "MMIO log, and the COM1 serial console (also echoed to stdout).\n"
-        "Monitor: 'info cpu', 'step [N]', 'x ADDR [COUNT]' (phys hexdump).\n"
+        "                  attach COM1 to a listening TCP socket (a clean full-duplex\n 
+        "                  "byte stream, for a real Windows kernel debugger to connect to)\n"
         "\nExample commands:\n"
-        "  ./bin/gemu -M i2000 -rom roms/bios130.BIN\n"
         "  ./bin/gemu -M i2000 -rom roms/bios130.BIN -cdrom disc.iso\n"
-        "  ./bin/gemu -M i2000 -rom roms/ -m 1G -display sdl\n",
+        "  ./bin/gemu -M generic-ia64 -m 4G -display sdl -cdrom disc.iso -boot d\n",
 };
 
 /* ── -cpu NAME,PROP=VALUE,... ─────────────────────────────────────────────── */
