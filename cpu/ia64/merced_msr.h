@@ -6,8 +6,8 @@
  * modelled register does and the PAL code it was derived from.
  */
 
-#include "merced.h"
+#include "ia64.h"
 
 /* mov msr[mi]=v (to) or mov r=msr[mi]; returns the value read (a write
  * returns v). */
-uint64_t merced_msr_access(Merced *m, bool to, unsigned mi, uint64_t v);
+uint64_t merced_msr_access(Ia64Cpu *m, bool to, unsigned mi, uint64_t v);

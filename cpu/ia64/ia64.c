@@ -3,18 +3,18 @@
  *
  * Encodings from the Itanium SDM rev 2.1, cross-checked against HP Ski's
  * machine-generated tables (reference/ski/src/encodings/encoding.opcode,
- * encoding.format, encoding.imm). See merced.h for modeling simplifications.
+ * encoding.format, encoding.imm). See ia64.h for modeling simplifications.
  */
 
-#include "merced.h"
-#include "merced_fp.h"
+#include "ia64.h"
+#include "ia64_fp.h"
 #include "merced_msr.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "merced_getenv.h"
+#include "ia64_getenv.h"
 
 /* ── Field helpers ───────────────────────────────────────────────────────── */
 
@@ -29,13 +29,13 @@ static inline int64_t sext(uint64_t v, unsigned w) {
 
 /* Verbose boot tracing (TLB fills, PSR transitions, fault vectors) is gated
  * on the MERCED_DEBUG env var so ordinary runs stay quiet. */
-static int merced_dbg(void) {
+static int ia64_dbg(void) {
     static int cached = -1;
     if (cached < 0) cached = getenv("MERCED_DEBUG") != NULL;
     return cached;
 }
 
-/* One-off register/bundle debug hooks (gr_read/gr_write/merced_step/
+/* One-off register/bundle debug hooks (gr_read/gr_write/ia64_step/
  * phys_write). Resolved once, in watch_init() (near the rest of this file's
  * debug env vars) - these sit on paths called billions of times, so a
  * getenv() per call would cost more than the emulation itself. */
@@ -152,7 +152,7 @@ enum {
     WARN_SEMAPHORE = 1u << 3, WARN_LFETCH_FAULT = 1u << 4,
 };
 
-static void warn_once(Merced *m, uint32_t bit, const char *msg) {
+static void warn_once(Ia64Cpu *m, uint32_t bit, const char *msg) {
     if (!(m->warned & bit)) {
         m->warned |= bit;
         fprintf(stderr, "merced: note: %s (IP=0x%016" PRIX64 ")\n", msg, m->ip);
@@ -162,12 +162,12 @@ static void warn_once(Merced *m, uint32_t bit, const char *msg) {
 /* ── Register files ──────────────────────────────────────────────────────── */
 
 
-static unsigned stacked_phys(const Merced *m, unsigned r) {
+static unsigned stacked_phys(const Ia64Cpu *m, unsigned r) {
     unsigned idx = r - 32;
     unsigned sor8 = CFM_SOR(m->cfm) * 8;
     if (sor8 && idx < sor8)
         idx = (idx + CFM_RRB_GR(m->cfm)) % sor8;
-    return (m->bof + idx) % MERCED_RSE_CAPACITY;
+    return (m->bof + idx) % IA64_RSE_CAPACITY;
 }
 
 /* Set by a write to a stacked register beyond the current frame, an Illegal
@@ -177,7 +177,7 @@ static bool oof_write_pending;
 /* gr_read_inl()/gr_write_inl() are the accessors' bodies, forced inline for
  * fast_op(); everything else calls the out-of-line gr_read()/gr_write(). */
 static inline __attribute__((always_inline))
-uint64_t gr_read_inl(Merced *m, unsigned r, uint8_t *nat) {
+uint64_t gr_read_inl(Ia64Cpu *m, unsigned r, uint8_t *nat) {
     if (nat) *nat = 0;
     if (r == 0) return 0;
     if (r < 16) { if (nat) *nat = m->nat_static[r]; return m->gr_static[r]; }
@@ -191,7 +191,7 @@ uint64_t gr_read_inl(Merced *m, unsigned r, uint8_t *nat) {
     return m->gr_stack[p];
 }
 
-static uint64_t gr_read(Merced *m, unsigned r, uint8_t *nat) {
+static uint64_t gr_read(Ia64Cpu *m, unsigned r, uint8_t *nat) {
     return gr_read_inl(m, r, nat);
 }
 
@@ -205,7 +205,7 @@ static inline uint64_t alat_line_bits(uint64_t pa, unsigned size) {
     return (UINT64_C(1) << ((pa >> 6) & 63)) | (UINT64_C(1) << ((last >> 6) & 63));
 }
 
-static inline void alat_set_valid(Merced *m, unsigned i, bool v) {
+static inline void alat_set_valid(Ia64Cpu *m, unsigned i, bool v) {
     m->alat[i].valid = v;
     if (v) {
         m->alat_valid_mask |= (uint32_t)1u << i;
@@ -221,7 +221,7 @@ static inline void alat_set_valid(Merced *m, unsigned i, bool v) {
     }
 }
 
-void merced_alat_changed(Merced *m) {
+void ia64_alat_changed(Ia64Cpu *m) {
     uint64_t lines = 0;
     uint32_t fp = 0;
     for (unsigned i = 0; i < 32; i++) {
@@ -233,7 +233,7 @@ void merced_alat_changed(Merced *m) {
     m->alat_fp_mask = fp;
 }
 
-static void alat_invalidate_reg(Merced *m, unsigned reg) {
+static void alat_invalidate_reg(Ia64Cpu *m, unsigned reg) {
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
         unsigned i = (unsigned)__builtin_ctz(bits_left);
@@ -243,7 +243,7 @@ static void alat_invalidate_reg(Merced *m, unsigned reg) {
     }
 }
 
-static void alat_invalidate_stacked(Merced *m) {
+static void alat_invalidate_stacked(Ia64Cpu *m) {
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
         unsigned i = (unsigned)__builtin_ctz(bits_left);
@@ -254,7 +254,7 @@ static void alat_invalidate_stacked(Merced *m) {
 }
 
 /* Also makes alat_lines exact for the entries left. */
-static void alat_invalidate_store(Merced *m, uint64_t pa, unsigned size) {
+static void alat_invalidate_store(Ia64Cpu *m, uint64_t pa, unsigned size) {
     uint64_t end = pa + size, lines = 0;
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
@@ -269,7 +269,7 @@ static void alat_invalidate_store(Merced *m, uint64_t pa, unsigned size) {
     m->alat_lines = lines;
 }
 
-static void alat_set(Merced *m, unsigned reg, uint64_t pa, unsigned size) {
+static void alat_set(Ia64Cpu *m, unsigned reg, uint64_t pa, unsigned size) {
     alat_invalidate_reg(m, reg);
     /* the lowest free entry (alat_valid_mask mirrors the valid flags);
      * a full ALAT takes no new entry */
@@ -282,7 +282,7 @@ static void alat_set(Merced *m, unsigned reg, uint64_t pa, unsigned size) {
     alat_set_valid(m, i, true);
 }
 
-static bool alat_check(Merced *m, unsigned reg, uint64_t pa, unsigned size,
+static bool alat_check(Ia64Cpu *m, unsigned reg, uint64_t pa, unsigned size,
                        bool clear) {
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
@@ -298,7 +298,7 @@ static bool alat_check(Merced *m, unsigned reg, uint64_t pa, unsigned size,
     return false;
 }
 
-static bool alat_check_reg(Merced *m, unsigned reg, bool clear) {
+static bool alat_check_reg(Ia64Cpu *m, unsigned reg, bool clear) {
     uint32_t bits_left = m->alat_valid_mask;
     while (bits_left) {
         unsigned i = (unsigned)__builtin_ctz(bits_left);
@@ -313,7 +313,7 @@ static bool alat_check_reg(Merced *m, unsigned reg, bool clear) {
 }
 
 static inline __attribute__((always_inline))
-void gr_write_inl(Merced *m, unsigned r, uint64_t v, uint8_t nat) {
+void gr_write_inl(Ia64Cpu *m, unsigned r, uint64_t v, uint8_t nat) {
     if (r == 0) return;   /* writes to r0 fault on HW; ignore here */
     /* Ordinary GR writes do not invalidate an advanced-load entry for that
      * register.  The ALAT tracks memory conflicts, not the current GR value:
@@ -350,20 +350,20 @@ void gr_write_inl(Merced *m, unsigned r, uint64_t v, uint8_t nat) {
     m->nat_stack[p] = nat;
 }
 
-static void gr_write(Merced *m, unsigned r, uint64_t v, uint8_t nat) {
+static void gr_write(Ia64Cpu *m, unsigned r, uint64_t v, uint8_t nat) {
     gr_write_inl(m, r, v, nat);
 }
 
-static unsigned pr_phys(const Merced *m, unsigned i) {
+static unsigned pr_phys(const Ia64Cpu *m, unsigned i) {
     if (i < 16) return i;
     return 16 + ((i - 16 + CFM_RRB_PR(m->cfm)) % 48);
 }
-static int pr_read(Merced *m, unsigned i) {
+static int pr_read(Ia64Cpu *m, unsigned i) {
     if (i == 0) return 1;
     return (m->pr >> pr_phys(m, i)) & 1;
 }
 
-static uint64_t rsc_value_for_write(const Merced *m, uint64_t value) {
+static uint64_t rsc_value_for_write(const Ia64Cpu *m, uint64_t value) {
     unsigned requested_pl = (unsigned)((value >> 2) & 3);
     unsigned cpl = (unsigned)((m->psr >> 32) & 3);
 
@@ -375,7 +375,7 @@ static uint64_t rsc_value_for_write(const Merced *m, uint64_t value) {
 /* Value an application-register write leaves behind: the RSC privilege
  * clamp, a BSPSTORE that is 8-byte aligned, a RNAT without its bit 63 and
  * the 6-bit epilog count. */
-static uint64_t ar_value_for_write(const Merced *m, unsigned ar3, uint64_t value) {
+static uint64_t ar_value_for_write(const Ia64Cpu *m, unsigned ar3, uint64_t value) {
     switch (ar3) {
     case AR_RSC:      return rsc_value_for_write(m, value);
     case AR_BSPSTORE: return value & ~UINT64_C(7);
@@ -402,22 +402,22 @@ static int ar_class(unsigned ar, bool i_form) {
     }
 }
 
-static void pr_write(Merced *m, unsigned i, int v) {
+static void pr_write(Ia64Cpu *m, unsigned i, int v) {
     if (i == 0) return;
     unsigned p = pr_phys(m, i);
     if (v) m->pr |= 1ull << p; else m->pr &= ~(1ull << p);
 }
 
-static unsigned fr_phys(const Merced *m, unsigned r) {
+static unsigned fr_phys(const Ia64Cpu *m, unsigned r) {
     if (r < 32) return r;
     return 32 + ((r - 32 + CFM_RRB_FR(m->cfm)) % 96);
 }
-static MercedFpReg fr_read(Merced *m, unsigned r) {
-    if (r == 0) { MercedFpReg z = {0, 0, 0, 0}; return z; }
-    if (r == 1) { MercedFpReg one = {0x8000000000000000ull, 0xFFFF, 0, 0}; return one; }
+static Ia64FpReg fr_read(Ia64Cpu *m, unsigned r) {
+    if (r == 0) { Ia64FpReg z = {0, 0, 0, 0}; return z; }
+    if (r == 1) { Ia64FpReg one = {0x8000000000000000ull, 0xFFFF, 0, 0}; return one; }
     return m->fr[fr_phys(m, r)];
 }
-static void fr_write(Merced *m, unsigned r, MercedFpReg v) {
+static void fr_write(Ia64Cpu *m, unsigned r, Ia64FpReg v) {
     if (r < 2) return;
     m->fr[fr_phys(m, r)] = v;
 }
@@ -425,16 +425,16 @@ static void fr_write(Merced *m, unsigned r, MercedFpReg v) {
 
 /* ── Memory / translation ────────────────────────────────────────────────── */
 
-static MercedStatus mhalt(Merced *m, const char *fmt, ...);
+static Ia64Status mhalt(Ia64Cpu *m, const char *fmt, ...);
 
-static const MercedTlbEntry *tlb_search(const MercedTlbEntry *t, int n,
+static const Ia64TlbEntry *tlb_search(const Ia64TlbEntry *t, int n,
                                         uint32_t rid, uint64_t va,
                                         uint32_t *hint) {
     const uint64_t payload_mask = (UINT64_C(1) << 61) - 1;
     uint64_t payload = va & payload_mask;
 
     if (*hint < (uint32_t)n) {
-        const MercedTlbEntry *e = &t[*hint];
+        const Ia64TlbEntry *e = &t[*hint];
         uint64_t start = e->va_start & payload_mask;
         uint64_t end = e->va_end & payload_mask;
         if (e->valid && e->rid == rid && payload >= start && payload <= end)
@@ -457,7 +457,7 @@ static const MercedTlbEntry *tlb_search(const MercedTlbEntry *t, int n,
     return NULL;
 }
 
-/* ── TC index (MercedTcIndex) ─────────────────────────────────────────── */
+/* ── TC index (Ia64TcIndex) ─────────────────────────────────────────── */
 
 #define TC_PAYLOAD_MASK ((UINT64_C(1) << 61) - 1)
 
@@ -468,16 +468,16 @@ static inline uint64_t tc_vpn(uint64_t va, unsigned ps) {
 static inline unsigned tc_bucket(uint32_t rid, uint64_t vpn, unsigned ps) {
     uint64_t k = (vpn ^ ((uint64_t)rid << 40) ^ ((uint64_t)ps << 34)) *
                  UINT64_C(0x9E3779B97F4A7C15);
-    return (unsigned)(k >> (64 - MERCED_TC_HASH_BITS));
+    return (unsigned)(k >> (64 - IA64_TC_HASH_BITS));
 }
 
-static inline MercedTcIndex *tc_ix(Merced *m, const MercedTlbEntry *t) {
+static inline Ia64TcIndex *tc_ix(Ia64Cpu *m, const Ia64TlbEntry *t) {
     return t == m->itc ? &m->itc_ix : t == m->dtc ? &m->dtc_ix : NULL;
 }
 
 /* Can the index represent entry e: one naturally aligned page of 2^ps
  * bytes below the payload boundary (what tlb_insert() makes)? */
-static inline bool tc_ix_regular(const MercedTlbEntry *e) {
+static inline bool tc_ix_regular(const Ia64TlbEntry *e) {
     if (e->ps >= 61) return false;
     uint64_t start = e->va_start & TC_PAYLOAD_MASK, size = UINT64_C(1) << e->ps;
     return !(start & (size - 1)) &&
@@ -485,8 +485,8 @@ static inline bool tc_ix_regular(const MercedTlbEntry *e) {
            (e->va_end >> 61) == (e->va_start >> 61);
 }
 
-static void tc_ix_link(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
-    const MercedTlbEntry *e = &t[i];
+static void tc_ix_link(Ia64TcIndex *x, const Ia64TlbEntry *t, unsigned i) {
+    const Ia64TlbEntry *e = &t[i];
     if (!tc_ix_regular(e)) { x->linear = 1; return; }
     unsigned b = tc_bucket(e->rid, tc_vpn(e->va_start, e->ps), e->ps);
     x->next[i] = x->head[b];
@@ -495,8 +495,8 @@ static void tc_ix_link(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
 }
 
 /* Before valid entry i stops being valid or changes its tag. */
-static void tc_ix_unlink(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
-    const MercedTlbEntry *e = &t[i];
+static void tc_ix_unlink(Ia64TcIndex *x, const Ia64TlbEntry *t, unsigned i) {
+    const Ia64TlbEntry *e = &t[i];
     if (!x || !x->ok || x->linear || !e->valid) return;
     unsigned b = tc_bucket(e->rid, tc_vpn(e->va_start, e->ps), e->ps);
     uint16_t *p = &x->head[b];
@@ -507,14 +507,14 @@ static void tc_ix_unlink(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) 
 }
 
 /* After entry i became valid with a new tag. */
-static void tc_ix_add(MercedTcIndex *x, const MercedTlbEntry *t, unsigned i) {
+static void tc_ix_add(Ia64TcIndex *x, const Ia64TlbEntry *t, unsigned i) {
     if (x && x->ok && !x->linear) tc_ix_link(x, t, i);
 }
 
 /* The slots of valid entries for rid that overlap the payload range
  * [va, va + len), into out; or -1 when the index can't answer cheaply (a
  * scan must). */
-static int tc_ix_overlaps(const MercedTcIndex *x, const MercedTlbEntry *t,
+static int tc_ix_overlaps(const Ia64TcIndex *x, const Ia64TlbEntry *t,
                           uint32_t rid, uint64_t va, uint64_t len,
                           uint16_t *out) {
     if (x->linear || len == 0 || len > (UINT64_C(1) << 61)) return -1;
@@ -531,7 +531,7 @@ static int tc_ix_overlaps(const MercedTcIndex *x, const MercedTlbEntry *t,
         unsigned ps = (unsigned)__builtin_ctzll(mk);
         for (uint64_t vpn = s >> ps; vpn <= e >> ps; vpn++)
             for (unsigned j = x->head[tc_bucket(rid, vpn, ps)]; j; j = x->next[j - 1]) {
-                const MercedTlbEntry *c = &t[j - 1];
+                const Ia64TlbEntry *c = &t[j - 1];
                 if (c->valid && c->rid == rid && c->ps == ps &&
                     tc_vpn(c->va_start, ps) == vpn)
                     out[n++] = (uint16_t)(j - 1);
@@ -540,12 +540,12 @@ static int tc_ix_overlaps(const MercedTcIndex *x, const MercedTlbEntry *t,
     return n;
 }
 
-static void tc_ix_rebuild(MercedTcIndex *x, const MercedTlbEntry *t) {
+static void tc_ix_rebuild(Ia64TcIndex *x, const Ia64TlbEntry *t) {
     memset(x, 0, sizeof(*x));
     x->ok = 1;
-    uint16_t hits[MERCED_N_TC];
-    for (unsigned i = 0; i < MERCED_N_TC && !x->linear; i++) {
-        const MercedTlbEntry *e = &t[i];
+    uint16_t hits[IA64_N_TC];
+    for (unsigned i = 0; i < IA64_N_TC && !x->linear; i++) {
+        const Ia64TlbEntry *e = &t[i];
         if (!e->valid) continue;
         /* lookups rely on valid entries of one region ID not overlapping
          * (tlb_insert() purges): a table that breaks it is scanned */
@@ -556,30 +556,30 @@ static void tc_ix_rebuild(MercedTcIndex *x, const MercedTlbEntry *t) {
     }
 }
 
-void merced_tlb_changed(Merced *m) {
+void ia64_tlb_changed(Ia64Cpu *m) {
     m->itc_ix.ok = m->dtc_ix.ok = 0;
 }
 
 /* tlb_search() over a 512-entry TC table, through its index: valid TC
  * entries never overlap for one region ID (an insert purges the
  * overlapping ones, tlb_insert()), so the entry found is the scan's. */
-static const MercedTlbEntry *tc_search(Merced *m, const MercedTlbEntry *t,
+static const Ia64TlbEntry *tc_search(Ia64Cpu *m, const Ia64TlbEntry *t,
                                        uint32_t rid, uint64_t va, uint32_t *hint) {
     uint64_t payload = va & TC_PAYLOAD_MASK;
-    if (*hint < MERCED_N_TC) {
-        const MercedTlbEntry *e = &t[*hint];
+    if (*hint < IA64_N_TC) {
+        const Ia64TlbEntry *e = &t[*hint];
         if (e->valid && e->rid == rid && payload >= (e->va_start & TC_PAYLOAD_MASK) &&
             payload <= (e->va_end & TC_PAYLOAD_MASK))
             return e;
     }
-    MercedTcIndex *x = tc_ix(m, t);
+    Ia64TcIndex *x = tc_ix(m, t);
     if (!x->ok) tc_ix_rebuild(x, t);
-    if (x->linear) return tlb_search(t, MERCED_N_TC, rid, va, hint);
+    if (x->linear) return tlb_search(t, IA64_N_TC, rid, va, hint);
     for (uint64_t mk = x->ps_mask; mk; mk &= mk - 1) {
         unsigned ps = (unsigned)__builtin_ctzll(mk);
         uint64_t vpn = payload >> ps;
         for (unsigned j = x->head[tc_bucket(rid, vpn, ps)]; j; j = x->next[j - 1]) {
-            const MercedTlbEntry *e = &t[j - 1];
+            const Ia64TlbEntry *e = &t[j - 1];
             if (e->valid && e->rid == rid && e->ps == ps &&
                 tc_vpn(e->va_start, ps) == vpn) {
                 *hint = j - 1;
@@ -591,9 +591,9 @@ static const MercedTlbEntry *tc_search(Merced *m, const MercedTlbEntry *t,
 }
 
 /* The instruction TLB entry (TR first, then TC) translating va, if any. */
-static const MercedTlbEntry *itlb_entry(Merced *m, uint64_t va) {
+static const Ia64TlbEntry *itlb_entry(Ia64Cpu *m, uint64_t va) {
     uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
-    const MercedTlbEntry *e = tlb_search(m->itr, MERCED_N_ITR, rid, va,
+    const Ia64TlbEntry *e = tlb_search(m->itr, IA64_N_ITR, rid, va,
                                          &m->itr_hint);
     if (!e)
         e = tc_search(m, m->itc, rid, va, &m->itc_hint);
@@ -609,12 +609,12 @@ static const MercedTlbEntry *itlb_entry(Merced *m, uint64_t va) {
  * (real hardware's tpa doesn't take the physical-mode passthrough that
  * ld/st do). Ordinary references go through va_translate(), which is just
  * this with force=false. */
-static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
+static bool va_translate_ex(Ia64Cpu *m, uint64_t va, bool ifetch, bool spec,
                             uint64_t isr_access, bool force,
-                            uint64_t *pa, MercedStatus *st);
-static bool va_translate(Merced *m, uint64_t va, bool ifetch, bool spec,
+                            uint64_t *pa, Ia64Status *st);
+static bool va_translate(Ia64Cpu *m, uint64_t va, bool ifetch, bool spec,
                          uint64_t isr_access,
-                         uint64_t *pa, MercedStatus *st);
+                         uint64_t *pa, Ia64Status *st);
 /* MERCED_MMFAULT_LO/HI: once a fault has been delivered for the MERCED_WATCH_VA
  * range, log every data reference made while executing inside [lo,hi).  Aimed
  * at a guest fault handler, to discover which address it treats as the PTE. */
@@ -622,23 +622,23 @@ static uint64_t mmfault_lo, mmfault_hi;
 static int mmfault_armed;
 static uint64_t watch_pa_base, watch_pa_end;
 static uint64_t watch_va_base, watch_va_end;
-static uint64_t phys_read(Merced *m, uint64_t pa, unsigned size);
-static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
+static uint64_t phys_read(Ia64Cpu *m, uint64_t pa, unsigned size);
+static void tlb_insert(Ia64Cpu *m, Ia64TlbEntry *e, uint64_t pte,
                        bool instruction);
 static bool translation_insert_fields_valid(uint64_t pte, uint64_t itir);
-static bool firmware_identity_pa(Merced *m, uint64_t va, uint64_t *pa);
-static void xlate_flush(Merced *m);
-static bool xlate_cacheable(const Merced *m, uint64_t va);
-static bool ami_runtime_ip(const Merced *m, uint64_t ip);
-static bool firmware_runtime_ip(const Merced *m, uint64_t ip);
-static uint64_t xlate_kind(const Merced *m, bool ifetch, uint64_t isr_access);
-static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa);
-static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
-                        const MercedTlbEntry *src);
-static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot);
-static unsigned tc_slot_src(const Merced *m, const MercedTlbEntry *e);
-static void tlb_serialize_data(Merced *m);
-static void tlb_serialize_instruction(Merced *m);
+static bool firmware_identity_pa(Ia64Cpu *m, uint64_t va, uint64_t *pa);
+static void xlate_flush(Ia64Cpu *m);
+static bool xlate_cacheable(const Ia64Cpu *m, uint64_t va);
+static bool ami_runtime_ip(const Ia64Cpu *m, uint64_t ip);
+static bool firmware_runtime_ip(const Ia64Cpu *m, uint64_t ip);
+static uint64_t xlate_kind(const Ia64Cpu *m, bool ifetch, uint64_t isr_access);
+static bool xlate_lookup(Ia64Cpu *m, uint64_t va, uint64_t kind, uint64_t *pa);
+static void xlate_store(Ia64Cpu *m, uint64_t va, uint64_t kind, uint64_t pa,
+                        const Ia64TlbEntry *src);
+static void tc_slot_retire(Ia64Cpu *m, const Ia64TlbEntry *slot);
+static unsigned tc_slot_src(const Ia64Cpu *m, const Ia64TlbEntry *e);
+static void tlb_serialize_data(Ia64Cpu *m);
+static void tlb_serialize_instruction(Ia64Cpu *m);
 
 /* Hardware-style VHPT walk, tried on a TLB miss before falling back to the
  * software fault path. */
@@ -648,7 +648,7 @@ enum {
     VHPT_NOT_PRESENT = -1,
     VHPT_TRANSLATION = -2,
 };
-static int vhpt_walk(Merced *m, uint64_t va, bool ifetch);
+static int vhpt_walk(Ia64Cpu *m, uint64_t va, bool ifetch);
 
 /* The VHPT hash address for va - shared by vhpt_walk() (to locate the
  * collision-chain entry) and deliver_fault() (to populate cr.iha on a
@@ -657,13 +657,13 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch);
  * and the value the OS's software walker is told to repair can never
  * diverge. Returns va unchanged if the walker is disabled (pta.ve=0 or
  * rr.ve=0), matching the reference's "config invalid" fallback. */
-static uint64_t vhpt_hash_address(Merced *m, uint64_t va);
+static uint64_t vhpt_hash_address(Ia64Cpu *m, uint64_t va);
 
 /* Advance ar.itc and edge-latch the interval-timer interrupt if it just
  * crossed cr.itm. cr.itm == 0 means "never armed" (SAL/EFI haven't
  * programmed a deadline yet), matching real reset state where the timer
  * isn't running until software sets it. */
-static void itc_advance(Merced *m, uint64_t delta) {
+static void itc_advance(Ia64Cpu *m, uint64_t delta) {
     uint64_t old = m->ar[AR_ITC];
     m->ar[AR_ITC] += delta;
     m->time_base += delta;
@@ -679,37 +679,37 @@ static void itc_advance(Merced *m, uint64_t delta) {
         m->timer_pending = 1;
 }
 
-void merced_set_external_itc(Merced *m, bool enabled) {
+void ia64_set_external_itc(Ia64Cpu *m, bool enabled) {
     m->external_itc = enabled;
 }
 
-void merced_set_ia32_io_cycles(Merced *m, unsigned cycles) {
+void ia64_set_ia32_io_cycles(Ia64Cpu *m, unsigned cycles) {
     m->ia32_io_cycles = cycles;
 }
 
-void merced_advance_itc(Merced *m, uint64_t ticks) {
+void ia64_advance_itc(Ia64Cpu *m, uint64_t ticks) {
     itc_advance(m, ticks);
 }
 
-uint64_t merced_get_time_base(const Merced *m) {
+uint64_t ia64_get_time_base(const Ia64Cpu *m) {
     return m->time_base;
 }
 
-uint64_t merced_get_itc(const Merced *m) {
+uint64_t ia64_get_itc(const Ia64Cpu *m) {
     return m->ar[AR_ITC];
 }
 
 /* The highest pending (16-255) and in-service vectors, cached host-side
- * (MercedTranslationCache) because interrupt recognition asks on every
+ * (Ia64TranslationCache) because interrupt recognition asks on every
  * translated block while an interrupt waits masked.  Every write to the
  * two bitmaps goes through these. */
-static void irqc_pending_set(Merced *m, unsigned vector);
-static void irqc_invalidate(Merced *m);
-static int irqc_pending_hi(Merced *m);
-static unsigned irqc_in_service_hi(const Merced *m);
-static void ext_interrupt_mark(Merced *m, bool on);
+static void irqc_pending_set(Ia64Cpu *m, unsigned vector);
+static void irqc_invalidate(Ia64Cpu *m);
+static int irqc_pending_hi(Ia64Cpu *m);
+static unsigned irqc_in_service_hi(const Ia64Cpu *m);
+static void ext_interrupt_mark(Ia64Cpu *m, bool on);
 
-static void ext_pending_set(Merced *m, uint8_t vector) {
+static void ext_pending_set(Ia64Cpu *m, uint8_t vector) {
     uint8_t bit = (uint8_t)(1u << (vector & 7));
     if (!(m->external_pending[vector >> 3] & bit))
         m->ext_pending_count++;
@@ -717,7 +717,7 @@ static void ext_pending_set(Merced *m, uint8_t vector) {
     irqc_pending_set(m, vector);
 }
 
-static void ext_pending_clear(Merced *m, uint8_t vector) {
+static void ext_pending_clear(Ia64Cpu *m, uint8_t vector) {
     uint8_t bit = (uint8_t)(1u << (vector & 7));
     if (m->external_pending[vector >> 3] & bit) {
         m->ext_pending_count--;
@@ -726,19 +726,19 @@ static void ext_pending_clear(Merced *m, uint8_t vector) {
     m->external_pending[vector >> 3] &= (uint8_t)~bit;
 }
 
-void merced_ack_external(Merced *m, uint8_t vector) {
+void ia64_ack_external(Ia64Cpu *m, uint8_t vector) {
     ext_pending_clear(m, vector);
 }
 
-static bool ext_pending_test(const Merced *m, uint8_t vector) {
+static bool ext_pending_test(const Ia64Cpu *m, uint8_t vector) {
     return (m->external_pending[vector >> 3] >> (vector & 7)) & 1;
 }
 
-void merced_raise_external(Merced *m, uint8_t vector) {
+void ia64_raise_external(Ia64Cpu *m, uint8_t vector) {
     ext_pending_set(m, vector);
 }
 
-bool merced_external_pending(const Merced *m, uint8_t vector) {
+bool ia64_external_pending(const Ia64Cpu *m, uint8_t vector) {
     return ext_pending_test(m, vector);
 }
 
@@ -759,19 +759,19 @@ bool merced_external_pending(const Merced *m, uint8_t vector) {
  * around ATA identify and never lowers it again, which permanently masks
  * any normal (>=16) vector but must NOT mask ExtINT. */
 /* Highest in-service vector (16-255), or 0 when none is in service. */
-static unsigned in_service_highest_scan(const Merced *m) {
+static unsigned in_service_highest_scan(const Ia64Cpu *m) {
     for (int i = 31; i >= 2; i--)
         if (m->ext_in_service[i])
             return (unsigned)(i * 8 + 31 - __builtin_clz(m->ext_in_service[i]));
     return 0;
 }
 
-static unsigned in_service_highest(const Merced *m) {
+static unsigned in_service_highest(const Ia64Cpu *m) {
     return irqc_in_service_hi(m);
 }
 
 /* The highest pending vector 16-255, or -1. */
-static int ext_pending_hi_scan(const Merced *m) {
+static int ext_pending_hi_scan(const Ia64Cpu *m) {
     for (int i = 31; i >= 2; i--) {
         unsigned bits = m->external_pending[i];
         if (bits)
@@ -780,14 +780,14 @@ static int ext_pending_hi_scan(const Merced *m) {
     return -1;
 }
 
-static bool interrupt_unmasked(Merced *m, uint8_t vector) {
+static bool interrupt_unmasked(Ia64Cpu *m, uint8_t vector) {
     uint64_t tpr = m->cr[CR_TPR];
     if (vector == 2)
         return true;
     /* ExtINT comes from the 8259 through the LINT0 pin, which the OS can
      * mask with cr.lrr0.m.  Windows does exactly that once its I/O SAPIC
      * driver owns interrupts; delivering the still-ticking PIT anyway
-     * storms its kernel with vector 0.  (merced_reset() leaves LRR0 clear,
+     * storms its kernel with vector 0.  (ia64_reset() leaves LRR0 clear,
      * so firmware that never programs it keeps receiving ExtINT.) */
     if (vector == 0)
         return !(tpr & (UINT64_C(1) << 16)) &&
@@ -807,7 +807,7 @@ static bool interrupt_unmasked(Merced *m, uint8_t vector) {
 #define ITV_M (1ull << 16)   /* cr.itv.m: the interval timer's interrupt masked */
 
 /* The interval timer has latched an interrupt that may be taken now. */
-static bool timer_deliverable(Merced *m) {
+static bool timer_deliverable(Ia64Cpu *m) {
     return m->timer_pending && !(m->cr[CR_ITV] & ITV_M) &&
            interrupt_unmasked(m, (uint8_t)m->cr[CR_ITV]) &&
            (m->psr & PSR_I) && (m->psr & PSR_IC);
@@ -821,7 +821,7 @@ static bool timer_deliverable(Merced *m) {
  * they're checked first regardless of numeric value. Real I/O SAPIC
  * hardware resolves cr.ivr the same way: independently-latched vectors,
  * highest priority wins, lower ones stay pending underneath. */
-static int ext_highest_unmasked(Merced *m) {
+static int ext_highest_unmasked(Ia64Cpu *m) {
     if (!m->ext_pending_count)
         return -1;
     if (ext_pending_test(m, 2) && interrupt_unmasked(m, 2))
@@ -840,7 +840,7 @@ static int ext_highest_unmasked(Merced *m) {
 
 static uint64_t fault_vector_counts[0x5B];
 
-void merced_fault_stats(uint64_t *counts, size_t count) {
+void ia64_fault_stats(uint64_t *counts, size_t count) {
     if (count > sizeof(fault_vector_counts) / sizeof(fault_vector_counts[0]))
         count = sizeof(fault_vector_counts) / sizeof(fault_vector_counts[0]);
     memcpy(counts, fault_vector_counts, count * sizeof(*counts));
@@ -848,19 +848,19 @@ void merced_fault_stats(uint64_t *counts, size_t count) {
 
 /* Read guest virtual memory for a debug hook.  Translation is speculative so
  * a non-resident page truncates the read instead of faulting the guest. */
-static bool dbg_read(Merced *m, uint64_t va, void *dst, size_t n) {
+static bool dbg_read(Ia64Cpu *m, uint64_t va, void *dst, size_t n) {
     uint8_t *d = dst;
     for (size_t i = 0; i < n; i++) {
         uint64_t pa;
-        MercedStatus st;
+        Ia64Status st;
         if (!va_translate(m, va + i, false, true, 0, &pa, &st))
             return false;
-        d[i] = (uint8_t)merced_bus_read(m, pa, 1);
+        d[i] = (uint8_t)ia64_bus_read(m, pa, 1);
     }
     return true;
 }
 
-static uint32_t dbg_u32(Merced *m, uint64_t va) {
+static uint32_t dbg_u32(Ia64Cpu *m, uint64_t va) {
     uint32_t v = 0;
     dbg_read(m, va, &v, sizeof(v));
     return v;
@@ -872,7 +872,7 @@ static uint32_t dbg_u32(Merced *m, uint64_t va) {
  * directory is the only way to turn a bare kernel address into something
  * recognisable ("ntoskrnl.exe+0x1AF8F0, after KeSetEvent") without attaching
  * a kernel debugger. */
-static void nt_identify(Merced *m, uint64_t va, const char *what,
+static void nt_identify(Ia64Cpu *m, uint64_t va, const char *what,
                         bool follow_descriptor) {
     uint64_t base;
     unsigned page;
@@ -951,11 +951,11 @@ static void nt_identify(Merced *m, uint64_t va, const char *what,
 }
 
 /* Monitor helper: name the PE image (and nearest export) holding va. */
-void merced_nt_identify(Merced *m, uint64_t va) {
+void ia64_nt_identify(Ia64Cpu *m, uint64_t va) {
     nt_identify(m, va, "va", false);
 }
 
-static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
+static Ia64Status deliver_fault(Ia64Cpu *m, uint32_t vec, uint64_t isr,
                                   uint64_t ifa, bool set_ifa) {
     if (isr & ISR_RS)
         isr &= ~ISR_ED;
@@ -1084,7 +1084,7 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
                     r + 2, gr_read(m, r + 2, NULL),
                     r + 3, gr_read(m, r + 3, NULL));
     }
-    if (merced_dbg() &&
+    if (ia64_dbg() &&
         (vec == VEC_ITLB || vec == VEC_DTLB ||
          vec == VEC_ALT_ITLB || vec == VEC_ALT_DTLB) && m->nfaults <= 16) {
         fprintf(stderr, "merced: TLB fault #%-2" PRIu64
@@ -1095,19 +1095,19 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
                 !!(m->psr & PSR_DT), m->cr[CR_PTA]);
         fprintf(stderr, "  iva=%016" PRIX64 "\n", m->cr[CR_IVA]);
         fprintf(stderr, "  rr:");
-        for (unsigned i = 0; i < MERCED_N_RR; i++)
+        for (unsigned i = 0; i < IA64_N_RR; i++)
             fprintf(stderr, " %u=%016" PRIX64, i, m->rr[i]);
         fprintf(stderr, "\n  bank0:");
         for (unsigned i = 0; i < 16; i++)
             fprintf(stderr, " r%u=%016" PRIX64, i + 16, m->gr_bank0[i]);
         fprintf(stderr, "\n");
-        for (unsigned i = 0; i < MERCED_N_DTR; i++)
+        for (unsigned i = 0; i < IA64_N_DTR; i++)
             if (m->dtr[i].valid)
                 fprintf(stderr, "  dtr[%u] rid=%06X va=%016" PRIX64
                         "-%016" PRIX64 " pa=%016" PRIX64 " ps=%u\n",
                         i, m->dtr[i].rid, m->dtr[i].va_start,
                         m->dtr[i].va_end, m->dtr[i].pfn_base, m->dtr[i].ps);
-        for (unsigned i = 0; i < MERCED_N_TC; i++)
+        for (unsigned i = 0; i < IA64_N_TC; i++)
             if (m->dtc[i].valid)
                 fprintf(stderr, "  dtc[%u] rid=%06X va=%016" PRIX64
                         "-%016" PRIX64 " pa=%016" PRIX64 " ps=%u\n",
@@ -1128,7 +1128,7 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
              * comes here rather than recursively entering vector 0. */
             m->ip = (m->cr[CR_IVA] & ~0x7FFFull) + VEC_NESTED_DTLB;
             m->taken = 1;
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (vec == VEC_ITLB || vec == VEC_ALT_ITLB) {
             /* PSR.ic == 0 means interruption collection is OFF: cr.ifa,
@@ -1147,7 +1147,7 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
             m->cr[CR_ISR] = isr | (1ull << 39); /* ni: nested interruption */
             m->ip = (m->cr[CR_IVA] & ~0x7FFFull) + VEC_ALT_ITLB;
             m->taken = 1;
-            return MERCED_OK;
+            return IA64_OK;
         }
         /* Any other fault taken with interruption collection disabled still
          * vectors normally - it just leaves cr.ifa/iip/ipsr/itir/iha holding
@@ -1158,7 +1158,7 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
         m->cr[CR_ISR] = isr | (1ull << 39); /* ni: nested interruption */
         m->ip = (m->cr[CR_IVA] & ~0x7FFFull) + vec;
         m->taken = 1;
-        return MERCED_OK;
+        return IA64_OK;
     }
     bool ia32 = (m->psr & PSR_IS) != 0;
     /* IA-32 CSD/SSD live in mapped GR25/GR26 while PSR.is is set, but in
@@ -1247,7 +1247,7 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
     m->psr_ic_inflight = 0;
     m->ip = (m->cr[CR_IVA] & ~0x7FFFull) + vec;
     m->taken = 1;
-    return MERCED_OK;
+    return IA64_OK;
 }
 
 /* Platform Management Interrupt. A PMI is latched per vector (0 is the PMI#
@@ -1259,14 +1259,14 @@ static MercedStatus deliver_fault(Merced *m, uint32_t vec, uint64_t isr,
  * in bank 0 at the PALE_PMI physical address with translation off. */
 enum { MSR_PALE_PMI = 0x571, MSR_PMI_LATCH = 0x624, PMI_VECTORS = 0xffff };
 
-void merced_pmi_raise(Merced *m, unsigned vector) {
+void ia64_pmi_raise(Ia64Cpu *m, unsigned vector) {
     if (vector >= 16)
         return;
     m->msr[MSR_PMI_LATCH] |= UINT64_C(1) << vector;
     m->msr_written[MSR_PMI_LATCH] = 1;
 }
 
-static bool pmi_deliverable(const Merced *m) {
+static bool pmi_deliverable(const Ia64Cpu *m) {
     /* A PMI taken before PAL has registered its entry point is undefined;
      * it stays pending until then. */
     return (m->msr[MSR_PMI_LATCH] & PMI_VECTORS) && (m->psr & PSR_IC) &&
@@ -1276,7 +1276,7 @@ static bool pmi_deliverable(const Merced *m) {
 /* A PAL-based interruption: IIP/IPSR hold the interrupted state, IFS.v is
  * clear, and execution continues in bank 0 at the physical address `entry`
  * with translation off. */
-static void deliver_pal_interruption(Merced *m, uint64_t entry) {
+static void deliver_pal_interruption(Ia64Cpu *m, uint64_t entry) {
     bool ia32 = (m->psr & PSR_IS) != 0;
     if (ia32) {
         m->ar[25] = gr_read(m, 25, NULL);
@@ -1299,7 +1299,7 @@ static void deliver_pal_interruption(Merced *m, uint64_t entry) {
     m->taken = 1;
 }
 
-static void deliver_pmi(Merced *m) {
+static void deliver_pmi(Ia64Cpu *m) {
     deliver_pal_interruption(m, m->msr[MSR_PALE_PMI]);
 }
 
@@ -1313,14 +1313,14 @@ static void deliver_pmi(Merced *m) {
  * self-test handler (0xFFDF32D0) reads the faulting IP and PSR from IIP /
  * IPSR and rfi's, so they are written as for PMI.  PSR.mc is set: further
  * machine checks are held off until PAL clears it. */
-static void deliver_mca(Merced *m) {
+static void deliver_mca(Ia64Cpu *m) {
     deliver_pal_interruption(m, UINT64_C(0xFFFFFF90));
     m->psr |= PSR_MC;
 }
 
-static bool va_translate(Merced *m, uint64_t va, bool ifetch, bool spec,
+static bool va_translate(Ia64Cpu *m, uint64_t va, bool ifetch, bool spec,
                          uint64_t isr_access,
-                         uint64_t *pa, MercedStatus *st) {
+                         uint64_t *pa, Ia64Status *st) {
     bool ok = va_translate_ex(m, va, ifetch, spec, isr_access, false, pa, st);
     /* MERCED_WATCH_VA traces every data reference to a virtual range and the
      * physical address it resolved to.  Watching the VA rather than the PA is
@@ -1377,7 +1377,7 @@ static unsigned tlb_effective_perm(unsigned ar, unsigned pl, unsigned cpl) {
 
 /* Protection-key check.  A key with no matching valid PKR raises Key Miss;
  * a match whose rd/wd/xd bit denies the access raises Key Permission. */
-static uint32_t key_fault_vector(Merced *m, uint64_t itir, unsigned needed,
+static uint32_t key_fault_vector(Ia64Cpu *m, uint64_t itir, unsigned needed,
                                  bool ifetch) {
     uint32_t key = (uint32_t)((itir >> 8) & 0xFFFFFFull);
     m->key_fault_itir = itir;          /* cr.itir, should this fault */
@@ -1408,8 +1408,8 @@ static uint32_t key_fault_vector(Merced *m, uint64_t itir, unsigned needed,
  * store to a page with both bits clear reports the dirty vector - that is
  * what lets an OS resolve both bits in one handler rather than taking a
  * second fault. */
-static uint32_t translation_fault_vector_at_pl(Merced *m,
-                                               const MercedTlbEntry *e,
+static uint32_t translation_fault_vector_at_pl(Ia64Cpu *m,
+                                               const Ia64TlbEntry *e,
                                                unsigned needed, bool ifetch,
                                                bool is_write, bool is_rse,
                                                unsigned cpl) {
@@ -1453,7 +1453,7 @@ static uint32_t translation_fault_vector_at_pl(Merced *m,
     return 0;
 }
 
-static uint32_t translation_fault_vector(Merced *m, const MercedTlbEntry *e,
+static uint32_t translation_fault_vector(Ia64Cpu *m, const Ia64TlbEntry *e,
                                          unsigned needed, bool ifetch,
                                          bool is_write, bool is_rse) {
     unsigned cpl = (unsigned)((m->psr >> PSR_CPL_SHIFT) & 3);
@@ -1478,8 +1478,8 @@ static uint64_t spec_dcr_mask(uint32_t vec) {
 
 /* Fetch caches retain ED alongside the physical instruction address: their
  * translation can remain usable after the originating ITC entry is evicted. */
-static bool code_page_ed(Merced *m);
-static void code_page_ed_set(Merced *m, bool ed);
+static bool code_page_ed(Ia64Cpu *m);
+static void code_page_ed_set(Ia64Cpu *m, bool ed);
 
 /* Whether a control-speculative (ld.s) reference defers this fault - taking
  * a NaT instead of an interruption - or actually raises it.
@@ -1488,7 +1488,7 @@ static void code_page_ed_set(Merced *m, bool ed);
  * hides faults software expects to see, and it makes an ld.s look successful
  * where hardware would have trapped.  Per SDM Vol.2 (control speculation)
  * there are five INDEPENDENT enables. */
-static bool spec_defers(Merced *m, uint32_t vec) {
+static bool spec_defers(Ia64Cpu *m, uint32_t vec) {
     uint64_t mask;
     if (!(m->psr & PSR_IC))
         return true;                          /* no way to report it */
@@ -1511,13 +1511,13 @@ static bool spec_defers(Merced *m, uint32_t vec) {
  * omitting ED made its VHPT handler treat the fault as an ordinary miss and
  * retry the same store forever.  NaT-page consumption is the architectural
  * exception and forces ED clear (va_translate_ex()). */
-static uint64_t code_ed_isr(Merced *m, bool ifetch) {
+static uint64_t code_ed_isr(Ia64Cpu *m, bool ifetch) {
     return (!ifetch && code_page_ed(m)) ? ISR_ED : 0;
 }
 
-static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
+static bool va_translate_ex(Ia64Cpu *m, uint64_t va, bool ifetch, bool spec,
                             uint64_t isr_access, bool force,
-                            uint64_t *pa, MercedStatus *st) {
+                            uint64_t *pa, Ia64Status *st) {
     if (ifetch) code_page_ed_set(m, false);
     /* The debug helpers (symbolization, disassembly, pointer following) probe
      * translations with spec=true and no access type.  Those must never
@@ -1527,7 +1527,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
     /* A speculative reference whose fault is not deferred still reports that
      * it was speculative. */
     uint64_t spec_isr = spec ? ISR_SP : 0;
-    *st = MERCED_OK;
+    *st = IA64_OK;
     bool is_rse = !ifetch && (isr_access & ISR_RS) != 0;
     bool on = force ||
               (ifetch ? (m->psr & PSR_IT) != 0
@@ -1539,7 +1539,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
     if (observed)
         m->cache.access_uc = false;
     if (!on) {
-        *pa = va & MERCED_PHYS_MASK;
+        *pa = va & IA64_PHYS_MASK;
         if (observed && !ifetch)
             m->cache.access_uc = (va >> 63) != 0;   /* physical: bit 63 is UC */
         return true;
@@ -1559,9 +1559,9 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
      * that translation. */
     if (firmware_identity_pa(m, va, pa))
         return true;
-    const MercedTlbEntry *e =
+    const Ia64TlbEntry *e =
         tlb_search(ifetch ? m->itr : m->dtr,
-                   ifetch ? MERCED_N_ITR : MERCED_N_DTR, rid, lookup_va,
+                   ifetch ? IA64_N_ITR : IA64_N_DTR, rid, lookup_va,
                    ifetch ? &m->itr_hint : &m->dtr_hint);
     if (!e)
         e = tc_search(m, ifetch ? m->itc : m->dtc, rid, lookup_va,
@@ -1575,7 +1575,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
          * architecturally independent once an OS installs its region-7 IVT;
          * XP intentionally has an instruction-only [64,80 MiB] staging TR
          * whose data references must fall through to the KSEG alias below. */
-        e = tlb_search(m->itr, MERCED_N_ITR, rid, lookup_va, &m->itr_hint);
+        e = tlb_search(m->itr, IA64_N_ITR, rid, lookup_va, &m->itr_hint);
         if (!e)
             e = tc_search(m, m->itc, rid, lookup_va, &m->itc_hint);
     }
@@ -1596,7 +1596,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
     if (!e && (m->cr[CR_IVA] == 0 ||
                m->cr[CR_IVA] == UINT64_C(0x0000000000010000) ||
                m->cr[CR_IVA] == UINT64_C(0x00000000FFF80000)) &&
-        (m->psr & PSR_IC) && vrn == 0 && va <= MERCED_PHYS_MASK) {
+        (m->psr & PSR_IC) && vrn == 0 && va <= IA64_PHYS_MASK) {
         *pa = va;
         if (getenv("MERCED_MMU_DEBUG")) {
             static unsigned sal_identity_debug;
@@ -1680,7 +1680,7 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
             return false;
         }
     }
-    *pa = (e->pfn_base + (lookup_va - e->va_start)) & MERCED_PHYS_MASK;
+    *pa = (e->pfn_base + (lookup_va - e->va_start)) & IA64_PHYS_MASK;
     if (ifetch) code_page_ed_set(m, (e->pte & (UINT64_C(1) << 52)) != 0);
     if (observed && !ifetch)
         m->cache.access_uc = ((e->pte >> PTE_MA_SHIFT) & 7) != 0;   /* ma 0 = WB */
@@ -1688,20 +1688,20 @@ static bool va_translate_ex(Merced *m, uint64_t va, bool ifetch, bool spec,
     return true;
 }
 
-uint64_t merced_bus_read(Merced *m, uint64_t pa, unsigned size) {
-    return m->bus.read(m->bus.ud, pa & MERCED_PHYS_MASK, size);
+uint64_t ia64_bus_read(Ia64Cpu *m, uint64_t pa, unsigned size) {
+    return m->bus.read(m->bus.ud, pa & IA64_PHYS_MASK, size);
 }
 
 /* A data read.  While the cache-array model observes it may hold the line
  * (write-back accesses only: an uncacheable access bypasses the caches), and
  * the attribute of the translation just made is consumed. */
 /* The address the cache model indexes a line by. */
-static inline uint64_t model_pa(const Merced *m, uint64_t pa) {
-    pa &= MERCED_PHYS_MASK;
+static inline uint64_t model_pa(const Ia64Cpu *m, uint64_t pa) {
+    pa &= IA64_PHYS_MASK;
     return m->bus.canonical ? m->bus.canonical(m->bus.ud, pa) : pa;
 }
 
-static uint64_t phys_read(Merced *m, uint64_t pa, unsigned size) {
+static uint64_t phys_read(Ia64Cpu *m, uint64_t pa, unsigned size) {
     if (__builtin_expect(m->cache.observe, 0)) {
         bool wb = !m->cache.access_uc;
         uint64_t v;
@@ -1709,11 +1709,11 @@ static uint64_t phys_read(Merced *m, uint64_t pa, unsigned size) {
         if (wb && merced_cache_load(m, model_pa(m, pa), size, &v))
             return v;
     }
-    return merced_bus_read(m, pa, size);
+    return ia64_bus_read(m, pa, size);
 }
 
-static uint64_t phys_fetch(Merced *m, uint64_t pa, unsigned size) {
-    pa &= MERCED_PHYS_MASK;
+static uint64_t phys_fetch(Ia64Cpu *m, uint64_t pa, unsigned size) {
+    pa &= IA64_PHYS_MASK;
     return m->bus.fetch ? m->bus.fetch(m->bus.ud, pa, size)
                         : m->bus.read(m->bus.ud, pa, size);
 }
@@ -1730,7 +1730,7 @@ static void watch_range(const char *var, uint64_t *base, uint64_t *end) {
     *end = *base + (colon ? strtoull(colon + 1, NULL, 0) : 0x40);
 }
 
-/* Resolved once at startup: merced_step() runs billions of times, so a
+/* Resolved once at startup: ia64_step() runs billions of times, so a
  * getenv() per instruction would cost more than the emulation itself. */
 static bool heartbeat_on;
 static bool trace_history_on;
@@ -1810,20 +1810,20 @@ static void watch_init(void) {
 /* First-stage portable dynamic translation cache.  This does not emit host
  * machine code yet; it caches the translation and decoded form that a later
  * native backend will consume. */
-#define MERCED_TB_ENTRIES 16384u
-#define MERCED_TB_PAGE_SLOTS 4096u
+#define IA64_TB_ENTRIES 16384u
+#define IA64_TB_PAGE_SLOTS 4096u
 
 typedef struct {
     uint64_t va, pa, lo, hi, slots[3];
     uint32_t translation_generation, code_generation;
     uint8_t tmpl, valid, code_ed;
     /* Decoded once when the entry is filled (a pure function of the bundle
-     * bits), for merced_run_fast(): per slot, the handler merced_step()'s
+     * bits), for ia64_run_fast(): per slot, the handler ia64_step()'s
      * unit dispatch would reach (none for nops; X-unit slots go to
      * exec_x()), its qualifying predicate register and stop bit; and
-     * whether slot 0 may be one of the firmware loop idioms merced_step()
+     * whether slot 0 may be one of the firmware loop idioms ia64_step()
      * special-cases, or the template is reserved. */
-    MercedStatus (*fn[3])(Merced *m, uint64_t raw, int qp);
+    Ia64Status (*fn[3])(Ia64Cpu *m, uint64_t raw, int qp);
     uint8_t kind[3], qpr[3], stop[3];
     uint8_t slow_slot0, reserved;
     /* For the commonest SLOT_EXEC instructions, a specialized handler in
@@ -1832,7 +1832,7 @@ typedef struct {
      * size byte, and the sign-extended immediate or branch displacement. */
     uint8_t op[3], a1[3], a2[3], a3[3], x[3];
     int32_t imm[3];
-} MercedTbEntry;
+} Ia64TbEntry;
 
 enum { SLOT_EXEC, SLOT_NOP, SLOT_X };
 
@@ -1871,7 +1871,7 @@ enum { LDST_SIZE = 0x0F, LDST_INC_IMM = 0x10, LDST_INC_REG = 0x20 };
  * generations of the 8 KiB buckets the range covers (xlate_drop_range()),
  * which each entry records for its page.  Windows swaps a data TR at every
  * context switch. */
-#define MERCED_XLATE_ENTRIES 4096u
+#define IA64_XLATE_ENTRIES 4096u
 #define XLATE_BUCKETS 1024u     /* 8 KiB buckets of the VA payload, hashed */
 #define XLATE_BUCKET_MAX 64u    /* a range covering more flushes everything */
 
@@ -1885,18 +1885,18 @@ typedef struct {
     uint32_t bgen;       /* xlate_bgen[] of its page's bucket when made */
     uint16_t src;        /* 0: not from a TC slot; 1 + ITC slot; 1 + N_TC + DTC slot */
     bool code_ed;
-} MercedXlateEntry;
+} Ia64XlateEntry;
 
 typedef struct {
-    MercedTbEntry entry[MERCED_TB_ENTRIES];
-    uint32_t page_generation[MERCED_TB_PAGE_SLOTS];
+    Ia64TbEntry entry[IA64_TB_ENTRIES];
+    uint32_t page_generation[IA64_TB_PAGE_SLOTS];
     /* translation_generation per region (tc_tgen()), for the current PSR:
      * kept by tgen_update() for translated code to read */
     uint32_t tgen_r[8];
-    MercedXlateEntry xlate[MERCED_XLATE_ENTRIES];
+    Ia64XlateEntry xlate[IA64_XLATE_ENTRIES];
     uint32_t xlate_generation;
     uint32_t xlate_bgen[XLATE_BUCKETS];
-    uint32_t tc_epoch[1 + 2 * MERCED_N_TC];   /* [0] stays 0 */
+    uint32_t tc_epoch[1 + 2 * IA64_N_TC];   /* [0] stays 0 */
     /* A fetch translation_generation is (tgen_base[region] << 5) |
      * tgen_code(psr): the base advances at an instruction serialization
      * only when a translation in the region could have changed since it last
@@ -1916,15 +1916,15 @@ typedef struct {
     /* Attribute of the currently executing fetch and of the CPU's bundle
      * cache. Host-only, like the decoded/JIT translations that retain it. */
     bool fetch_ed, bundle_ed;
-    /* merced_request_exit(): stop merced_run_fast() after this slot. */
+    /* ia64_request_exit(): stop ia64_run_fast() after this slot. */
     bool exit_request;
     /* The TB entry fast_step() last checked against the bundle cache.  It
-     * stays right for as long as the bundle cache does: only merced_step()
+     * stays right for as long as the bundle cache does: only ia64_step()
      * refills that cache or rewrites TB entries, and it clears this. */
-    MercedTbEntry *cur_tb;
-    /* -accel jit state (merced_jit.c); survives tb_flush(), which empties
+    Ia64TbEntry *cur_tb;
+    /* -accel jit state (ia64_jit.c); survives tb_flush(), which empties
      * it instead. */
-    struct MercedJit *jit;
+    struct Ia64Jit *jit;
     /* irqc_*(): ext_pending_hi_scan() / in_service_highest_scan(), valid
      * until a bitmap bit is cleared (tb_flush() clears it too: snapshots) */
     bool irqc_valid;
@@ -1933,40 +1933,40 @@ typedef struct {
     /* debug_regs_armed(): 0 = not known (recompute), 1 = no, 2 = yes.
      * Cleared by mov dbr/ibr and by tb_flush() (snapshot loads). */
     uint8_t debug_armed;
-    /* merced_in_external_interrupt(): set by the delivery of an external
+    /* ia64_in_external_interrupt(): set by the delivery of an external
      * interrupt, cleared by the next rfi.  IA-64 doesn't stack interruption
      * context - by the time a guest reaches rfi it can only be returning
      * from the single most recent delivery - so a flag is enough.  (Not
      * cleared by tb_flush(); not part of a snapshot.) */
     bool in_ext_interrupt;
-} MercedTranslationCache;
+} Ia64TranslationCache;
 
-bool merced_in_external_interrupt(const Merced *m) {
-    const MercedTranslationCache *tc = m->translation_cache;
+bool ia64_in_external_interrupt(const Ia64Cpu *m) {
+    const Ia64TranslationCache *tc = m->translation_cache;
     return tc && tc->in_ext_interrupt;
 }
 
-static void ext_interrupt_mark(Merced *m, bool on) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void ext_interrupt_mark(Ia64Cpu *m, bool on) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc) tc->in_ext_interrupt = on;
 }
 
-static bool code_page_ed(Merced *m) {
-    const MercedTranslationCache *tc = m->translation_cache;
+static bool code_page_ed(Ia64Cpu *m) {
+    const Ia64TranslationCache *tc = m->translation_cache;
     return (m->psr & PSR_IT) && tc && tc->fetch_ed;
 }
 
-static void code_page_ed_set(Merced *m, bool ed) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void code_page_ed_set(Ia64Cpu *m, bool ed) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc) tc->fetch_ed = ed;
 }
 
-struct MercedJit;
-static void mj_flush(struct MercedJit *j);
-static void mj_destroy(struct MercedJit *j);
+struct Ia64Jit;
+static void mj_flush(struct Ia64Jit *j);
+static void mj_destroy(struct Ia64Jit *j);
 
-static MercedTranslationCache *irqc_fill(const Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static Ia64TranslationCache *irqc_fill(const Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc && !tc->irqc_valid) {
         tc->irqc_pending_hi = (int16_t)ext_pending_hi_scan(m);
         tc->irqc_in_service_hi = (uint16_t)in_service_highest_scan(m);
@@ -1975,35 +1975,35 @@ static MercedTranslationCache *irqc_fill(const Merced *m) {
     return tc;
 }
 
-static void irqc_pending_set(Merced *m, unsigned vector) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void irqc_pending_set(Ia64Cpu *m, unsigned vector) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc && tc->irqc_valid && vector >= 16 &&
         (int)vector > tc->irqc_pending_hi)
         tc->irqc_pending_hi = (int16_t)vector;
 }
 
-static void irqc_invalidate(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void irqc_invalidate(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc) tc->irqc_valid = false;
 }
 
-static int irqc_pending_hi(Merced *m) {
-    MercedTranslationCache *tc = irqc_fill(m);
+static int irqc_pending_hi(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = irqc_fill(m);
     return tc ? tc->irqc_pending_hi : ext_pending_hi_scan(m);
 }
 
-static unsigned irqc_in_service_hi(const Merced *m) {
-    MercedTranslationCache *tc = irqc_fill(m);
+static unsigned irqc_in_service_hi(const Ia64Cpu *m) {
+    Ia64TranslationCache *tc = irqc_fill(m);
     return tc ? tc->irqc_in_service_hi : in_service_highest_scan(m);
 }
 
 static inline unsigned tb_index(uint64_t va) {
-    return (unsigned)(((va >> 4) ^ (va >> 18)) & (MERCED_TB_ENTRIES - 1));
+    return (unsigned)(((va >> 4) ^ (va >> 18)) & (IA64_TB_ENTRIES - 1));
 }
 
 static inline unsigned tb_page_index(uint64_t pa) {
     return (unsigned)(((pa >> 12) ^ (pa >> 24)) &
-                      (MERCED_TB_PAGE_SLOTS - 1));
+                      (IA64_TB_PAGE_SLOTS - 1));
 }
 
 static inline uint32_t tgen_code(uint64_t psr) {
@@ -2013,14 +2013,14 @@ static inline uint32_t tgen_code(uint64_t psr) {
 }
 
 /* The translation_generation a fetch at va is checked or recorded at, for
- * the current PSR (see MercedTranslationCache). */
-static inline uint32_t tc_tgen(const Merced *m, const MercedTranslationCache *tc,
+ * the current PSR (see Ia64TranslationCache). */
+static inline uint32_t tc_tgen(const Ia64Cpu *m, const Ia64TranslationCache *tc,
                                uint64_t va) {
     return tc->tgen_base[va >> 61] << 5 | tgen_code(m->psr);
 }
 
 /* tgen_r[] for the current PSR: called before translated code's checks. */
-static inline void tgen_update(Merced *m, MercedTranslationCache *tc) {
+static inline void tgen_update(Ia64Cpu *m, Ia64TranslationCache *tc) {
     uint32_t code = tgen_code(m->psr);
     if (code == tc->tgen_code) return;
     tc->tgen_code = code;
@@ -2028,10 +2028,10 @@ static inline void tgen_update(Merced *m, MercedTranslationCache *tc) {
         tc->tgen_r[r] = tc->tgen_base[r] << 5 | code;
 }
 
-static void tb_flush(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void tb_flush(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
-    struct MercedJit *jit = tc->jit;
+    struct Ia64Jit *jit = tc->jit;
     memset(tc, 0, sizeof(*tc));
     tc->jit = jit;
     mj_flush(jit);
@@ -2048,8 +2048,8 @@ static void tb_flush(Merced *m) {
  * to a process's RID and can run its code before serializing, so blocks a
  * region checked earlier must already be due a re-check then (as when
  * every TLB change re-checked every region). */
-static void fetch_rid_changed(Merced *m, uint32_t rid) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void fetch_rid_changed(Ia64Cpu *m, uint32_t rid) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
     bool mapped = false;
     for (unsigned r = 0; r < 8; r++)
@@ -2062,19 +2062,19 @@ static void fetch_rid_changed(Merced *m, uint32_t rid) {
 
 /* The translations cached from TC slot `slot` (soft TLB, JIT host TLB) are
  * no longer valid: it is being replaced or purged. */
-static void mj_htlb_invalidate(Merced *m, uint64_t va_start, uint64_t va_end);
-static void tc_slot_retire(Merced *m, const MercedTlbEntry *slot) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void mj_htlb_invalidate(Ia64Cpu *m, uint64_t va_start, uint64_t va_end);
+static void tc_slot_retire(Ia64Cpu *m, const Ia64TlbEntry *slot) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
     tc->tc_epoch[tc_slot_src(m, slot)]++;
-    if (slot >= m->itc && slot < m->itc + MERCED_N_TC)
+    if (slot >= m->itc && slot < m->itc + IA64_N_TC)
         fetch_rid_changed(m, slot->rid);    /* fetch translates through the ITC only */
     mj_htlb_invalidate(m, slot->va_start, slot->va_end);
 }
 
 /* Drop every soft-TLB entry: a data TR or DTC entry changed. */
-static void xlate_flush_data(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void xlate_flush_data(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc && ++tc->xlate_generation == 0) {
         memset(tc->xlate, 0, sizeof(tc->xlate));
         tc->xlate_generation = 1;
@@ -2084,8 +2084,8 @@ static void xlate_flush_data(Merced *m) {
 /* The data translations of [va_start, va_end] (any region with any region
  * ID) may have changed: drop the soft-TLB and host-TLB entries that cache
  * them.  Fetch translations are the caller's (fetch_rid_changed()). */
-static void xlate_drop_range(Merced *m, uint64_t va_start, uint64_t va_end) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void xlate_drop_range(Ia64Cpu *m, uint64_t va_start, uint64_t va_end) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
     uint64_t s = (va_start & TC_PAYLOAD_MASK) >> 13, e = (va_end & TC_PAYLOAD_MASK) >> 13;
     if (e < s || e - s >= XLATE_BUCKET_MAX) {
@@ -2101,8 +2101,8 @@ static void xlate_drop_range(Merced *m, uint64_t va_start, uint64_t va_end) {
 /* ... and have translated code re-check its fetch translations at the next
  * instruction serialization: any other TLB entry, a PKR or region register
  * changed. */
-static void xlate_flush(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void xlate_flush(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     xlate_flush_data(m);
     if (tc) tc->fetch_xgen++;
 }
@@ -2119,7 +2119,7 @@ static void xlate_flush(Merced *m) {
  * them (an OS's own region-4 and low references are cached).  Every lookup
  * asks again, so an entry made for the OS is ignored while firmware runs;
  * the JIT keeps blocks at firmware IPs off its host TLB (mj_translate()). */
-static bool xlate_cacheable(const Merced *m, uint64_t va) {
+static bool xlate_cacheable(const Ia64Cpu *m, uint64_t va) {
     uint64_t iva = m->cr[CR_IVA];
     if (iva == 0 || iva == UINT64_C(0x00010000) || iva == UINT64_C(0xFFF80000))
         return false;
@@ -2134,14 +2134,14 @@ static bool xlate_cacheable(const Merced *m, uint64_t va) {
 
 /* An IP at which firmware_identity_pa() may claim addresses with an OS IVA
  * installed. */
-static bool firmware_runtime_ip(const Merced *m, uint64_t ip) {
+static bool firmware_runtime_ip(const Ia64Cpu *m, uint64_t ip) {
     return (ip >= UINT64_C(0x00100000) && ip < UINT64_C(0x00200000)) ||
            ami_runtime_ip(m, ip);
 }
 
 /* The access kind, plus whether IVA is in region 0: data references then
  * also search the instruction TLB (va_translate_ex()). */
-static uint64_t xlate_kind(const Merced *m, bool ifetch, uint64_t isr_access) {
+static uint64_t xlate_kind(const Ia64Cpu *m, bool ifetch, uint64_t isr_access) {
     return (ifetch ? 1u : 0u) | (isr_access & ISR_R ? 2u : 0u) |
            (isr_access & ISR_W ? 4u : 0u) | (isr_access & ISR_X ? 8u : 0u) |
            (isr_access & ISR_RS ? 16u : 0u) |
@@ -2151,20 +2151,20 @@ static uint64_t xlate_kind(const Merced *m, bool ifetch, uint64_t isr_access) {
 /* The access kind is part of the slot index as well as the tag: with the
  * page alone, a loop loading and storing the same page had its read and
  * write translations evict each other on every access. */
-static MercedXlateEntry *xlate_slot(Merced *m, uint64_t va, uint64_t kind) {
-    MercedTranslationCache *tc = m->translation_cache;
+static Ia64XlateEntry *xlate_slot(Ia64Cpu *m, uint64_t va, uint64_t kind) {
+    Ia64TranslationCache *tc = m->translation_cache;
     return &tc->xlate[((va >> 12) ^ (va >> 61) ^ (kind * 0x9E5u)) &
-                      (MERCED_XLATE_ENTRIES - 1)];
+                      (IA64_XLATE_ENTRIES - 1)];
 }
 
 static inline unsigned xlate_bucket(uint64_t va) {
     return (unsigned)(((va & TC_PAYLOAD_MASK) >> 13) & (XLATE_BUCKETS - 1));
 }
 
-static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa) {
-    MercedTranslationCache *tc = m->translation_cache;
+static bool xlate_lookup(Ia64Cpu *m, uint64_t va, uint64_t kind, uint64_t *pa) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return false;
-    const MercedXlateEntry *x = xlate_slot(m, va, kind);
+    const Ia64XlateEntry *x = xlate_slot(m, va, kind);
     if (x->tag == ((va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID) &&
         x->generation == tc->xlate_generation &&
         x->bgen == tc->xlate_bgen[xlate_bucket(va)] &&
@@ -2179,19 +2179,19 @@ static bool xlate_lookup(Merced *m, uint64_t va, uint64_t kind, uint64_t *pa) {
 }
 
 /* The tc_epoch[] index of a TC slot, 0 for anything else (a TR). */
-static unsigned tc_slot_src(const Merced *m, const MercedTlbEntry *e) {
-    if (e >= m->itc && e < m->itc + MERCED_N_TC)
+static unsigned tc_slot_src(const Ia64Cpu *m, const Ia64TlbEntry *e) {
+    if (e >= m->itc && e < m->itc + IA64_N_TC)
         return 1 + (unsigned)(e - m->itc);
-    if (e >= m->dtc && e < m->dtc + MERCED_N_TC)
-        return 1 + MERCED_N_TC + (unsigned)(e - m->dtc);
+    if (e >= m->dtc && e < m->dtc + IA64_N_TC)
+        return 1 + IA64_N_TC + (unsigned)(e - m->dtc);
     return 0;
 }
 
-static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
-                        const MercedTlbEntry *src) {
-    MercedTranslationCache *tc = m->translation_cache;
+static void xlate_store(Ia64Cpu *m, uint64_t va, uint64_t kind, uint64_t pa,
+                        const Ia64TlbEntry *src) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
-    MercedXlateEntry *x = xlate_slot(m, va, kind);
+    Ia64XlateEntry *x = xlate_slot(m, va, kind);
     x->tag = (va & ~UINT64_C(0xFFF)) | kind | XLATE_TAG_VALID;
     x->generation = tc->xlate_generation;
     x->bgen = tc->xlate_bgen[xlate_bucket(va)];
@@ -2203,11 +2203,11 @@ static void xlate_store(Merced *m, uint64_t va, uint64_t kind, uint64_t pa,
     x->code_ed = (kind & 1) && tc->fetch_ed;
 }
 
-void merced_flush_translation_cache(Merced *m) { tb_flush(m); }
+void ia64_flush_translation_cache(Ia64Cpu *m) { tb_flush(m); }
 
 /* Everything a store does besides reaching memory or the cache-array model:
  * the debug watch, ALAT invalidation and dropping decoded code it overwrites. */
-static void phys_write_effects(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
+static void phys_write_effects(Ia64Cpu *m, uint64_t pa, uint64_t v, unsigned size) {
     if (pa >= watch_pa_base && pa < watch_pa_end) {
         static unsigned watch_debug;
         if (watch_debug++ < 64) {
@@ -2228,7 +2228,7 @@ static void phys_write_effects(Merced *m, uint64_t pa, uint64_t v, unsigned size
     if (m->bundle_cache_valid &&
         pa < m->bundle_cache_pa + 16 && m->bundle_cache_pa < pa + size)
         m->bundle_cache_valid = false;
-    MercedTranslationCache *tc = m->translation_cache;
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc) {
         unsigned first = tb_page_index(pa);
         unsigned last = tb_page_index(pa + size - 1);
@@ -2238,15 +2238,15 @@ static void phys_write_effects(Merced *m, uint64_t pa, uint64_t v, unsigned size
     }
 }
 
-void merced_bus_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
-    pa &= MERCED_PHYS_MASK;
+void ia64_bus_write(Ia64Cpu *m, uint64_t pa, uint64_t v, unsigned size) {
+    pa &= IA64_PHYS_MASK;
     phys_write_effects(m, pa, v, size);
     m->bus.write(m->bus.ud, pa, v, size);
 }
 
 /* A data write; see phys_read() for the cache-array model. */
-static void phys_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
-    pa &= MERCED_PHYS_MASK;
+static void phys_write(Ia64Cpu *m, uint64_t pa, uint64_t v, unsigned size) {
+    pa &= IA64_PHYS_MASK;
     phys_write_effects(m, pa, v, size);
     if (__builtin_expect(m->cache.observe, 0)) {
         bool wb = !m->cache.access_uc;
@@ -2273,11 +2273,11 @@ static inline uint64_t be_swap(uint64_t v, unsigned size) {
     }
 }
 /* An IA-64 data load / store of 1, 2, 4 or 8 bytes in PSR.be's order. */
-static inline uint64_t data_read(Merced *m, uint64_t pa, unsigned size) {
+static inline uint64_t data_read(Ia64Cpu *m, uint64_t pa, unsigned size) {
     uint64_t v = phys_read(m, pa, size);
     return __builtin_expect((m->psr & PSR_BE) != 0, 0) ? be_swap(v, size) : v;
 }
-static inline void data_write(Merced *m, uint64_t pa, uint64_t v, unsigned size) {
+static inline void data_write(Ia64Cpu *m, uint64_t pa, uint64_t v, unsigned size) {
     if (__builtin_expect((m->psr & PSR_BE) != 0, 0)) v = be_swap(v, size);
     phys_write(m, pa, v, size);
 }
@@ -2285,21 +2285,21 @@ static inline void data_write(Merced *m, uint64_t pa, uint64_t v, unsigned size)
 /* ── Halt bookkeeping ────────────────────────────────────────────────────── */
 
 #include <stdarg.h>
-static MercedStatus mhalt(Merced *m, const char *fmt, ...) {
+static Ia64Status mhalt(Ia64Cpu *m, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(m->halt_msg, sizeof(m->halt_msg), fmt, ap);
     va_end(ap);
     m->halt_ip = m->ip;
-    return MERCED_HALT_UNIMPL;
+    return IA64_HALT_UNIMPL;
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
-/* cpuid[0..1] and cpuid[3] from the identity fields (see merced.h):
+/* cpuid[0..1] and cpuid[3] from the identity fields (see ia64.h):
  * the vendor's bytes in order, then {number 4, revision, model, family,
  * archrev}. */
-static void cpuid_build(Merced *m) {
+static void cpuid_build(Ia64Cpu *m) {
     uint64_t w[2] = { 0, 0 };
     for (unsigned i = 0; i < 16; i++)
         w[i / 8] |= (uint64_t)(uint8_t)m->cpu_vendor[i] << (i % 8 * 8);
@@ -2309,29 +2309,29 @@ static void cpuid_build(Merced *m) {
                   ((uint64_t)m->cpu_model << 16) | ((uint64_t)m->cpu_revision << 8) | 4;
 }
 
-Merced *merced_create(const MercedBus *bus) {
-    Merced *m = calloc(1, sizeof(*m));
+Ia64Cpu *ia64_create(const Ia64Bus *bus) {
+    Ia64Cpu *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
-    m->translation_cache = calloc(1, sizeof(MercedTranslationCache));
+    m->translation_cache = calloc(1, sizeof(Ia64TranslationCache));
     if (!m->translation_cache) { free(m); return NULL; }
     m->bus = *bus;
     m->cpu_family = 7;                         /* Itanium */
     memcpy(m->cpu_vendor, "GenuineIntel", 12);
     watch_init();
-    merced_reset(m);
+    ia64_reset(m);
     return m;
 }
 
-void merced_destroy(Merced *m) {
+void ia64_destroy(Ia64Cpu *m) {
     if (!m) return;
     if (m->translation_cache)
-        mj_destroy(((MercedTranslationCache *)m->translation_cache)->jit);
+        mj_destroy(((Ia64TranslationCache *)m->translation_cache)->jit);
     free(m->translation_cache);
     free(m);
 }
 
-void merced_reset(Merced *m) {
-    MercedBus bus = m->bus;
+void ia64_reset(Ia64Cpu *m) {
+    Ia64Bus bus = m->bus;
     uint64_t ninsts = 0;
     uint64_t time_base = m->time_base;
     uint8_t cpu_revision = m->cpu_revision;
@@ -2383,7 +2383,7 @@ void merced_reset(Merced *m) {
      * implemented) - see cpuid_build().
      *
      * The model and revision (stepping) values are machine-configurable
-     * (see merced_set_cpu_model()/merced_set_cpu_revision()) because
+     * (see ia64_set_cpu_model()/ia64_set_cpu_revision()) because
      * different consumers disagree about what they want to see here.
      * Windows for Itanium (SETUPLDR.EFI) refuses to proceed on anything it
      * reads as "pre-B3 stepping" - real historical behavior, not an
@@ -2395,54 +2395,54 @@ void merced_reset(Merced *m) {
     strcpy(m->halt_msg, "never ran");
 }
 
-void merced_set_cpu_revision(Merced *m, uint8_t revision) {
+void ia64_set_cpu_revision(Ia64Cpu *m, uint8_t revision) {
     m->cpu_revision = revision;
     cpuid_build(m);
 }
 
-void merced_set_cpu_model(Merced *m, uint8_t model) {
+void ia64_set_cpu_model(Ia64Cpu *m, uint8_t model) {
     m->cpu_model = model;
     cpuid_build(m);
 }
 
-void merced_set_cpu_family(Merced *m, uint8_t family) {
+void ia64_set_cpu_family(Ia64Cpu *m, uint8_t family) {
     m->cpu_family = family;
     cpuid_build(m);
 }
 
-void merced_set_cpu_archrev(Merced *m, uint8_t archrev) {
+void ia64_set_cpu_archrev(Ia64Cpu *m, uint8_t archrev) {
     m->cpu_archrev = archrev;
     cpuid_build(m);
 }
 
-void merced_set_cpu_vendor(Merced *m, const char *vendor) {
+void ia64_set_cpu_vendor(Ia64Cpu *m, const char *vendor) {
     memset(m->cpu_vendor, 0, sizeof m->cpu_vendor);
     for (size_t i = 0; i < sizeof m->cpu_vendor && vendor[i]; i++)
         m->cpu_vendor[i] = vendor[i];
     cpuid_build(m);
 }
 
-void merced_set_cycles_per_slot(Merced *m, unsigned cycles) {
+void ia64_set_cycles_per_slot(Ia64Cpu *m, unsigned cycles) {
     m->slot_cycles = cycles ? cycles : 1;
 }
 
-void merced_set_clock_ratio_code(Merced *m, uint8_t code) {
+void ia64_set_clock_ratio_code(Ia64Cpu *m, uint8_t code) {
     m->clock_ratio_code = code & 0xf;
     m->clock_ratio_strapped = true;
 }
 
-void merced_set_msr_model(Merced *m, bool enabled) {
+void merced_set_msr_model(Ia64Cpu *m, bool enabled) {
     m->merced_msrs = enabled;
 }
 
-uint64_t merced_gr(const Merced *m, unsigned r) {
-    return gr_read((Merced *)m, r, NULL);
+uint64_t ia64_gr(const Ia64Cpu *m, unsigned r) {
+    return gr_read((Ia64Cpu *)m, r, NULL);
 }
 
 /* ── Branch helpers ──────────────────────────────────────────────────────── */
 
-static void do_call(Merced *m, unsigned b1, uint64_t target) {
-    unsigned h = m->call_history_next++ % MERCED_CALL_HISTORY;
+static void do_call(Ia64Cpu *m, unsigned b1, uint64_t target) {
+    unsigned h = m->call_history_next++ % IA64_CALL_HISTORY;
     m->call_history[h].from = m->ip;
     m->call_history[h].to = target;
     m->call_history[h].is_return = 0;
@@ -2460,7 +2460,7 @@ static void do_call(Merced *m, unsigned b1, uint64_t target) {
      * Static-register entries remain valid across a call.
      */
     alat_invalidate_stacked(m);
-    m->bof = (m->bof + sol) % MERCED_RSE_CAPACITY;
+    m->bof = (m->bof + sol) % IA64_RSE_CAPACITY;
     m->bof_total += sol;
     uint64_t sof = CFM_SOF(m->cfm) - sol;
     m->cfm = sof;                    /* sol=0 sor=0 rrb=0 */
@@ -2468,15 +2468,15 @@ static void do_call(Merced *m, unsigned b1, uint64_t target) {
     m->taken = 1;
 }
 
-static void do_ret(Merced *m, uint64_t target) {
-    unsigned h = m->call_history_next++ % MERCED_CALL_HISTORY;
+static void do_ret(Ia64Cpu *m, uint64_t target) {
+    unsigned h = m->call_history_next++ % IA64_CALL_HISTORY;
     m->call_history[h].from = m->ip;
     m->call_history[h].to = target;
     m->call_history[h].is_return = 1;
     uint64_t pfs = m->ar[AR_PFS];
     uint64_t new_cfm = pfs & CFM_MASK;
     unsigned sol = CFM_SOL(new_cfm);
-    m->bof = (m->bof + MERCED_RSE_CAPACITY - sol) % MERCED_RSE_CAPACITY;
+    m->bof = (m->bof + IA64_RSE_CAPACITY - sol) % IA64_RSE_CAPACITY;
     m->bof_total -= sol;
     m->cfm = new_cfm;
     m->ar[AR_EC] = (pfs >> 52) & 0x3F;
@@ -2496,7 +2496,7 @@ static void do_ret(Merced *m, uint64_t target) {
     m->taken = 1;
 }
 
-static void rotate_regs(Merced *m) {
+static void rotate_regs(Ia64Cpu *m) {
     unsigned sor8 = CFM_SOR(m->cfm) * 8;
     unsigned g = CFM_RRB_GR(m->cfm), f = CFM_RRB_FR(m->cfm), p = CFM_RRB_PR(m->cfm);
     if (sor8) g = (g + sor8 - 1) % sor8; else g = 0;
@@ -2508,7 +2508,7 @@ static void rotate_regs(Merced *m) {
 
 /* br.wtop/br.wexit engine: like ctop/cexit but the loop-continue condition
  * is the qualifying predicate qp rather than LC. Returns taken flag. */
-static int do_wtop(Merced *m, int qp, int is_top) {
+static int do_wtop(Ia64Cpu *m, int qp, int is_top) {
     int cont = qp || (m->ar[AR_EC] & 0x3F) > 1;
 
     /* Unlike br.ctop, the while-loop forms always stage a false predicate.
@@ -2532,7 +2532,7 @@ static int do_wtop(Merced *m, int qp, int is_top) {
  * rotate (as an earlier version did) lands the fresh staging predicate one
  * physical slot off, desynchronising p16/p17 for a rotation and corrupting
  * software-pipelined loops. */
-static int do_ctop(Merced *m, int is_top) {
+static int do_ctop(Ia64Cpu *m, int is_top) {
     int taken = m->ar[AR_LC] != 0 || (m->ar[AR_EC] & 0x3F) > 1;
     if (m->ar[AR_LC] != 0) {
         m->ar[AR_LC]--;
@@ -2551,7 +2551,7 @@ static int do_ctop(Merced *m, int is_top) {
 /* ── Compare engine ──────────────────────────────────────────────────────── */
 
 /* ctype: 0 = normal, 1 = unc, 2 = and, 3 = or, 4 = or.andcm */
-static void set_preds(Merced *m, unsigned p1, unsigned p2, int qp, int res, int ctype) {
+static void set_preds(Ia64Cpu *m, unsigned p1, unsigned p2, int qp, int res, int ctype) {
     switch (ctype) {
     case 0:
         if (qp) { pr_write(m, p1, res); pr_write(m, p2, !res); }
@@ -2579,8 +2579,8 @@ static void set_preds(Merced *m, unsigned p1, unsigned p2, int qp, int res, int 
  * kernel register, ITC or RUC from a less privileged level a Privileged
  * Register fault.  Returns true when the write must not go ahead; *st is the
  * instruction's outcome. */
-static bool ar_write_blocked(Merced *m, unsigned ar, bool i_form,
-                             uint64_t value, uint8_t nat, MercedStatus *st) {
+static bool ar_write_blocked(Ia64Cpu *m, unsigned ar, bool i_form,
+                             uint64_t value, uint8_t nat, Ia64Status *st) {
     int cls = ar_class(ar, i_form);
     if (cls == AR_RESERVED || ar == AR_BSP ||
         ((ar == AR_BSPSTORE || ar == AR_RNAT) && (m->ar[AR_RSC] & 3u) != 0)) {
@@ -2592,7 +2592,7 @@ static bool ar_write_blocked(Merced *m, unsigned ar, bool i_form,
         return true;
     }
     if (cls == AR_IGNORED) {
-        *st = MERCED_OK;
+        *st = IA64_OK;
         return true;
     }
     if (((m->psr >> PSR_CPL_SHIFT) & 3) != 0 && (ar <= 7 || ar == 44 || ar == 45)) {
@@ -2610,8 +2610,8 @@ static bool ar_write_blocked(Merced *m, unsigned ar, bool i_form,
 
 /* The same for a mov from an application register; an ignored register reads
  * as zero (*value). */
-static bool ar_read_blocked(Merced *m, unsigned ar, bool i_form,
-                            uint64_t *value, MercedStatus *st) {
+static bool ar_read_blocked(Ia64Cpu *m, unsigned ar, bool i_form,
+                            uint64_t *value, Ia64Status *st) {
     int cls = ar_class(ar, i_form);
     if (cls == AR_RESERVED ||
         ((ar == AR_BSPSTORE || ar == AR_RNAT) && (m->ar[AR_RSC] & 3u) != 0)) {
@@ -2633,7 +2633,7 @@ static bool ar_read_blocked(Merced *m, unsigned ar, bool i_form,
  * single-step/taken-branch traps on, it takes a Speculative Operation fault
  * instead (vol. 2, 5.8.5).  code: 0 chk.a gr, 1 chk.s gr, 2 chk.a fr,
  * 3 chk.s fr; imm is the instruction's 21-bit immediate, which IIM holds. */
-static MercedStatus chk_recover(Merced *m, unsigned code, uint64_t imm21) {
+static Ia64Status chk_recover(Ia64Cpu *m, unsigned code, uint64_t imm21) {
     static const uint64_t hw = PSR_IC | PSR_IT;
     if ((m->psr & hw) != hw || (m->psr & (PSR_SS | PSR_TB))) {
         m->cr[CR_IIM] = imm21;
@@ -2641,14 +2641,14 @@ static MercedStatus chk_recover(Merced *m, unsigned code, uint64_t imm21) {
     }
     m->ip = (m->ip & ~0xFull) + (uint64_t)(sext(imm21, 21) * 16);
     m->taken = 1;
-    return MERCED_OK;
+    return IA64_OK;
 }
 
 /* A reference that is not naturally aligned takes an Unaligned Data
  * Reference fault when PSR.ac is set; a semaphore's always does. */
 #define DCACHE_LINE 64u
 
-static bool unaligned_needs_fault(const Merced *m, uint64_t va, unsigned size,
+static bool unaligned_needs_fault(const Ia64Cpu *m, uint64_t va, unsigned size,
                                   bool always) {
     if (!(va & (size - 1u)))
         return false;
@@ -2658,8 +2658,8 @@ static bool unaligned_needs_fault(const Merced *m, uint64_t va, unsigned size,
            (va & (DCACHE_LINE - 1u)) + size > DCACHE_LINE;
 }
 
-static bool unaligned_fault(Merced *m, uint64_t va, unsigned size,
-                            uint64_t isr_access, bool always, MercedStatus *st) {
+static bool unaligned_fault(Ia64Cpu *m, uint64_t va, unsigned size,
+                            uint64_t isr_access, bool always, Ia64Status *st) {
     if (!unaligned_needs_fault(m, va, size, always))
         return false;
     *st = deliver_fault(m, VEC_UNALIGNED, isr_access, va, true);
@@ -2668,7 +2668,7 @@ static bool unaligned_fault(Merced *m, uint64_t va, unsigned size,
 
 /* A privileged instruction executed at a privilege level above 0 takes a
  * Privileged Operation fault. */
-static bool privileged_fault(Merced *m, MercedStatus *st) {
+static bool privileged_fault(Ia64Cpu *m, Ia64Status *st) {
     if (((m->psr >> PSR_CPL_SHIFT) & 3) == 0)
         return false;
     *st = deliver_fault(m, VEC_GENERAL, 0x10, 0, false);
@@ -2747,7 +2747,7 @@ enum { PMU_EV_NOPS = 0x30, PMU_EV_STOPS = 0x2E };
  * struct, which snapshots copy whole. */
 static bool pmu_count_on;
 
-static void pmu_update(Merced *m) {
+static void pmu_update(Ia64Cpu *m) {
     bool on = false;
     if (!(m->pmc[0] & 1u)) {
         for (unsigned n = 4; n <= 7; n++) {
@@ -2762,7 +2762,7 @@ static void pmu_update(Merced *m) {
     pmu_count_on = on;
 }
 
-static void pmu_count(Merced *m, unsigned es, uint64_t inc) {
+static void pmu_count(Ia64Cpu *m, unsigned es, uint64_t inc) {
     unsigned cpl = (unsigned)((m->psr >> PSR_CPL_SHIFT) & 3);
     for (unsigned n = 4; n <= 7; n++) {
         uint64_t pmc = m->pmc[n];
@@ -2782,7 +2782,7 @@ static void pmu_count(Merced *m, unsigned es, uint64_t inc) {
                 m->pmc[0] |= 1u;
                 uint64_t pmv = m->cr[73];
                 if (!((pmv >> 16) & 1u))
-                    merced_raise_external(m, (uint8_t)(pmv & 0xFFu));
+                    ia64_raise_external(m, (uint8_t)(pmv & 0xFFu));
             }
         }
     }
@@ -2791,7 +2791,7 @@ static void pmu_count(Merced *m, unsigned es, uint64_t inc) {
 }
 
 /* A slot retired while a counter is armed. */
-static void pmu_retire(Merced *m, bool is_nop, int qp, unsigned stop_after) {
+static void pmu_retire(Ia64Cpu *m, bool is_nop, int qp, unsigned stop_after) {
     if (m->psr & PSR_IS)
         return;
     /* nop.m/i/b and nop.f all count: the architecture's list names the
@@ -2806,8 +2806,8 @@ static void pmu_retire(Merced *m, bool is_nop, int qp, unsigned stop_after) {
  * execute enable (bit 63) or a DBR with read/write enables (bits 63:62).
  * Windows runs with PSR.db set and every pair disarmed; the fast paths
  * (fast_step(), translated blocks) skip the debug checks only then. */
-static inline bool debug_regs_armed(const Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+static inline bool debug_regs_armed(const Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc && tc->debug_armed)
         return tc->debug_armed == 2;
     uint64_t i = 0, d = 0;
@@ -2820,7 +2820,7 @@ static inline bool debug_regs_armed(const Merced *m) {
     return armed;
 }
 
-static inline bool debug_active(const Merced *m) {
+static inline bool debug_active(const Ia64Cpu *m) {
     return (m->psr & PSR_DB) && debug_regs_armed(m);
 }
 
@@ -2828,8 +2828,8 @@ static inline bool debug_active(const Merced *m) {
  * an address and a control word with the read/write or execute enable in bits
  * 63:62, the privilege-level mask in 59:56 and an address mask in 55:0 (bits
  * 63:56 always compare). */
-static bool data_debug_fault(Merced *m, uint64_t va, unsigned size,
-                             uint64_t isr_access, MercedStatus *st) {
+static bool data_debug_fault(Ia64Cpu *m, uint64_t va, unsigned size,
+                             uint64_t isr_access, Ia64Status *st) {
     if (!(m->psr & PSR_DB) || (m->psr & PSR_DD))
         return false;
     bool is_write = (isr_access & ISR_W) != 0, is_read = (isr_access & ISR_R) != 0;
@@ -2856,7 +2856,7 @@ static bool data_debug_fault(Merced *m, uint64_t va, unsigned size,
 }
 
 /* The same for an instruction fetch: the match is on the bundle. */
-static bool inst_debug_fault(Merced *m, uint64_t ip, MercedStatus *st) {
+static bool inst_debug_fault(Ia64Cpu *m, uint64_t ip, Ia64Status *st) {
     if (!(m->psr & PSR_DB) || (m->psr & PSR_ID))
         return false;
     unsigned cpl = (unsigned)((m->psr >> PSR_CPL_SHIFT) & 3);
@@ -2880,13 +2880,13 @@ static inline bool major_is_alu(unsigned major) {
     return major == 8 || major == 9 || (major >= 0xC && major <= 0xE);
 }
 
-static int exec_alu(Merced *m, uint64_t raw, int qp, MercedStatus *st) {
+static int exec_alu(Ia64Cpu *m, uint64_t raw, int qp, Ia64Status *st) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned r1 = (unsigned)bits(raw, 6, 7);
     unsigned r2 = (unsigned)bits(raw, 13, 7);
     unsigned r3 = (unsigned)bits(raw, 20, 7);
     uint8_t n2, n3;
-    *st = MERCED_OK;
+    *st = IA64_OK;
 
     if (major == 8) {
         unsigned x2a = (unsigned)bits(raw, 34, 2);
@@ -3122,7 +3122,7 @@ static int exec_alu(Merced *m, uint64_t raw, int qp, MercedStatus *st) {
 
 /* ── M-unit loads/stores ─────────────────────────────────────────────────── */
 
-static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_mem(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned x6 = (unsigned)bits(raw, 30, 6);
     unsigned mbit = (unsigned)bits(raw, 36, 1);
@@ -3131,7 +3131,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
     unsigned r2 = (unsigned)bits(raw, 13, 7);
     unsigned r3 = (unsigned)bits(raw, 20, 7);
     uint8_t n2, n3;
-    MercedStatus st = MERCED_OK;
+    Ia64Status st = IA64_OK;
 
     /* M21 check loads use x=3 (bits 28:27), which overlaps the low x bit
      * used by M16 semaphore encodings.  Decode them first.  Treating an
@@ -3140,7 +3140,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
      * operation changed both its cursor state and destination register.
      * */
     if (major == 4 && !mbit && bits(raw, 27, 2) == 3 && x6 <= 3) {
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t va = gr_read(m, r3, &n3), pa;
         unsigned size = 1u << x6;
         bool clear = bits(raw, 29, 1) == 0;
@@ -3148,13 +3148,13 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             return st;
         if (!alat_check(m, r1, pa, size, clear))
             gr_write(m, r1, data_read(m, pa, size), 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (major == 4 && xbit && !mbit) {
         /* semaphores: cmpxchg (00-07), xchg (08-0B), fetchadd (12/13/16/17);
          * getf (1C-1F) shares this x=1 encoding space */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         if (x6 >= 0x1C && x6 <= 0x1F)
             goto getf;
         warn_once(m, WARN_SEMAPHORE, "semaphore ops executed non-atomically");
@@ -3168,7 +3168,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             return deliver_fault(m, VEC_UNSUPPORTED, ISR_R | ISR_W, va, true);
         if (m->psr & PSR_DT) {
             uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
-            const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
+            const Ia64TlbEntry *e = tlb_search(m->dtr, IA64_N_DTR, rid, va, &m->dtr_hint);
             if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (e && (e->pte & PTE_PRESENT) && ((e->pte >> PTE_MA_SHIFT) & 7) != 0)
                 return deliver_fault(m, VEC_UNSUPPORTED, ISR_R | ISR_W, va, true);
@@ -3184,13 +3184,13 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             if (old == ccv)
                 data_write(m, pa, gr_read(m, r2, &n2), size);
             gr_write(m, r1, old, 0);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x6 >= 0x08 && x6 <= 0x0B) {         /* xchg */
             uint64_t old = data_read(m, pa, size);
             data_write(m, pa, gr_read(m, r2, &n2), size);
             gr_write(m, r1, old, 0);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x6 == 0x12 || x6 == 0x13 || x6 == 0x16 || x6 == 0x17) {
             /* fetchadd4/8.acq/.rel, inc3 immediate */
@@ -3201,25 +3201,25 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             uint64_t old = data_read(m, pa, size);
             data_write(m, pa, old + (uint64_t)inc, size);
             gr_write(m, r1, old, 0);
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl M semaphore x6=0x%02X", x6);
     }
 
     if (major == 4 && xbit && mbit) {           /* (reserved) */
     getf:
-        if (!qp) return MERCED_OK;
-        MercedFpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
+        if (!qp) return IA64_OK;
+        Ia64FpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
         uint64_t v;
         switch (x6) {
         case 0x1C: v = f.sig; break;                              /* getf.sig */
         case 0x1D: v = ((uint64_t)f.sign << 17) | f.exp; break;   /* getf.exp */
-        case 0x1E: v = merced_fp_to_single_mem(f); break;         /* getf.s */
-        case 0x1F: v = merced_fp_to_double_mem(f); break;         /* getf.d */
+        case 0x1E: v = ia64_fp_to_single_mem(f); break;         /* getf.s */
+        case 0x1F: v = ia64_fp_to_double_mem(f); break;         /* getf.d */
         default: return mhalt(m, "unimpl getf x6=0x%02X", x6);
         }
         gr_write(m, r1, v, f.nat);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     int is_imm_form = (major == 5);
@@ -3235,7 +3235,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         unsigned size = 1u << (x6 & 3);
 
         if (x6 <= 0x17 || x6 == 0x1B || (x6 >= 0x20 && x6 <= 0x2B)) {  /* loads */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t va = gr_read(m, r3, &n3), pa;
             /* Register postincrement operands are read as inputs before the
              * load writes r1.  In particular r1 may alias r2; re-reading r2
@@ -3285,12 +3285,12 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 gr_write(m, r1, 0, 1);
                 if (advanced) alat_invalidate_reg(m, r1);
             } else if (!va_translate(m, va, false, spec, ISR_R, &pa, &st)) {
-                /* A delivered fault also returns MERCED_OK, with taken
+                /* A delivered fault also returns IA64_OK, with taken
                  * marking the transfer to its handler.  Only a deferred
                  * speculative fault completes the load: a real fault must
                  * preserve both destination and postincrement base for
                  * the handler's retry. */
-                if (st != MERCED_OK || m->taken) return st;
+                if (st != IA64_OK || m->taken) return st;
                 gr_write(m, r1, 0, 1);             /* NaT on deferred spec load */
                 if (advanced) alat_invalidate_reg(m, r1);
             } else {
@@ -3318,11 +3318,11 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 uint64_t base = gr_read(m, r3, &n3);
                 gr_write(m, r3, base + reg_inc, n3 | reg_inc_nat);
             }
-            return MERCED_OK;
+            return IA64_OK;
         }
 
         if ((x6 >= 0x30 && x6 <= 0x37) || x6 == 0x3B) {   /* stores */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t va = gr_read(m, r3, &n3), pa;
             uint64_t reg_inc = 0;
             uint8_t reg_inc_nat = 0;
@@ -3352,7 +3352,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 gr_write(m, r3, va + (uint64_t)imm9, n3);
             else if (mbit)
                 gr_write(m, r3, va + reg_inc, n3 | reg_inc_nat);
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl M ld/st x6=0x%02X (major %u)", x6, major);
     }
@@ -3362,7 +3362,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         if (major == 6 && xbit && !(x6 >= 0x1C && x6 <= 0x1F)) {
             /* M11 ldfps / ldfpd / ldfp8 and their check forms: a pair of
              * floating-point loads into two registers of opposite parity. */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned fmt = x6 & 3, fa = r1, fb = r2;
             bool chk = x6 >= 0x20 && x6 <= 0x27, spec = ((x6 >> 2) & 3) == 1 || ((x6 >> 2) & 3) == 3;
             if (fmt == 0 || (x6 > 0x0F && !chk))
@@ -3384,8 +3384,8 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 bool hb = alat_check(m, kb, pa + esz, esz, x6 < 0x24);
                 skip = ha && hb;
             } else if (!va_translate(m, va, false, spec, ISR_R, &pa, &st)) {
-                if (st != MERCED_OK || m->taken) return st;
-                MercedFpReg nat = {0, 0, 0, 1};
+                if (st != IA64_OK || m->taken) return st;
+                Ia64FpReg nat = {0, 0, 0, 1};
                 fr_write(m, fa, nat);
                 fr_write(m, fb, nat);
                 skip = true;
@@ -3394,16 +3394,16 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 alat_invalidate_reg(m, kb);
             }
             if (!skip) {
-                MercedFpReg f[2];
+                Ia64FpReg f[2];
                 for (unsigned k = 0; k < 2; k++) {
                     uint64_t u = data_read(m, pa + k * esz, esz);
                     if (fmt == 1) {
-                        MercedFpReg g = {u, 0x1003E, 0, 0};
+                        Ia64FpReg g = {u, 0x1003E, 0, 0};
                         f[k] = g;
                     } else if (fmt == 2) {
-                        f[k] = merced_fp_from_single_mem((uint32_t)u);
+                        f[k] = ia64_fp_from_single_mem((uint32_t)u);
                     } else {
-                        f[k] = merced_fp_from_double_mem(u);
+                        f[k] = ia64_fp_from_double_mem(u);
                     }
                 }
                 fr_write(m, fa, f[0]);
@@ -3415,24 +3415,24 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             }
             if (mbit)
                 gr_write(m, r3, va + total, n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (major == 6 && xbit && mbit == 0) {     /* M18 setf */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t v = gr_read(m, r2, &n2);
-            MercedFpReg f = {0, 0, 0, 0};
+            Ia64FpReg f = {0, 0, 0, 0};
             switch (x6) {
             case 0x1C: f.sig = v; f.exp = 0x1003E; break;         /* setf.sig */
             case 0x1D: f.exp = (uint32_t)(v & 0x1FFFF);           /* setf.exp */
                        f.sign = (uint8_t)((v >> 17) & 1);
                        f.sig = 0x8000000000000000ull; break;
-            case 0x1E: f = merced_fp_from_single_mem((uint32_t)v); break;   /* setf.s */
-            case 0x1F: f = merced_fp_from_double_mem(v); break;             /* setf.d */
+            case 0x1E: f = ia64_fp_from_single_mem((uint32_t)v); break;   /* setf.s */
+            case 0x1F: f = ia64_fp_from_double_mem(v); break;             /* setf.d */
             default: return mhalt(m, "unimpl setf x6=0x%02X", x6);
             }
             f.nat = n2;
             fr_write(m, (unsigned)bits(raw, 6, 7), f);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x6 >= 0x2C && x6 <= 0x2F) {
             /*
@@ -3458,7 +3458,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 uint64_t inc = gr_read(m, r2, &n2);
                 gr_write(m, r3, base + inc, n3 | n2);
             }
-            return MERCED_OK;
+            return IA64_OK;
         }
         /* FP loads: x6 0x00-0x0F ldfe/ldf8/ldfs/ldfd(+spec), 0x1B ldf.fill,
          * 0x20-0x27 ldf*.c.clr/ldf*.c.nc;
@@ -3467,7 +3467,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         bool check_load = x6 >= 0x20 && x6 <= 0x27;
         bool fspec = !is_st && x6 <= 0x0F &&
                      (((x6 >> 2) & 3) == 1 || ((x6 >> 2) & 3) == 3);
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t va = gr_read(m, r3, &n3), pa;
         if (check_load && n3)
             return deliver_fault(m, VEC_NAT,
@@ -3479,7 +3479,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             ((m->psr & PSR_ED) ||
              (!n3 && unaligned_needs_fault(m, va, fspec_size[x6 & 3], false) &&
               spec_defers(m, VEC_UNALIGNED)))) {
-            MercedFpReg nat = {0, 0, 0, 1};
+            Ia64FpReg nat = {0, 0, 0, 1};
             fr_write(m, (unsigned)bits(raw, 6, 7), nat);
             if (x6 >= 0x08)                        /* ldf.sa: see ld.sa */
                 alat_invalidate_reg(m, ALAT_FP_KEY + fr_phys(m, (unsigned)bits(raw, 6, 7)));
@@ -3496,8 +3496,8 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
         }
         if (!va_translate(m, va, false, fspec, is_st ? ISR_W : ISR_R, &pa, &st)) {
             /* A deferred speculative load completes with a NaTVal */
-            if (!fspec || st != MERCED_OK || m->taken) return st;
-            MercedFpReg nat = {0, 0, 0, 1};
+            if (!fspec || st != IA64_OK || m->taken) return st;
+            Ia64FpReg nat = {0, 0, 0, 1};
             fr_write(m, (unsigned)bits(raw, 6, 7), nat);
             if (x6 >= 0x08)                        /* ldf.sa: see ld.sa */
                 alat_invalidate_reg(m, ALAT_FP_KEY + fr_phys(m, (unsigned)bits(raw, 6, 7)));
@@ -3515,7 +3515,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 goto fp_load_done;
             if (!check_load)
                 alat_invalidate_reg(m, alat_key);
-            MercedFpReg f = {0, 0, 0, 0};
+            Ia64FpReg f = {0, 0, 0, 0};
             /* The spill and extended images are one datum: big-endian
              * reverses the whole of it, sign/exponent first (be_*). */
             bool be = (m->psr & PSR_BE) != 0;
@@ -3538,15 +3538,15 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 break;
             }
             case 1: f.sig = data_read(m, pa, 8); f.exp = 0x1003E; break; /* ldf8 */
-            case 2: f = merced_fp_from_single_mem((uint32_t)data_read(m, pa, 4)); break;
-            case 3: f = merced_fp_from_double_mem(data_read(m, pa, 8)); break;
+            case 2: f = ia64_fp_from_single_mem((uint32_t)data_read(m, pa, 4)); break;
+            case 3: f = ia64_fp_from_double_mem(data_read(m, pa, 8)); break;
             }
             fr_write(m, (unsigned)bits(raw, 6, 7), f);
             if ((x6 >= 0x08 && x6 <= 0x0F) || (x6 >= 0x28 && x6 <= 0x2B))
                 alat_set(m, alat_key, pa, fsz);
         fp_load_done:;
         } else if (is_st) {
-            MercedFpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
+            Ia64FpReg f = fr_read(m, (unsigned)bits(raw, 13, 7));
             bool be = (m->psr & PSR_BE) != 0;      /* as the loads above */
             if (x6 == 0x3B) {                        /* stf.spill */
                 uint64_t sig = f.nat ? 0 : f.sig;    /* NaTVal's spill image */
@@ -3562,8 +3562,8 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
                 break;
             }
             case 1: data_write(m, pa, f.sig, 8); break;
-            case 2: data_write(m, pa, merced_fp_to_single_mem(f), 4); break;
-            case 3: data_write(m, pa, merced_fp_to_double_mem(f), 8); break;
+            case 2: data_write(m, pa, ia64_fp_to_single_mem(f), 4); break;
+            case 3: data_write(m, pa, ia64_fp_to_double_mem(f), 8); break;
             }
         } else {
             return mhalt(m, "unimpl M fp-mem x6=0x%02X major %u", x6, major);
@@ -3580,7 +3580,7 @@ static MercedStatus exec_mem(Merced *m, uint64_t raw, int qp) {
             uint64_t inc = gr_read(m, r2, &n2);
             gr_write(m, r3, va + inc, n3 | n2);
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     return mhalt(m, "unimpl M memory major %u x6=0x%02X", major, x6);
@@ -3610,10 +3610,10 @@ static bool tlb_payload_overlaps(uint64_t entry_start, uint64_t entry_end,
 }
 
 /* debug: log transitions of PSR.it / PSR.dt with their source */
-static void psr_trans_log(Merced *m, uint64_t newpsr, const char *src) {
+static void psr_trans_log(Ia64Cpu *m, uint64_t newpsr, const char *src) {
     static unsigned n;
     uint64_t chg = (m->psr ^ newpsr) & (PSR_IT | PSR_DT | PSR_RT);
-    if (merced_dbg() && chg && n < 32) {
+    if (ia64_dbg() && chg && n < 32) {
         n++;
         fprintf(stderr, "merced: PSR it=%u->%u dt=%u->%u rt=%u->%u via %s"
                 " at ip=%016" PRIX64 "\n",
@@ -3624,7 +3624,7 @@ static void psr_trans_log(Merced *m, uint64_t newpsr, const char *src) {
     }
 }
 
-static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
+static void tlb_insert(Ia64Cpu *m, Ia64TlbEntry *e, uint64_t pte,
                        bool instruction) {
     uint64_t ifa = m->cr[CR_IFA];
     uint64_t itir = m->cr[CR_ITIR];
@@ -3647,12 +3647,12 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
      * references can fall back to the ITC, and the DTC now comes first).
      * Windows' VHPT refills insert constantly; flushing everything on each
      * one kept the caches empty.  A TR insert still flushes everything. */
-    MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
-    MercedTlbEntry *other = instruction ? m->dtc : m->itc;
-    MercedTcIndex *tx = tc_ix(m, tc), *ox = tc_ix(m, other);
+    Ia64TlbEntry *tc = instruction ? m->itc : m->dtc;
+    Ia64TlbEntry *other = instruction ? m->dtc : m->itc;
+    Ia64TcIndex *tx = tc_ix(m, tc), *ox = tc_ix(m, other);
     if (!tx->ok) tc_ix_rebuild(tx, tc);
     if (!ox->ok) tc_ix_rebuild(ox, other);
-    uint16_t hits[MERCED_N_TC];
+    uint16_t hits[IA64_N_TC];
     int nhits;
     if (!tc_slot_src(m, e)) {
         if (instruction) xlate_flush(m);
@@ -3668,7 +3668,7 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
                                          new_start, new_len))
                     tc_slot_retire(m, &other[hits[k]]);
         } else {
-            for (unsigned i = 0; i < MERCED_N_TC; i++)
+            for (unsigned i = 0; i < IA64_N_TC; i++)
                 if (other[i].valid && other[i].rid == rid &&
                     tlb_payload_overlaps(other[i].va_start, other[i].va_end,
                                          new_start, new_len))
@@ -3678,7 +3678,7 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     nhits = tc_ix_overlaps(tx, tc, rid, new_start, new_len, hits);
     if (nhits < 0) {
         nhits = 0;
-        for (unsigned i = 0; i < MERCED_N_TC; i++)
+        for (unsigned i = 0; i < IA64_N_TC; i++)
             if (tc[i].valid && tc[i].rid == rid)
                 hits[nhits++] = (uint16_t)i;
     }
@@ -3693,9 +3693,9 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
         }
     }
     /* the slot itself, when it's a TC entry: out under its old tag */
-    MercedTlbEntry *etab = e >= m->itc && e < m->itc + MERCED_N_TC ? m->itc :
-                           e >= m->dtc && e < m->dtc + MERCED_N_TC ? m->dtc : NULL;
-    MercedTcIndex *ex = etab ? tc_ix(m, etab) : NULL;
+    Ia64TlbEntry *etab = e >= m->itc && e < m->itc + IA64_N_TC ? m->itc :
+                           e >= m->dtc && e < m->dtc + IA64_N_TC ? m->dtc : NULL;
+    Ia64TcIndex *ex = etab ? tc_ix(m, etab) : NULL;
     unsigned eslot = etab ? (unsigned)(e - etab) : 0;
     if (ex) tc_ix_unlink(ex, etab, eslot);
     /* TC occupancy and PTE.p are distinct architectural state.  A VHPT
@@ -3721,9 +3721,9 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     if (getenv("MERCED_MMU_DEBUG") && mmu_debug_inserts++ < 2048) {
         const char *kind = instruction ? "ITC" : "DTC";
         unsigned index = 0;
-        for (unsigned i = 0; i < MERCED_N_ITR; i++)
+        for (unsigned i = 0; i < IA64_N_ITR; i++)
             if (e == &m->itr[i]) { kind = "ITR"; index = i; break; }
-        for (unsigned i = 0; i < MERCED_N_DTR; i++)
+        for (unsigned i = 0; i < IA64_N_DTR; i++)
             if (e == &m->dtr[i]) { kind = "DTR"; index = i; break; }
         fprintf(stderr, "merced: XLATE install %s[%u] ip=%016" PRIX64
                 " va=%016" PRIX64 " pa=%016" PRIX64
@@ -3732,7 +3732,7 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
                 kind, index, m->ip, e->va_start, e->pfn_base,
                 ps, e->rid, pte, e->valid, m->ninsts);
     }
-    if (merced_dbg() && tlb_debug_events < TLB_DEBUG_MAX) {
+    if (ia64_dbg() && tlb_debug_events < TLB_DEBUG_MAX) {
         tlb_debug_events++;
         fprintf(stderr, "merced: insert %c ip=%016" PRIX64
                 " va=%016" PRIX64 " pa=%016" PRIX64 " ps=%u rid=%06X"
@@ -3742,14 +3742,14 @@ static void tlb_insert(Merced *m, MercedTlbEntry *e, uint64_t pte,
     }
 }
 
-static void tlb_cache_replaced_tr(Merced *m, const MercedTlbEntry *tr,
+static void tlb_cache_replaced_tr(Ia64Cpu *m, const Ia64TlbEntry *tr,
                                   bool instruction) {
     if (!tr->valid)
         return;
 
-    MercedTlbEntry *tc = instruction ? m->itc : m->dtc;
+    Ia64TlbEntry *tc = instruction ? m->itc : m->dtc;
     uint32_t *next = instruction ? &m->itc_next : &m->dtc_next;
-    MercedTlbEntry *dst = &tc[(*next)++ % MERCED_N_TC];
+    Ia64TlbEntry *dst = &tc[(*next)++ % IA64_N_TC];
     if (dst->valid)
         tc_slot_retire(m, dst);         /* its cached translations go */
     if (dst->pending_purge)
@@ -3757,7 +3757,7 @@ static void tlb_cache_replaced_tr(Merced *m, const MercedTlbEntry *tr,
     *dst = *tr;
     if (dst->pending_purge)
         m->tlb_purge_pending++;
-    merced_tlb_changed(m);              /* the TC index is rebuilt lazily */
+    ia64_tlb_changed(m);              /* the TC index is rebuilt lazily */
     if (instruction) xlate_flush(m);
     else xlate_drop_range(m, tr->va_start, tr->va_end);
 }
@@ -3779,7 +3779,7 @@ enum {
 /* AMI relocates its EFI runtime image below the detected top of RAM.
  * Firmware handoff handling must follow that relocation on smaller
  * machines.  Retain the original 2 GiB window for older snapshots. */
-static bool ami_runtime_ip(const Merced *m, uint64_t ip) {
+static bool ami_runtime_ip(const Ia64Cpu *m, uint64_t ip) {
     const uint64_t size = UINT64_C(0x01000000);
     return (ip >= UINT64_C(0x7F000000) && ip < UINT64_C(0x80000000)) ||
            (m->bus.ram_size >= size &&
@@ -3789,7 +3789,7 @@ static bool ami_runtime_ip(const Merced *m, uint64_t ip) {
 /* EFI allocates applications below its runtime image. While IVA is unset,
  * keep interrupts pending across those entries as well as the firmware's
  * own transition. Once the loader installs an IVT, normal delivery resumes. */
-static bool ami_ivt_handoff_pending(const Merced *m) {
+static bool ami_ivt_handoff_pending(const Ia64Cpu *m) {
     return m->cr[CR_IVA] == 0 &&
            (ami_runtime_ip(m, m->ip) ||
             (m->ip >= UINT64_C(0x04000000) && m->ip < m->bus.ram_size) ||
@@ -3802,7 +3802,7 @@ static bool ami_ivt_handoff_pending(const Merced *m) {
  * it owns the IVT (and while executing inside that image during a handoff).
  * The hardware VHPT walker uses the same carve-out when reading the table.
  * This mirrors ia64_firmware_identity_pa() in the reference model. */
-static bool firmware_identity_pa(Merced *m, uint64_t va, uint64_t *pa) {
+static bool firmware_identity_pa(Ia64Cpu *m, uint64_t va, uint64_t *pa) {
     const uint64_t base = UINT64_C(0x00100000);
     const uint64_t end = UINT64_C(0x00200000);
     const uint64_t payload_mask = (UINT64_C(1) << 61) - 1;
@@ -3835,16 +3835,16 @@ static bool firmware_identity_pa(Merced *m, uint64_t va, uint64_t *pa) {
     return false;
 }
 
-static int vhpt_entry_pa(Merced *m, uint64_t entry_va, uint64_t *pa) {
+static int vhpt_entry_pa(Ia64Cpu *m, uint64_t entry_va, uint64_t *pa) {
     if (firmware_identity_pa(m, entry_va, pa))
         return VHPT_ENTRY_TRANSLATED;
     if (!(m->psr & PSR_DT)) {
-        *pa = entry_va & MERCED_PHYS_MASK;
+        *pa = entry_va & IA64_PHYS_MASK;
         return VHPT_ENTRY_TRANSLATED;
     }
     unsigned vrn = (unsigned)(entry_va >> 61);
     uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
-    const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR, rid, entry_va,
+    const Ia64TlbEntry *e = tlb_search(m->dtr, IA64_N_DTR, rid, entry_va,
                                          &m->dtr_hint);
     if (!e) e = tc_search(m, m->dtc, rid, entry_va, &m->dtc_hint);
     if (!e) return VHPT_ENTRY_TLB_MISS;
@@ -3881,11 +3881,11 @@ static int vhpt_entry_pa(Merced *m, uint64_t entry_va, uint64_t *pa) {
         return VHPT_ENTRY_ABORT;
     }
 
-    *pa = (e->pfn_base + (entry_va - e->va_start)) & MERCED_PHYS_MASK;
+    *pa = (e->pfn_base + (entry_va - e->va_start)) & IA64_PHYS_MASK;
     return VHPT_ENTRY_TRANSLATED;
 }
 
-static uint64_t vhpt_load_u64(Merced *m, uint64_t pa) {
+static uint64_t vhpt_load_u64(Ia64Cpu *m, uint64_t pa) {
     uint64_t value = phys_read(m, pa, 8);
     return (m->cr[CR_DCR] & (UINT64_C(1) << 1))
          ? __builtin_bswap64(value) : value;
@@ -3906,7 +3906,7 @@ static uint64_t dbg_vhpt_calls, dbg_vhpt_disabled, dbg_vhpt_hit,
  * monitor command) for measuring how often the hardware VHPT walk above
  * actually resolves a miss vs. falling back to the software path - remove
  * both once that question is answered. */
-void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
+void ia64_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
                        uint64_t *unmapped, uint64_t *tagfail, uint64_t *np) {
     *calls = dbg_vhpt_calls; *disabled = dbg_vhpt_disabled;
     *hit = dbg_vhpt_hit; *unmapped = dbg_vhpt_unmapped;
@@ -3917,8 +3917,8 @@ void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
  * 50): the VHPT hash and tag see only those - HP-UX builds its tags so, and
  * a kernel address near the top of region 7 (all of bits 50-60 set, where
  * HP-UX maps device registers) must hash and tag alike either way. */
-#define MERCED_IMPL_VA_BITS 51
-#define MERCED_IMPL_VA_MASK ((UINT64_C(1) << MERCED_IMPL_VA_BITS) - 1)
+#define IA64_IMPL_VA_BITS 51
+#define IA64_IMPL_VA_MASK ((UINT64_C(1) << IA64_IMPL_VA_BITS) - 1)
 
 /* The long-format VHPT tag of va's page in region register rr's region:
  * Itanium's (Merced) tag, vpn ^ rid << 39 - HP-UX's ttag_assign_Itanium
@@ -3927,12 +3927,12 @@ void merced_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
 static uint64_t vhpt_tag(uint64_t rr, uint64_t va) {
     unsigned rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;
-    uint64_t vpn = (va & MERCED_IMPL_VA_MASK) >> ps;
+    uint64_t vpn = (va & IA64_IMPL_VA_MASK) >> ps;
     uint64_t rid = (rr >> 8) & 0xFFFFFFull;
     return (vpn ^ (rid << 39)) & ~(1ull << 63);
 }
 
-static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
+static uint64_t vhpt_hash_address(Ia64Cpu *m, uint64_t va) {
     uint64_t pta = m->cr[CR_PTA];
     unsigned vrn = (unsigned)(va >> 61);
     uint64_t rr = m->rr[vrn];
@@ -3951,9 +3951,9 @@ static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
     rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;    /* region's preferred page size */
 
-    /* Only the implemented VA bits (MERCED_IMPL_VA_BITS) enter the hash,
+    /* Only the implemented VA bits (IA64_IMPL_VA_BITS) enter the hash,
      * as on Merced: the unimplemented ones are copies of the top one. */
-    uint64_t payload = va & MERCED_IMPL_VA_MASK;
+    uint64_t payload = va & IA64_IMPL_VA_MASK;
     uint64_t hpn = payload >> ps;
     uint32_t rid = (uint32_t)((rr >> 8) & 0xFFFFFFull);
 
@@ -3976,7 +3976,7 @@ static uint64_t vhpt_hash_address(Merced *m, uint64_t va) {
     }
 }
 
-static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
+static int vhpt_walk(Ia64Cpu *m, uint64_t va, bool ifetch) {
     dbg_vhpt_calls++;
     uint64_t pta = m->cr[CR_PTA];
     if (!(pta & 1)) {
@@ -4072,8 +4072,8 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
         uint64_t save_ifa = m->cr[CR_IFA], save_itir = m->cr[CR_ITIR];
         m->cr[CR_IFA] = va;
         m->cr[CR_ITIR] = itir;
-        tlb_insert(m, ifetch ? &m->itc[m->itc_next++ % MERCED_N_TC]
-                            : &m->dtc[m->dtc_next++ % MERCED_N_TC],
+        tlb_insert(m, ifetch ? &m->itc[m->itc_next++ % IA64_N_TC]
+                            : &m->dtc[m->dtc_next++ % IA64_N_TC],
                    pte, ifetch);
         m->cr[CR_IFA] = save_ifa;
         m->cr[CR_ITIR] = save_itir;
@@ -4090,15 +4090,15 @@ static int vhpt_walk(Merced *m, uint64_t va, bool ifetch) {
     uint64_t save_ifa = m->cr[CR_IFA], save_itir = m->cr[CR_ITIR];
     m->cr[CR_IFA] = va;
     m->cr[CR_ITIR] = itir;
-    tlb_insert(m, ifetch ? &m->itc[m->itc_next++ % MERCED_N_TC]
-                        : &m->dtc[m->dtc_next++ % MERCED_N_TC],
+    tlb_insert(m, ifetch ? &m->itc[m->itc_next++ % IA64_N_TC]
+                        : &m->dtc[m->dtc_next++ % IA64_N_TC],
               pte, ifetch);
     m->cr[CR_IFA] = save_ifa;
     m->cr[CR_ITIR] = save_itir;
     return VHPT_HIT;
 }
 
-static void tlb_mark_purge(Merced *m, MercedTlbEntry *t, int n, uint32_t rid,
+static void tlb_mark_purge(Ia64Cpu *m, Ia64TlbEntry *t, int n, uint32_t rid,
                            uint64_t va, uint64_t len) {
     for (int i = 0; i < n; i++)
         if (t[i].valid && t[i].rid == rid &&
@@ -4109,7 +4109,7 @@ static void tlb_mark_purge(Merced *m, MercedTlbEntry *t, int n, uint32_t rid,
         }
 }
 
-static void tlb_complete_pending(Merced *m, MercedTlbEntry *t, int n) {
+static void tlb_complete_pending(Ia64Cpu *m, Ia64TlbEntry *t, int n) {
     for (int i = 0; i < n; i++) {
         if (!t[i].pending_purge) continue;
         t[i].pending_purge = 0;
@@ -4126,22 +4126,22 @@ static void tlb_complete_pending(Merced *m, MercedTlbEntry *t, int n) {
  * serialization point, which in some firmware spin loops is every slot.
  * m->tlb_purge_pending mirrors alat_valid_mask/ext_pending_count: skip the
  * up-to-512-entry scans below entirely when nothing is pending anywhere. */
-static void tlb_serialize_data(Merced *m) {
+static void tlb_serialize_data(Ia64Cpu *m) {
     if (!m->tlb_purge_pending) return;
-    tlb_complete_pending(m, m->dtr, MERCED_N_DTR);
-    tlb_complete_pending(m, m->dtc, MERCED_N_TC);
+    tlb_complete_pending(m, m->dtr, IA64_N_DTR);
+    tlb_complete_pending(m, m->dtc, IA64_N_TC);
 }
 
-static void tlb_serialize_instruction(Merced *m) {
+static void tlb_serialize_instruction(Ia64Cpu *m) {
     /* The cached fetch translation is valid only until the next instruction
      * serialization point.  Besides completing ptc/ptr, srlz.i makes earlier
      * changes to psr.it and region registers visible to instruction fetch.
-     * Dropping it here lets merced_step() reuse the PA within a bundle while
+     * Dropping it here lets ia64_step() reuse the PA within a bundle while
      * preserving those architectural visibility rules. */
     m->bundle_cache_translation_valid = false;
     if (m->tlb_purge_pending) {
-        tlb_complete_pending(m, m->itr, MERCED_N_ITR);
-        tlb_complete_pending(m, m->itc, MERCED_N_TC);
+        tlb_complete_pending(m, m->itr, IA64_N_ITR);
+        tlb_complete_pending(m, m->itc, IA64_N_TC);
     }
     /* The decoded and translated code re-checks its fetch translations
      * (translation_generation) only if one could have changed, and per
@@ -4155,7 +4155,7 @@ static void tlb_serialize_instruction(Merced *m) {
      * re-checking every block's fetch after those was most of the
      * dispatcher's time.  The PSR fields are in the generation's low bits
      * (tgen_update()). */
-    MercedTranslationCache *tc = m->translation_cache;
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc) return;
     uint64_t iva = m->cr[CR_IVA];
     bool firmware_ivt = iva == 0 || iva == UINT64_C(0x00010000) ||
@@ -4220,39 +4220,39 @@ static int64_t rse_regs_in_window(uint64_t bsp, uint64_t bytes) {
     return regs;
 }
 
-static uint64_t rse_addr(Merced *m, int64_t regs_pos) {
+static uint64_t rse_addr(Ia64Cpu *m, int64_t regs_pos) {
     return rse_move_regs(m->rse_anchor_addr,
                          regs_pos - m->rse_anchor_regs);
 }
 
 /* Maps an absolute register-units position (same axis as bof_total) to its
- * gr_stack slot. Valid as long as it's within MERCED_N_STACKED of the
+ * gr_stack slot. Valid as long as it's within IA64_N_STACKED of the
  * current frame - i.e. as long as real hardware wouldn't itself have needed
  * to background-spill past the 96-register physical file (see the
- * merced.h simplifications note). */
+ * ia64.h simplifications note). */
 /* AR.BSPSTORE: where the next spill goes.  Until the RSE moves past a value
  * software wrote, that value itself (it may be a collection slot). */
-static uint64_t rse_bspstore(Merced *m) {
+static uint64_t rse_bspstore(Ia64Cpu *m) {
     if (m->rse_flushed_regs == m->rse_anchor_regs)
         return m->rse_anchor_addr;
     return rse_addr(m, m->rse_flushed_regs);
 }
 
-static uint32_t rse_stack_slot(Merced *m, int64_t regs_pos) {
+static uint32_t rse_stack_slot(Ia64Cpu *m, int64_t regs_pos) {
     int64_t rel = regs_pos - (int64_t)m->bof_total;
-    int64_t idx = ((int64_t)m->bof + rel) % MERCED_RSE_CAPACITY;
-    if (idx < 0) idx += MERCED_RSE_CAPACITY;
+    int64_t idx = ((int64_t)m->bof + rel) % IA64_RSE_CAPACITY;
+    if (idx < 0) idx += IA64_RSE_CAPACITY;
     return (uint32_t)idx;
 }
 
 /* Store dirty registers through (but not including) end.  This is shared by
  * explicit flushrs and the mandatory spill that real hardware performs when
  * frame growth would exceed the 96-entry physical stacked register file. */
-static MercedStatus rse_store_through(Merced *m, int64_t end) {
+static Ia64Status rse_store_through(Ia64Cpu *m, int64_t end) {
     for (int64_t p = m->rse_flushed_regs; p < end; p++) {
         uint32_t idx = rse_stack_slot(m, p);
         uint64_t addr = rse_addr(m, p), pa, rnat_pa = 0;
-        MercedStatus st;
+        Ia64Status st;
         if (!va_translate(m, addr, false, false,
                           ISR_W | ISR_RS, &pa, &st))
             return st;
@@ -4282,24 +4282,24 @@ static MercedStatus rse_store_through(Merced *m, int64_t end) {
         m->rse_flushed_regs = p + 1;
     }
     m->rse_flushed_regs = end;
-    return MERCED_OK;
+    return IA64_OK;
 }
 
-static MercedStatus rse_spill_for_frame(Merced *m, unsigned sof) {
+static Ia64Status rse_spill_for_frame(Ia64Cpu *m, unsigned sof) {
     int64_t bsp = (int64_t)m->bof_total + sof;
     int64_t resident = bsp - m->rse_flushed_regs;
-    if (resident <= MERCED_N_STACKED)
-        return MERCED_OK;
-    return rse_store_through(m, bsp - MERCED_N_STACKED);
+    if (resident <= IA64_N_STACKED)
+        return IA64_OK;
+    return rse_store_through(m, bsp - IA64_N_STACKED);
 }
 
-static MercedStatus rse_spill_excess(Merced *m) {
+static Ia64Status rse_spill_excess(Ia64Cpu *m) {
     return rse_spill_for_frame(m, CFM_SOF(m->cfm));
 }
 
 /* flushrs spills the dirty parent frames up to BSP (the current frame's
  * base).  Current-frame registers are not part of the dirty partition. */
-static MercedStatus rse_flush(Merced *m) {
+static Ia64Status rse_flush(Ia64Cpu *m) {
     int64_t target = (int64_t)m->bof_total;
     return rse_store_through(m, target);
 }
@@ -4308,14 +4308,14 @@ static MercedStatus rse_flush(Merced *m) {
  * authoritative after mov-to-BSPSTORE invalidates the old clean partition.
  * Stage values and NaTs until every reference succeeds, so a fault cannot
  * expose a partly restored frame or discard still-resident dirty values. */
-static bool rse_fill_range(Merced *m, int64_t start, int64_t end,
-                           bool incomplete, MercedStatus *st) {
-    *st = MERCED_OK;
+static bool rse_fill_range(Ia64Cpu *m, int64_t start, int64_t end,
+                           bool incomplete, Ia64Status *st) {
+    *st = IA64_OK;
     if (start >= end)
         return true;
-    uint64_t values[MERCED_RSE_CAPACITY];
-    uint8_t nats[MERCED_RSE_CAPACITY];
-    if ((uint64_t)(end - start) > MERCED_RSE_CAPACITY) {
+    uint64_t values[IA64_RSE_CAPACITY];
+    uint8_t nats[IA64_RSE_CAPACITY];
+    if ((uint64_t)(end - start) > IA64_RSE_CAPACITY) {
         *st = mhalt(m, "RSE fill exceeds register capacity");
         return false;
     }
@@ -4355,7 +4355,7 @@ static bool rse_fill_range(Merced *m, int64_t start, int64_t end,
     return true;
 }
 
-static bool rse_fill_current_frame(Merced *m, MercedStatus *st) {
+static bool rse_fill_current_frame(Ia64Cpu *m, Ia64Status *st) {
     int64_t base = (int64_t)m->bof_total;
     int64_t end = base + CFM_SOF(m->cfm);
     if (end > m->rse_flushed_regs)
@@ -4366,7 +4366,7 @@ static bool rse_fill_current_frame(Merced *m, MercedStatus *st) {
 /* loadrs positions BSPSTORE ar.rsc.loadrs bytes behind BSP, excluding RNAT
  * words from the register count. Fill the clean portion from its current
  * backing store and retain the dirty registers already resident in the ring. */
-static MercedStatus rse_load(Merced *m, uint64_t loadrs_bytes) {
+static Ia64Status rse_load(Ia64Cpu *m, uint64_t loadrs_bytes) {
     int64_t bsp_regs = (int64_t)m->bof_total;
     uint64_t bsp_addr = rse_addr(m, bsp_regs);
     int64_t target = bsp_regs - rse_regs_in_window(bsp_addr, loadrs_bytes);
@@ -4377,11 +4377,11 @@ static MercedStatus rse_load(Merced *m, uint64_t loadrs_bytes) {
      * those resident values need not have been eagerly spilled yet. */
     int64_t load_end = m->rse_flushed_regs < bsp_regs
                      ? m->rse_flushed_regs : bsp_regs;
-    MercedStatus st;
+    Ia64Status st;
     if (!rse_fill_range(m, target, load_end, false, &st))
         return st;
     m->rse_flushed_regs = target;
-    return MERCED_OK;
+    return IA64_OK;
 }
 
 /* ── PAL procedures ──────────────────────────────────────────────────────
@@ -4469,9 +4469,9 @@ static bool pal_cache_model(uint64_t level, uint64_t type, PalCacheInfo *ci) {
 /* PAL buffer arguments are ordinary data references: honour the MMU so a
  * caller running with PSR.dt set gets the same translation any store would,
  * rather than scribbling on the physical address. */
-static bool pal_store8(Merced *m, uint64_t va, uint64_t v) {
+static bool pal_store8(Ia64Cpu *m, uint64_t va, uint64_t v) {
     uint64_t pa;
-    MercedStatus st;
+    Ia64Status st;
     if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st))
         return false;
     phys_write(m, pa, v, 8);
@@ -4499,7 +4499,7 @@ static bool pal_overlaps_fw_update(uint64_t address, uint64_t alignment) {
 /* Dispatch one PAL call.  GR28 selects the procedure; the static convention
  * passes arguments in GR29-31, the stacked convention in GR33-35 (in1..in3).
  * Results go to GR8 (status) and GR9-11. */
-static MercedStatus pal_dispatch(Merced *m) {
+static Ia64Status pal_dispatch(Ia64Cpu *m) {
     uint8_t nn;
     uint64_t index = gr_read(m, 28, &nn);
     uint64_t a1 = gr_read(m, 29, &nn);
@@ -4601,10 +4601,10 @@ static MercedStatus pal_dispatch(Merced *m) {
             r9 = UINT64_C(1) | ((uint64_t)PAL_IMPL_PA_BITS << 1) |
                  (UINT64_C(24) << 8) | (UINT64_C(15) << 16) |
                  (UINT64_C(8) << 24) |
-                 ((uint64_t)(MERCED_N_ITR - 1) << 32) |
-                 ((uint64_t)(MERCED_N_DTR - 1) << 40) |
+                 ((uint64_t)(IA64_N_ITR - 1) << 32) |
+                 ((uint64_t)(IA64_N_DTR - 1) << 40) |
                  (UINT64_C(4) << 48) | (UINT64_C(2) << 56);
-            r10 = (MERCED_IMPL_VA_BITS - 1) | (UINT64_C(24) << 8);  /* impl_va_msb, rid_bits */
+            r10 = (IA64_IMPL_VA_BITS - 1) | (UINT64_C(24) << 8);  /* impl_va_msb, rid_bits */
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4663,12 +4663,12 @@ static MercedStatus pal_dispatch(Merced *m) {
         /* Four 48-bit generic counters at PMC/PMD 4..7. */
         for (int i = 0; i < 16; i++)
             if (!pal_store8(m, a1 + (uint64_t)i * 8, 0))
-                return MERCED_OK;               /* fault already delivered */
+                return IA64_OK;               /* fault already delivered */
         if (!pal_store8(m, a1 + 0x00, UINT64_C(0x3FFF)) ||
             !pal_store8(m, a1 + 0x20, UINT64_C(0x3FFFF)) ||
             !pal_store8(m, a1 + 0x40, UINT64_C(0xF0)) ||
             !pal_store8(m, a1 + 0x60, UINT64_C(0xF0)))
-            return MERCED_OK;
+            return IA64_OK;
         status = PAL_OK;
         r9 = UINT64_C(0x08123004);
         break;
@@ -4873,7 +4873,7 @@ static MercedStatus pal_dispatch(Merced *m) {
                     (UINT64_C(1000) << 32) | (UINT64_C(1) << 16) | UINT64_C(1);
         for (int i = 0; i < 8; i++)
             if (!pal_store8(m, s1 + (uint64_t)i * 8, states[i]))
-                return MERCED_OK;
+                return IA64_OK;
         status = PAL_OK;
         break;
     }
@@ -4912,9 +4912,9 @@ static MercedStatus pal_dispatch(Merced *m) {
          * invisible there because its default model has 64 of each.  On a
          * Merced the two files differ, so bound each against its own. */
         bool data_tr = (s2 == 1);
-        uint64_t bound = data_tr ? MERCED_N_DTR : MERCED_N_ITR;
+        uint64_t bound = data_tr ? IA64_N_DTR : IA64_N_ITR;
         uint64_t pte = 0, itir = 0, ifa = 0, rr = 0, tr_valid = 0;
-        const MercedTlbEntry *e;
+        const Ia64TlbEntry *e;
         if (s2 > 1 || s1 >= bound || (s3 & 7) != 0) {
             status = PAL_INVALID_ARG;
             break;
@@ -4930,7 +4930,7 @@ static MercedStatus pal_dispatch(Merced *m) {
         }
         if (!pal_store8(m, s3, pte) || !pal_store8(m, s3 + 8, itir) ||
             !pal_store8(m, s3 + 16, ifa) || !pal_store8(m, s3 + 24, rr))
-            return MERCED_OK;
+            return IA64_OK;
         status = PAL_OK;
         r9 = tr_valid;
         break;
@@ -4961,7 +4961,7 @@ static MercedStatus pal_dispatch(Merced *m) {
     gr_write(m, 9, r9, 0);
     gr_write(m, 10, r10, 0);
     gr_write(m, 11, r11, 0);
-    return MERCED_OK;
+    return IA64_OK;
 }
 
 /* SDM Vol.2 4.1.2 "Reserved Register/Field Faults": itc/itr must reject a
@@ -4988,7 +4988,7 @@ static bool translation_insert_fields_valid(uint64_t pte, uint64_t itir) {
            (ma == 0 || ma >= 4);
 }
 
-static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned x3 = (unsigned)bits(raw, 33, 3);
     unsigned r1 = (unsigned)bits(raw, 6, 7);
@@ -5001,8 +5001,8 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         unsigned x4 = (unsigned)bits(raw, 27, 4);
         if (x3 == 0) {
             if (x4 >= 4 && x4 <= 7) {              /* M44 sum/rum/ssm/rsm */
-                if (!qp) return MERCED_OK;
-                MercedStatus pst;
+                if (!qp) return IA64_OK;
+                Ia64Status pst;
                 if (x4 >= 6 && privileged_fault(m, &pst)) return pst;
                 uint64_t imm = (bits(raw, 36, 1) << 23) | (bits(raw, 31, 2) << 21) |
                                bits(raw, 6, 21);
@@ -5018,12 +5018,12 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                              m->psr_ic_inflight = 1;
                          m->psr &= ~imm; break;                 /* rsm */
                 }
-                return MERCED_OK;
+                return IA64_OK;
             }
             switch ((x2 << 4) | x4) {
             case 0x00: {                            /* break.m */
                 uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 m->cr[CR_IIM] = imm;
                 /* The private firmware breaks below (0x100000-0x1000FF) are
                  * answered only at privilege 0, where firmware runs.  From
@@ -5048,7 +5048,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     gr_write(m, 11, 0, 0);
                     /* Do not jump to b0 here: the following br.ret must run
                      * so that its architectural RSE/CFM frame unwind occurs. */
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 /* QEMU's project firmware uses a private break in the IVT
                  * stub to enter its EFI DebugSupport callback bridge.  GEMU
@@ -5063,7 +5063,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     m->psr = m->cr[CR_IPSR] & ~(UINT64_C(3) << PSR_RI_SHIFT);
                     m->ip = (m->cr[CR_IIP] & ~UINT64_C(0xF)) + 16;
                     m->taken = 1;
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 /* QEMU's project firmware's pal_proc_entry trampoline
                  * ("break.m 0x100000; br.many b0") is not a real Itanium
@@ -5081,7 +5081,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     return pal_dispatch(m);
                 if (fw_break && m->bus.firmware_call &&
                     m->bus.firmware_call(m->bus.ud, m, imm))
-                    return MERCED_OK;
+                    return IA64_OK;
                 if (getenv("BREAK_DEBUG")) {
                     static unsigned break_debug_count;
                     if (break_debug_count++ < 16) {
@@ -5092,8 +5092,8 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                         if (m->ip == 0 && break_debug_count == 1) {
                             fprintf(stderr, "BREAK: first null-entry call "
                                     "history:\n");
-                            merced_dump_calls(m, 32, stderr);
-                            merced_dump_trace(m, 64, stderr);
+                            ia64_dump_calls(m, 32, stderr);
+                            ia64_dump_trace(m, 64, stderr);
                         }
                     }
                 }
@@ -5103,7 +5103,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                  * not an emulator halt. Real hardware never stops here. */
                 return deliver_fault(m, VEC_BREAK, 0, 0, false);
             }
-            case 0x01: return MERCED_OK;            /* nop.m / hint.m */
+            case 0x01: return IA64_OK;            /* nop.m / hint.m */
             case 0x10:                              /* invala */
                 if (qp) {
                     memset(m->alat, 0, sizeof(m->alat));
@@ -5111,36 +5111,36 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     m->alat_lines = 0;
                     m->alat_fp_mask = 0;
                 }
-                return MERCED_OK;
+                return IA64_OK;
             case 0x12:                              /* invala.e r */
                 if (qp)
                     alat_invalidate_reg(m, r1);
-                return MERCED_OK;
+                return IA64_OK;
             case 0x13:                              /* invala.e f */
                 if (qp)
                     alat_invalidate_reg(m, ALAT_FP_KEY + fr_phys(m, r1));
-                return MERCED_OK;
-            case 0x20: return MERCED_OK;            /* fwb */
-            case 0x22: case 0x23: return MERCED_OK; /* mf / mf.a */
+                return IA64_OK;
+            case 0x20: return IA64_OK;            /* fwb */
+            case 0x22: case 0x23: return IA64_OK; /* mf / mf.a */
             case 0x28: {                            /* M30 mov.m ar3=imm8 */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 unsigned ar3 = (unsigned)bits(raw, 20, 7);
                 uint64_t imm = (uint64_t)sext((bits(raw, 36, 1) << 7) | bits(raw, 13, 7), 8);
-                MercedStatus ast;
+                Ia64Status ast;
                 if (ar_write_blocked(m, ar3, false, imm, 0, &ast)) return ast;
                 m->ar[ar3] = ar_value_for_write(m, ar3, imm);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x30:                              /* srlz.d */
                 tlb_serialize_data(m);
                 m->psr_ic_inflight = 0;
-                return MERCED_OK;
+                return IA64_OK;
             case 0x31:                              /* srlz.i */
                 tlb_serialize_data(m);
                 tlb_serialize_instruction(m);
                 m->psr_ic_inflight = 0;
-                return MERCED_OK;
-            case 0x33: return MERCED_OK;            /* sync.i */
+                return IA64_OK;
+            case 0x33: return IA64_OK;            /* sync.i */
             case 0x0C: return rse_flush(m);         /* flushrs */
             case 0x0A:                              /* loadrs */
                 return rse_load(m, (m->ar[AR_RSC] >> 16) & 0x3FFF);
@@ -5148,14 +5148,14 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             return mhalt(m, "unimpl M-sys major 0 x2=%u x4=0x%X", x2, x4);
         }
         if (x3 >= 4) {                              /* M22/M23 chk.a */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             /* x3 4/5 check an integer GR; 6/7 check an FP register.  Odd x3
              * forms clear a matching entry.  FP ALAT entries are not yet
              * modeled, so FP checks conservatively fail. */
             unsigned reg = (unsigned)bits(raw, 6, 7);
             bool hit = alat_check_reg(m, x3 < 6 ? reg : ALAT_FP_KEY + fr_phys(m, reg), x3 & 1);
             if (hit)
-                return MERCED_OK;
+                return IA64_OK;
             /* M22/M23 use contiguous imm20b in bits 32:13.  Bits 12:6
              * name the checked register, unlike chk.s's split immediate. */
             return chk_recover(m, x3 < 6 ? 0 : 2,
@@ -5163,12 +5163,12 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         }
         if (x3 == 1 || x3 == 2 || x3 == 3) {
             /* M20 chk.s.m r2,target25 (x3=1); 2/3 are fp/spec variants */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             gr_read(m, r2, &n2);
             if (x3 == 1 && n2)
                 return chk_recover(m, 1, (bits(raw, 36, 1) << 20) |
                                    (bits(raw, 20, 13) << 7) | bits(raw, 6, 7));
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl M-sys major 0 x3=%u", x3);
     }
@@ -5190,15 +5190,15 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         unsigned sor = (unsigned)bits(raw, 27, 4);
         /* The frame must be consistent and the target a register of the new
          * frame (and not r0). */
-        if (sof > MERCED_N_STACKED || sol > sof || sor * 8 > sof || r1 == 0 ||
+        if (sof > IA64_N_STACKED || sol > sof || sor * 8 > sof || r1 == 0 ||
             (r1 >= 32 && r1 - 32 >= sof))
             return deliver_fault(m, VEC_GENERAL, 0, 0, false);
         /* Mandatory spills precede the CFM and destination updates (SDM
          * Vol.3, alloc). A fault must leave the old frame visible to cover;
          * publishing the larger frame first can preserve more than 96
          * resident registers and recursively fault in the OS trap entry. */
-        MercedStatus spill_status = rse_spill_for_frame(m, sof);
-        if (spill_status != MERCED_OK || m->taken)
+        Ia64Status spill_status = rse_spill_for_frame(m, sof);
+        if (spill_status != IA64_OK || m->taken)
             return spill_status;
         uint64_t pfs = m->ar[AR_PFS];
         /* alloc replaces sof/sol/sor but preserves the three rotation
@@ -5207,19 +5207,19 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         m->cfm = (m->cfm & ~0x3FFFFull) |
                  sof | ((uint64_t)sol << 7) | ((uint64_t)sor << 14);
         gr_write(m, r1, pfs, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     if (x3 == 1 || x3 == 3) {
         /* M20 chk.s.m r2,target25 / M21 chk.s f2,target25. The checked
          * source occupies bits 19:13, between the two immediate fields. */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         bool failed;
         if (x3 == 3) {
             unsigned disabled = r2 >= 32 ? 2 : r2 >= 2 ? 1 : 0;
             if ((disabled == 1 && (m->psr & PSR_DFL)) ||
                 (disabled == 2 && (m->psr & PSR_DFH)))
                 return deliver_fault(m, VEC_DISABLED_FP, disabled, 0, false);
-            MercedFpReg f = fr_read(m, r2);
+            Ia64FpReg f = fr_read(m, r2);
             /* ldf.fill also supplies the architectural register encoding.
              * Its sign-one counterpart is a pseudo-zero, not NaTVal. */
             failed = f.nat || (!f.sign && f.exp == 0x1fffe && f.sig == 0);
@@ -5230,15 +5230,15 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         if (failed)
             return chk_recover(m, x3 == 3 ? 3 : 1, (bits(raw, 36, 1) << 20) |
                                (bits(raw, 20, 13) << 7) | bits(raw, 6, 7));
-        return MERCED_OK;
+        return IA64_OK;
     }
     if (x3 != 0)
         return mhalt(m, "unimpl M-sys major 1 x3=%u", x3);
 
     unsigned x6 = (unsigned)bits(raw, 27, 6);
-    if (!qp) return MERCED_OK;
+    if (!qp) return IA64_OK;
     if (m_sys_x6_privileged(x6)) {
-        MercedStatus pst;
+        Ia64Status pst;
         if (privileged_fault(m, &pst)) return pst;
     }
     switch (x6) {
@@ -5258,14 +5258,14 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             /* Windows rewrites the region registers at each context switch,
              * often with the values they hold: that changes no translation. */
             if (m->rr[idx >> 61 & 7] == v)
-                return MERCED_OK;
+                return IA64_OK;
             /* Soft-TLB entries (and the JIT's host-TLB contexts) are keyed
              * by the region register value, so none needs dropping: one
              * made for another value stays unused until it is back. */
-            MercedTranslationCache *tcx = m->translation_cache;
+            Ia64TranslationCache *tcx = m->translation_cache;
             if (tcx) tcx->fetch_rgen[idx >> 61 & 7]++;
             m->rr[idx >> 61 & 7] = v;      /* the index is GR[r3] bits 63:61 */
-            return MERCED_OK;
+            return IA64_OK;
         }
         xlate_flush(m);
         unsigned i = (unsigned)(idx & 15);
@@ -5278,26 +5278,26 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     m->pkr[k] &= ~UINT64_C(1);
         }
         m->pkr[i] = v;
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x01: case 0x02: {                         /* mov dbr[] / ibr[] = r2 */
         uint64_t *regs = x6 == 0x01 ? m->dbr : m->ibr;
         regs[gr_read(m, r3, &n3) & 15] = gr_read(m, r2, &n2);
-        MercedTranslationCache *tc = m->translation_cache;
+        Ia64TranslationCache *tc = m->translation_cache;
         if (tc) tc->debug_armed = 0;
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x04: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 31);
         m->pmc[idx] = pmc_value_for_write(idx, gr_read(m, r2, &n2));
         if (idx == 0 || (idx >= 4 && idx <= 7))
             pmu_update(m);
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x05: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 31);
         m->pmd[idx] = pmd_value_for_write(idx, gr_read(m, r2, &n2));
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x06: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 4095);
@@ -5309,7 +5309,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         } else {
             m->msr[idx] = v;
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x09: case 0x0A: case 0x0B: {              /* ptc.l/g/ga */
         uint64_t va = gr_read(m, r3, &n3);
@@ -5318,9 +5318,9 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             return deliver_fault(m, VEC_NAT, UINT64_C(0x10), 0, false);
         uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
         uint64_t len = ps >= 64 ? ~0ull : 1ull << ps;
-        tlb_mark_purge(m, m->itc, MERCED_N_TC, rid, va, len);
-        tlb_mark_purge(m, m->dtc, MERCED_N_TC, rid, va, len);
-        return MERCED_OK;
+        tlb_mark_purge(m, m->itc, IA64_N_TC, rid, va, len);
+        tlb_mark_purge(m, m->dtc, IA64_N_TC, rid, va, len);
+        return IA64_OK;
     }
     case 0x0C: case 0x0D: {                         /* ptr.d / ptr.i */
         uint64_t va = gr_read(m, r3, &n3);
@@ -5330,13 +5330,13 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         uint32_t rid = (uint32_t)((m->rr[va >> 61] >> 8) & 0xFFFFFFull);
         uint64_t len = ps >= 64 ? ~0ull : 1ull << ps;
         if (x6 == 0x0C) {
-            tlb_mark_purge(m, m->dtr, MERCED_N_DTR, rid, va, len);
-            tlb_mark_purge(m, m->dtc, MERCED_N_TC, rid, va, len);
+            tlb_mark_purge(m, m->dtr, IA64_N_DTR, rid, va, len);
+            tlb_mark_purge(m, m->dtc, IA64_N_TC, rid, va, len);
         } else {
-            tlb_mark_purge(m, m->itr, MERCED_N_ITR, rid, va, len);
-            tlb_mark_purge(m, m->itc, MERCED_N_TC, rid, va, len);
+            tlb_mark_purge(m, m->itr, IA64_N_ITR, rid, va, len);
+            tlb_mark_purge(m, m->itc, IA64_N_TC, rid, va, len);
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x0E: case 0x0F: {                         /* itr.d / itr.i */
         /* A slot past the end of the file is a Reserved Register/Field
@@ -5348,22 +5348,22 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         if (n3)
             return deliver_fault(m, VEC_NAT,
                                  UINT64_C(0x8000000010), 0, false);
-        if (slot >= (data ? MERCED_N_DTR : MERCED_N_ITR))
+        if (slot >= (data ? IA64_N_DTR : IA64_N_ITR))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
         uint64_t pte = gr_read(m, r2, &n2);
         if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
-        MercedTlbEntry *tr = data ? &m->dtr[slot] : &m->itr[slot];
+        Ia64TlbEntry *tr = data ? &m->dtr[slot] : &m->itr[slot];
         tlb_cache_replaced_tr(m, tr, !data);
         tlb_insert(m, tr, pte, !data);
-        return MERCED_OK;
+        return IA64_OK;
     }
-    case 0x10: gr_write(m, r1, m->rr[gr_read(m, r3, &n3) >> 61 & 7], 0); return MERCED_OK;
-    case 0x11: gr_write(m, r1, m->dbr[gr_read(m, r3, &n3) & 15], 0); return MERCED_OK;
-    case 0x12: gr_write(m, r1, m->ibr[gr_read(m, r3, &n3) & 15], 0); return MERCED_OK;
-    case 0x13: gr_write(m, r1, m->pkr[gr_read(m, r3, &n3) & 15], 0); return MERCED_OK;
-    case 0x14: gr_write(m, r1, m->pmc[gr_read(m, r3, &n3) & 31], 0); return MERCED_OK;
-    case 0x15: gr_write(m, r1, m->pmd[gr_read(m, r3, &n3) & 31], 0); return MERCED_OK;
+    case 0x10: gr_write(m, r1, m->rr[gr_read(m, r3, &n3) >> 61 & 7], 0); return IA64_OK;
+    case 0x11: gr_write(m, r1, m->dbr[gr_read(m, r3, &n3) & 15], 0); return IA64_OK;
+    case 0x12: gr_write(m, r1, m->ibr[gr_read(m, r3, &n3) & 15], 0); return IA64_OK;
+    case 0x13: gr_write(m, r1, m->pkr[gr_read(m, r3, &n3) & 15], 0); return IA64_OK;
+    case 0x14: gr_write(m, r1, m->pmc[gr_read(m, r3, &n3) & 31], 0); return IA64_OK;
+    case 0x15: gr_write(m, r1, m->pmd[gr_read(m, r3, &n3) & 31], 0); return IA64_OK;
     case 0x16: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 4095);
         uint64_t v;
@@ -5380,9 +5380,9 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             v = m->msr[idx];
         }
         gr_write(m, r1, v, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
-    case 0x17: gr_write(m, r1, m->cpuid[gr_read(m, r3, &n3) & 7], 0); return MERCED_OK;
+    case 0x17: gr_write(m, r1, m->cpuid[gr_read(m, r3, &n3) & 7], 0); return IA64_OK;
     case 0x18: case 0x19: case 0x38: case 0x39: {   /* probe.r / probe.w */
         uint64_t va = gr_read(m, r3, &n3);
         bool is_write = (x6 & 1) != 0;
@@ -5403,7 +5403,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         if (m->psr & PSR_DT) {
             unsigned vrn = (unsigned)(va >> 61);
             uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
-            const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR,
+            const Ia64TlbEntry *e = tlb_search(m->dtr, IA64_N_DTR,
                                                   rid, va, &m->dtr_hint);
             if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (!e) {
@@ -5428,11 +5428,11 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 m, e, needed, false, is_write, false, access_pl);
             if (vec == 0 || vec == VEC_DIRTY || vec == VEC_DACCESS) {
                 gr_write(m, r1, 1, 0);
-                return MERCED_OK;
+                return IA64_OK;
             }
             if (vec == VEC_DATA_ACCESS_RIGHTS || vec == VEC_KEY_PERMISSION) {
                 gr_write(m, r1, 0, 0);
-                return MERCED_OK;
+                return IA64_OK;
             }
             if (vec == VEC_NAT)
                 probe_isr |= UINT64_C(0x20);
@@ -5444,7 +5444,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         {
             unsigned vrn = (unsigned)(va >> 61);
             uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
-            const MercedTlbEntry *e = tlb_search(m->dtr, MERCED_N_DTR,
+            const Ia64TlbEntry *e = tlb_search(m->dtr, IA64_N_DTR,
                                                   rid, va, &m->dtr_hint);
             if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (!e)
@@ -5458,7 +5458,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 uint32_t kv = key_fault_vector(m, e->itir, needed, false);
                 if (kv == VEC_KEY_PERMISSION) {
                     gr_write(m, r1, 0, 0);
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 if (kv)
                     return deliver_fault(m, kv, probe_isr, va, true);
@@ -5475,22 +5475,22 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                 return deliver_fault(m, vec, probe_isr, va, true);
             }
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x1A: {                                    /* thash */
         uint64_t va = gr_read(m, r3, &n3);
         gr_write(m, r1, vhpt_hash_address(m, va), 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x1B: {                                    /* ttag */
         uint64_t va = gr_read(m, r3, &n3);
         uint64_t tag = vhpt_tag(m->rr[va >> 61], va);   /* as the walker checks */
         gr_write(m, r1, tag, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x1E: {                                    /* tpa */
         uint64_t va = gr_read(m, r3, &n3), pa;
-        MercedStatus st;
+        Ia64Status st;
         /* tpa is an explicit translation query - it must do a real
          * lookup even when psr.dt is currently off (see va_translate_ex).
          * Software uses it precisely in that state: to compute a physical
@@ -5503,14 +5503,14 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         if (!va_translate_ex(m, va, false, false, ISR_NA, true, &pa, &st))
             return st;
         gr_write(m, r1, pa, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x1F: {                                    /* tak */
         uint64_t va = gr_read(m, r3, &n3);
         unsigned vrn = (unsigned)(va >> 61);
         uint32_t rid = (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
-        const MercedTlbEntry *e =
-            tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
+        const Ia64TlbEntry *e =
+            tlb_search(m->dtr, IA64_N_DTR, rid, va, &m->dtr_hint);
         if (!e)
             e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
         if ((!e || !(e->pte & PTE_PRESENT)) &&
@@ -5526,13 +5526,13 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         uint64_t key = (e && (e->pte & PTE_PRESENT))
                      ? (e->itir & UINT64_C(0xFFFFFF00)) : 1;
         gr_write(m, r1, key, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
-    case 0x21: gr_write(m, r1, m->psr & 0x3F, 0); return MERCED_OK;    /* psr.um */
+    case 0x21: gr_write(m, r1, m->psr & 0x3F, 0); return IA64_OK;    /* psr.um */
     case 0x22: {                                    /* mov.m r1=ar3 */
         unsigned ar3 = (unsigned)bits(raw, 20, 7);
         uint64_t v = m->ar[ar3];
-        MercedStatus ast;
+        Ia64Status ast;
         if (ar_read_blocked(m, ar3, false, &v, &ast)) return ast;
         if (ar3 == AR_BSP)
             /* AR.BSP names the base of the current frame.  The end of the
@@ -5547,7 +5547,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                     " ip=%016" PRIx64 " ninsts=%" PRIu64 "\n",
                     r1, v, m->ip, m->ninsts);
         gr_write(m, r1, v, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x24: {                                    /* mov r1=cr3 */
         unsigned cr3 = (unsigned)bits(raw, 20, 7);
@@ -5582,15 +5582,15 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             }
         }
         gr_write(m, r1, v, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
-    case 0x25: gr_write(m, r1, m->psr, 0); return MERCED_OK;   /* mov r1=psr */
+    case 0x25: gr_write(m, r1, m->psr, 0); return IA64_OK;   /* mov r1=psr */
     case 0x29: m->psr = (m->psr & ~0x3Full) | (gr_read(m, r2, &n2) & 0x3F);
-               return MERCED_OK;                    /* mov psr.um=r2 */
+               return IA64_OK;                    /* mov psr.um=r2 */
     case 0x2A: {                                    /* mov.m ar3=r2 */
         unsigned ar3 = (unsigned)bits(raw, 20, 7);
         uint64_t ar_val = gr_read(m, r2, &n2);
-        MercedStatus ast;
+        Ia64Status ast;
         if (ar_write_blocked(m, ar3, false, ar_val, n2, &ast)) return ast;
         m->ar[ar3] = ar_value_for_write(m, ar3, ar_val);
         if (ar3 == AR_BSPSTORE) {
@@ -5607,7 +5607,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             m->rse_anchor_regs = m->rse_flushed_regs;
             m->ar[AR_BSP] = rse_addr(m, (int64_t)m->bof_total);
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x3C: {
         /* Not an architected encoding (mov cr3=r2 is 0x2C).  Merced's PAL
@@ -5617,7 +5617,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
          * cr.iva there: EFI's timer interrupt then never fired again, so
          * the Boot Manager and loader countdowns froze until a key was
          * pressed.  No modelled state corresponds to it. */
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x2C: {                                    /* mov cr3=r2 */
         unsigned cr3 = (unsigned)bits(raw, 20, 7);
@@ -5639,19 +5639,19 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         }
         if (cr3 == CR_IVA) {
             static unsigned n;
-            if (merced_dbg() && n < 16) {
+            if (ia64_dbg() && n < 16) {
                 n++;
                 fprintf(stderr, "merced: cr.iva <- %016" PRIX64
                         " at ip=%016" PRIX64 "\n", m->cr[cr3], m->ip);
             }
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x2D: {                                    /* mov psr.l=r2 */
         uint64_t np = (m->psr & ~0xFFFFFFFFull) | (uint32_t)gr_read(m, r2, &n2);
         psr_trans_log(m, np, "mov psr.l");
         m->psr = np;
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x2E: {                                    /* itc.d */
         if (m->cr[CR_IFA] >= watch_va_base && m->cr[CR_IFA] < watch_va_end) {
@@ -5669,8 +5669,8 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                                  UINT64_C(0x8000000010), 0, false);
         if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
-        tlb_insert(m, &m->dtc[m->dtc_next++ % MERCED_N_TC], pte, false);
-        return MERCED_OK;
+        tlb_insert(m, &m->dtc[m->dtc_next++ % IA64_N_TC], pte, false);
+        return IA64_OK;
     }
     case 0x2F: {                                    /* itc.i */
         uint64_t pte = gr_read(m, r2, &n2);
@@ -5679,8 +5679,8 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
                                  UINT64_C(0x8000000010), 0, false);
         if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
-        tlb_insert(m, &m->itc[m->itc_next++ % MERCED_N_TC], pte, true);
-        return MERCED_OK;
+        tlb_insert(m, &m->itc[m->itc_next++ % IA64_N_TC], pte, true);
+        return IA64_OK;
     }
     case 0x30:                                      /* fc / fc.i */
         /* A cache-array model holding the line checks it, writes it back
@@ -5688,7 +5688,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
          * whatever the attribute of the address used). */
         if (__builtin_expect(m->cache.observe, 0) && !(m->psr & PSR_DT))
             merced_cache_fc(m, model_pa(m, gr_read(m, r3, &n3)));
-        return MERCED_OK;
+        return IA64_OK;
     case 0x31: case 0x32: case 0x33: {             /* probe.*.fault */
         /* Unlike result-producing probe, these forms are faulting hints:
          * if the requested access is not currently translatable they must
@@ -5696,15 +5696,15 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
          * memory manager uses them while resolving faults; treating them as
          * nops can return to an instruction whose PTE was never installed. */
         uint64_t va = gr_read(m, r3, &n3), pa;
-        MercedStatus probe_st;
+        Ia64Status probe_st;
         uint64_t access = x6 == 0x32 ? ISR_R :
                           x6 == 0x33 ? ISR_W : (ISR_R | ISR_W);
         if (m->psr & PSR_DT) {
             unsigned vrn = (unsigned)(va >> 61);
             uint32_t rid =
                 (uint32_t)((m->rr[vrn] >> 8) & 0xFFFFFFull);
-            const MercedTlbEntry *e =
-                tlb_search(m->dtr, MERCED_N_DTR, rid, va, &m->dtr_hint);
+            const Ia64TlbEntry *e =
+                tlb_search(m->dtr, IA64_N_DTR, rid, va, &m->dtr_hint);
             if (!e) e = tc_search(m, m->dtc, rid, va, &m->dtc_hint);
             if (e && (e->pte & PTE_PRESENT) &&
                 ((e->pte >> PTE_MA_SHIFT) & 7) == PTE_MA_NATPAGE)
@@ -5719,7 +5719,7 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
         if (!va_translate(m, va, false, false,
                           access | ISR_NA | UINT64_C(5), &pa, &probe_st))
             return probe_st;
-        return MERCED_OK;
+        return IA64_OK;
     }
     case 0x34:                                      /* ptc.e */
         (void)gr_read(m, r3, &n3);
@@ -5727,28 +5727,28 @@ static MercedStatus exec_m_sys(Merced *m, uint64_t raw, int qp) {
             return deliver_fault(m, VEC_NAT, UINT64_C(0x10), 0, false);
         memset(m->itc, 0, sizeof(m->itc));
         memset(m->dtc, 0, sizeof(m->dtc));
-        merced_tlb_changed(m);
+        ia64_tlb_changed(m);
         /* ptc.e erases the TCs, but leaves pending TR purges intact. */
         m->tlb_purge_pending = 0;
-        for (unsigned i = 0; i < MERCED_N_ITR; i++)
+        for (unsigned i = 0; i < IA64_N_ITR; i++)
             m->tlb_purge_pending += m->itr[i].pending_purge != 0;
-        for (unsigned i = 0; i < MERCED_N_DTR; i++)
+        for (unsigned i = 0; i < IA64_N_DTR; i++)
             m->tlb_purge_pending += m->dtr[i].pending_purge != 0;
         xlate_flush(m);
-        return MERCED_OK;
+        return IA64_OK;
     }
     return mhalt(m, "unimpl M-sys major 1 x6=0x%02X", x6);
 }
 
 /* ── I-unit ──────────────────────────────────────────────────────────────── */
 
-static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_i(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned r1 = (unsigned)bits(raw, 6, 7);
     unsigned r2 = (unsigned)bits(raw, 13, 7);
     unsigned r3 = (unsigned)bits(raw, 20, 7);
     uint8_t n2, n3;
-    MercedStatus st;
+    Ia64Status st;
 
     /* Unconditional compares and tests clear both destination predicates
      * even when their qualifying predicate is false.  A-unit compares are
@@ -5756,13 +5756,13 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
      * before discarding other predicated-off instructions. */
     if (major_is_alu(major)) {
         if (exec_alu(m, raw, qp, &st)) return st;
-        if (st != MERCED_OK) return st;
+        if (st != IA64_OK) return st;
     }
     if (!qp) {
         if (major == 5 && bits(raw, 33, 4) == 0 && bits(raw, 12, 1))
             set_preds(m, (unsigned)bits(raw, 6, 6),
                       (unsigned)bits(raw, 27, 6), 0, 0, 1);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     switch (major) {
@@ -5773,23 +5773,23 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
             switch (x6) {
             case 0x00: {                            /* break.i */
                 uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 m->cr[CR_IIM] = imm;
                 return deliver_fault(m, VEC_BREAK, 0, 0, false);
             }
-            case 0x01: return MERCED_OK;            /* nop.i / hint.i */
+            case 0x01: return IA64_OK;            /* nop.i / hint.i */
             case 0x0A: {                            /* mov.i ar3=imm8 */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 unsigned ar3 = (unsigned)bits(raw, 20, 7);
                 uint64_t imm = (uint64_t)sext((bits(raw, 36, 1) << 7) | bits(raw, 13, 7), 8);
-                MercedStatus ast;
+                Ia64Status ast;
                 if (ar_write_blocked(m, ar3, true, imm, 0, &ast)) return ast;
                 m->ar[ar3] = ar_value_for_write(m, ar3, imm);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x10: case 0x11: case 0x12:
             case 0x14: case 0x15: case 0x16: {       /* zxt/sext */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 uint64_t v = gr_read(m, r3, &n3);
                 switch (x6) {
                 case 0x10: v = (uint8_t)v; break;
@@ -5800,10 +5800,10 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 default:   v = (uint64_t)(int64_t)(int32_t)v; break;
                 }
                 gr_write(m, r1, v, n3);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x18: case 0x19: case 0x1C: case 0x1D: {   /* czx */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 uint64_t v = gr_read(m, r3, &n3);
                 int two = (x6 & 1);
                 int left = (x6 & 4) == 0;   /* .l scans from MSB */
@@ -5815,75 +5815,75 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                     if (el == 0) { res = k; break; }
                 }
                 gr_write(m, r1, res, n3);
-                return MERCED_OK;
+                return IA64_OK;
             }
-            case 0x30: if (qp) gr_write(m, r1, m->ip & ~0xFull, 0); return MERCED_OK;
-            case 0x31: if (qp) gr_write(m, r1, m->br[bits(raw, 13, 3)], 0); return MERCED_OK;
+            case 0x30: if (qp) gr_write(m, r1, m->ip & ~0xFull, 0); return IA64_OK;
+            case 0x31: if (qp) gr_write(m, r1, m->br[bits(raw, 13, 3)], 0); return IA64_OK;
             case 0x32: {                            /* mov.i r1=ar3 */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 unsigned ar3 = (unsigned)bits(raw, 20, 7);
                 uint64_t v = m->ar[ar3];
-                MercedStatus ast;
+                Ia64Status ast;
                 if (ar_read_blocked(m, ar3, true, &v, &ast)) return ast;
                 gr_write(m, r1, v, 0);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x33: {                            /* mov r1=pr */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 /* Broadside predicate transfers ignore CFM.rrb.pr. An
                  * interrupt must save the physical bits before cover
                  * clears RRB, so a later restore preserves the pipeline. */
                 gr_write(m, r1, m->pr | 1, 0);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x2A: {                            /* mov.i ar3=r2 */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 unsigned ar3 = (unsigned)bits(raw, 20, 7);
                 uint64_t ar_val = gr_read(m, r2, &n2);
-                MercedStatus ast;
+                Ia64Status ast;
                 if (ar_write_blocked(m, ar3, true, ar_val, n2, &ast)) return ast;
                 m->ar[ar3] = ar_value_for_write(m, ar3, ar_val);
-                return MERCED_OK;
+                return IA64_OK;
             }
             }
             return mhalt(m, "unimpl I-unit major 0 x6=0x%02X", x6);
         }
         if (x3 == 7) {                              /* mov b1=r2 */
             if (qp) m->br[bits(raw, 6, 3)] = gr_read(m, r2, &n2);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x3 == 3) {                              /* mov pr=r2,mask17 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t mask = (uint64_t)sext((bits(raw, 36, 1) << 16) |
                                            (bits(raw, 24, 8) << 8) |
                                            (bits(raw, 6, 7) << 1), 17);
             uint64_t v = gr_read(m, r2, &n2);
             if (n2) return deliver_fault(m, VEC_NAT, 0, 0, false);
             m->pr = (m->pr & ~mask) | (v & mask) | 1;
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x3 == 2) {                              /* mov pr.rot=imm44 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             /* Sign-extend the encoded 28-bit immediate into physical
              * PR[16..63], independently of the rotation base. */
             uint64_t imm = (uint64_t)sext((bits(raw, 36, 1) << 27) |
                                          bits(raw, 6, 27), 28) << 16;
             m->pr = (m->pr & UINT64_C(0xffff)) | imm;
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x3 == 1) {                              /* chk.s.i */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             gr_read(m, r2, &n2);
             if (n2)
                 return chk_recover(m, 1, (bits(raw, 36, 1) << 20) |
                                    (bits(raw, 20, 13) << 7) | bits(raw, 6, 7));
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl I-unit major 0 x3=%u", x3);
     }
 
     case 4: {                                       /* I15 dep r1=r2,r3,pos6,len4 */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         /* I15's complemented position is split around the opcode fields;
          * it is not raw bits 36:31. */
         unsigned cpos = (unsigned)bits(raw, 31, 2) |
@@ -5899,7 +5899,7 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
             uint64_t hole = mask << pos;
             gr_write(m, r1, (b & ~hole) | field, n2 | n3);
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case 5: {
@@ -5928,7 +5928,7 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                     pr_write(m, p1, 0);
                     pr_write(m, p2, 0);
                 }                                   /* or / or.andcm: no-op */
-                return MERCED_OK;
+                return IA64_OK;
             }
             int bitval;
             if (y) bitval = n3;                     /* tnat */
@@ -5944,10 +5944,10 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 else ctype = 4;
             }
             set_preds(m, p1, p2, qp, res, ctype);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2 == 1 && !x) {                        /* extr.u / extr */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned pos = (unsigned)bits(raw, 14, 6);
             unsigned len = (unsigned)bits(raw, 27, 6) + 1;
             unsigned sgn = (unsigned)bits(raw, 13, 1);
@@ -5963,10 +5963,10 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 if (sgn) v = (uint64_t)sext(v, len);
             }
             gr_write(m, r1, v, n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2 == 1 && x) {                         /* dep.z reg/imm */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned y26 = (unsigned)bits(raw, 26, 1);
             unsigned pos = 63 - (unsigned)bits(raw, 20, 6);
             unsigned len = (unsigned)bits(raw, 27, 6) + 1;
@@ -5976,18 +5976,18 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
             else { a = gr_read(m, r2, &n2); nat = n2; }
             uint64_t mask = (len >= 64) ? ~0ull : ((1ull << len) - 1);
             gr_write(m, r1, (a & mask) << pos, nat);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2 == 3 && !x) {                        /* shrp */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned count = (unsigned)bits(raw, 27, 6);
             uint64_t hi = gr_read(m, r2, &n2), lo = gr_read(m, r3, &n3);
             uint64_t res = count ? ((lo >> count) | (hi << (64 - count))) : lo;
             gr_write(m, r1, res, n2 | n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2 == 3 && x) {                         /* I14 dep imm1 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned pos = 63 - (unsigned)bits(raw, 14, 6);
             unsigned len = (unsigned)bits(raw, 27, 6) + 1;
             uint64_t a = bits(raw, 36, 1) ? ~0ull : 0;
@@ -5997,7 +5997,7 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 uint64_t hole = mask << pos;
                 gr_write(m, r1, (b & ~hole) | ((a & mask) << pos), n3);
             }
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl I-unit major 5 x2=%u x=%u", x2, x);
     }
@@ -6015,7 +6015,7 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
             ((za == 0 && zb == 1) || (za == 1 && zb == 0))) {
             /* pshl2/pshl4 immediate.  Each lane shifts independently; a
              * count greater than the lane width produces a zero lane. */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             unsigned lane_bits = za ? 32 : 16;
             unsigned count = 31 - (unsigned)bits(raw, 20, 5);
             uint64_t src = gr_read(m, r2, &n2), res = 0;
@@ -6026,11 +6026,11 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                     res |= ((lane << count) & lane_mask) << shift;
             }
             gr_write(m, r1, res, n2);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (za == 0 && zb == 1 && x2a == 0 &&
             (x2b == 1 || x2b == 3)) {               /* I1 pmpyshr2.u / pmpyshr2 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t a = gr_read(m, r2, &n2), b = gr_read(m, r3, &n3);
             uint64_t res = 0;
             static const unsigned count2[4] = { 0, 7, 15, 16 };
@@ -6049,12 +6049,12 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 res |= (uint64_t)product << shift;
             }
             gr_write(m, r1, res, n2 | n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2a == 0 && ((za == 0 && zb == 1) || (za == 1 && zb == 0)) &&
             ((x2c == 0 && (x2b == 0 || x2b == 2)) ||        /* pshr.u / pshr */
              (x2c == 1 && x2b == 0))) {                     /* pshl */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             bool shl = x2c == 1;
             uint8_t nd, nc;
             /* pshr takes its data from r3 and its count from r2; pshl the
@@ -6075,11 +6075,11 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 res |= v << shift;
             }
             gr_write(m, r1, res, nd | nc);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2a == 1 && x2c == 0 && (x2b == 1 || x2b == 3) &&
             ((za == 0 && zb == 1) || (za == 1 && zb == 0))) {   /* pshr imm */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t data = gr_read(m, r3, &n3), res = 0;
             unsigned cnt = (unsigned)bits(raw, 14, 5);
             unsigned lane_bits = za ? 32 : 16;
@@ -6094,16 +6094,16 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 res |= v << shift;
             }
             gr_write(m, r1, res, n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (za == 1 && zb == 1) {
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t a, b, res;
             if (x2a == 0 && x2b == 0 && x2c == 1) {         /* shl reg */
                 a = gr_read(m, r2, &n2); b = gr_read(m, r3, &n3);
                 res = (b >= 64) ? 0 : a << b;
                 gr_write(m, r1, res, n2 | n3);
-                return MERCED_OK;
+                return IA64_OK;
             }
             if (x2a == 0 && x2c == 0 && (x2b == 0 || x2b == 2)) {  /* shr.u / shr */
                 a = gr_read(m, r3, &n3); b = gr_read(m, r2, &n2);
@@ -6111,23 +6111,23 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 else res = (b >= 64) ? (uint64_t)((int64_t)a >> 63)
                                      : (uint64_t)((int64_t)a >> b);
                 gr_write(m, r1, res, n2 | n3);
-                return MERCED_OK;
+                return IA64_OK;
             }
         }
         if (za == 0 && zb == 1 && x2a == 1 && x2b == 1 && x2c == 2) {  /* popcnt */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t v = gr_read(m, r3, &n3);
             unsigned c = 0;
             while (v) { c += (unsigned)(v & 1); v >>= 1; }
             gr_write(m, r1, c, n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (bits(raw, 33, 3) == 5 &&
             (((bits(raw, 27, 6) & ~UINT64_C(1)) == 0x1A) ||
              ((bits(raw, 27, 6) & ~UINT64_C(1)) == 0x1E))) {
             /* pmpy2.r/.l: multiply alternating signed 16-bit lanes and
              * return the selected pair as two full 32-bit products. */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t a = gr_read(m, r2, &n2), b = gr_read(m, r3, &n3);
             bool right = (bits(raw, 27, 6) & ~UINT64_C(1)) == 0x1A;
             unsigned first = right ? 0 : 1;
@@ -6139,10 +6139,10 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                 res |= (uint64_t)(uint32_t)product << (out * 32);
             }
             gr_write(m, r1, res, n2 | n3);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2a == 2) {                             /* I2 parallel (mix/unpack/pack/pmin/pmax/psad) */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t s1 = gr_read(m, r2, &n2), s2 = gr_read(m, r3, &n3), res = 0;
             uint8_t nat = n2 | n3;
             unsigned esz = za ? 4 : zb ? 2 : 1;     /* element bytes */
@@ -6216,10 +6216,10 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
             #undef ELEM
             #undef PUT
             gr_write(m, r1, res, nat);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (x2a == 3 && x2b == 2 && x2c == 2 && za == 0) {  /* I3 mux1 / I4 mux2 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t a = gr_read(m, r2, &n2), res = 0;
             uint8_t sb[8];
             for (int i = 0; i < 8; i++) sb[i] = (uint8_t)(a >> (i * 8));
@@ -6244,7 +6244,7 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
                     res |= (uint64_t)hw[(mht >> (i * 2)) & 3] << (i * 16);
             }
             gr_write(m, r1, res, n2);
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl I-unit major 7 za=%u zb=%u x2a=%u x2b=%u x2c=%u",
                      za, zb, x2a, x2b, x2c);
@@ -6259,19 +6259,19 @@ static MercedStatus exec_i(Merced *m, uint64_t raw, int qp) {
  * M16 semaphore form exec_mem() handles (major=4): size and cmpxchg-vs-xchg
  * are selected by the xm/xhint fields rather than x6, and there is no
  * .rel variant - this encoding is unconditionally .acq. */
-static MercedStatus exec_m_xchg_compact(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_m_xchg_compact(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned xhint = (unsigned)bits(raw, 27, 2);
     unsigned xm = (unsigned)bits(raw, 29, 2);
     if (xhint > 1)
         return mhalt(m, "unimpl M18 xhint=%u", xhint);
-    if (!qp) return MERCED_OK;
+    if (!qp) return IA64_OK;
     unsigned r1 = (unsigned)bits(raw, 6, 7);
     unsigned r2 = (unsigned)bits(raw, 13, 7);
     unsigned r3 = (unsigned)bits(raw, 20, 7);
     uint8_t n2, n3;
     bool is_cmpxchg = xm >= 2;
     unsigned size = (xm & 1) ? (xhint ? 8 : 4) : (xhint ? 2 : 1);
-    MercedStatus st;
+    Ia64Status st;
     warn_once(m, WARN_SEMAPHORE, "semaphore ops executed non-atomically");
     uint64_t va = gr_read(m, r3, &n3), pa;
     if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st)) return st;
@@ -6287,18 +6287,18 @@ static MercedStatus exec_m_xchg_compact(Merced *m, uint64_t raw, int qp) {
         data_write(m, pa, gr_read(m, r2, &n2), size);
     }
     gr_write(m, r1, old, 0);
-    return MERCED_OK;
+    return IA64_OK;
 }
 
 /* M17: compact always-acquire fetchadd, major=3.  Same immediate encoding
  * as the M16 fetchadd4/8.acq/.rel forms in exec_mem(), just reached via a
  * different major/field layout with no .rel variant. */
-static MercedStatus exec_m_fetchadd_compact(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_m_fetchadd_compact(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned x2 = (unsigned)bits(raw, 27, 1);
     unsigned xm = (unsigned)bits(raw, 29, 2);
     if (x2 != 0 || xm > 1)
         return mhalt(m, "unimpl M17 x2=%u xm=%u", x2, xm);
-    if (!qp) return MERCED_OK;
+    if (!qp) return IA64_OK;
     unsigned r1 = (unsigned)bits(raw, 6, 7);
     unsigned r3 = (unsigned)bits(raw, 20, 7);
     uint8_t n3;
@@ -6307,22 +6307,22 @@ static MercedStatus exec_m_fetchadd_compact(Merced *m, uint64_t raw, int qp) {
     int s = (int)bits(raw, 15, 1);
     int64_t inc = (i2b == 3) ? 1 : (1 << (4 - i2b));
     if (s) inc = -inc;
-    MercedStatus st;
+    Ia64Status st;
     warn_once(m, WARN_SEMAPHORE, "semaphore ops executed non-atomically");
     uint64_t va = gr_read(m, r3, &n3), pa;
     if (!va_translate(m, va, false, false, ISR_R | ISR_W, &pa, &st)) return st;
     uint64_t old = data_read(m, pa, size);
     data_write(m, pa, old + (uint64_t)inc, size);
     gr_write(m, r1, old, 0);
-    return MERCED_OK;
+    return IA64_OK;
 }
 
-static MercedStatus exec_m(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_m(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
-    MercedStatus st;
+    Ia64Status st;
     if (major_is_alu(major)) {
         if (exec_alu(m, raw, qp, &st)) return st;
-        if (st != MERCED_OK) return st;
+        if (st != IA64_OK) return st;
     }
     if (major <= 1) return exec_m_sys(m, raw, qp);
     if (major == 2 && !bits(raw, 36, 1) && !bits(raw, 12, 1))
@@ -6335,7 +6335,7 @@ static MercedStatus exec_m(Merced *m, uint64_t raw, int qp) {
 
 /* ── B-unit ──────────────────────────────────────────────────────────────── */
 
-static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_b(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned btype = (unsigned)bits(raw, 6, 3);
 
@@ -6345,7 +6345,7 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
         switch (x6) {
         case 0x00: {                                /* break.b */
             uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             m->cr[CR_IIM] = imm;
             return deliver_fault(m, VEC_BREAK, 0, 0, false);
         }
@@ -6355,21 +6355,21 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
             if (!m->slot_stop_after)
                 return deliver_fault(m, VEC_GENERAL, 0, 0, false);
             uint64_t old = m->cfm;
-            m->bof = (m->bof + CFM_SOF(old)) % MERCED_RSE_CAPACITY;
+            m->bof = (m->bof + CFM_SOF(old)) % IA64_RSE_CAPACITY;
             m->bof_total += CFM_SOF(old);
             m->cfm = 0;
             alat_invalidate_stacked(m);
             if (!(m->psr & PSR_IC))
                 m->cr[CR_IFS] = (old & CFM_MASK) | (1ull << 63);
-            return MERCED_OK;
+            return IA64_OK;
         }
-        case 0x04: m->cfm &= 0x3FFFFull; return MERCED_OK;          /* clrrrb */
-        case 0x05: m->cfm &= ~(0x3Full << 32); return MERCED_OK;    /* clrrrb.pr */
+        case 0x04: m->cfm &= 0x3FFFFull; return IA64_OK;          /* clrrrb */
+        case 0x05: m->cfm &= ~(0x3Full << 32); return IA64_OK;    /* clrrrb.pr */
         case 0x09:                                  /* implementation-specific:
                                                      * PAL's rfi into microcode */
         case 0x08: {                                /* rfi */
             if (qp) {
-                MercedStatus pst;
+                Ia64Status pst;
                 if (privileged_fault(m, &pst)) return pst;
             }
             uint64_t ipsr = m->cr[CR_IPSR];
@@ -6417,8 +6417,8 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                  * snapshot of the physical register file.  Handler frames
                  * and deliberate context switches share the architectural
                  * RSE partitions and backing store. */
-                m->bof = (m->bof + MERCED_RSE_CAPACITY -
-                          CFM_SOF(new_cfm)) % MERCED_RSE_CAPACITY;
+                m->bof = (m->bof + IA64_RSE_CAPACITY -
+                          CFM_SOF(new_cfm)) % IA64_RSE_CAPACITY;
                 m->bof_total -= CFM_SOF(new_cfm);
                 m->cfm = new_cfm;
             }
@@ -6431,17 +6431,17 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
             ext_interrupt_mark(m, false);
             /* Mandatory fills fault in the restored target context, with
              * ISR.ir set, and retry through a subsequent rfi. */
-            MercedStatus fill_status;
+            Ia64Status fill_status;
             if (!rse_fill_current_frame(m, &fill_status))
                 return fill_status;
             return rse_spill_excess(m);
         }
         case 0x0C: case 0x0D: {                     /* bsw.0 / bsw.1 */
-            if (!qp) return MERCED_OK;
-            MercedStatus pst;
+            if (!qp) return IA64_OK;
+            Ia64Status pst;
             if (privileged_fault(m, &pst)) return pst;
             if (x6 == 0x0C) m->psr &= ~PSR_BN; else m->psr |= PSR_BN;
-            return MERCED_OK;
+            return IA64_OK;
         }
         case 0x10: {                                /* epc */
             /* SDM Vol.3 "epc": PFS.ppl below the current level would let
@@ -6456,7 +6456,7 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
             } else {
                 /* Promote to the page's privilege level when the epc's
                  * own page has execute/promote rights (TLB.ar = 7). */
-                const MercedTlbEntry *e = itlb_entry(m, m->ip);
+                const Ia64TlbEntry *e = itlb_entry(m, m->ip);
                 /* The fetch caches can outlive the ITC entry the epc's page
                  * came through (a VHPT walk's insert evicts it without
                  * serializing); the processor fetched it through a
@@ -6469,7 +6469,7 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                  * Operation fault from the rsm after an unpromoted epc). */
                 if (!e) {
                     uint64_t pa;
-                    MercedStatus st;
+                    Ia64Status st;
                     if (!va_translate(m, m->ip & ~UINT64_C(0xF), true, false,
                                       ISR_X, &pa, &st))
                         return st;
@@ -6483,10 +6483,10 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
             }
             m->psr = (m->psr & ~(UINT64_C(3) << PSR_CPL_SHIFT)) |
                      ((uint64_t)new_cpl << PSR_CPL_SHIFT);
-            return MERCED_OK;
+            return IA64_OK;
         }
         case 0x20: {                                /* br.cond/br.ia b2 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             if (btype == 1) {
                 unsigned b = (unsigned)bits(raw, 13, 3);
                 if (m->psr & PSR_DI)
@@ -6496,7 +6496,7 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                  * processor leaves it untried and execution falls through:
                  * the stepping microcode hand-offs in PAL_A rely on it. */
                 if (!(m->psr & PSR_IT) || !(m->psr & PSR_DT) || !(m->psr & PSR_IC))
-                    return MERCED_OK;
+                    return IA64_OK;
                 /* Itanium SDM vol. 2, 9.1.2: the target has byte rather
                  * than bundle granularity and is restricted to BR{31:0}.
                  * IA-32 maps CSD/SSD into GR25/GR26 while executing. */
@@ -6508,19 +6508,19 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
                 gr_write(m, 25, m->ar[25], 0);       /* ar.csd -> CSD */
                 gr_write(m, 26, m->ar[26], 0);       /* ar.ssd -> SSD */
                 m->taken = 1;
-                return MERCED_OK;
+                return IA64_OK;
             }
             m->ip = m->br[bits(raw, 13, 3)] & ~0xFull;
             m->taken = 1;
-            return MERCED_OK;
+            return IA64_OK;
         }
         case 0x21: {                                /* br.ret b2 */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             do_ret(m, m->br[bits(raw, 13, 3)] & ~0xFull);
             /* SDM Vol.2 6.6: a mandatory return fill faults at the target
              * instruction, after BOF/CFM have changed, rather than replaying
              * br.ret and popping the register frame a second time. */
-            MercedStatus fill_status;
+            Ia64Status fill_status;
             if (!rse_fill_current_frame(m, &fill_status))
                 return fill_status;
             return rse_spill_excess(m);
@@ -6529,13 +6529,13 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
         return mhalt(m, "unimpl B-unit major 0 x6=0x%02X", x6);
     }
     case 1:                                         /* br.call b1=b2 */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         do_call(m, (unsigned)bits(raw, 6, 3), m->br[bits(raw, 13, 3)] & ~0xFull);
-        return MERCED_OK;
+        return IA64_OK;
     case 2: {
         unsigned x6 = (unsigned)bits(raw, 27, 6);
-        if (x6 == 0x00 || x6 == 0x01) return MERCED_OK;   /* nop.b / hint.b */
-        if (x6 == 0x10 || x6 == 0x11) return MERCED_OK;   /* brp */
+        if (x6 == 0x00 || x6 == 0x01) return IA64_OK;   /* nop.b / hint.b */
+        if (x6 == 0x10 || x6 == 0x11) return IA64_OK;   /* brp */
         return mhalt(m, "unimpl B-unit major 2 x6=0x%02X", x6);
     }
     case 4: {                                       /* br.cond/wexit/wtop/cloop/cexit/ctop */
@@ -6544,32 +6544,32 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
         switch (btype) {
         case 0:                                     /* br.cond */
             if (qp) { m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         case 5:                                     /* br.cloop */
             if (m->ar[AR_LC] != 0) { m->ar[AR_LC]--; m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         case 6:                                     /* br.cexit */
             if (do_ctop(m, 0)) { m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         case 7:                                     /* br.ctop */
             if (do_ctop(m, 1)) { m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         case 2:                                     /* br.wexit */
             if (do_wtop(m, qp, 0)) { m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         case 3:                                     /* br.wtop */
             if (do_wtop(m, qp, 1)) { m->ip = target; m->taken = 1; }
-            return MERCED_OK;
+            return IA64_OK;
         }
         return mhalt(m, "unimpl B-unit major 4 btype=%u", btype);
     }
     case 5: {                                       /* br.call target25 */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         int64_t disp = sext((bits(raw, 36, 1) << 20) | bits(raw, 13, 20), 21) << 4;
         do_call(m, (unsigned)bits(raw, 6, 3), (m->ip & ~0xFull) + (uint64_t)disp);
-        return MERCED_OK;
+        return IA64_OK;
     }
-    case 7: return MERCED_OK;                       /* brp target25 */
+    case 7: return IA64_OK;                       /* brp target25 */
     }
     /* A reserved B-unit opcode is an Illegal Operation fault. */
     return deliver_fault(m, VEC_GENERAL, 0, 0, false);
@@ -6577,19 +6577,19 @@ static MercedStatus exec_b(Merced *m, uint64_t raw, int qp) {
 
 /* ── X-unit (uses L slot payload) ────────────────────────────────────────── */
 
-static MercedStatus exec_x(Merced *m, uint64_t raw, uint64_t lraw, int qp) {
+static Ia64Status exec_x(Ia64Cpu *m, uint64_t raw, uint64_t lraw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
 
     if (major == 6) {                               /* movl */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t imm = (bits(raw, 36, 1) << 63) | (lraw << 22) |
                        (bits(raw, 21, 1) << 21) | (bits(raw, 22, 5) << 16) |
                        (bits(raw, 27, 9) << 7) | bits(raw, 13, 7);
         gr_write(m, (unsigned)bits(raw, 6, 7), imm, 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
     if (major == 0xC || major == 0xD) {             /* brl.cond / brl.call */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t i = bits(raw, 36, 1);
         uint64_t imm39 = bits(lraw, 2, 39);
         uint64_t imm20b = bits(raw, 13, 20);
@@ -6601,15 +6601,15 @@ static MercedStatus exec_x(Merced *m, uint64_t raw, uint64_t lraw, int qp) {
             m->ip = target;
             m->taken = 1;
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     if (major == 0) {
         unsigned x3 = (unsigned)bits(raw, 33, 3);
         unsigned x6 = (unsigned)bits(raw, 27, 6);
-        if (x3 == 0 && x6 == 0x01) return MERCED_OK;   /* nop.x */
+        if (x3 == 0 && x6 == 0x01) return IA64_OK;   /* nop.x */
         if (x3 == 0 && x6 == 0x00) {                   /* break.x */
             uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             m->cr[CR_IIM] = imm;
             return deliver_fault(m, VEC_BREAK, 0, 0, false);
         }
@@ -6625,25 +6625,25 @@ static MercedStatus exec_x(Merced *m, uint64_t raw, uint64_t lraw, int qp) {
  * assist (what this processor reports for a denormal operand). */
 enum { FPF_V = 1u << 0, FPF_D = 1u << 1, FPF_Z = 1u << 2, FPF_SWA = 1u << 3 };
 
-static bool frc_nan(const MercedFpReg *f) { return f->exp == 0x1FFFFu && (f->sig << 1) != 0; }
-static bool frc_snan(const MercedFpReg *f) { return frc_nan(f) && !(f->sig & (UINT64_C(1) << 62)); }
-static bool frc_inf(const MercedFpReg *f) { return f->exp == 0x1FFFFu && f->sig == (UINT64_C(1) << 63); }
-static bool frc_zero(const MercedFpReg *f) { return f->exp == 0 && f->sig == 0; }
+static bool frc_nan(const Ia64FpReg *f) { return f->exp == 0x1FFFFu && (f->sig << 1) != 0; }
+static bool frc_snan(const Ia64FpReg *f) { return frc_nan(f) && !(f->sig & (UINT64_C(1) << 62)); }
+static bool frc_inf(const Ia64FpReg *f) { return f->exp == 0x1FFFFu && f->sig == (UINT64_C(1) << 63); }
+static bool frc_zero(const Ia64FpReg *f) { return f->exp == 0 && f->sig == 0; }
 /* Pseudo-NaN and pseudo-infinity (exponent all ones, integer bit clear) are
  * unsupported encodings: an Invalid Operation. */
-static bool frc_unsupported(const MercedFpReg *f) {
+static bool frc_unsupported(const Ia64FpReg *f) {
     return f->exp == 0x1FFFFu && !(f->sig & (UINT64_C(1) << 63));
 }
 /* A non-zero value with its integer bit clear is unnormal; exponent 0 with a
  * non-zero significand is the usual denormal. */
-static bool frc_denorm_or_unnormal(const MercedFpReg *f) {
+static bool frc_denorm_or_unnormal(const Ia64FpReg *f) {
     if (f->exp == 0x1FFFFu || frc_zero(f)) return false;
     return f->exp == 0 || !(f->sig & (UINT64_C(1) << 63));
 }
 
 /* The faults f3*f4 (+/-) f2 raises from its operands alone. */
-static unsigned fp_fault_fma(const MercedFpReg *a, const MercedFpReg *b,
-                             const MercedFpReg *d, bool neg_prod, bool neg_add) {
+static unsigned fp_fault_fma(const Ia64FpReg *a, const Ia64FpReg *b,
+                             const Ia64FpReg *d, bool neg_prod, bool neg_add) {
     unsigned f = 0;
     if (frc_snan(a) || frc_snan(b) || frc_snan(d)) f |= FPF_V;
     if (frc_unsupported(a) || frc_unsupported(b) || frc_unsupported(d)) f |= FPF_V;
@@ -6661,7 +6661,7 @@ static unsigned fp_fault_fma(const MercedFpReg *a, const MercedFpReg *b,
 
 /* V for the operations that take their operands as values: any signalling
  * NaN, and a quiet NaN for the signalling relations and the min/max family. */
-static unsigned fp_fault_operands(const MercedFpReg *x, const MercedFpReg *y,
+static unsigned fp_fault_operands(const Ia64FpReg *x, const Ia64FpReg *y,
                                   bool quiet_nan_too) {
     unsigned f = 0;
     if (frc_snan(x) || (y && frc_snan(y))) f |= FPF_V;
@@ -6674,7 +6674,7 @@ static unsigned fp_fault_operands(const MercedFpReg *x, const MercedFpReg *y,
 
 /* The enabled subset of f: the FPSR trap-disable bits vd, dd and zd, and the
  * status field's td which disables all of them. */
-static unsigned fp_fault_enabled(const Merced *m, uint64_t raw, unsigned f) {
+static unsigned fp_fault_enabled(const Ia64Cpu *m, uint64_t raw, unsigned f) {
     if (!f)
         return 0;
     uint64_t fpsr = m->ar[AR_FPSR];
@@ -6691,7 +6691,7 @@ static unsigned fp_fault_enabled(const Merced *m, uint64_t raw, unsigned f) {
 
 /* Take the Floating-point Fault if any enabled condition is raised; false
  * otherwise. */
-static bool fp_fault_check(Merced *m, uint64_t raw, unsigned f, MercedStatus *st) {
+static bool fp_fault_check(Ia64Cpu *m, uint64_t raw, unsigned f, Ia64Status *st) {
     unsigned code = fp_fault_enabled(m, raw, f);
     if (!code)
         return false;
@@ -6702,30 +6702,30 @@ static bool fp_fault_check(Merced *m, uint64_t raw, unsigned f, MercedStatus *st
 /* Turn an operation's IEEE status into FPSR flags or, with the trap enabled,
  * a Floating-point Trap (vector 0x5D00).  A trap reports where execution
  * resumes, after the instruction; ISR.ei names the instruction itself. */
-static MercedStatus fp_report(Merced *m, uint64_t raw, unsigned status) {
+static Ia64Status fp_report(Ia64Cpu *m, uint64_t raw, unsigned status) {
     if (!status)
-        return MERCED_OK;
+        return IA64_OK;
     unsigned sf = (unsigned)bits(raw, 34, 2);
     unsigned sh = 6 + 13 * sf;
     uint64_t fpsr = m->ar[AR_FPSR];
     bool td = ((fpsr >> sh) & (1u << 6)) != 0;
     uint64_t code = 0;
-    if ((status & MERCED_FP_O) && !td && !((fpsr >> 3) & 1)) code |= 1u << 11;
-    if ((status & MERCED_FP_U) && !td && !((fpsr >> 4) & 1)) code |= 1u << 12;
-    if ((status & MERCED_FP_I) && !td && !((fpsr >> 5) & 1)) code |= 1u << 13;
+    if ((status & IA64_FP_O) && !td && !((fpsr >> 3) & 1)) code |= 1u << 11;
+    if ((status & IA64_FP_U) && !td && !((fpsr >> 4) & 1)) code |= 1u << 12;
+    if ((status & IA64_FP_I) && !td && !((fpsr >> 5) & 1)) code |= 1u << 13;
     /* FPA rides with a trap already being taken; it never raises one. */
-    if (code && (status & MERCED_FP_FPA)) code |= 1u << 14;
+    if (code && (status & IA64_FP_FPA)) code |= 1u << 14;
     if (!code) {
         uint64_t fl = 0;
-        if (status & MERCED_FP_O) fl |= 1u << 3;
-        if (status & MERCED_FP_U) fl |= 1u << 4;
-        if (status & MERCED_FP_I) fl |= 1u << 5;
+        if (status & IA64_FP_O) fl |= 1u << 3;
+        if (status & IA64_FP_U) fl |= 1u << 4;
+        if (status & IA64_FP_I) fl |= 1u << 5;
         m->ar[AR_FPSR] |= fl << (sh + 7u);
-        return MERCED_OK;
+        return IA64_OK;
     }
     unsigned slot = (unsigned)(m->ip & 3);
     m->ip = slot == 2 ? (m->ip & ~UINT64_C(0xF)) + 16 : (m->ip | 0) + 1;
-    MercedStatus st = deliver_fault(m, VEC_FP_TRAP, code | 1u, 0, false);
+    Ia64Status st = deliver_fault(m, VEC_FP_TRAP, code | 1u, 0, false);
     m->cr[CR_ISR] = (m->cr[CR_ISR] & ~(UINT64_C(3) << 41)) |
                     ((uint64_t)slot << 41);
     return st;
@@ -6734,11 +6734,11 @@ static MercedStatus fp_report(Merced *m, uint64_t raw, unsigned status) {
 /* exec_fma() for what its fast path leaves: other precisions, rounding,
  * NaN, infinity and faulting operands, out-of-range results.  Kept out of
  * line, so the common case doesn't pay for its frame. */
-static __attribute__((noinline)) MercedStatus
-exec_fma_general(Merced *m, uint64_t raw, unsigned major, unsigned xbit,
-                 unsigned f1, MercedFpReg fa, MercedFpReg fb, MercedFpReg fc,
+static __attribute__((noinline)) Ia64Status
+exec_fma_general(Ia64Cpu *m, uint64_t raw, unsigned major, unsigned xbit,
+                 unsigned f1, Ia64FpReg fa, Ia64FpReg fb, Ia64FpReg fc,
                  unsigned ctl) {
-    MercedStatus fst;
+    Ia64Status fst;
     if (fp_fault_check(m, raw, fp_fault_fma(&fa, &fb, &fc, major >= 0xC,
                                             major == 0xA || major == 0xB), &fst))
         return fst;
@@ -6754,7 +6754,7 @@ exec_fma_general(Merced *m, uint64_t raw, unsigned major, unsigned xbit,
         exp_bits = wre ? 17u : 15u;
     }
     unsigned status;
-    MercedFpReg res = merced_fp_fma(fa, fb, fc, major >= 0xC,
+    Ia64FpReg res = ia64_fp_fma(fa, fb, fc, major >= 0xC,
                                     major == 0xA || major == 0xB, prec,
                                     exp_bits, rc, &status);
     fr_write(m, f1, res);
@@ -6764,13 +6764,13 @@ exec_fma_general(Merced *m, uint64_t raw, unsigned major, unsigned xbit,
 /* F1 multiply-add semantics, also selected directly by the decoded TB.
  * Keeping this entry point separate avoids the general F-unit dispatcher
  * on every execution; arithmetic, rounding and exception handling are shared. */
-static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_fma(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     unsigned f1 = (unsigned)bits(raw, 6, 7);
     unsigned f2 = (unsigned)bits(raw, 13, 7);
     unsigned f3 = (unsigned)bits(raw, 20, 7);
     unsigned f4 = (unsigned)bits(raw, 27, 7);
-    if (!qp) return MERCED_OK;
+    if (!qp) return IA64_OK;
     unsigned xbit = (unsigned)bits(raw, 36, 1);
     if (xbit && (major & 1)) {
         /* fpma (parallel) - unimplemented */
@@ -6778,17 +6778,17 @@ static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
     }
     /* Operands by reference: copying the three registers out costs more
      * than the arithmetic of the common case. */
-    static const MercedFpReg fr_fixed[2] = {
+    static const Ia64FpReg fr_fixed[2] = {
         {0, 0, 0, 0}, {UINT64_C(0x8000000000000000), 0xFFFF, 0, 0}};
     unsigned rrb = CFM_RRB_FR(m->cfm);
 #define FMA_FR(r) ((r) < 2 ? &fr_fixed[r] \
                    : &m->fr[(r) < 32 ? (r) : 32 + ((r) - 32 + rrb) % 96])
-    const MercedFpReg *pa = FMA_FR(f3), *pb = FMA_FR(f4), *pc = FMA_FR(f2);
+    const Ia64FpReg *pa = FMA_FR(f3), *pb = FMA_FR(f4), *pc = FMA_FR(f2);
 #undef FMA_FR
     if (pa->nat | pb->nat | pc->nat) {
-        MercedFpReg nat = {0, 0, 0, 1};
+        Ia64FpReg nat = {0, 0, 0, 1};
         fr_write(m, f1, nat);
-        return MERCED_OK;
+        return IA64_OK;
     }
     unsigned sf = (unsigned)bits(raw, 34, 2);
     unsigned ctl = (unsigned)((m->ar[AR_FPSR] >> (6 + 13 * sf)) & 0x7F);
@@ -6800,10 +6800,10 @@ static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
           !frc_denorm_or_unnormal(pc)) ||
          !fp_fault_enabled(m, raw, FPF_D))) {
         unsigned status;
-        MercedFpReg res = merced_fp_fma_rne64(pa, pb, pc, major >= 0xC,
+        Ia64FpReg res = ia64_fp_fma_rne64(pa, pb, pc, major >= 0xC,
                                               major == 0xA || major == 0xB,
                                               &status);
-        if (status != MERCED_FP_RNE64_NONE) {
+        if (status != IA64_FP_RNE64_NONE) {
             fr_write(m, f1, res);
             return fp_report(m, raw, status);
         }
@@ -6811,7 +6811,7 @@ static MercedStatus exec_fma(Merced *m, uint64_t raw, int qp) {
     return exec_fma_general(m, raw, major, xbit, f1, *pa, *pb, *pc, ctl);
 }
 
-static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
+static Ia64Status exec_f(Ia64Cpu *m, uint64_t raw, int qp) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     /* fcmp.unc and fclass.unc clear both destinations even when qp is
      * false. Do this without reading FP operands or raising FP faults;
@@ -6820,7 +6820,7 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         if ((major == 4 || major == 5) && bits(raw, 12, 1))
             set_preds(m, (unsigned)bits(raw, 6, 6),
                       (unsigned)bits(raw, 27, 6), 0, 0, 1);
-        return MERCED_OK;
+        return IA64_OK;
     }
     unsigned f1 = (unsigned)bits(raw, 6, 7);
     unsigned f2 = (unsigned)bits(raw, 13, 7);
@@ -6833,8 +6833,8 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         if (!x && major == 1 && x6 >= 0x30 && x6 <= 0x37) {
             /* fpcmp: each single of the pair against its counterpart, the
              * outcome a mask of ones or zeros in the matching half of f1. */
-            if (!qp) return MERCED_OK;
-            MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
+            if (!qp) return IA64_OK;
+            Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
             uint64_t pair = 0;
             for (unsigned i = 0; i < 2; i++) {
                 uint32_t ua = (uint32_t)(a.sig >> (32 * i));
@@ -6856,35 +6856,35 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 if (r)
                     pair |= (uint64_t)0xFFFFFFFFu << (32 * i);
             }
-            MercedFpReg pr = {pair, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+            Ia64FpReg pr = {pair, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
             fr_write(m, f1, pr);
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (!x) {
             switch (x6) {
             case 0x00: {                            /* break.f */
                 uint64_t imm = (bits(raw, 36, 1) << 20) | bits(raw, 6, 20);
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 m->cr[CR_IIM] = imm;
                 return deliver_fault(m, VEC_BREAK, 0, 0, false);
             }
-            case 0x01: return MERCED_OK;            /* nop.f / hint.f */
+            case 0x01: return IA64_OK;            /* nop.f / hint.f */
             case 0x04: {                            /* fsetc.sf */
-                if (!qp) return MERCED_OK;
+                if (!qp) return IA64_OK;
                 unsigned shift = 6u + 13u * (unsigned)bits(raw, 34, 2);
                 uint64_t amask = bits(raw, 13, 7), omask = bits(raw, 20, 7);
                 uint64_t sf = m->ar[AR_FPSR] >> shift & 0x1FFF;
                 sf = (sf & (amask | ~0x7Full)) | omask;
                 m->ar[AR_FPSR] = (m->ar[AR_FPSR] & ~(0x1FFFull << shift)) | (sf << shift);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x05:                              /* fclrf.sf */
                 if (qp) m->ar[AR_FPSR] &= ~(0x3Full << (13u + 13u * (unsigned)bits(raw, 34, 2)));
-                return MERCED_OK;
-            case 0x08: return MERCED_OK;            /* fchkf */
+                return IA64_OK;
+            case 0x08: return IA64_OK;            /* fchkf */
             case 0x10: case 0x11: case 0x12: {      /* fmerge.s/ns/se, fpmerge */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3), r = b;
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3), r = b;
                 if (major == 1) {
                     /* fpmerge: each single of the pair on its own */
                     uint64_t pair = 0;
@@ -6896,30 +6896,30 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                         else                 v = (lb & 0x007FFFFFu) | (la & 0xFF800000u);
                         pair |= (uint64_t)v << (32 * i);
                     }
-                    MercedFpReg pr = {pair, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                    Ia64FpReg pr = {pair, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
                     fr_write(m, f1, pr);
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 if (x6 == 0x10) r.sign = a.sign;
                 else if (x6 == 0x11) r.sign = !a.sign;
                 else { r.sign = a.sign; r.exp = a.exp; }
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x14: case 0x15: case 0x16: case 0x17: {
                 /* fmin/fmax/famin/famax.  Equality and unordered comparisons
                  * select f3; this detail is used by NT's ACPI-table scan. */
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
                 if (qp && major == 0) {
                     /* a comparison, so any NaN operand is invalid */
-                    MercedStatus fst;
+                    Ia64Status fst;
                     if (fp_fault_check(m, raw, fp_fault_operands(&a, &b, true), &fst))
                         return fst;
                 }
                 if (a.nat || b.nat) {
-                    MercedFpReg nat = {0, 0, 0, 1};
+                    Ia64FpReg nat = {0, 0, 0, 1};
                     fr_write(m, f1, nat);
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 if (major == 1) {
                     /* fpmin/fpmax/fpamin/fpamax on the pair of singles */
@@ -6935,25 +6935,25 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                         bool sel_a = (x6 & 1) ? (cx > cy) : (cx < cy);
                         pair |= (uint64_t)(sel_a ? ua : ub) << (32 * i);
                     }
-                    MercedFpReg pr = {pair, 0x1003E, 0, 0};
+                    Ia64FpReg pr = {pair, 0x1003E, 0, 0};
                     fr_write(m, f1, pr);
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
-                MercedFpReg ca = a, cb = b;
+                Ia64FpReg ca = a, cb = b;
                 if (x6 >= 0x16) {                   /* famin / famax: magnitudes */
                     ca.sign = 0;
                     cb.sign = 0;
                 }
-                int cmp = merced_fp_compare(ca, cb);
+                int cmp = ia64_fp_compare(ca, cb);
                 bool take_a = (x6 == 0x15 || x6 == 0x17) ? cmp == 1 : cmp == -1;
                 fr_write(m, f1, take_a ? a : b);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x18: case 0x19: case 0x1A: case 0x1B: {
                 /* fcvt.fx / fcvt.fxu / .trunc: exact, on the register fields */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2);
-                MercedFpReg r = {0, 0x1003E, 0, a.nat};
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2);
+                Ia64FpReg r = {0, 0x1003E, 0, a.nat};
                 uint64_t ival = 0;
                 if (major == 0) {
                     /* a NaN or infinity has no integer value, nor does a value
@@ -6961,9 +6961,9 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                     unsigned flt = fp_fault_operands(&a, NULL, true);
                     if (frc_inf(&a)) flt |= FPF_V;
                     bool bad = false;
-                    ival = merced_fp_to_int(a, (x6 & 2) != 0, (x6 & 1) != 0, &bad);
+                    ival = ia64_fp_to_int(a, (x6 & 2) != 0, (x6 & 1) != 0, &bad);
                     if (bad) flt |= FPF_V;
-                    MercedStatus fst;
+                    Ia64Status fst;
                     if (fp_fault_check(m, raw, flt, &fst)) return fst;
                 }
                 if (major == 1) {
@@ -6977,33 +6977,33 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                         r.sig |= (uint64_t)v << (32 * i);
                     }
                     fr_write(m, f1, r);
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
-                r.sig = ival;           /* (merced_fp_to_int() is pure) */
+                r.sig = ival;           /* (ia64_fp_to_int() is pure) */
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x1C: {                            /* fcvt.xf (int to fp) */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), r;
-                r = merced_fp_from_int((int64_t)a.sig);
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), r;
+                r = ia64_fp_from_int((int64_t)a.sig);
                 r.nat = a.nat;
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x28: {                            /* fpack: two singles */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
-                MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
-                r.sig = ((uint64_t)merced_fp_to_single_bits(a) << 32) |
-                        merced_fp_to_single_bits(b);
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                r.sig = ((uint64_t)ia64_fp_to_single_bits(a) << 32) |
+                        ia64_fp_to_single_bits(b);
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x2C: case 0x2D: case 0x2E: case 0x2F: {   /* fand/fandcm/for/fxor */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
-                MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
                 switch (x6) {
                 case 0x2C: r.sig = a.sig & b.sig; break;
                 case 0x2D: r.sig = a.sig & ~b.sig; break;
@@ -7011,12 +7011,12 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 default:   r.sig = a.sig ^ b.sig; break;
                 }
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x34: case 0x35: case 0x36: {      /* fswap, .nl, .nr */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
-                MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
                 /* {left, right} = {f3's right, f2's left}, with the left or
                  * the right half negated for .nl / .nr */
                 uint32_t hi = (uint32_t)b.sig, lo = (uint32_t)(a.sig >> 32);
@@ -7024,23 +7024,23 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 if (x6 == 0x36) lo ^= 0x80000000u;
                 r.sig = ((uint64_t)hi << 32) | lo;
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x39: {                            /* fmix.lr */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
-                MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
                 r.sig = (a.sig & UINT64_C(0xFFFFFFFF00000000)) |
                         (b.sig & UINT64_C(0xFFFFFFFF));
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             case 0x3A: case 0x3B: case 0x3C: case 0x3D: {
                 /* fmix.r/.l, fsxt.r/.l - treat FP regs as 64-bit integer
                  * data (two 32-bit words) and shuffle the halves. */
-                if (!qp) return MERCED_OK;
-                MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3);
-                MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
+                if (!qp) return IA64_OK;
+                Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3);
+                Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a.nat | b.nat)};
                 uint32_t a_lo = (uint32_t)a.sig, a_hi = (uint32_t)(a.sig >> 32);
                 uint32_t b_lo = (uint32_t)b.sig, b_hi = (uint32_t)(b.sig >> 32);
                 uint32_t lo, hi;
@@ -7058,7 +7058,7 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 }
                 r.sig = (uint64_t)lo | ((uint64_t)hi << 32);
                 fr_write(m, f1, r);
-                return MERCED_OK;
+                return IA64_OK;
             }
             }
             return mhalt(m, "unimpl F-unit major %u x6=0x%02X", major, x6);
@@ -7067,16 +7067,16 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         unsigned q = (unsigned)bits(raw, 36, 1);
         /* F6 frcpa (q=0) and F7 frsqrta (q=1): the approximation goes to f1,
          * a valid-approximation flag to p2. */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         unsigned p2 = (unsigned)bits(raw, 27, 6);
-        MercedFpReg a = fr_read(m, f2), b = fr_read(m, f3), res;
+        Ia64FpReg a = fr_read(m, f2), b = fr_read(m, f3), res;
         if (a.nat || b.nat) {
-            MercedFpReg nat = {0, 0, 0, 1};
+            Ia64FpReg nat = {0, 0, 0, 1};
             fr_write(m, f1, nat);
             pr_write(m, p2, 0);
-            return MERCED_OK;
+            return IA64_OK;
         }
-        MercedStatus fst;
+        Ia64Status fst;
         if (q) {
             /* the square root of a negative number (including -inf) is invalid */
             unsigned flt = fp_fault_operands(&b, NULL, false);
@@ -7091,10 +7091,10 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 flt |= FPF_Z;
             if (fp_fault_check(m, raw, flt, &fst)) return fst;
         }
-        bool valid = q ? merced_fp_frsqrta(b, &res) : merced_fp_frcpa(a, b, &res);
+        bool valid = q ? ia64_fp_frsqrta(b, &res) : ia64_fp_frcpa(a, b, &res);
         fr_write(m, f1, res);
         pr_write(m, p2, valid);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (major >= 8 && major <= 0xD)               /* F1 fma family */
@@ -7104,11 +7104,11 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         unsigned xbit = (unsigned)bits(raw, 36, 1);
         unsigned x2 = (unsigned)bits(raw, 34, 2);
         if (xbit) {                                 /* xma.l/.h/.hu */
-            if (!qp) return MERCED_OK;
+            if (!qp) return IA64_OK;
             uint64_t a = fr_read(m, f3).sig;
             uint64_t b = fr_read(m, f4).sig;
             uint64_t c = fr_read(m, f2).sig;
-            MercedFpReg r = {0, 0x1003E, 0, 0};
+            Ia64FpReg r = {0, 0x1003E, 0, 0};
             if (x2 == 0) {                          /* xma.l */
                 r.sig = a * b + c;
             } else {
@@ -7128,7 +7128,7 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                 hi += (sum < lo);
                 r.sig = hi;
             }
-            if (merced_dbg()) {
+            if (ia64_dbg()) {
                 static uint64_t n;
                 n++;
                 fprintf(stderr, "XMA #%" PRIu64 " x2=%u f1=%u a=%016" PRIX64
@@ -7137,33 +7137,33 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
                         n, x2, f1, a, b, c, r.sig, m->ip);
             }
             fr_write(m, f1, r);
-            return MERCED_OK;
+            return IA64_OK;
         }
         (void)x2;
-        if (!qp) return MERCED_OK;                  /* F3 fselect f1 = f3, f4, f2 */
-        MercedFpReg a3 = fr_read(m, f3), a4 = fr_read(m, f4), a2 = fr_read(m, f2);
-        MercedFpReg r = {0, 0x1003E, 0, (uint8_t)(a3.nat | a4.nat | a2.nat)};
+        if (!qp) return IA64_OK;                  /* F3 fselect f1 = f3, f4, f2 */
+        Ia64FpReg a3 = fr_read(m, f3), a4 = fr_read(m, f4), a2 = fr_read(m, f2);
+        Ia64FpReg r = {0, 0x1003E, 0, (uint8_t)(a3.nat | a4.nat | a2.nat)};
         /* The mask is f2: where it has a 1 the bit comes from f3. */
         r.sig = (a3.sig & a2.sig) | (a4.sig & ~a2.sig);
         fr_write(m, f1, r);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (major == 4) {                               /* F4 fcmp */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         unsigned rb = (unsigned)bits(raw, 36, 1);
         unsigned ra = (unsigned)bits(raw, 33, 1);
         unsigned ta = (unsigned)bits(raw, 12, 1);
         unsigned p1 = (unsigned)bits(raw, 6, 6);
         unsigned p2 = (unsigned)bits(raw, 27, 6);
-        MercedFpReg fa = fr_read(m, f2), fb = fr_read(m, f3);
+        Ia64FpReg fa = fr_read(m, f2), fb = fr_read(m, f3);
         /* eq, lt and le are signalling relations: a quiet NaN raises V too;
          * unord is quiet. */
-        MercedStatus fst;
+        Ia64Status fst;
         if (fp_fault_check(m, raw,
                            fp_fault_operands(&fa, &fb, ((ra << 1) | rb) != 3), &fst))
             return fst;
-        int cmp = merced_fp_compare(fa, fb);
+        int cmp = ia64_fp_compare(fa, fb);
         int res;
         switch ((ra << 1) | rb) {
         case 0: res = cmp == 0; break;
@@ -7172,16 +7172,16 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
         default: res = cmp == 2; break;                 /* unord */
         }
         set_preds(m, p1, p2, qp, res, ta ? 1 : 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (major == 5) {                               /* F5 fclass */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         unsigned p1 = (unsigned)bits(raw, 6, 6);
         unsigned p2 = (unsigned)bits(raw, 27, 6);
         unsigned ta = (unsigned)bits(raw, 12, 1);
         uint64_t fclass = (bits(raw, 20, 7) << 2) | bits(raw, 33, 2);
-        MercedFpReg a = fr_read(m, f2);
+        Ia64FpReg a = fr_read(m, f2);
         int res = 0;
         /* The class mask: 0x100 NaTVal, 0x080 quiet NaN, 0x040 signalling
          * NaN, 0x001 positive, 0x002 negative, 0x004 zero, 0x008 unnormal
@@ -7200,7 +7200,7 @@ static MercedStatus exec_f(Merced *m, uint64_t raw, int qp) {
             res = sign_ok && type_ok;
         }
         set_preds(m, p1, p2, qp, res, ta ? 1 : 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     return mhalt(m, "unimpl F-unit major 0x%X", major);
@@ -7243,10 +7243,10 @@ static const bool bundle_stop_after[32][3] = {
 };
 
 
-static bool ia32_operand_addresses(Merced *m, uint64_t va, unsigned size,
+static bool ia32_operand_addresses(Ia64Cpu *m, uint64_t va, unsigned size,
                                     bool ifetch, uint64_t access,
                                     uint64_t pa[8], bool *contiguous) {
-    MercedStatus st;
+    Ia64Status st;
     if (!size || size > 8) return false;
     if (!va_translate(m, va, ifetch, false, access, &pa[0], &st))
         return false;
@@ -7264,11 +7264,11 @@ static bool ia32_operand_addresses(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
-/* The JIT's host TLB serves IA-32 data references too (merced_jit.c). */
-static uint8_t *mj_ia32_host(Merced *m, uint64_t va, unsigned size, bool write,
+/* The JIT's host TLB serves IA-32 data references too (ia64_jit.c). */
+static uint8_t *mj_ia32_host(Ia64Cpu *m, uint64_t va, unsigned size, bool write,
                              uint64_t *pa);
-static void mj_ia32_fill(Merced *m, uint64_t va, unsigned size, bool write);
-static const uint8_t *mj_fetch_host(Merced *m, uint64_t pa);
+static void mj_ia32_fill(Ia64Cpu *m, uint64_t va, unsigned size, bool write);
+static const uint8_t *mj_fetch_host(Ia64Cpu *m, uint64_t pa);
 
 /* Fixed-size host accesses: a memcpy() of a variable size is a byte loop. */
 static inline uint64_t host_load(const uint8_t *p, unsigned size) {
@@ -7290,7 +7290,7 @@ static inline void host_store(uint8_t *p, uint64_t v, unsigned size) {
     }
 }
 
-static bool ia32_read_access(Merced *m, uint64_t va, unsigned size,
+static bool ia32_read_access(Ia64Cpu *m, uint64_t va, unsigned size,
                               bool ifetch, uint64_t access, uint64_t *value) {
     uint64_t pa[8];
     bool contiguous;
@@ -7316,45 +7316,45 @@ static bool ia32_read_access(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
-bool merced_ia32_read(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_read(Ia64Cpu *m, uint64_t va, unsigned size,
                       bool ifetch, uint64_t *value) {
     return ia32_read_access(m, va, size, ifetch, ifetch ? ISR_X : ISR_R, value);
 }
 
 /* An instruction fetch's translation, then plain physical fetches: the IA-32
- * decoder translates each page once per instruction (merced_ia32.c fetch()). */
+ * decoder translates each page once per instruction (ia64_ia32.c fetch()). */
 /* Where a data access to va goes now (PSR.dt, the TLBs, the VHPT), probed
  * the way the debug helpers do: a miss is reported, never delivered. */
-bool merced_probe_data_pa(Merced *m, uint64_t va, uint64_t *pa) {
-    MercedStatus st;
+bool ia64_probe_data_pa(Ia64Cpu *m, uint64_t va, uint64_t *pa) {
+    Ia64Status st;
     return va_translate(m, va, false, true, 0, pa, &st);
 }
 
-bool merced_ia32_fetch_pa(Merced *m, uint64_t va, uint64_t *pa) {
-    MercedStatus st;
+bool ia64_ia32_fetch_pa(Ia64Cpu *m, uint64_t va, uint64_t *pa) {
+    Ia64Status st;
     return va_translate(m, va, true, false, ISR_X, pa, &st);
 }
 
-uint64_t merced_ia32_fetch_phys(Merced *m, uint64_t pa, unsigned size) {
+uint64_t ia64_ia32_fetch_phys(Ia64Cpu *m, uint64_t pa, unsigned size) {
     return phys_fetch(m, pa, size);
 }
 
-const uint8_t *merced_ia32_fetch_host(Merced *m, uint64_t pa) {
+const uint8_t *ia64_ia32_fetch_host(Ia64Cpu *m, uint64_t pa) {
     return mj_fetch_host(m, pa);
 }
 
-bool merced_ia32_read_for_write(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_read_for_write(Ia64Cpu *m, uint64_t va, unsigned size,
                                 uint64_t *value) {
     return ia32_read_access(m, va, size, false, ISR_R | ISR_W, value);
 }
 
-bool merced_ia32_probe_write(Merced *m, uint64_t va, unsigned size) {
+bool ia64_ia32_probe_write(Ia64Cpu *m, uint64_t va, unsigned size) {
     uint64_t pa[8];
     bool contiguous;
     return ia32_operand_addresses(m, va, size, false, ISR_W, pa, &contiguous);
 }
 
-bool merced_ia32_write(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_write(Ia64Cpu *m, uint64_t va, unsigned size,
                        uint64_t value) {
     uint64_t pa[8];
     bool contiguous;
@@ -7375,7 +7375,7 @@ bool merced_ia32_write(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
-static bool ia32_read_modify_write(Merced *m, uint64_t va, unsigned size,
+static bool ia32_read_modify_write(Ia64Cpu *m, uint64_t va, unsigned size,
                                     uint64_t acc, uint64_t src, uint64_t *dest,
                                     bool compare) {
     uint64_t pa[8];
@@ -7403,12 +7403,12 @@ static bool ia32_read_modify_write(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
-bool merced_ia32_cmpxchg(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_cmpxchg(Ia64Cpu *m, uint64_t va, unsigned size,
                          uint64_t acc, uint64_t src, uint64_t *dest) {
     return ia32_read_modify_write(m, va, size, acc, src, dest, true);
 }
 
-bool merced_ia32_xadd(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_xadd(Ia64Cpu *m, uint64_t va, unsigned size,
                       uint32_t src, uint32_t *dest) {
     uint64_t old;
     if (!ia32_read_modify_write(m, va, size, 0, src, &old, false)) return false;
@@ -7416,28 +7416,28 @@ bool merced_ia32_xadd(Merced *m, uint64_t va, unsigned size,
     return true;
 }
 
-bool merced_ia32_read_operand(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_read_operand(Ia64Cpu *m, uint64_t va, unsigned size,
                               uint32_t *value) {
     uint64_t result;
-    if (!merced_ia32_read(m, va, size, false, &result)) return false;
+    if (!ia64_ia32_read(m, va, size, false, &result)) return false;
     *value = (uint32_t)result;
     return true;
 }
 
-bool merced_ia32_write_operand(Merced *m, uint64_t va, unsigned size,
+bool ia64_ia32_write_operand(Ia64Cpu *m, uint64_t va, unsigned size,
                                uint32_t value) {
-    return merced_ia32_write(m, va, size, value);
+    return ia64_ia32_write(m, va, size, value);
 }
 
-MercedStatus merced_ia32_disabled_transition(Merced *m) {
+Ia64Status ia64_ia32_disabled_transition(Ia64Cpu *m) {
     return deliver_fault(m, VEC_GENERAL, 0x40, 0, false);
 }
 
-MercedStatus merced_ia32_disabled_fp(Merced *m) {
+Ia64Status ia64_ia32_disabled_fp(Ia64Cpu *m) {
     return deliver_fault(m, VEC_DISABLED_FP, 1, 0, false);
 }
 
-MercedStatus merced_ia32_fp_exception(Merced *m, unsigned vector) {
+Ia64Status ia64_ia32_fp_exception(Ia64Cpu *m, unsigned vector) {
     /* #NM (7) and delayed x87 #MF (16) use the IA-32 Exception vector.
      * Itanium delivers #MF regardless of CFLG.CR0.ne; there is no IRQ13
      * fallback. FCR/FSR and the saved numeric pointers remain untouched. */
@@ -7447,14 +7447,14 @@ MercedStatus merced_ia32_fp_exception(Merced *m, unsigned vector) {
 /* An IA-32 fault (#DE 0, #BR 5, #GP 13, #XM 19 ...) to the IA_32_Exception
  * vector: IIP stays at the faulting instruction, ISR{23:16} is the IA-32
  * vector and ISR{15:0} the error code (Ski's ia32ExceptionFault). */
-MercedStatus merced_ia32_exception(Merced *m, unsigned vector,
+Ia64Status ia64_ia32_exception(Ia64Cpu *m, unsigned vector,
                                    uint16_t error_code) {
     return deliver_fault(m, 0x6900,
                          ((uint64_t)(vector & 0xFF) << 16) | error_code, 0,
                          false);
 }
 
-MercedStatus merced_ia32_instruction_intercept(Merced *m, uint64_t iim,
+Ia64Status ia64_ia32_instruction_intercept(Ia64Cpu *m, uint64_t iim,
                                                 uint16_t code) {
     /* IA-32 system instructions and invalid opcodes are intercepted into
      * the native IVT. ISR.vector zero identifies an instruction intercept;
@@ -7465,7 +7465,7 @@ MercedStatus merced_ia32_instruction_intercept(Merced *m, uint64_t iim,
 
 /* Software interrupts are traps: IIP is the next instruction. INT n is an
  * IA_32_Interrupt (IVA+0x6B00); INT 3 is an IA_32_Exception (0x6900). */
-MercedStatus merced_ia32_software_interrupt(Merced *m, unsigned vector,
+Ia64Status ia64_ia32_software_interrupt(Ia64Cpu *m, unsigned vector,
                                             bool int_n) {
     return deliver_fault(m, int_n ? 0x6B00 : 0x6900,
                          (uint64_t)(vector & 0xFF) << 16, 0, false);
@@ -7473,7 +7473,7 @@ MercedStatus merced_ia32_software_interrupt(Merced *m, unsigned vector,
 
 /* IA_32_Intercept(SystemFlag), a trap after CLI (0), STI (1) or POPF (2)
  * changed EFLAG.if with CFLG.ii set; IIM holds the previous EFLAG. */
-MercedStatus merced_ia32_sysflag_trap(Merced *m, unsigned kind,
+Ia64Status ia64_ia32_sysflag_trap(Ia64Cpu *m, unsigned kind,
                                       uint64_t old_eflag) {
     m->cr[CR_IIM] = old_eflag;
     return deliver_fault(m, VEC_IA32_INTERCEPT,
@@ -7481,16 +7481,16 @@ MercedStatus merced_ia32_sysflag_trap(Merced *m, unsigned kind,
                          false);
 }
 
-uint64_t merced_ia32_gr_read(Merced *m, unsigned reg) {
+uint64_t ia64_ia32_gr_read(Ia64Cpu *m, unsigned reg) {
     return gr_read(m, reg, NULL);
 }
 
-void merced_ia32_gr_write(Merced *m, unsigned reg, uint64_t value) {
+void ia64_ia32_gr_write(Ia64Cpu *m, unsigned reg, uint64_t value) {
     gr_write(m, reg, value, 0);
 }
 
 /* nop.m / nop.i / nop.f / nop.b and their hint/brp siblings: the encodings
- * whose exec_* handler returns MERCED_OK straight away, with no effect,
+ * whose exec_* handler returns IA64_OK straight away, with no effect,
  * whatever the predicate.  Compilers pad most bundles with them (close to
  * half of all slots in firmware), so they skip the decoders entirely. */
 static inline bool slot_is_nop(char unit, uint64_t raw) {
@@ -7513,7 +7513,7 @@ static inline bool slot_is_nop(char unit, uint64_t raw) {
  * only encodings it executes exactly as the generic handler fn would
  * (the same operand reads, NaT rules, faults and state updates in the same
  * order); everything else stays FOP_GENERIC. */
-static void tb_decode_op(MercedTbEntry *tb, unsigned i, char u, uint64_t raw) {
+static void tb_decode_op(Ia64TbEntry *tb, unsigned i, char u, uint64_t raw) {
     unsigned major = (unsigned)bits(raw, 37, 4);
     tb->op[i] = FOP_GENERIC;
     tb->a1[i] = (uint8_t)bits(raw, 6, 7);
@@ -7633,11 +7633,11 @@ static void tb_decode_op(MercedTbEntry *tb, unsigned i, char u, uint64_t raw) {
 }
 
 /* Fill a TB entry's decoded fields from its bundle bits.  slow_slot0 marks
- * the bundle-only half of each slot-0 special case in merced_step() (the
+ * the bundle-only half of each slot-0 special case in ia64_step() (the
  * RAM-clear, empty-cloop and dead-loop idioms, and reserved templates), so
- * merced_run_fast() can leave exactly those to merced_step() (a reserved
+ * ia64_run_fast() can leave exactly those to ia64_step() (a reserved
  * template from any slot). */
-static void tb_decode(MercedTbEntry *tb) {
+static void tb_decode(Ia64TbEntry *tb) {
     const char *units = bundle_units[tb->tmpl];
     const uint64_t *sl = tb->slots;
     tb->slow_slot0 = 0;
@@ -7692,14 +7692,14 @@ static void tb_decode(MercedTbEntry *tb) {
 
 /* Whether the cache-array model sees instruction fetches: it observes every
  * access, or it is following I-cache fills. */
-static inline bool fetch_observed(const Merced *m) {
+static inline bool fetch_observed(const Ia64Cpu *m) {
     return m->cache.observe || m->cache.ic_track;
 }
 
 /* Whether a bundle must be fetched afresh rather than from the bundle caches
  * on entry at slot 0: while the model sees fetches (a hit there would not
  * reach it), and once it stops, a bundle it served (memory's differs). */
-static inline bool fetch_uncached(const Merced *m) {
+static inline bool fetch_uncached(const Ia64Cpu *m) {
     return fetch_observed(m) || m->cache.served;
 }
 
@@ -7711,12 +7711,12 @@ typedef enum { FETCH_MEMORY, FETCH_SERVED, FETCH_MCA } ModelFetch;
  * code a store left there.  *lo and *hi are memory's bundle on entry and the
  * model's on FETCH_SERVED; FETCH_MCA means an array error was delivered as a
  * machine check. */
-static ModelFetch model_fetch(Merced *m, uint64_t bundle_va, uint64_t pa,
+static ModelFetch model_fetch(Ia64Cpu *m, uint64_t bundle_va, uint64_t pa,
                               uint64_t *lo, uint64_t *hi) {
     merced_cache_tick(m);               /* fill windows close on time too */
     bool wb = (bundle_va >> 63) == 0;
     if (m->psr & PSR_IT) {
-        const MercedTlbEntry *e = itlb_entry(m, bundle_va);
+        const Ia64TlbEntry *e = itlb_entry(m, bundle_va);
         wb = !e || ((e->pte >> PTE_MA_SHIFT) & 7) == 0;
     }
     const MercedIcResult icr = merced_icache_fetch(m, model_pa(m, pa), wb, lo, hi);
@@ -7748,7 +7748,7 @@ static bool slot_is_branch(uint64_t raw) {
  * with PSR.ss, in that priority order.  A trap reports where execution
  * resumes, so IP moves on to the next instruction first; ISR.ei names the
  * instruction that completed.  Returns true when a trap was delivered. */
-static bool post_slot_trap(Merced *m, char unit, uint64_t raw, unsigned slot,
+static bool post_slot_trap(Ia64Cpu *m, char unit, uint64_t raw, unsigned slot,
                            uint64_t psr_before, uint64_t bundle_va,
                            unsigned slot_stop_after) {
     bool branch = unit == 'B' && m->taken && slot_is_branch(raw);
@@ -7826,7 +7826,7 @@ static unsigned fp_banks_used(char unit, uint64_t raw) {
 
 /* ISR.code of a Disabled Floating-point Register fault the instruction takes
  * under the current PSR.dfl/dfh, or 0. */
-static unsigned fp_disabled_code(const Merced *m, char unit, uint64_t raw) {
+static unsigned fp_disabled_code(const Ia64Cpu *m, char unit, uint64_t raw) {
     unsigned banks = fp_banks_used(unit, raw), code = 0;
     if ((banks & 1u) && (m->psr & PSR_DFL)) code |= 1u;
     if ((banks & 2u) && (m->psr & PSR_DFH)) code |= 2u;
@@ -7842,7 +7842,7 @@ static inline bool slot_is_rfi(char unit, uint64_t raw) {
            (bits(raw, 27, 6) == 0x08 || bits(raw, 27, 6) == 0x09);
 }
 
-/* The end of a slot, shared by merced_step() and fast_slot() (so by the
+/* The end of a slot, shared by ia64_step() and fast_slot() (so by the
  * JIT too): the unimplemented-instruction diagnostic, a pending cache-array
  * MCA, then the retirement accounting (instruction count, PMU, ITC, the
  * last good bundle, PSR one-shot bits), the single-step/taken-branch/lower-
@@ -7850,13 +7850,13 @@ static inline bool slot_is_rfi(char unit, uint64_t raw) {
  * execution returned; *redirected is set when a branch, fault or trap moved
  * IP elsewhere. */
 static inline __attribute__((always_inline))
-MercedStatus slot_retire(Merced *m, MercedStatus st, char unit, uint64_t raw,
+Ia64Status slot_retire(Ia64Cpu *m, Ia64Status st, char unit, uint64_t raw,
                          unsigned slot, unsigned tmpl, int qp, bool is_nop,
                          uint64_t faults_before, uint64_t psr_before,
                          uint64_t bundle_va, bool *redirected) {
-    if (st != MERCED_OK) {
+    if (st != IA64_OK) {
         /* enrich unimpl diagnostics with raw bits */
-        if (st == MERCED_HALT_UNIMPL) {
+        if (st == IA64_HALT_UNIMPL) {
             size_t len = strlen(m->halt_msg);
             snprintf(m->halt_msg + len, sizeof(m->halt_msg) - len,
                      " [%c-slot %u tmpl %s raw=0x%011" PRIX64 "]",
@@ -7888,7 +7888,7 @@ MercedStatus slot_retire(Merced *m, MercedStatus st, char unit, uint64_t raw,
         m->group_start = 1;
         m->taken = 0;
         *redirected = true;
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (m->taken) {
@@ -7898,7 +7898,7 @@ MercedStatus slot_retire(Merced *m, MercedStatus st, char unit, uint64_t raw,
         m->group_start = 1;
         m->taken = 0;
         *redirected = true;
-        return MERCED_OK;                     /* branch/fault redirected IP */
+        return IA64_OK;                     /* branch/fault redirected IP */
     }
     m->group_start = m->slot_stop_after;
 
@@ -7907,12 +7907,12 @@ MercedStatus slot_retire(Merced *m, MercedStatus st, char unit, uint64_t raw,
         m->ip = bundle_va + 16;
     else
         m->ip = bundle_va | (slot + 1);
-    return MERCED_OK;
+    return IA64_OK;
 }
 
-MercedStatus merced_step(Merced *m) {
+Ia64Status ia64_step(Ia64Cpu *m) {
     if (m->translation_cache)
-        ((MercedTranslationCache *)m->translation_cache)->cur_tb = NULL;
+        ((Ia64TranslationCache *)m->translation_cache)->cur_tb = NULL;
     if (trace_hi) {
         static uint64_t prev_ip;
         static unsigned traced;
@@ -7952,12 +7952,12 @@ MercedStatus merced_step(Merced *m) {
                 fprintf(stderr, "merced:    r%-2u=%016" PRIX64 "%s", r,
                         gr_read(m, r, NULL), (r % 4 == 3) ? "\n" : "  ");
             if (watch_ip_hits[w] == 1) {
-                unsigned avail = m->call_history_next < MERCED_CALL_HISTORY
-                               ? m->call_history_next : MERCED_CALL_HISTORY;
+                unsigned avail = m->call_history_next < IA64_CALL_HISTORY
+                               ? m->call_history_next : IA64_CALL_HISTORY;
                 unsigned first = m->call_history_next -
                                  (avail < 64 ? avail : 64);
                 for (unsigned i = first; i < m->call_history_next; i++) {
-                    unsigned h = i % MERCED_CALL_HISTORY;
+                    unsigned h = i % IA64_CALL_HISTORY;
                     fprintf(stderr, "merced:    C %s %016" PRIX64
                             ".%u -> %016" PRIX64 "\n",
                             m->call_history[h].is_return ? "ret " : "call",
@@ -7995,12 +7995,12 @@ MercedStatus merced_step(Merced *m) {
     if (m->group_start && pmi_deliverable(m)) {
         deliver_pmi(m);
         m->ninsts++;
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     if (m->psr & PSR_IS) {
         /* IA-32 instructions are interruption points too.  This check must
-         * precede the dispatch to merced_ia32_step(): otherwise a pending
+         * precede the dispatch to ia64_ia32_step(): otherwise a pending
          * PIT/ExtINT remains invisible for the entire IA-32 run and is first
          * recognized only after an instruction intercept has already moved
          * execution into the native IVT.  The SDV BIOS then saves a native
@@ -8016,16 +8016,16 @@ MercedStatus merced_step(Merced *m) {
                        (m->ar[24] & (UINT64_C(1) << 9));
         if (!ami_ivt_handoff && ia32_if && (m->psr & PSR_I) &&
             (m->psr & PSR_IC) && ext_highest_unmasked(m) >= 0) {
-            MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+            Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
         }
         if (!ami_ivt_handoff && ia32_if && timer_deliverable(m)) {
-            MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+            Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
         }
-        MercedStatus ia32_status = merced_ia32_step(m);
+        Ia64Status ia32_status = ia64_ia32_step(m);
         if (!m->external_itc)
             itc_advance(m, m->slot_cycles);
         return ia32_status;
@@ -8092,7 +8092,7 @@ MercedStatus merced_step(Merced *m) {
             m->ip = m->br[0];
             m->taken = 1;
             m->ninsts++;
-            return MERCED_OK;
+            return IA64_OK;
         }
     }
 
@@ -8101,7 +8101,7 @@ MercedStatus merced_step(Merced *m) {
      * "interruption points", and instruction groups - the run of slots
      * between stop bits - are atomic with respect to asynchronous
      * interruptions, since real out-of-order-capable hardware has no
-     * well-defined partial-completion state mid-group). merced_step() is
+     * well-defined partial-completion state mid-group). ia64_step() is
      * called once per SLOT, not once per bundle or group, so without this
      * check an external/timer interrupt could be recognized between two
      * slots of the same unstoppped group. Ordinary sequential code tolerates
@@ -8115,7 +8115,7 @@ MercedStatus merced_step(Merced *m) {
     if (!ami_ivt_handoff && m->group_start &&
         (m->psr & PSR_I) && (m->psr & PSR_IC) &&
         ext_highest_unmasked(m) >= 0) {
-        MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+        Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
         m->ninsts++;
         return ist;
     }
@@ -8126,7 +8126,7 @@ MercedStatus merced_step(Merced *m) {
      * this naturally can't re-fire until firmware explicitly re-enables
      * interrupts or acks the timer through a cr.ivr read. */
     if (!ami_ivt_handoff && m->group_start && timer_deliverable(m)) {
-        MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+        Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
         m->ninsts++;
         return ist;
     }
@@ -8134,7 +8134,7 @@ MercedStatus merced_step(Merced *m) {
     uint64_t bundle_va = m->ip & ~0xFull;
     unsigned slot = (unsigned)(m->ip & 0xF);
     uint64_t pa;
-    MercedStatus st;
+    Ia64Status st;
 
     if (slot > 2) return mhalt(m, "bad IP slot %u", slot);
     if (__builtin_expect((m->psr & PSR_DB) != 0, 0) &&
@@ -8148,10 +8148,10 @@ MercedStatus merced_step(Merced *m) {
     uint64_t lo, hi;
     unsigned tmpl;
     uint64_t slots[3];
-    MercedTranslationCache *tc = translation_cache_on
+    Ia64TranslationCache *tc = translation_cache_on
                                ? m->translation_cache : NULL;
-    MercedTranslationCache *edtc = m->translation_cache;
-    MercedTbEntry *tb = tc ? &tc->entry[tb_index(bundle_va)] : NULL;
+    Ia64TranslationCache *edtc = m->translation_cache;
+    Ia64TbEntry *tb = tc ? &tc->entry[tb_index(bundle_va)] : NULL;
     /* Slots 1/2 normally reuse the bundle just consumed by slot 0.  Test
      * this compact CPU-local cache before hashing into the much larger TB
      * table; it keeps the common two-of-three accesses in L1. */
@@ -8198,7 +8198,7 @@ MercedStatus merced_step(Merced *m) {
          * entering the general translation/fault/debug path once per
          * bundle (or after each serialization point). */
         if (!(m->psr & PSR_IT)) {
-            pa = bundle_va & MERCED_PHYS_MASK;
+            pa = bundle_va & IA64_PHYS_MASK;
             edtc->fetch_ed = false;
         } else if (!va_translate(m, bundle_va, true, false, ISR_X, &pa, &st)) {
             return st;   /* ITLB miss delivered (or halt) */
@@ -8219,7 +8219,7 @@ MercedStatus merced_step(Merced *m) {
                 if (mf == FETCH_MCA) {
                     m->ninsts++;
                     m->group_start = 1;
-                    return MERCED_OK;
+                    return IA64_OK;
                 }
                 served = mf == FETCH_SERVED;
             }
@@ -8313,7 +8313,7 @@ MercedStatus merced_step(Merced *m) {
             if (!m->external_itc)
                 itc_advance(m, iterations * 3 * m->slot_cycles);
             m->ip = bundle_va + 16;
-            return MERCED_OK;
+            return IA64_OK;
         }
     }
 
@@ -8339,7 +8339,7 @@ MercedStatus merced_step(Merced *m) {
             if (!m->external_itc)
                 itc_advance(m, executed * m->slot_cycles);
             m->ip = bundle_va + 16;
-            return MERCED_OK;
+            return IA64_OK;
         }
     }
 
@@ -8355,7 +8355,7 @@ MercedStatus merced_step(Merced *m) {
             snprintf(m->halt_msg, sizeof(m->halt_msg),
                      "firmware dead loop at 0x%016" PRIX64, bundle_va);
             m->halt_ip = m->ip;
-            return MERCED_HALT_DEADLOOP;
+            return IA64_HALT_DEADLOOP;
         }
     }
 
@@ -8389,8 +8389,8 @@ MercedStatus merced_step(Merced *m) {
 
     if (trace_history_on &&
         (!capture_hi || (bundle_va >= capture_lo && bundle_va < capture_hi))) {
-        unsigned hist = m->trace_history_next % MERCED_TRACE_HISTORY;
-        unsigned hist_ext = m->trace_history_next % MERCED_TRACE_EXT_HISTORY;
+        unsigned hist = m->trace_history_next % IA64_TRACE_HISTORY;
+        unsigned hist_ext = m->trace_history_next % IA64_TRACE_EXT_HISTORY;
         m->trace_history_next++;
         m->trace_history[hist].ip = bundle_va | slot;
         m->trace_history[hist].raw = raw;
@@ -8444,7 +8444,7 @@ MercedStatus merced_step(Merced *m) {
     if (fp_off) {
         st = deliver_fault(m, VEC_DISABLED_FP, fp_off, 0, false);
     } else if (slot_is_nop(unit, raw)) {
-        st = MERCED_OK;
+        st = IA64_OK;
     } else {
         switch (unit) {
         case 'M': st = exec_m(m, raw, qp); break;
@@ -8465,12 +8465,12 @@ MercedStatus merced_step(Merced *m) {
                        faults_before, psr_before, bundle_va, &redirected);
 }
 
-/* Stop the current merced_run_fast() after the slot now executing - for
+/* Stop the current ia64_run_fast() after the slot now executing - for
  * platform events (a reset request from a bus write) that the caller must
- * handle before the next instruction, as it would between merced_step()
+ * handle before the next instruction, as it would between ia64_step()
  * calls. */
-void merced_request_exit(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+void ia64_request_exit(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (tc) tc->exit_request = true;
 }
 
@@ -8478,19 +8478,19 @@ void merced_request_exit(Merced *m) {
  * answered inline when data translation is off or the soft TLB hits and
  * none of va_translate()'s watches can fire; anything else goes to
  * va_translate() itself. */
-static inline bool fast_dtranslate(Merced *m, uint64_t va, uint64_t access,
-                                   uint64_t *pa, MercedStatus *st) {
+static inline bool fast_dtranslate(Ia64Cpu *m, uint64_t va, uint64_t access,
+                                   uint64_t *pa, Ia64Status *st) {
     if (!(mmfault_armed && mmfault_hi) &&
         !(va >= watch_va_base && va < watch_va_end) &&
         !m->cache.observe) {            /* the cache-array model needs va_translate() */
         if (!(m->psr & PSR_DT)) {
-            *st = MERCED_OK;
-            *pa = va & MERCED_PHYS_MASK;
+            *st = IA64_OK;
+            *pa = va & IA64_PHYS_MASK;
             return true;
         }
         if (xlate_cacheable(m, va) &&
             xlate_lookup(m, va, xlate_kind(m, false, access), pa)) {
-            *st = MERCED_OK;
+            *st = IA64_OK;
             return true;
         }
     }
@@ -8501,20 +8501,20 @@ static inline bool fast_dtranslate(Merced *m, uint64_t va, uint64_t access,
  * handler's own path for that encoding, minus the decoding.  Operand reads
  * the generic code makes and then ignores are left out, which is exact
  * because gr_read() has no side effect while fast_step() runs (its one
- * debug print, R29_DEBUG, keeps merced_run_fast() off fast_step()). */
-static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
+ * debug print, R29_DEBUG, keeps ia64_run_fast() off fast_step()). */
+static inline Ia64Status fast_op(Ia64Cpu *m, const Ia64TbEntry *tb,
                                    unsigned s, int qp) {
     unsigned r1 = tb->a1[s], r2 = tb->a2[s], r3 = tb->a3[s];
     unsigned x = tb->x[s];
     int64_t imm = tb->imm[s];
     uint8_t n2, n3;
     uint64_t a, b, res, pa;
-    MercedStatus st;
+    Ia64Status st;
 
     switch (tb->op[s]) {
     case FOP_ADD: case FOP_SUB: case FOP_AND: case FOP_ANDCM:
     case FOP_OR: case FOP_XOR: case FOP_SHLADD:
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         b = gr_read_inl(m, r3, &n3);
         a = gr_read_inl(m, r2, &n2);
         switch (tb->op[s]) {
@@ -8527,11 +8527,11 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         default:        res = (a << imm) + b; break;
         }
         gr_write_inl(m, r1, res, n2 | n3);
-        return MERCED_OK;
+        return IA64_OK;
 
     case FOP_ADDI: case FOP_SUBI: case FOP_ANDI: case FOP_ANDCMI:
     case FOP_ORI: case FOP_XORI:
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         b = gr_read_inl(m, r3, &n3);
         switch (tb->op[s]) {
         case FOP_ADDI:   res = (uint64_t)imm + b; break;
@@ -8542,7 +8542,7 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         default:         res = (uint64_t)imm ^ b; break;
         }
         gr_write_inl(m, r1, res, n3);
-        return MERCED_OK;
+        return IA64_OK;
 
     case FOP_CMP: {
         /* r1/r2 hold p1/p2; imm the immediate or the r2 register */
@@ -8571,14 +8571,14 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         if (nat && qp) {
             pr_write(m, r1, 0);
             pr_write(m, r2, 0);
-            return MERCED_OK;
+            return IA64_OK;
         }
         set_preds(m, r1, r2, qp, rel, (x & CMPF_UNC) ? 1 : 0);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case FOP_LD: {
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t va = gr_read_inl(m, r3, &n3);
         uint64_t reg_inc = 0;
         uint8_t reg_inc_nat = 0;
@@ -8601,12 +8601,12 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
             else
                 gr_write_inl(m, r3, base + reg_inc, n3 | reg_inc_nat);
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case FOP_ST: {
         /* r1 is the postincrement register, r2 the value */
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         uint64_t va = gr_read_inl(m, r3, &n3);
         uint64_t reg_inc = 0;
         uint8_t reg_inc_nat = 0;
@@ -8626,28 +8626,28 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
             gr_write_inl(m, r3, va + (uint64_t)imm, n3);
         else if (x & LDST_INC_REG)
             gr_write_inl(m, r3, va + reg_inc, n3 | reg_inc_nat);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case FOP_SETF_SIG: {
-        if (!qp) return MERCED_OK;
-        MercedFpReg f = {0, 0, 0, 0};
+        if (!qp) return IA64_OK;
+        Ia64FpReg f = {0, 0, 0, 0};
         f.sig = gr_read_inl(m, r2, &n2);
         f.exp = 0x1003E;
         f.nat = n2;
         fr_write(m, r1, f);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case FOP_GETF_SIG: {
-        if (!qp) return MERCED_OK;
-        MercedFpReg f = fr_read(m, r2);
+        if (!qp) return IA64_OK;
+        Ia64FpReg f = fr_read(m, r2);
         gr_write_inl(m, r1, f.sig, f.nat);
-        return MERCED_OK;
+        return IA64_OK;
     }
 
     case FOP_EXT:
-        if (!qp) return MERCED_OK;
+        if (!qp) return IA64_OK;
         a = gr_read_inl(m, r3, &n3);
         switch (x) {
         case 0x10: a = (uint8_t)a; break;
@@ -8658,14 +8658,14 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
         default:   a = (uint64_t)(int64_t)(int32_t)a; break;
         }
         gr_write_inl(m, r1, a, n3);
-        return MERCED_OK;
+        return IA64_OK;
 
     case FOP_BR_COND:
         if (qp) {
             m->ip = (m->ip & ~UINT64_C(0xF)) + (uint64_t)imm;
             m->taken = 1;
         }
-        return MERCED_OK;
+        return IA64_OK;
 
     case FOP_BR_CLOOP:
         /* exec_b()'s br.cloop doesn't consult qp either */
@@ -8674,18 +8674,18 @@ static inline MercedStatus fast_op(Merced *m, const MercedTbEntry *tb,
             m->ip = (m->ip & ~UINT64_C(0xF)) + (uint64_t)imm;
             m->taken = 1;
         }
-        return MERCED_OK;
+        return IA64_OK;
     }
     return tb->fn[s](m, tb->slots[s], qp);
 }
 
-/* One decoded slot executed as merced_step() executes it, once fetch and
+/* One decoded slot executed as ia64_step() executes it, once fetch and
  * interruption recognition are done: dispatch, the deferred faults and
  * traps, and the end-of-slot accounting.  m->ip is the slot's IP.  Shared by
- * fast_step() and the JIT (merced_jit.c), so the two cannot drift apart;
+ * fast_step() and the JIT (ia64_jit.c), so the two cannot drift apart;
  * *redirected reports a taken branch, fault or trap. */
 static inline __attribute__((always_inline))
-MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
+Ia64Status fast_slot(Ia64Cpu *m, const Ia64TbEntry *tb, unsigned slot,
                        uint64_t bundle_va, bool *redirected) {
     unsigned kind = tb->kind[slot];
     m->slot_stop_after = tb->stop[slot];
@@ -8694,7 +8694,7 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
     uint64_t faults_before = m->nfaults;
     uint64_t psr_before = m->psr;
 
-    MercedStatus st;
+    Ia64Status st;
     unsigned fp_off = (qp && kind == SLOT_EXEC &&
                        __builtin_expect((m->psr & (PSR_DFL | PSR_DFH)) != 0, 0))
                     ? fp_disabled_code(m, bundle_units[tb->tmpl][slot],
@@ -8705,7 +8705,7 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
         st = tb->op[slot] == FOP_GENERIC ?
              tb->fn[slot](m, tb->slots[slot], qp) : fast_op(m, tb, slot, qp);
     else if (kind == SLOT_NOP)
-        st = MERCED_OK;
+        st = IA64_OK;
     else
         st = exec_x(m, tb->slots[2], tb->slots[1], qp);
     if (__builtin_expect(oof_write_pending, 0)) {
@@ -8718,30 +8718,30 @@ MercedStatus fast_slot(Merced *m, const MercedTbEntry *tb, unsigned slot,
                        faults_before, psr_before, bundle_va, redirected);
 }
 
-/* The common case of merced_step(), many slots per call.  It handles a slot
- * itself only when none of merced_step()'s special cases can apply (debug
+/* The common case of ia64_step(), many slots per call.  It handles a slot
+ * itself only when none of ia64_step()'s special cases can apply (debug
  * hooks, IA-32, the firmware entry-point shims, an undecoded or reserved
  * bundle, the slot-0 loop idioms); otherwise it hands that slot to
- * merced_step() before touching any state.  What it does do - interrupt
+ * ia64_step() before touching any state.  What it does do - interrupt
  * recognition, the fetch-cache bookkeeping, dispatch and the end-of-slot
- * accounting - is merced_step()'s code in the same order, so the two run
+ * accounting - is ia64_step()'s code in the same order, so the two run
  * the guest identically. */
-static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
+static inline Ia64Status fast_step(Ia64Cpu *m, Ia64TranslationCache *tc) {
     uint64_t ip = m->ip;
     if ((m->psr & PSR_IS) || debug_active(m) ||
         (ip & UINT64_C(0x1FFFFFFFFFFFFFF0)) == UINT64_C(0x00000000FFF05000))
-        return merced_step(m);
+        return ia64_step(m);
     uint64_t bundle_va = ip & ~0xFull;
     unsigned slot = (unsigned)(ip & 0xF);
-    if (slot > 2) return merced_step(m);
+    if (slot > 2) return ia64_step(m);
     bool from_bundle_cache = m->bundle_cache_valid &&
                              m->bundle_cache_translation_valid &&
                              m->bundle_cache_va == bundle_va;
-    /* Every fetch the cache-array model sees goes through merced_step(). */
+    /* Every fetch the cache-array model sees goes through ia64_step(). */
     if (__builtin_expect(fetch_uncached(m), 0) &&
         (slot == 0 || !from_bundle_cache))
-        return merced_step(m);
-    MercedTbEntry *tb;
+        return ia64_step(m);
+    Ia64TbEntry *tb;
     if (from_bundle_cache) {
         tb = tc->cur_tb;            /* checked on an earlier slot? */
         if (!tb || tb->va != bundle_va) {
@@ -8750,7 +8750,7 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
             tb = &tc->entry[tb_index(bundle_va)];
             if (!(tb->valid && tb->va == bundle_va &&
                   tb->lo == m->bundle_cache_lo && tb->hi == m->bundle_cache_hi))
-                return merced_step(m);
+                return ia64_step(m);
             tc->cur_tb = tb;
         }
     } else {
@@ -8758,11 +8758,11 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
         if (!(tb->valid && tb->va == bundle_va &&
               tb->translation_generation == tc_tgen(m, tc, bundle_va) &&
               tb->code_generation == tc->page_generation[tb_page_index(tb->pa)]))
-            return merced_step(m);
+            return ia64_step(m);
     }
-    if (tb->reserved || (slot == 0 && tb->slow_slot0)) return merced_step(m);
+    if (tb->reserved || (slot == 0 && tb->slow_slot0)) return ia64_step(m);
 
-    /* -- from here on, merced_step()'s own sequence -- */
+    /* -- from here on, ia64_step()'s own sequence -- */
     /* Nothing can be delivered unless a PMI, an external interrupt or the
      * timer is pending, so the checks below (and the firmware-handoff test
      * that gates them) are skipped on the common slot. */
@@ -8773,16 +8773,16 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
         if (pmi_deliverable(m)) {
             deliver_pmi(m);
             m->ninsts++;
-            return MERCED_OK;
+            return IA64_OK;
         }
         if (!ami_ivt_handoff && (m->psr & PSR_I) && (m->psr & PSR_IC) &&
             ext_highest_unmasked(m) >= 0) {
-            MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+            Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
         }
         if (!ami_ivt_handoff && timer_deliverable(m)) {
-            MercedStatus ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
+            Ia64Status ist = deliver_fault(m, VEC_EXTINT, 0, 0, false);
             m->ninsts++;
             return ist;
         }
@@ -8807,8 +8807,8 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
     return fast_slot(m, tb, slot, bundle_va, &redirected);
 }
 
-#define MERCED_JIT_INCLUDED
-#include "jit/merced_jit.c"
+#define IA64_JIT_INCLUDED
+#include "jit/ia64_jit.c"
 
 /* ---- Idle detection --------------------------------------------------------
  * A loop that writes no memory and comes back to the same architectural
@@ -8816,13 +8816,13 @@ static inline MercedStatus fast_step(Merced *m, MercedTranslationCache *tc) {
  * time on to the next timer deadline (see the i2000 run loop).  Memory
  * writes are counted per translated block; anything not run as translated
  * code counts as a change. */
-uint64_t merced_idle_dirty(Merced *m) {
-    MercedTranslationCache *tc = m->translation_cache;
+uint64_t ia64_idle_dirty(Ia64Cpu *m) {
+    Ia64TranslationCache *tc = m->translation_cache;
     if (!tc || !tc->jit || !tc->jit->enabled) return m->ninsts;
     return tc->jit->dirty;
 }
 
-uint64_t merced_state_hash(Merced *m) {
+uint64_t ia64_state_hash(Ia64Cpu *m) {
     uint64_t h = UINT64_C(0xcbf29ce484222325);
 #define MIX(v) (h = (h ^ (uint64_t)(v)) * UINT64_C(0x100000001b3))
     MIX(m->ip); MIX(m->psr); MIX(m->cfm); MIX(m->pr);
@@ -8831,7 +8831,7 @@ uint64_t merced_state_hash(Merced *m) {
         MIX(gr_read(m, r, &nat));
         MIX(nat);
     }
-    for (unsigned b = 0; b < MERCED_N_BR; b++) MIX(m->br[b]);
+    for (unsigned b = 0; b < IA64_N_BR; b++) MIX(m->br[b]);
     static const unsigned ars[] = { AR_RSC, AR_BSPSTORE, AR_RNAT, AR_CCV, AR_UNAT,
                                     AR_FPSR, AR_PFS, AR_LC, AR_EC };
     for (unsigned i = 0; i < sizeof ars / sizeof ars[0]; i++) MIX(m->ar[ars[i]]);
@@ -8845,13 +8845,13 @@ uint64_t merced_state_hash(Merced *m) {
  * active - or through translated code, with -accel jit.  In addition to the
  * masked stop address, an optional range lets the platform observe an EFI
  * application handoff before its first slot. */
-MercedStatus merced_run_fast_range(Merced *m, unsigned max_slots,
+Ia64Status ia64_run_fast_range(Ia64Cpu *m, unsigned max_slots,
                                    unsigned *executed, uint64_t stop_mask,
                                    uint64_t stop_value, uint64_t stop_lo,
                                    uint64_t stop_hi) {
-    MercedTranslationCache *tc = translation_cache_on ? m->translation_cache : NULL;
+    Ia64TranslationCache *tc = translation_cache_on ? m->translation_cache : NULL;
     unsigned n = 0;
-    MercedStatus st = MERCED_OK;
+    Ia64Status st = IA64_OK;
     bool fast = tc && !debug_hooks_on && !trace_hi && !watch_ip_count &&
                 !heartbeat_on;
     if (fast && tc->jit && tc->jit->enabled && !m->trace_n)
@@ -8862,9 +8862,9 @@ MercedStatus merced_run_fast_range(Merced *m, unsigned max_slots,
         if (fast && !m->trace_n)
             st = fast_step(m, tc);
         else
-            st = merced_step(m);
+            st = ia64_step(m);
         n++;
-        if (st != MERCED_OK || (tc && tc->exit_request) ||
+        if (st != IA64_OK || (tc && tc->exit_request) ||
             (stop_mask && (m->ip & stop_mask) == stop_value) ||
             (m->ip >= stop_lo && m->ip < stop_hi))
             break;
@@ -8874,30 +8874,30 @@ MercedStatus merced_run_fast_range(Merced *m, unsigned max_slots,
     return st;
 }
 
-MercedStatus merced_run_fast(Merced *m, unsigned max_slots, unsigned *executed,
+Ia64Status ia64_run_fast(Ia64Cpu *m, unsigned max_slots, unsigned *executed,
                              uint64_t stop_mask, uint64_t stop_value) {
-    return merced_run_fast_range(m, max_slots, executed, stop_mask, stop_value,
+    return ia64_run_fast_range(m, max_slots, executed, stop_mask, stop_value,
                                  0, 0);
 }
 
 /* ── Debug dump ──────────────────────────────────────────────────────────── */
 
-void merced_dump_trace(const Merced *m, unsigned count, FILE *out) {
-    unsigned available = m->trace_history_next < MERCED_TRACE_HISTORY
-                       ? m->trace_history_next : MERCED_TRACE_HISTORY;
+void ia64_dump_trace(const Ia64Cpu *m, unsigned count, FILE *out) {
+    unsigned available = m->trace_history_next < IA64_TRACE_HISTORY
+                       ? m->trace_history_next : IA64_TRACE_HISTORY;
     if (count > available) count = available;
     unsigned first = m->trace_history_next - count;
     for (unsigned i = first; i < m->trace_history_next; i++) {
-        unsigned h = i % MERCED_TRACE_HISTORY;
+        unsigned h = i % IA64_TRACE_HISTORY;
         /* The register-value fields only exist for the most recent
-         * MERCED_TRACE_EXT_HISTORY entries (see merced.h) - older entries
+         * IA64_TRACE_EXT_HISTORY entries (see ia64.h) - older entries
          * in a deep dump print "." placeholders for them instead. */
         bool has_ext = trace_regs_on &&
-                       m->trace_history_next - i <= MERCED_TRACE_EXT_HISTORY;
+                       m->trace_history_next - i <= IA64_TRACE_EXT_HISTORY;
         char s2[24], s3[24], r8[24], r25[24], r32[24], r33[24], r34[24],
              r35[24], r36[24];
         if (has_ext) {
-            unsigned he = i % MERCED_TRACE_EXT_HISTORY;
+            unsigned he = i % IA64_TRACE_EXT_HISTORY;
             snprintf(s2, sizeof(s2), "%016" PRIX64, m->trace_history_ext[he].src2);
             snprintf(s3, sizeof(s3), "%016" PRIX64, m->trace_history_ext[he].src3);
             snprintf(r8, sizeof(r8), "%016" PRIX64, m->trace_history_ext[he].r8);
@@ -8930,13 +8930,13 @@ void merced_dump_trace(const Merced *m, unsigned count, FILE *out) {
     }
 }
 
-void merced_dump_calls(const Merced *m, unsigned count, FILE *out) {
-    unsigned available = m->call_history_next < MERCED_CALL_HISTORY
-                       ? m->call_history_next : MERCED_CALL_HISTORY;
+void ia64_dump_calls(const Ia64Cpu *m, unsigned count, FILE *out) {
+    unsigned available = m->call_history_next < IA64_CALL_HISTORY
+                       ? m->call_history_next : IA64_CALL_HISTORY;
     if (count > available) count = available;
     unsigned first = m->call_history_next - count;
     for (unsigned i = first; i < m->call_history_next; i++) {
-        unsigned h = i % MERCED_CALL_HISTORY;
+        unsigned h = i % IA64_CALL_HISTORY;
         fprintf(out, "C %s %016" PRIX64 ".%u -> %016" PRIX64 "\n",
                 m->call_history[h].is_return ? "ret " : "call",
                 (uint64_t)(m->call_history[h].from & ~(uint64_t)0xF),
@@ -8945,7 +8945,7 @@ void merced_dump_calls(const Merced *m, unsigned count, FILE *out) {
     }
 }
 
-void merced_dump_state(const Merced *m, char *buf, size_t len) {
+void ia64_dump_state(const Ia64Cpu *m, char *buf, size_t len) {
     size_t o = 0;
     #define P(...) do { if (o < len) o += (size_t)snprintf(buf + o, len - o, __VA_ARGS__); } while (0)
     P("IP  %016" PRIX64 "  slot %u   ninsts %" PRIu64 "  faults %" PRIu64 "\n",
@@ -8964,15 +8964,15 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
     for (unsigned r = 0; r < 32; r += 4) {
         P("r%-3u %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "\n",
           r,
-          merced_gr(m, r), merced_gr(m, r + 1),
-          merced_gr(m, r + 2), merced_gr(m, r + 3));
+          ia64_gr(m, r), ia64_gr(m, r + 1),
+          ia64_gr(m, r + 2), ia64_gr(m, r + 3));
     }
     unsigned sof = CFM_SOF(m->cfm);
     for (unsigned r = 32; r < 32 + sof && r < 128; r += 4) {
         P("r%-3u %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "\n",
           r,
-          merced_gr(m, r), merced_gr(m, r + 1),
-          merced_gr(m, r + 2), merced_gr(m, r + 3));
+          ia64_gr(m, r), ia64_gr(m, r + 1),
+          ia64_gr(m, r + 2), ia64_gr(m, r + 3));
     }
     P("b0  %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "\n",
       m->br[0], m->br[1], m->br[2], m->br[3]);
@@ -9016,14 +9016,14 @@ void merced_dump_state(const Merced *m, char *buf, size_t len) {
       m->rr[0], m->rr[1], m->rr[2], m->rr[3]);
     P("    %016" PRIX64 " %016" PRIX64 " %016" PRIX64 " %016" PRIX64 "\n",
       m->rr[4], m->rr[5], m->rr[6], m->rr[7]);
-    for (unsigned i = 0; i < MERCED_N_DTR; i++) {
+    for (unsigned i = 0; i < IA64_N_DTR; i++) {
         if (m->dtr[i].valid)
             P("dtr[%u] rid=%06X va=%016" PRIX64 "-%016" PRIX64
               " pa=%016" PRIX64 " ps=%u\n", i, m->dtr[i].rid,
               m->dtr[i].va_start, m->dtr[i].va_end,
               m->dtr[i].pfn_base, m->dtr[i].ps);
     }
-    for (unsigned i = 0; i < MERCED_N_ITR; i++) {
+    for (unsigned i = 0; i < IA64_N_ITR; i++) {
         if (m->itr[i].valid)
             P("itr[%u] rid=%06X va=%016" PRIX64 "-%016" PRIX64
               " pa=%016" PRIX64 " ps=%u\n", i, m->itr[i].rid,

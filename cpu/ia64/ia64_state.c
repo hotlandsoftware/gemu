@@ -1,37 +1,37 @@
-/* Save-state registration for the Merced core: see merced_state.h. */
-#include "merced_state.h"
-#include "merced.h"
+/* Save-state registration for the Merced core: see ia64_state.h. */
+#include "ia64_state.h"
+#include "ia64.h"
 #include "gemu/dev/state.h"
 #include <stddef.h>
 
-/* The anonymous element types of struct Merced's arrays of structs. */
-typedef __typeof__(((Merced *)0)->alat[0])             MercedAlatEntry;
+/* The anonymous element types of struct Ia64Cpu's arrays of structs. */
+typedef __typeof__(((Ia64Cpu *)0)->alat[0])             Ia64AlatEntry;
 
 
 static const GemuStateField fp_fields[] = {
-    GEMU_STATE_FIELD(MercedFpReg, sig),
-    GEMU_STATE_FIELD(MercedFpReg, exp),
-    GEMU_STATE_FIELD(MercedFpReg, sign),
-    GEMU_STATE_FIELD(MercedFpReg, nat),
+    GEMU_STATE_FIELD(Ia64FpReg, sig),
+    GEMU_STATE_FIELD(Ia64FpReg, exp),
+    GEMU_STATE_FIELD(Ia64FpReg, sign),
+    GEMU_STATE_FIELD(Ia64FpReg, nat),
 };
 
 static const GemuStateField tlb_fields[] = {
-    GEMU_STATE_FIELD(MercedTlbEntry, va_start),
-    GEMU_STATE_FIELD(MercedTlbEntry, va_end),
-    GEMU_STATE_FIELD(MercedTlbEntry, pfn_base),
-    GEMU_STATE_FIELD(MercedTlbEntry, rid),
-    GEMU_STATE_FIELD(MercedTlbEntry, ps),
-    GEMU_STATE_FIELD(MercedTlbEntry, valid),
-    GEMU_STATE_FIELD(MercedTlbEntry, pending_purge),
-    GEMU_STATE_FIELD(MercedTlbEntry, itir),
-    GEMU_STATE_FIELD(MercedTlbEntry, pte),
+    GEMU_STATE_FIELD(Ia64TlbEntry, va_start),
+    GEMU_STATE_FIELD(Ia64TlbEntry, va_end),
+    GEMU_STATE_FIELD(Ia64TlbEntry, pfn_base),
+    GEMU_STATE_FIELD(Ia64TlbEntry, rid),
+    GEMU_STATE_FIELD(Ia64TlbEntry, ps),
+    GEMU_STATE_FIELD(Ia64TlbEntry, valid),
+    GEMU_STATE_FIELD(Ia64TlbEntry, pending_purge),
+    GEMU_STATE_FIELD(Ia64TlbEntry, itir),
+    GEMU_STATE_FIELD(Ia64TlbEntry, pte),
 };
 
 static const GemuStateField alat_fields[] = {
-    GEMU_STATE_FIELD(MercedAlatEntry, phys_addr),
-    GEMU_STATE_FIELD(MercedAlatEntry, size),
-    GEMU_STATE_FIELD(MercedAlatEntry, reg),
-    GEMU_STATE_FIELD(MercedAlatEntry, valid),
+    GEMU_STATE_FIELD(Ia64AlatEntry, phys_addr),
+    GEMU_STATE_FIELD(Ia64AlatEntry, size),
+    GEMU_STATE_FIELD(Ia64AlatEntry, reg),
+    GEMU_STATE_FIELD(Ia64AlatEntry, valid),
 };
 
 static const GemuStateField l1d_fields[] = {
@@ -88,11 +88,11 @@ static const GemuStateField l2_fields[] = {
     gemu_state_add_table(d, (name), &(arr)[0][0], sizeof (arr)[0][0], \
                          sizeof (arr) / sizeof (arr)[0][0], (fields), NFIELDS(fields))
 
-bool merced_state_add(GemuDevice *d, Merced *m) {
+bool ia64_state_add(GemuDevice *d, Ia64Cpu *m) {
     /*
-     * Not registered (everything else in struct Merced and MercedCache is):
+     * Not registered (everything else in struct Ia64Cpu and MercedCache is):
      *   bus                 host pointers and function pointers (the
-     *                       machine's wiring, set up by merced_create())
+     *                       machine's wiring, set up by ia64_create())
      *   msr_polls           debug history, not machine state (MSR poll
      *                       report counters)
      *   trace_n             debug history, not machine state (stderr trace
@@ -105,7 +105,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
      *                       configuration (-cpu ...,family= etc.): cpuid[]
      *                       holds what they produced and is saved
      *   translation_cache   host pointer: the decoded/JIT code cache, dropped
-     *                       with merced_flush_translation_cache() after a load
+     *                       with ia64_flush_translation_cache() after a load
      */
     bool ok = true;
 #define M(f)  (ok &= GEMU_STATE_MEMBER(d, NULL, m, f))
@@ -145,7 +145,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
     ok &= GEMU_STATE_TABLE(d, "dtr", m->dtr, tlb_fields);
     ok &= GEMU_STATE_TABLE(d, "itc", m->itc, tlb_fields);
     ok &= GEMU_STATE_TABLE(d, "dtc", m->dtc, tlb_fields);
-    merced_tlb_changed(m);              /* the TC index is derived */
+    ia64_tlb_changed(m);              /* the TC index is derived */
     M(itc_next);
     M(dtc_next);
     M(itr_hint);
@@ -163,7 +163,7 @@ bool merced_state_add(GemuDevice *d, Merced *m) {
     M(bundle_cache_slots);
     ok &= GEMU_STATE_TABLE(d, "alat", m->alat, alat_fields);
     M(alat_valid_mask);
-    merced_alat_changed(m);             /* alat_lines, alat_fp_mask are derived */
+    ia64_alat_changed(m);             /* alat_lines, alat_fp_mask are derived */
     M(timer_pending);
     M(external_pending);
     M(ext_pending_count);

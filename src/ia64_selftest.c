@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "merced.h"
+#include "ia64.h"
 
 /* Cases address the whole 64-bit physical space - some deliberately test
  * memory above 4 GiB - so back it sparsely: 4 KiB pages allocated on first
@@ -81,7 +81,7 @@ static void selftest_write(void *ud, uint64_t addr, uint64_t val,
     }
 }
 
-static void emit_state(const Merced *m, const char *stop_reason) {
+static void emit_state(const Ia64Cpu *m, const char *stop_reason) {
     printf("IA64TEST stop=%s ip=%" PRIX64 " psr=%" PRIX64 " cfm=%" PRIX64
            " pr=%" PRIX64 " nfaults=%" PRIu64 " ninsts=%" PRIu64 "\n",
            stop_reason, m->ip, m->psr, m->cfm, m->pr, m->nfaults, m->ninsts);
@@ -94,7 +94,7 @@ static void emit_state(const Merced *m, const char *stop_reason) {
            m->cr[17] /*ISR*/, m->cr[24] /*IIM*/, m->cr[21] /*ITIR*/,
            m->cr[25] /*IHA*/, m->cr[2] /*IVA*/);
     for (unsigned r = 0; r < 128; r++)
-        printf("IA64TEST r%u=%" PRIX64 "\n", r, merced_gr(m, r));
+        printf("IA64TEST r%u=%" PRIX64 "\n", r, ia64_gr(m, r));
     for (unsigned f = 0; f < 32; f++)
         printf("IA64TEST f%u sign=%u exp=%X sig=%" PRIX64 "\n", f,
                m->fr[f].sign, m->fr[f].exp, m->fr[f].sig);
@@ -106,8 +106,8 @@ static void emit_state(const Merced *m, const char *stop_reason) {
      * instead of expressing the expected entry as a register value.  Keep
      * this compatible with QEMU's `info registers` spelling.
      */
-    for (unsigned i = 0; i < MERCED_N_TC; i++) {
-        const MercedTlbEntry *e = &m->dtc[i];
+    for (unsigned i = 0; i < IA64_N_TC; i++) {
+        const Ia64TlbEntry *e = &m->dtc[i];
         if (!e->valid)
             continue;
         unsigned ar = (unsigned)((e->pte >> 9) & 7);
@@ -158,16 +158,16 @@ int ia64_selftest_main(const char *path) {
     }
     fclose(f);
 
-    MercedBus bus = { .ud = &bus_state, .ram_size = UINT64_C(0x40000000),
+    Ia64Bus bus = { .ud = &bus_state, .ram_size = UINT64_C(0x40000000),
                       .read = selftest_read,
                       .write = selftest_write };
-    Merced *m = merced_create(&bus);
+    Ia64Cpu *m = ia64_create(&bus);
     if (!m)
         return 1;
-    /* merced_reset() leaves the core at the architected reset vector in
+    /* ia64_reset() leaves the core at the architected reset vector in
      * physical mode; the cases want to start at their own entry instead. */
     m->ip = entry;
-    /* merced_reset() also sets cfm.sof=96 ("whole stacked file addressable")
+    /* ia64_reset() also sets cfm.sof=96 ("whole stacked file addressable")
      * as a deliberate, non-architectural convenience so real firmware can
      * touch r32+ before its first alloc. The conformance suite is written
      * against true architectural reset state (cfm=0: no stacked registers
@@ -184,9 +184,9 @@ int ia64_selftest_main(const char *path) {
             reason = "terminal";
             break;
         }
-        MercedStatus st = merced_step(m);
-        if (st != MERCED_OK) {
-            reason = (st == MERCED_HALT_UNIMPL) ? "unimpl" : "halt";
+        Ia64Status st = ia64_step(m);
+        if (st != IA64_OK) {
+            reason = (st == IA64_HALT_UNIMPL) ? "unimpl" : "halt";
             break;
         }
     }
@@ -199,7 +199,7 @@ int ia64_selftest_main(const char *path) {
         printf("IA64TEST halt msg=%s at=%" PRIX64 "\n", m->halt_msg,
                m->halt_ip);
     emit_state(m, reason);
-    merced_destroy(m);
+    ia64_destroy(m);
     for (size_t i = 0; i < SELFTEST_PAGE_SLOTS; i++)
         free(bus_state.pages[i].data);
     return 0;

@@ -1,4 +1,4 @@
-#include "merced_fp.h"
+#include "ia64_fp.h"
 
 #include <string.h>
 
@@ -110,23 +110,23 @@ static bool acc_any_below(const Acc *a, int n) {
     return false;
 }
 
-static bool fr_is_nan(const MercedFpReg *f) {
+static bool fr_is_nan(const Ia64FpReg *f) {
     return f->exp == FP_EXP_MAX && (f->sig << 1) != 0;
 }
-static bool fr_is_inf(const MercedFpReg *f) {
+static bool fr_is_inf(const Ia64FpReg *f) {
     return f->exp == FP_EXP_MAX && f->sig == (UINT64_C(1) << 63);
 }
-static bool fr_is_zero(const MercedFpReg *f) {
+static bool fr_is_zero(const Ia64FpReg *f) {
     return f->exp == 0 && f->sig == 0;
 }
 
-static MercedFpReg fp_qnan(void) {
-    MercedFpReg f = { UINT64_C(0xC000000000000000), FP_EXP_MAX, 0, 0 };
+static Ia64FpReg fp_qnan(void) {
+    Ia64FpReg f = { UINT64_C(0xC000000000000000), FP_EXP_MAX, 0, 0 };
     return f;
 }
 
-static MercedFpReg fp_inf(bool sign) {
-    MercedFpReg f = { UINT64_C(1) << 63, FP_EXP_MAX, (uint8_t)sign, 0 };
+static Ia64FpReg fp_inf(bool sign) {
+    Ia64FpReg f = { UINT64_C(1) << 63, FP_EXP_MAX, (uint8_t)sign, 0 };
     return f;
 }
 
@@ -172,7 +172,7 @@ static bool round_precision(uint64_t *sig, int64_t *exp, unsigned bits,
  * the register exponents 0xFFFF +/- (2^(E-1) - 1); 17 bits is the register
  * format itself.  Returns true when the result became infinity or zero. */
 static bool apply_range(int64_t exp, bool sign, unsigned exp_bits,
-                        MercedFpReg *out, unsigned *status) {
+                        Ia64FpReg *out, unsigned *status) {
     int64_t emax = (int64_t)FP_EXP_MAX - 1, emin = 0;
     if (exp_bits < 17) {
         int64_t span = ((int64_t)1 << (exp_bits - 1)) - 1;
@@ -182,13 +182,13 @@ static bool apply_range(int64_t exp, bool sign, unsigned exp_bits,
     /* Overflow and underflow do not imply inexact: with the trap enabled a
      * scaled result is delivered, exact whenever the significand fitted. */
     if (exp > emax) {
-        *status |= MERCED_FP_O;
+        *status |= IA64_FP_O;
         *out = fp_inf(sign);
         return true;
     }
     if (exp < emin) {
-        *status |= MERCED_FP_U;
-        MercedFpReg z = { 0, 0, (uint8_t)sign, 0 };
+        *status |= IA64_FP_U;
+        Ia64FpReg z = { 0, 0, (uint8_t)sign, 0 };
         *out = z;
         return true;
     }
@@ -214,8 +214,8 @@ static int u128_msb(unsigned __int128 x) {                      /* x != 0 */
 /* (+/-)a*b (+/-)d exactly, when d's scale is within [-127, +191] of the
  * product's: the significand (64 bits at the top), round and sticky bits and
  * register exponent.  False on exact cancellation. */
-static bool sum_exact256(const MercedFpReg *a, const MercedFpReg *b,
-                         const MercedFpReg *d, bool dzero, bool psign,
+static bool sum_exact256(const Ia64FpReg *a, const Ia64FpReg *b,
+                         const Ia64FpReg *d, bool dzero, bool psign,
                          bool dsign, int64_t ep, int64_t ea, bool *rsign,
                          uint64_t *sig, bool *round_bit, bool *sticky,
                          int64_t *exp) {
@@ -269,7 +269,7 @@ static bool sum_exact256(const MercedFpReg *a, const MercedFpReg *b,
     return true;
 }
 
-MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
+Ia64FpReg ia64_fp_fma(Ia64FpReg a, Ia64FpReg b, Ia64FpReg d,
                           bool neg_prod, bool neg_add, unsigned prec,
                           unsigned exp_bits, unsigned rc, unsigned *status) {
     *status = 0;
@@ -294,21 +294,21 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
     bool dzero = d.sig == 0;
     if (pzero && dzero) {
         /* Both zero: negative only when both addends are. */
-        MercedFpReg z = { 0, 0, (uint8_t)(psign && dsign), 0 };
+        Ia64FpReg z = { 0, 0, (uint8_t)(psign && dsign), 0 };
         return z;
     }
     if (pzero) {
         /* The result is the addend, still rounded to the destination
          * precision and still subject to its exponent range. */
-        MercedFpReg r = d;
+        Ia64FpReg r = d;
         r.sign = (uint8_t)dsign;
         int64_t e = (int64_t)r.exp;
         bool lost = false;
         if (round_precision(&r.sig, &e, prec, rc, r.sign, &lost))
-            *status |= MERCED_FP_FPA;
+            *status |= IA64_FP_FPA;
         if (lost)
-            *status |= MERCED_FP_I;
-        MercedFpReg out;
+            *status |= IA64_FP_I;
+        Ia64FpReg out;
         if (apply_range(e, r.sign, exp_bits, &out, status))
             return out;
         r.exp = (uint32_t)e;
@@ -326,7 +326,7 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
     if (dzero || (ea - ep <= 191 && ep - ea <= 127)) {
         if (!sum_exact256(&a, &b, &d, dzero, psign, dsign, ep, ea, &rsign,
                           &sig, &round_bit, &sticky_bits, &exp)) {
-            MercedFpReg z = { 0, 0, 0, 0 };     /* exact cancellation: +0 */
+            Ia64FpReg z = { 0, 0, 0, 0 };     /* exact cancellation: +0 */
             return z;
         }
     } else {
@@ -373,7 +373,7 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
         }
         int m = acc_msb(&acc);
         if (m < 0) {
-            MercedFpReg z = { 0, 0, 0, 0 };     /* exact cancellation: +0 */
+            Ia64FpReg z = { 0, 0, 0, 0 };     /* exact cancellation: +0 */
             return z;
         }
         /* The 64 significand bits ending at the msb, with round and sticky. */
@@ -413,17 +413,17 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
         inexact = true;
 
     *status = 0;
-    if (inexact)    *status |= MERCED_FP_I;
-    if (rounded_up) *status |= MERCED_FP_FPA;
+    if (inexact)    *status |= IA64_FP_I;
+    if (rounded_up) *status |= IA64_FP_FPA;
 
-    MercedFpReg out;
+    Ia64FpReg out;
     if (apply_range(exp, rsign, exp_bits, &out, status))
         return out;
-    MercedFpReg r = { sig, (uint32_t)exp, (uint8_t)rsign, 0 };
+    Ia64FpReg r = { sig, (uint32_t)exp, (uint8_t)rsign, 0 };
     return r;
 }
 
-/* merced_fp_fma() for the shape nearly every multiply-add has: 64-bit
+/* ia64_fp_fma() for the shape nearly every multiply-add has: 64-bit
  * precision, the 17-bit exponent range, round to nearest, finite
  * operands.  The product is normalized to 128 bits and
  * the smaller operand shifted against the larger in that window.  Bits
@@ -431,20 +431,20 @@ MercedFpReg merced_fp_fma(MercedFpReg a, MercedFpReg b, MercedFpReg d,
  * only make the result sticky - and, for a difference, borrow one unit,
  * except when a single bit is shifted out and the difference can cancel
  * into it.  False, with nothing computed, for anything else (then
- * merced_fp_fma() gives the result, including overflow and underflow). */
-MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
-                                const MercedFpReg *d, bool neg_prod,
+ * ia64_fp_fma() gives the result, including overflow and underflow). */
+Ia64FpReg ia64_fp_fma_rne64(const Ia64FpReg *a, const Ia64FpReg *b,
+                                const Ia64FpReg *d, bool neg_prod,
                                 bool neg_add, unsigned *status) {
-    const MercedFpReg none = {0, 0, 0, 0};
+    const Ia64FpReg none = {0, 0, 0, 0};
     if (a->exp >= FP_EXP_MAX || b->exp >= FP_EXP_MAX || d->exp >= FP_EXP_MAX)
-        return *status = MERCED_FP_RNE64_NONE, none;
+        return *status = IA64_FP_RNE64_NONE, none;
     bool dzero = d->sig == 0;       /* a pseudo-zero adds as zero too */
     bool psign = (a->sign ^ b->sign) ^ neg_prod;
     bool dsign = d->sign ^ neg_add;
     if (!a->sig || !b->sig) {
         /* a zero product: the addend, which fits; or zero, negative only
          * when both addends are */
-        MercedFpReg r = { 0, 0, (uint8_t)(psign && dsign), 0 };
+        Ia64FpReg r = { 0, 0, (uint8_t)(psign && dsign), 0 };
         if (!dzero) {
             r = *d;
             r.sign = (uint8_t)dsign;
@@ -480,7 +480,7 @@ MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
         bool ysign;
         if (sh >= 0) {
             if (sh > 64)
-                return *status = MERCED_FP_RNE64_NONE, none;
+                return *status = IA64_FP_RNE64_NONE, none;
             xh = ph; xl = pl;
             /* dsig << 64 >> sh, exact */
             if (sh == 0)       { yh = dsig; yl = 0; }
@@ -490,7 +490,7 @@ MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
         } else {
             unsigned k = (unsigned)-sh;
             if (k > 127)
-                return *status = MERCED_FP_RNE64_NONE, none;
+                return *status = IA64_FP_RNE64_NONE, none;
             xh = dsig; xl = 0;
             /* p >> k, noting the bits shifted out */
             if (k < 64) {
@@ -528,7 +528,7 @@ MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
                 rsign = ysign;
             } else if (lost && sh == -1) {
                 /* one bit shifted out: the difference may cancel into it */
-                return *status = MERCED_FP_RNE64_NONE, none;
+                return *status = IA64_FP_RNE64_NONE, none;
             }
             /* x - y, and one unit more when y lost bits (x > y then, and
              * x - y > 2^126) */
@@ -540,7 +540,7 @@ MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
                     wh--;
             }
             if (!(wh | wl)) {                   /* exact cancellation: +0 */
-                MercedFpReg z = { 0, 0, 0, 0 };
+                Ia64FpReg z = { 0, 0, 0, 0 };
                 *status = 0;
                 return z;
             }
@@ -574,9 +574,9 @@ MercedFpReg merced_fp_fma_rne64(const MercedFpReg *a, const MercedFpReg *b,
         e++;
     }
     if (e < 0 || e > (int64_t)FP_EXP_MAX - 1)
-        return *status = MERCED_FP_RNE64_NONE, none;
-    MercedFpReg r = { sig, (uint32_t)e, (uint8_t)rsign, 0 };
-    *status = (round_bit || sticky ? MERCED_FP_I : 0u) | (up ? MERCED_FP_FPA : 0u);
+        return *status = IA64_FP_RNE64_NONE, none;
+    Ia64FpReg r = { sig, (uint32_t)e, (uint8_t)rsign, 0 };
+    *status = (round_bit || sticky ? IA64_FP_I : 0u) | (up ? IA64_FP_FPA : 0u);
     return r;
 }
 
@@ -654,13 +654,13 @@ static const uint16_t recip_sqrt_table[256] = {
     0x1be, 0x1bb, 0x1b8, 0x1b5, 0x1b2, 0x1af, 0x1ac, 0x1aa,
 };
 
-static const MercedFpReg fp_qnan_indef = {
+static const Ia64FpReg fp_qnan_indef = {
     UINT64_C(0xC000000000000000), FP_EXP_MAX, 1, 0
 };
 
 /* Shift the significand up so its top bit is bit 63, adjusting the exponent.
  * False for a true zero. */
-static bool fp_normalize(MercedFpReg *f) {
+static bool fp_normalize(Ia64FpReg *f) {
     if (f->sig == 0)
         return false;
     while (!(f->sig >> 63)) {
@@ -671,7 +671,7 @@ static bool fp_normalize(MercedFpReg *f) {
     return true;
 }
 
-bool merced_fp_frcpa(MercedFpReg num, MercedFpReg den, MercedFpReg *out) {
+bool ia64_fp_frcpa(Ia64FpReg num, Ia64FpReg den, Ia64FpReg *out) {
     if (fr_is_nan(&num)) {
         *out = num;
         out->sig |= UINT64_C(1) << 62;
@@ -690,24 +690,24 @@ bool merced_fp_frcpa(MercedFpReg num, MercedFpReg den, MercedFpReg *out) {
     if ((nz && dz) || (ni && di)) { *out = fp_qnan_indef; return false; }
     if (ni) { *out = fp_inf(sign); return false; }        /* inf / finite */
     if (di || nz) {                                       /* x / inf, 0 / x */
-        MercedFpReg z = { 0, 0, (uint8_t)sign, 0 };
+        Ia64FpReg z = { 0, 0, (uint8_t)sign, 0 };
         *out = z;
         return false;
     }
     if (dz) { *out = fp_inf(sign); return false; }        /* finite / 0 */
 
     /* fp_ieee_recip(den), vol. 3, frcpa. */
-    MercedFpReg d = den;
+    Ia64FpReg d = den;
     (void)fp_normalize(&d);
     unsigned idx = (unsigned)((d.sig >> 55) & 0xFFu);
     int64_t exp = (int64_t)FP_EXP_MAX - 2 - (int64_t)d.exp;
-    MercedFpReg r = { (UINT64_C(1) << 63) | ((uint64_t)recip_table[idx] << 53),
+    Ia64FpReg r = { (UINT64_C(1) << 63) | ((uint64_t)recip_table[idx] << 53),
                       (uint32_t)exp, d.sign, 0 };
     *out = r;
     return true;
 }
 
-bool merced_fp_frsqrta(MercedFpReg a, MercedFpReg *out) {
+bool ia64_fp_frsqrta(Ia64FpReg a, Ia64FpReg *out) {
     if (fr_is_nan(&a)) {
         *out = a;
         out->sig |= UINT64_C(1) << 62;
@@ -718,12 +718,12 @@ bool merced_fp_frsqrta(MercedFpReg a, MercedFpReg *out) {
     if (a.sign)                      { *out = fp_qnan_indef; return false; }
 
     /* fp_ieee_recip_sqrt(root), vol. 3, frsqrta. */
-    MercedFpReg v = a;
+    Ia64FpReg v = a;
     (void)fp_normalize(&v);
     unsigned idx = (unsigned)(((v.exp & 1u) << 7) | ((v.sig >> 56) & 0x7Fu));
     int64_t exp = (int64_t)FP_EXP_BIAS - 1 -
                   (((int64_t)v.exp - (int64_t)FP_EXP_BIAS) >> 1);
-    MercedFpReg r = { (UINT64_C(1) << 63) | ((uint64_t)recip_sqrt_table[idx] << 53),
+    Ia64FpReg r = { (UINT64_C(1) << 63) | ((uint64_t)recip_sqrt_table[idx] << 53),
                       (uint32_t)exp, 0, 0 };
     *out = r;
     return true;
@@ -731,8 +731,8 @@ bool merced_fp_frsqrta(MercedFpReg a, MercedFpReg *out) {
 
 /* Register format to single-precision memory format, rounding to nearest
  * even on what is dropped. */
-uint32_t merced_fp_to_single_bits(MercedFpReg fr) {
-    const MercedFpReg *f = &fr;
+uint32_t ia64_fp_to_single_bits(Ia64FpReg fr) {
+    const Ia64FpReg *f = &fr;
     const uint32_t sgn = (uint32_t)f->sign << 31;
 
     if (f->exp == FP_EXP_MAX) {
@@ -743,7 +743,7 @@ uint32_t merced_fp_to_single_bits(MercedFpReg fr) {
     }
     if (f->sig == 0) { return sgn; }                            /* +-0 */
 
-    MercedFpReg v = *f;
+    Ia64FpReg v = *f;
     (void)fp_normalize(&v);
     int64_t be = (int64_t)v.exp - FP_EXP_BIAS + 127;   /* single bias */
 
@@ -773,9 +773,9 @@ uint32_t merced_fp_to_single_bits(MercedFpReg fr) {
 /* A register to a 64-bit integer, exactly.  is_unsigned selects the unsigned
  * range; a NaN, an infinity or an out-of-range value gives the integer
  * indefinite, 0x8000000000000000, with *invalid set (vol. 1, 5.4.4). */
-uint64_t merced_fp_to_int(MercedFpReg fr, bool use_trunc, bool is_unsigned,
+uint64_t ia64_fp_to_int(Ia64FpReg fr, bool use_trunc, bool is_unsigned,
                           bool *invalid) {
-    const MercedFpReg *f = &fr;
+    const Ia64FpReg *f = &fr;
     const uint64_t indef = UINT64_C(0x8000000000000000);
     bool inv = false;
 
@@ -786,7 +786,7 @@ uint64_t merced_fp_to_int(MercedFpReg fr, bool use_trunc, bool is_unsigned,
     /* fcvt.fxu has no negative range at all. */
     if (is_unsigned && f->sign) { inv = true; goto out; }
 
-    MercedFpReg v = *f;
+    Ia64FpReg v = *f;
     (void)fp_normalize(&v);
     const int64_t e = (int64_t)v.exp - FP_EXP_BIAS - 63;
 
@@ -837,8 +837,8 @@ out:
 
 
 /* A signed integer to the register format, exactly. */
-MercedFpReg merced_fp_from_int(int64_t v) {
-    MercedFpReg r = { 0, 0, 0, 0 };
+Ia64FpReg ia64_fp_from_int(int64_t v) {
+    Ia64FpReg r = { 0, 0, 0, 0 };
     if (v == 0) { return r; }
 
     r.sign = (uint8_t)(v < 0);
@@ -853,7 +853,7 @@ MercedFpReg merced_fp_from_int(int64_t v) {
 
 /* Exact comparison of two register values: -1 less, 0 equal, 1 greater,
  * 2 unordered.  A zero equals a zero of either sign. */
-int merced_fp_compare(MercedFpReg a, MercedFpReg b) {
+int ia64_fp_compare(Ia64FpReg a, Ia64FpReg b) {
     if (fr_is_nan(&a) || fr_is_nan(&b))
         return 2;
     bool az = a.sig == 0, bz = b.sig == 0;
@@ -864,7 +864,7 @@ int merced_fp_compare(MercedFpReg a, MercedFpReg b) {
     if (az)       mag = -1;
     else if (bz)  mag = 1;
     else {
-        MercedFpReg x = a, y = b;
+        Ia64FpReg x = a, y = b;
         (void)fp_normalize(&x);
         (void)fp_normalize(&y);
         if (x.exp != y.exp)        mag = x.exp < y.exp ? -1 : 1;
@@ -883,41 +883,41 @@ int merced_fp_compare(MercedFpReg a, MercedFpReg b) {
 /* Single and double memory formats to and from the register format (vol. 1,
  * 5.1.3): the exponent is re-biased and the significand's integer bit
  * is implicit in memory. */
-MercedFpReg merced_fp_from_single_mem(uint32_t bits)
+Ia64FpReg ia64_fp_from_single_mem(uint32_t bits)
 {
     const bool     sgn  = (bits >> 31) & 1u;
     const uint32_t mexp = (bits >> 23) & 0xFFu;
     const uint64_t mant = (uint64_t)(bits & 0x7FFFFFu) << 40;
 
     if (mexp == 0xFFu) {                       /* infinities and NaNs */
-        return (MercedFpReg){ (UINT64_C(1) << 63) | mant, 0x1FFFFu, sgn, 0 };
+        return (Ia64FpReg){ (UINT64_C(1) << 63) | mant, 0x1FFFFu, sgn, 0 };
     }
     if (mexp == 0u) {                          /* zeros and denormals */
-        if (mant == 0) { return (MercedFpReg){ 0, 0u, sgn, 0 }; }
-        return (MercedFpReg){ mant, 0x0FF81u, sgn, 0 };
+        if (mant == 0) { return (Ia64FpReg){ 0, 0u, sgn, 0 }; }
+        return (Ia64FpReg){ mant, 0x0FF81u, sgn, 0 };
     }
-    return (MercedFpReg){ (UINT64_C(1) << 63) | mant, mexp + 0xFF80u, sgn, 0 };
+    return (Ia64FpReg){ (UINT64_C(1) << 63) | mant, mexp + 0xFF80u, sgn, 0 };
 }
 
-MercedFpReg merced_fp_from_double_mem(uint64_t bits)
+Ia64FpReg ia64_fp_from_double_mem(uint64_t bits)
 {
     const bool     sgn  = (bits >> 63) & 1u;
     const uint32_t mexp = (uint32_t)((bits >> 52) & 0x7FFu);
     const uint64_t mant = (bits & UINT64_C(0x000FFFFFFFFFFFFF)) << 11;
 
     if (mexp == 0x7FFu) {
-        return (MercedFpReg){ (UINT64_C(1) << 63) | mant, 0x1FFFFu, sgn, 0 };
+        return (Ia64FpReg){ (UINT64_C(1) << 63) | mant, 0x1FFFFu, sgn, 0 };
     }
     if (mexp == 0u) {
-        if (mant == 0) { return (MercedFpReg){ 0, 0u, sgn, 0 }; }
-        return (MercedFpReg){ mant, 0x0FC01u, sgn, 0 };
+        if (mant == 0) { return (Ia64FpReg){ 0, 0u, sgn, 0 }; }
+        return (Ia64FpReg){ mant, 0x0FC01u, sgn, 0 };
     }
-    return (MercedFpReg){ (UINT64_C(1) << 63) | mant, mexp + 0xFC00u, sgn, 0 };
+    return (Ia64FpReg){ (UINT64_C(1) << 63) | mant, mexp + 0xFC00u, sgn, 0 };
 }
 
 /* Register format -> single/double MEMORY format for stfs/stfd and */
-uint32_t merced_fp_to_single_mem(MercedFpReg fr) {
-    const MercedFpReg *f = &fr;
+uint32_t ia64_fp_to_single_mem(Ia64FpReg fr) {
+    const Ia64FpReg *f = &fr;
     const uint32_t ibit = (uint32_t)((f->sig >> 63) & 1u);
     /* Rebiased when the result FITS -- FR bias 0xFFFF minus single bias 0x7F */
     uint32_t exp = 0u;
@@ -929,8 +929,8 @@ uint32_t merced_fp_to_single_mem(MercedFpReg fr) {
          | (uint32_t)((f->sig >> 40) & 0x7FFFFFu);
 }
 
-uint64_t merced_fp_to_double_mem(MercedFpReg fr) {
-    const MercedFpReg *f = &fr;
+uint64_t ia64_fp_to_double_mem(Ia64FpReg fr) {
+    const Ia64FpReg *f = &fr;
     /* The double field is rebiased before truncation -- FR bias 0xFFFF minus */
     const uint64_t ibit = (f->sig >> 63) & 1u;
     const uint64_t exp  = ibit

@@ -1,13 +1,13 @@
 /* Merced MSR file and cache-array model, through the interpreter.
  *
  * Every access goes through the real core: a bundle holding `mov msr[r3]=r2`,
- * `mov r1=msr[r3]`, ld8, st8 or fc is built in RAM and run with merced_step(),
+ * `mov r1=msr[r3]`, ld8, st8 or fc is built in RAM and run with ia64_step(),
  * so the checks cover the instruction decode, the model, the data-access and
  * fetch hooks and the machine check delivery.  merced_msr_access() is also
  * called directly where only the register file matters.
  *
  * Run with: python3 tools/ia64/run_merced_msr_test.py */
-#include "merced.h"
+#include "ia64.h"
 #include "merced_msr.h"
 
 #include <inttypes.h>
@@ -79,57 +79,57 @@ static void put_bundle(uint8_t *at, unsigned tmpl, uint64_t s0, uint64_t s1,
 #define PALE_CHECK   UINT64_C(0xFFFFFF90)
 
 /* Runs the bundle at `at` (physical) up to its end or an interruption. */
-static void run_bundle(Merced *cpu, uint64_t at) {
+static void run_bundle(Ia64Cpu *cpu, uint64_t at) {
     cpu->ip = at;
     cpu->group_start = 1;
     for (unsigned i = 0; i < 3 && (cpu->ip & ~UINT64_C(0xF)) == at; i++)
-        CHECK_EQ(merced_step(cpu), MERCED_OK);
+        CHECK_EQ(ia64_step(cpu), IA64_OK);
 }
 
 /* One M-unit instruction in slot 0 of an MII bundle.  The bundle is stored
  * through the bus as a guest store would, which drops the decoded copy of
  * what was there. */
-static void run_insn(Merced *cpu, uint64_t insn) {
+static void run_insn(Ia64Cpu *cpu, uint64_t insn) {
     uint64_t word[2];
     put_bundle((uint8_t *)word, 0x00, insn, NOP_MI, NOP_MI);
-    merced_bus_write(cpu, CODE, word[0], 8);
-    merced_bus_write(cpu, CODE + 8, word[1], 8);
+    ia64_bus_write(cpu, CODE, word[0], 8);
+    ia64_bus_write(cpu, CODE + 8, word[1], 8);
     run_bundle(cpu, CODE);
 }
 
-static void wrmsr(Merced *cpu, unsigned idx, uint64_t v) {
+static void wrmsr(Ia64Cpu *cpu, unsigned idx, uint64_t v) {
     cpu->gr_static[9] = v;
     cpu->gr_static[10] = idx;
     run_insn(cpu, MOV_TO_MSR);
 }
 
-static uint64_t rdmsr(Merced *cpu, unsigned idx) {
+static uint64_t rdmsr(Ia64Cpu *cpu, unsigned idx) {
     cpu->gr_static[10] = idx;
     run_insn(cpu, MOV_FROM_MSR);
     return cpu->gr_static[8];
 }
 
-static uint64_t load8(Merced *cpu, uint64_t pa) {
+static uint64_t load8(Ia64Cpu *cpu, uint64_t pa) {
     cpu->gr_static[10] = pa;
     run_insn(cpu, LD8);
     return cpu->gr_static[8];
 }
 
-static void store8(Merced *cpu, uint64_t pa, uint64_t v) {
+static void store8(Ia64Cpu *cpu, uint64_t pa, uint64_t v) {
     cpu->gr_static[10] = pa;
     cpu->gr_static[9] = v;
     run_insn(cpu, ST8);
 }
 
-static void flush_line(Merced *cpu, uint64_t pa) {
+static void flush_line(Ia64Cpu *cpu, uint64_t pa) {
     cpu->gr_static[10] = pa;
     run_insn(cpu, FC);
 }
 
-static Merced *new_cpu(bool model) {
+static Ia64Cpu *new_cpu(bool model) {
     memset(ram, 0, sizeof(ram));
-    MercedBus bus = { .ram_size = RAM_SIZE, .read = bus_read, .write = bus_write };
-    Merced *cpu = merced_create(&bus);
+    Ia64Bus bus = { .ram_size = RAM_SIZE, .read = bus_read, .write = bus_write };
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         fprintf(stderr, "merced_msr: out of memory\n");
         exit(1);
@@ -152,14 +152,14 @@ static Merced *new_cpu(bool model) {
 #define STATUS(ctl) (((ctl) >> 45) & 3u)
 
 /* PAL's sequence: operand, control word, kick. */
-static void kick(Merced *cpu, uint64_t operand, uint64_t ctl) {
+static void kick(Ia64Cpu *cpu, uint64_t operand, uint64_t ctl) {
     wrmsr(cpu, MSR_OPERAND, operand);
     wrmsr(cpu, MSR_CTL, ctl);
     wrmsr(cpu, MSR_KICK, 1);
 }
 
 static void test_storage(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     wrmsr(cpu, 0x6A0, UINT64_C(0x123456789ABCDEF0));
     CHECK_EQ(rdmsr(cpu, 0x6A0), UINT64_C(0x123456789ABCDEF0));
     CHECK_EQ(rdmsr(cpu, 0x6A1), 0);
@@ -175,30 +175,30 @@ static void test_storage(void) {
     merced_msr_access(cpu, true, 0x6A2, 77);
     CHECK_EQ(merced_msr_access(cpu, false, 0x6A2, 0), 77);
     CHECK_EQ(rdmsr(cpu, 0x6A2), 77);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_plain_model_off(void) {
-    Merced *cpu = new_cpu(false);
+    Ia64Cpu *cpu = new_cpu(false);
     wrmsr(cpu, MSR_CTL, ~UINT64_C(0));
     CHECK_EQ(rdmsr(cpu, MSR_CTL), ~UINT64_C(0));        /* no read-only status */
     wrmsr(cpu, MSR_BUSY, 1);
     CHECK_EQ(rdmsr(cpu, MSR_BUSY), 1);
     for (unsigned i = 0; i < 500; i++)
         CHECK_EQ(rdmsr(cpu, 0x5DD), 0);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_busy(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     CHECK_EQ(rdmsr(cpu, MSR_BUSY), 0);
     wrmsr(cpu, MSR_BUSY, ~UINT64_C(0));
     CHECK_EQ(rdmsr(cpu, MSR_BUSY), 0);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_status(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
 
     kick(cpu, 0x04000240, 0);                           /* bits 27:26 = 01 */
     CHECK_EQ(STATUS(rdmsr(cpu, MSR_CTL)), 1);
@@ -235,11 +235,11 @@ static void test_status(void) {
     /* The kicked operand stays in 615h. */
     kick(cpu, 0x04000240, 0);
     CHECK_EQ(rdmsr(cpu, MSR_OPERAND), 0x04000240);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_operand_done(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     /* Mode 2 (600h bits 4:0), select 0x240, index in 31:12: completion in
      * bit 24; bit 25 stays the operand's. */
     kick(cpu, 0x240 | (5u << 12), 2);
@@ -252,11 +252,11 @@ static void test_operand_done(void) {
     CHECK_EQ(rdmsr(cpu, MSR_OPERAND), 0x240 | (5u << 12));
     kick(cpu, 0x241 | (5u << 12), 2);
     CHECK_EQ(rdmsr(cpu, MSR_OPERAND), 0x241 | (5u << 12));
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_ack(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     CHECK_EQ(rdmsr(cpu, MSR_ACK), 0x40);                /* bit 9 clear: acknowledged */
     wrmsr(cpu, MSR_ACK, 0x200);
     CHECK_EQ(rdmsr(cpu, MSR_ACK), 0x200);               /* bit 9 set: bit 6 clear */
@@ -266,60 +266,60 @@ static void test_ack(void) {
     CHECK_EQ(rdmsr(cpu, MSR_ACK), 0x200);
     wrmsr(cpu, MSR_ACK, 0x41);
     CHECK_EQ(rdmsr(cpu, MSR_ACK), 0x41);                /* other bits are storage */
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_ratio(void) {
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     /* No strap latched: storage. */
     wrmsr(cpu, MSR_RATIO, 0xFFFFFFFF);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), 0xFFFFFFFF);
-    merced_set_clock_ratio_code(cpu, 5);
+    ia64_set_clock_ratio_code(cpu, 5);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), (0xFFFFFFFFu & ~(0xFu << 22)) | (5u << 22));
     wrmsr(cpu, MSR_RATIO, 0);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), 5u << 22);
     wrmsr(cpu, MSR_RATIO, 0xF << 22);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), 5u << 22);
     /* The strap survives RESET#, and so does the choice of model. */
-    merced_reset(cpu);
+    ia64_reset(cpu);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), 5u << 22);
     CHECK(cpu->merced_msrs);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 
     cpu = new_cpu(false);
-    merced_set_clock_ratio_code(cpu, 7);
+    ia64_set_clock_ratio_code(cpu, 7);
     wrmsr(cpu, MSR_RATIO, 0x1);
     CHECK_EQ(rdmsr(cpu, MSR_RATIO), 1u | (7u << 22));
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_pmi_latch(void) {
     for (unsigned model = 0; model < 2; model++) {
-        Merced *cpu = new_cpu(model);
-        merced_pmi_raise(cpu, 3);
-        merced_pmi_raise(cpu, 0);
+        Ia64Cpu *cpu = new_cpu(model);
+        ia64_pmi_raise(cpu, 3);
+        ia64_pmi_raise(cpu, 0);
         CHECK_EQ(rdmsr(cpu, 0x624), 9);
         wrmsr(cpu, 0x624, 8);                           /* write one to clear */
         CHECK_EQ(rdmsr(cpu, 0x624), 1);
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
     }
 }
 
 /* ── line transfers ─────────────────────────────────────────────────────── */
 
-static void set_line_regs(Merced *cpu, const uint64_t line[8], uint64_t mask) {
+static void set_line_regs(Ia64Cpu *cpu, const uint64_t line[8], uint64_t mask) {
     for (unsigned w = 0; w < 8; w++)
         wrmsr(cpu, MSR_LINE0 + w, line[w]);
     wrmsr(cpu, MSR_MASK, mask);
 }
 
-static void line_write(Merced *cpu, uint64_t addr, unsigned way, unsigned state,
+static void line_write(Ia64Cpu *cpu, uint64_t addr, unsigned way, unsigned state,
                        const uint64_t line[8], uint64_t mask) {
     set_line_regs(cpu, line, mask);
     kick(cpu, addr, 0x1C | (state << 5) | (way << 9));
 }
 
-static void line_read(Merced *cpu, uint64_t addr, unsigned way) {
+static void line_read(Ia64Cpu *cpu, uint64_t addr, unsigned way) {
     kick(cpu, addr, 0x0E | (way << 9));
 }
 
@@ -328,7 +328,7 @@ static void test_line_roundtrip(void) {
         0x0123456789ABCDEF, 0xFEDCBA9876543210, 0x1111111111111111, 0x2222222222222222,
         0x3333333333333333, 0x4444444444444444, 0x5555555555555555, 0x6666666666666666,
     };
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
 
     /* The example PAL's test runs: state 2 at address 0, read back. */
     line_write(cpu, 0, 0, 2, line, 0);
@@ -359,12 +359,12 @@ static void test_line_roundtrip(void) {
     CHECK_EQ(rdmsr(cpu, MSR_LINE0), 1);
     CHECK_EQ(rdmsr(cpu, MSR_MASK), 0xAA);
     CHECK_EQ((rdmsr(cpu, MSR_CTL) >> 13) & 3u, 0);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_line_visible_to_loads(void) {
     static const uint64_t line[8] = { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7 };
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     const uint64_t pa = 0x42000;
     for (unsigned w = 0; w < 8; w++)
         memcpy(ram + pa + 8 * w, &(uint64_t){0xBAD0 + w}, 8);
@@ -392,7 +392,7 @@ static void test_line_visible_to_loads(void) {
     CHECK_EQ((rdmsr(cpu, MSR_CTL) >> 13) & 3u, 0);
     for (unsigned w = 0; w < 8; w++)
         CHECK_EQ(load8(cpu, pa + 8 * w), 0xBAD0 + w);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* ── L2 arrays ──────────────────────────────────────────────────────────── */
@@ -425,7 +425,7 @@ static uint64_t l2_cmd(unsigned set, unsigned way, unsigned sub, unsigned cmd,
 }
 
 /* PA = tag << 14 | set << 6; the data is the line's eight qwords. */
-static void l2_write_line(Merced *cpu, unsigned set, unsigned way, uint32_t tag,
+static void l2_write_line(Ia64Cpu *cpu, unsigned set, unsigned way, uint32_t tag,
                           bool good_parity, unsigned state, const uint64_t data[8]) {
     for (unsigned k = 0; k < 32; k++) {
         const unsigned q = k / 4, i = k % 4;
@@ -442,7 +442,7 @@ static void l2_write_line(Merced *cpu, unsigned set, unsigned way, uint32_t tag,
 }
 
 /* The state in a way's state word (5E2h read: command byte 0x30). */
-static unsigned l2_state(Merced *cpu, unsigned set, unsigned way) {
+static unsigned l2_state(Ia64Cpu *cpu, unsigned set, unsigned way) {
     wrmsr(cpu, MSR_L2_STATE, l2_cmd(set, way, 0, 0x30, 0));
     return (unsigned)((rdmsr(cpu, MSR_L2_STATE) >> 38) & 7u);
 }
@@ -452,7 +452,7 @@ static void test_l2_hit(void) {
     const unsigned set = (pa >> 6) & 0xFF, way = 3;
     const uint32_t tag = (uint32_t)(pa >> 14);
     uint64_t data[8];
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     for (unsigned q = 0; q < 8; q++) {
         data[q] = UINT64_C(0xC0DE000000000000) | (q << 8) | q;
         const uint64_t mem = UINT64_C(0xFEED000000000000) | q;
@@ -486,7 +486,7 @@ static void test_l2_hit(void) {
     l2_write_line(cpu, set, way, tag, true, 3, data);
     CHECK_EQ(load8(cpu, pa | (UINT64_C(1) << 63)), 0x5555);
     CHECK_EQ(load8(cpu, pa), data[1]);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* A line the model filled while following the L2 (invalidated by 5E5h bit 17
@@ -497,7 +497,7 @@ static void test_l2_hit(void) {
 static void test_fc_leaves_filled_line(void) {
     const uint64_t a = 0x0F7180;                        /* set 0xC6, tag 0x3D */
     const uint64_t b = 0x1FF180;                        /* the same set, another tag */
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     const uint64_t mem = UINT64_C(0x1111111111111111);
     memcpy(ram + a, &mem, 8);
     wrmsr(cpu, 0x5E5, UINT64_C(1) << 17);               /* invalidate: fills are followed */
@@ -510,14 +510,14 @@ static void test_fc_leaves_filled_line(void) {
     CHECK_EQ(ram_u64(a + 8), 0);
     flush_line(cpu, a);                                 /* its own flush writes it back */
     CHECK_EQ(ram_u64(a + 8), 0x2222);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_l2_data_ecc(void) {
     const uint64_t pa = 0x41048;
     const unsigned set = (pa >> 6) & 0xFF, way = 3;
     uint64_t data[8] = { 0, UINT64_C(0xD60961096B777731), 0, 0, 0, 0, 0, 0 };
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     cpu->cr[CR_CMCV] = UINT64_C(1) << 16;               /* masked: a machine check */
 
     /* Flip one data bit after the check bits were computed: the load comes
@@ -532,14 +532,14 @@ static void test_l2_data_ecc(void) {
     CHECK_EQ(cpu->msr[MSR_L2_LOG],
              UINT64_C(0x1004080) | 1 | 2 | (UINT64_C(1) << 19) |
              ((uint64_t)set << 25) | ((uint64_t)way << 33));
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_l2_tag_parity_mca(void) {
     const uint64_t pa = 0x41048;
     const unsigned set = (pa >> 6) & 0xFF, way = 2;
     uint64_t data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     const uint32_t tag = (uint32_t)(pa >> 14);
 
     ram[pa] = 0x77;
@@ -575,7 +575,7 @@ static void test_l2_tag_parity_mca(void) {
     l2_write_line(cpu, set, way, tag, true, 3, data);
     CHECK_EQ(load8(cpu, pa), data[1]);
     CHECK_EQ(cpu->ip, CODE + 16);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_l2_fetch(void) {
@@ -583,7 +583,7 @@ static void test_l2_fetch(void) {
     const uint64_t code = 0x44000;                      /* set 0, tag 0x11 */
     uint64_t line[8] = { 0 };
     uint8_t bundle[16];
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
 
     put_bundle(bundle, 0x00, ADDS_R8(0x55), NOP_MI, NOP_MI);
     memcpy(&line[0], bundle, 16);
@@ -597,7 +597,7 @@ static void test_l2_fetch(void) {
     flush_line(cpu, code);
     run_bundle(cpu, code);
     CHECK_EQ(cpu->gr_static[8], 0x11);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* ── L1 instruction cache fills ─────────────────────────────────────────── */
@@ -610,7 +610,7 @@ static void test_l2_fetch(void) {
  * and a tag read returns the line's tag with the valid bit. */
 static void test_icache_fill_order(void) {
     static const unsigned way_of[4] = { 0, 2, 1, 3 };
-    Merced *cpu = new_cpu(true);
+    Ia64Cpu *cpu = new_cpu(true);
     wrmsr(cpu, MSR_IC_CTL, 1);                          /* 0 -> 1: invalidate */
     CHECK(cpu->cache.ic_track);
     for (unsigned i = 0; i < 4; i++) {
@@ -626,32 +626,32 @@ static void test_icache_fill_order(void) {
     /* Disabling the cache (bit 1) stops following fills. */
     wrmsr(cpu, MSR_IC_CTL, 2);
     CHECK(!cpu->cache.ic_track);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* ── CPUID identity (-cpu ...,family= etc.) ─────────────────────────────── */
 
 static void test_cpuid_identity(void) {
-    Merced *cpu = new_cpu(false);
+    Ia64Cpu *cpu = new_cpu(false);
     /* The defaults: "GenuineIntel", family 7 model 0 revision 0, number 4. */
     CHECK_EQ(cpu->cpuid[0], UINT64_C(0x49656E69756E6547));     /* "GenuineI" */
     CHECK_EQ(cpu->cpuid[1], UINT64_C(0x000000006C65746E));     /* "ntel" */
     CHECK_EQ(cpu->cpuid[3], UINT64_C(0x07000004));
-    merced_set_cpu_revision(cpu, 6);
-    merced_set_cpu_family(cpu, 0x1F);
-    merced_set_cpu_model(cpu, 2);
-    merced_set_cpu_archrev(cpu, 1);
-    merced_set_cpu_vendor(cpu, "ABCDEFGHIJKLMNOPQRS");          /* cut to 16 */
+    ia64_set_cpu_revision(cpu, 6);
+    ia64_set_cpu_family(cpu, 0x1F);
+    ia64_set_cpu_model(cpu, 2);
+    ia64_set_cpu_archrev(cpu, 1);
+    ia64_set_cpu_vendor(cpu, "ABCDEFGHIJKLMNOPQRS");          /* cut to 16 */
     CHECK_EQ(cpu->cpuid[3], UINT64_C(0x011F020604));
     CHECK_EQ(cpu->cpuid[0], UINT64_C(0x4847464544434241));
     CHECK_EQ(cpu->cpuid[1], UINT64_C(0x504F4E4D4C4B4A49));
-    merced_reset(cpu);                                          /* all survive */
+    ia64_reset(cpu);                                          /* all survive */
     CHECK_EQ(cpu->cpuid[3], UINT64_C(0x011F020604));
     CHECK_EQ(cpu->cpuid[1], UINT64_C(0x504F4E4D4C4B4A49));
-    merced_set_cpu_vendor(cpu, "AMD");
+    ia64_set_cpu_vendor(cpu, "AMD");
     CHECK_EQ(cpu->cpuid[0], UINT64_C(0x444D41));
     CHECK_EQ(cpu->cpuid[1], 0);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 int main(void) {

@@ -102,19 +102,19 @@ enum {
 /* Reads of one register with no write in between before it is reported. */
 #define POLL_REPORT 4096u
 
-static uint64_t stored(const Merced *m, unsigned mi)
+static uint64_t stored(const Ia64Cpu *m, unsigned mi)
 {
     return m->msr_written[mi] ? m->msr[mi] : 0;
 }
 
-static void store(Merced *m, unsigned mi, uint64_t v)
+static void store(Ia64Cpu *m, unsigned mi, uint64_t v)
 {
     m->msr[mi] = v;
     m->msr_written[mi] = true;
     m->msr_polls[mi] = 0;
 }
 
-uint64_t merced_msr_access(Merced *m, bool to, unsigned mi, uint64_t v)
+uint64_t merced_msr_access(Ia64Cpu *m, bool to, unsigned mi, uint64_t v)
 {
     mi &= 0xFFFu;
     if (to) {

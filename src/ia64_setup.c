@@ -40,8 +40,7 @@ static const GemuDevDesc machines[] = {
 
 static const GemuDevDesc cpus[] = {
     { "merced",   "Intel Itanium (Merced) [working]" },
-    { "mckinley", "Intel Itanium 2 (McKinley): the Merced core with Itanium 2's CPUID,"
-                  " generic-ia64 only [partial]" },
+    { "mckinley", "Intel Itanium 2 (McKinley) [skeleton]" },
 };
 
 static const GemuDevDesc vgas[] = {

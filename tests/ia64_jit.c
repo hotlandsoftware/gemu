@@ -6,12 +6,12 @@
  * br.cloop, plus a system instruction that takes the full helper path),
  * runs each from the same random register state - static, banked and
  * rotating stacked GRs, rotating predicates, NaT bits, a timer deadline -
- * through merced_run_fast() under both engines, and compares the whole
+ * through ia64_run_fast() under both engines, and compares the whole
  * architectural state and memory.  Faults land on dead-loop bundles, so
  * fault delivery is compared too.
  *
- * Run with: python3 tools/ia64/run_merced_jit_test.py [programs] [seed] */
-#include "merced.h"
+ * Run with: python3 tools/ia64/run_ia64_jit_test.py [programs] [seed] */
+#include "ia64.h"
 
 #include <inttypes.h>
 #include <stddef.h>
@@ -80,7 +80,7 @@ static void put_bundle(uint8_t *at, unsigned tmpl, uint64_t s0, uint64_t s1,
     memcpy(at + 8, &hi, 8);
 }
 
-/* "nop.m; nop.i; br self": merced_step() halts on it (MERCED_HALT_DEADLOOP) */
+/* "nop.m; nop.i; br self": ia64_step() halts on it (IA64_HALT_DEADLOOP) */
 static void put_deadloop(uint8_t *at) {
     put_bundle(at, 0x10, NOP_MI, NOP_MI, F(4, 37, 4));
 }
@@ -459,7 +459,7 @@ static void gen_program(uint8_t *ram) {
 
 /* ── state ────────────────────────────────────────────────────────────── */
 
-static void init_state(Merced *m, uint64_t seed) {
+static void init_state(Ia64Cpu *m, uint64_t seed) {
     rng_state = seed * UINT64_C(0x9E3779B97F4A7C15) + 1;
     for (unsigned r = 1; r < 32; r++) {
         m->gr_static[r] = rnd();
@@ -469,7 +469,7 @@ static void init_state(Merced *m, uint64_t seed) {
         m->gr_bank0[r] = rnd();
         m->nat_bank0[r] = rn(30) == 0;
     }
-    for (unsigned r = 0; r < MERCED_RSE_CAPACITY; r++) {
+    for (unsigned r = 0; r < IA64_RSE_CAPACITY; r++) {
         m->gr_stack[r] = rnd();
         m->nat_stack[r] = rn(30) == 0;
     }
@@ -501,7 +501,7 @@ static void init_state(Merced *m, uint64_t seed) {
         m->fr[f].sign = (uint8_t)rn(2);
         m->fr[f].nat = rn(20) == 0;
     }
-    m->bof = rn(MERCED_RSE_CAPACITY);
+    m->bof = rn(IA64_RSE_CAPACITY);
     m->bof_total = 100000 + rn(100000);
     m->rse_flushed_regs = (int64_t)(m->bof_total + rn(200));
     /* physical mode, interruption collection on, interrupts off, bank? */
@@ -647,7 +647,7 @@ static uint8_t *fresh_ram(uint64_t seed) {
 }
 
 /* Everything architectural, with host-only caches cleared. */
-static void normalize(Merced *m) {
+static void normalize(Ia64Cpu *m) {
     memset(&m->bus, 0, sizeof(m->bus));
     m->translation_cache = NULL;
     m->bundle_cache_valid = m->bundle_cache_translation_valid = false;
@@ -663,34 +663,34 @@ static void normalize(Merced *m) {
      * local and returned or copied by value (the FMA fast path) carries
      * whatever the host compiler left there - garbage with mingw on
      * Windows - so clear it before the byte comparison. */
-    const size_t used = offsetof(MercedFpReg, nat) + sizeof(m->fr[0].nat);
+    const size_t used = offsetof(Ia64FpReg, nat) + sizeof(m->fr[0].nat);
     for (size_t i = 0; i < sizeof m->fr / sizeof m->fr[0]; i++)
-        memset((uint8_t *)&m->fr[i] + used, 0, sizeof(MercedFpReg) - used);
+        memset((uint8_t *)&m->fr[i] + used, 0, sizeof(Ia64FpReg) - used);
 }
 
-static int compare_run_boundaries(Mem mem[2], Merced *cpu[2], unsigned budget) {
-    Merced *state[2] = {malloc(sizeof(Merced)), malloc(sizeof(Merced))};
+static int compare_run_boundaries(Mem mem[2], Ia64Cpu *cpu[2], unsigned budget) {
+    Ia64Cpu *state[2] = {malloc(sizeof(Ia64Cpu)), malloc(sizeof(Ia64Cpu))};
     int bad = 0;
     for (unsigned round = 0; round < 32; round++) {
         unsigned ran[2] = {0, 0};
-        MercedStatus status[2] = {MERCED_OK, MERCED_OK};
-        while (ran[0] < budget && status[0] == MERCED_OK) {
-            status[0] = merced_step(cpu[0]);
+        Ia64Status status[2] = {IA64_OK, IA64_OK};
+        while (ran[0] < budget && status[0] == IA64_OK) {
+            status[0] = ia64_step(cpu[0]);
             ran[0]++;
         }
-        status[1] = merced_run_fast(cpu[1], budget, &ran[1], 0, 0);
+        status[1] = ia64_run_fast(cpu[1], budget, &ran[1], 0, 0);
         for (int e = 0; e < 2; e++) {
-            memcpy(state[e], cpu[e], sizeof(Merced));
+            memcpy(state[e], cpu[e], sizeof(Ia64Cpu));
             normalize(state[e]);
         }
         if (status[0] != status[1] || ran[0] != ran[1] ||
-            memcmp(state[0], state[1], sizeof(Merced)) ||
+            memcmp(state[0], state[1], sizeof(Ia64Cpu)) ||
             memcmp(mem[0].ram, mem[1].ram, RAM_SIZE)) {
             fprintf(stderr, "run boundary: budget=%u round=%u differs\n", budget, round);
             bad = 1;
             break;
         }
-        if (status[0] != MERCED_OK) break;
+        if (status[0] != IA64_OK) break;
     }
     free(state[0]);
     free(state[1]);
@@ -712,24 +712,24 @@ static int block_fact_cases(void) {
     for (unsigned frame = 0; frame < sizeof(frames) / sizeof(frames[0]); frame++)
     for (unsigned k = 0; k < sizeof(budgets) / sizeof(budgets[0]); k++) {
         Mem mem[2];
-        Merced *cpu[2];
+        Ia64Cpu *cpu[2];
         for (int e = 0; e < 2; e++) {
             mem[e].ram = calloc(1, RAM_SIZE);
             for (unsigned a = 0; a < RAM_SIZE; a += 16)
                 put_deadloop(mem[e].ram + a);
-            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+            Ia64Bus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
                               .read = mem_read, .write = mem_write };
-            Merced *m = cpu[e] = merced_create(&bus);
+            Ia64Cpu *m = cpu[e] = ia64_create(&bus);
             if (e) {
-                merced_set_accel(m, MERCED_ACCEL_JIT);
-                merced_set_direct_ram(m, mem_page);
+                ia64_set_accel(m, IA64_ACCEL_JIT);
+                ia64_set_direct_ram(m, mem_page);
             }
             m->ip = CODE_BASE;
             m->psr = (UINT64_C(1) << 13) | ((uint64_t)bank << 44);
             m->pr = pred ? 3 : 1;
             m->cfm = frames[frame];
             if (rotate) m->cfm |= F(1,14,4) | F(7,18,7) | F(43,32,6);
-            m->bof = MERCED_RSE_CAPACITY - 4;
+            m->bof = IA64_RSE_CAPACITY - 4;
             m->bof_total = 100000;
             m->rse_flushed_regs = m->bof_total + 96;
             memset(m->nat_static, 1, sizeof(m->nat_static));
@@ -777,7 +777,7 @@ static int block_fact_cases(void) {
                 m->alat[0].phys_addr = DATA_BASE;
                 m->alat[0].size = 8;
                 m->alat_valid_mask = 1;
-                merced_alat_changed(m);
+                ia64_alat_changed(m);
                 put_bundle(c + 0x10, 0x01, F(4,37,4) | F(0x27,30,6) |
                            F(2,20,7) | F(36,6,7), NOP_MI, NOP_MI);
                 put_bundle(c + 0x20, 0x01, a4_adds(40, 1, 0), NOP_MI, NOP_MI);
@@ -890,7 +890,7 @@ static int block_fact_cases(void) {
         }
         int bad = compare_run_boundaries(mem, cpu, budgets[k]);
         for (int e = 0; e < 2; e++) {
-            merced_destroy(cpu[e]);
+            ia64_destroy(cpu[e]);
             free(mem[e].ram);
         }
         if (bad) {
@@ -900,7 +900,7 @@ static int block_fact_cases(void) {
         }
         cases++;
     }
-    printf("merced_jit: %u block-fact cases identical at every run boundary\n", cases);
+    printf("ia64_jit: %u block-fact cases identical at every run boundary\n", cases);
     return 0;
 }
 
@@ -913,19 +913,19 @@ static int memory_sync_cases(void) {
     for (unsigned budget = 1; budget <= 40; budget++)
     for (unsigned deadline = 0; deadline <= 30; deadline += 5) {
         Mem mem[2];
-        Merced *cpu[2];
+        Ia64Cpu *cpu[2];
         for (int e = 0; e < 2; e++) {
             mem[e].ram = calloc(1, RAM_SIZE);
             for (unsigned a = 0; a < RAM_SIZE; a += 16)
                 put_deadloop(mem[e].ram + a);
-            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+            Ia64Bus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
                               .read = mem_read, .write = mem_write };
-            cpu[e] = merced_create(&bus);
+            cpu[e] = ia64_create(&bus);
             if (e) {
-                merced_set_accel(cpu[e], MERCED_ACCEL_JIT);
-                merced_set_direct_ram(cpu[e], mem_page);
+                ia64_set_accel(cpu[e], IA64_ACCEL_JIT);
+                ia64_set_direct_ram(cpu[e], mem_page);
             }
-            Merced *m = cpu[e];
+            Ia64Cpu *m = cpu[e];
             m->ip = CODE_BASE;
             m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 14); /* ic, i */
             m->gr_static[2] = DATA_BASE;
@@ -940,7 +940,7 @@ static int memory_sync_cases(void) {
             m->cr[1] = deadline ? 100 + deadline : 0;
             m->cr[2] = 0x40000;                /* IVA, handlers are dead loops */
             m->cr[72] = 0x40;                  /* ITV, unmasked */
-            merced_set_cycles_per_slot(m, budget & 1 ? 1 : 3);
+            ia64_set_cycles_per_slot(m, budget & 1 ? 1 : 3);
             uint8_t *c = mem[e].ram + CODE_BASE;
             uint64_t ld = F(4,37,4) | F(3,30,6) | F(2,20,7) | F(10,6,7);
             uint64_t st = F(4,37,4) | F(0x33,30,6); /* st8, source r0 */
@@ -980,7 +980,7 @@ static int memory_sync_cases(void) {
         }
         int bad = compare_run_boundaries(mem, cpu, budget);
         for (int e = 0; e < 2; e++) {
-            merced_destroy(cpu[e]);
+            ia64_destroy(cpu[e]);
             free(mem[e].ram);
         }
         if (bad) {
@@ -989,7 +989,7 @@ static int memory_sync_cases(void) {
         }
         cases++;
     }
-    printf("merced_jit: %u memory sync cases identical at every run boundary\n", cases);
+    printf("ia64_jit: %u memory sync cases identical at every run boundary\n", cases);
     return 0;
 }
 
@@ -1004,19 +1004,19 @@ static int system_sync_cases(void) {
     for (unsigned pred = 0; pred < 2; pred++)
     for (unsigned k = 0; k < sizeof(budgets) / sizeof(budgets[0]); k++) {
         Mem mem[2];
-        Merced *cpu[2];
+        Ia64Cpu *cpu[2];
         for (int e = 0; e < 2; e++) {
             mem[e].ram = calloc(1, RAM_SIZE);
             for (unsigned a = 0; a < RAM_SIZE; a += 16)
                 put_deadloop(mem[e].ram + a);
-            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+            Ia64Bus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
                               .read = mem_read, .write = mem_write };
-            cpu[e] = merced_create(&bus);
+            cpu[e] = ia64_create(&bus);
             if (e) {
-                merced_set_accel(cpu[e], MERCED_ACCEL_JIT);
-                merced_set_direct_ram(cpu[e], mem_page);
+                ia64_set_accel(cpu[e], IA64_ACCEL_JIT);
+                ia64_set_direct_ram(cpu[e], mem_page);
             }
-            Merced *m = cpu[e];
+            Ia64Cpu *m = cpu[e];
             m->ip = CODE_BASE;
             m->psr = (UINT64_C(1) << 13) | ((uint64_t)cpl << 32);
             if (form == 1) m->psr |= UINT64_C(1) << 14;
@@ -1025,24 +1025,24 @@ static int system_sync_cases(void) {
             m->ar[44] = 100;
             m->cr[2] = 0x40000;              /* IVA */
             m->cr[72] = 0x40;               /* ITV */
-            merced_set_external_itc(m, k & 1);
+            ia64_set_external_itc(m, k & 1);
             if (pending == 6) m->cr[1] = 106; /* deadline inside the code */
             if (pending == 1) m->timer_pending = 1;
-            if (pending == 2 || pending == 3) merced_raise_external(m, 0x50);
+            if (pending == 2 || pending == 3) ia64_raise_external(m, 0x50);
             if (pending == 3) m->cr[66] = UINT64_C(1) << 16; /* masked */
             if (pending == 7) {
                 m->timer_pending = 1;
                 m->cr[72] |= UINT64_C(1) << 16;
             }
             if (pending == 8) {
-                merced_raise_external(m, 0x50);
+                ia64_raise_external(m, 0x50);
                 m->psr &= ~(UINT64_C(1) << 13); /* PSR.ic masks delivery */
             }
             if (pending == 4 || pending == 5) {
-                MercedTlbEntry *t = pending == 4 ? &m->dtc[0] : &m->itc[0];
+                Ia64TlbEntry *t = pending == 4 ? &m->dtc[0] : &m->itc[0];
                 t->valid = t->pending_purge = 1;
                 m->tlb_purge_pending = 1;
-                merced_tlb_changed(m);
+                ia64_tlb_changed(m);
             }
             uint64_t raw = (form == 2 ? F(0x30,27,6)
                                      : F(form == 0 ? 6 : 7,27,4) | F(1 << 14,6,21)) | 1;
@@ -1054,7 +1054,7 @@ static int system_sync_cases(void) {
         }
         int bad = compare_run_boundaries(mem, cpu, budgets[k]);
         for (int e = 0; e < 2; e++) {
-            merced_destroy(cpu[e]);
+            ia64_destroy(cpu[e]);
             free(mem[e].ram);
         }
         if (bad) {
@@ -1064,7 +1064,7 @@ static int system_sync_cases(void) {
         }
         cases++;
     }
-    printf("merced_jit: %u system sync cases identical at every run boundary\n", cases);
+    printf("ia64_jit: %u system sync cases identical at every run boundary\n", cases);
     return 0;
 }
 
@@ -1079,16 +1079,16 @@ static int fma_sync_cases(void) {
     for (unsigned timer = 0; timer < 2; timer++)
     for (unsigned k = 0; k < 6; k++) {
         Mem mem[2];
-        Merced *cpu[2];
+        Ia64Cpu *cpu[2];
         for (unsigned e = 0; e < 2; e++) {
             mem[e].ram = calloc(1, RAM_SIZE);
             for (unsigned a = 0; a < RAM_SIZE; a += 16) put_deadloop(mem[e].ram + a);
-            MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+            Ia64Bus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
                               .read = mem_read, .write = mem_write };
-            Merced *m = cpu[e] = merced_create(&bus);
+            Ia64Cpu *m = cpu[e] = ia64_create(&bus);
             if (e) {
-                merced_set_accel(m, MERCED_ACCEL_JIT);
-                merced_set_direct_ram(m, mem_page);
+                ia64_set_accel(m, IA64_ACCEL_JIT);
+                ia64_set_direct_ram(m, mem_page);
             }
             m->ip = CODE_BASE;
             m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 14);
@@ -1098,12 +1098,12 @@ static int fma_sync_cases(void) {
             m->cr[2] = 0x40000;
             m->cr[72] = 0x40;
             for (unsigned f = 2; f <= 5; f++)
-                m->fr[f] = (MercedFpReg){UINT64_C(1) << 63, 0xFFFF, 0, 0};
+                m->fr[f] = (Ia64FpReg){UINT64_C(1) << 63, 0xFFFF, 0, 0};
             if (mode == 1) m->fr[3].nat = 1;
             if (mode == 2) m->psr |= UINT64_C(1) << 18;
             if (mode == 4) {
                 m->fr[4].exp = 0x1FFFF; /* infinity times zero: invalid */
-                m->fr[5] = (MercedFpReg){0};
+                m->fr[5] = (Ia64FpReg){0};
                 m->ar[40] &= ~UINT64_C(1);
             }
             if (mode == 5) {
@@ -1119,14 +1119,14 @@ static int fma_sync_cases(void) {
                        F(0x32,27,6) | F(44,20,7) | F(11,6,7));
         }
         int bad = compare_run_boundaries(mem, cpu, budgets[k]);
-        for (unsigned e = 0; e < 2; e++) { merced_destroy(cpu[e]); free(mem[e].ram); }
+        for (unsigned e = 0; e < 2; e++) { ia64_destroy(cpu[e]); free(mem[e].ram); }
         if (bad) {
             fprintf(stderr, "FMA sync: form=%u mode=%u timer=%u\n", form, mode, timer);
             return 1;
         }
         cases++;
     }
-    printf("merced_jit: %u FMA sync cases identical at every run boundary\n", cases);
+    printf("ia64_jit: %u FMA sync cases identical at every run boundary\n", cases);
     return 0;
 }
 
@@ -1140,16 +1140,16 @@ static int purge_count_cases(void) {
     for (unsigned mask = 0; mask < 16; mask++)
     for (unsigned engine = 0; engine < 2; engine++) {
         Mem mem = { .ram = calloc(1, RAM_SIZE) };
-        MercedBus bus = { .ud = &mem, .ram_size = RAM_SIZE,
+        Ia64Bus bus = { .ud = &mem, .ram_size = RAM_SIZE,
                           .read = mem_read, .write = mem_write };
-        Merced *m = merced_create(&bus);
+        Ia64Cpu *m = ia64_create(&bus);
         if (engine) {
-            merced_set_accel(m, MERCED_ACCEL_JIT);
-            merced_set_direct_ram(m, mem_page);
+            ia64_set_accel(m, IA64_ACCEL_JIT);
+            ia64_set_direct_ram(m, mem_page);
         }
-        MercedTlbEntry *arrays[] = {m->dtc, m->itc, m->dtr, m->itr};
-        const unsigned sizes[] = {MERCED_N_TC, MERCED_N_TC,
-                                  MERCED_N_DTR, MERCED_N_ITR};
+        Ia64TlbEntry *arrays[] = {m->dtc, m->itc, m->dtr, m->itr};
+        const unsigned sizes[] = {IA64_N_TC, IA64_N_TC,
+                                  IA64_N_DTR, IA64_N_ITR};
         for (unsigned a = 0; a < 4; a++) {
             arrays[a][0].valid = 1;
             arrays[a][0].pending_purge = (mask >> a) & 1;
@@ -1157,7 +1157,7 @@ static int purge_count_cases(void) {
             arrays[a][0].va_end = arrays[a][0].va_start + 0xFFF;
             m->tlb_purge_pending += arrays[a][0].pending_purge;
         }
-        merced_tlb_changed(m);
+        ia64_tlb_changed(m);
         m->ip = CODE_BASE;
         m->cr[20] = DATA_BASE + 0x8000; /* IFA: new, nonoverlapping mapping */
         m->cr[21] = 12 << 2;           /* ITIR */
@@ -1171,20 +1171,20 @@ static int purge_count_cases(void) {
         int bad = 0;
         for (unsigned step = 0; step < 3; step++) {
             unsigned ran = 0;
-            MercedStatus status = MERCED_OK;
-            if (engine) status = merced_run_fast(m, 3, &ran, 0, 0);
-            else while (ran < 3 && status == MERCED_OK) {
-                status = merced_step(m);
+            Ia64Status status = IA64_OK;
+            if (engine) status = ia64_run_fast(m, 3, &ran, 0, 0);
+            else while (ran < 3 && status == IA64_OK) {
+                status = ia64_step(m);
                 ran++;
             }
             unsigned actual = 0;
             for (unsigned a = 0; a < 4; a++)
                 for (unsigned i = 0; i < sizes[a]; i++)
                     actual += arrays[a][i].pending_purge != 0;
-            bad = status != MERCED_OK || ran != 3 || m->nfaults ||
+            bad = status != IA64_OK || ran != 3 || m->nfaults ||
                   actual != m->tlb_purge_pending || (step == 2 && actual);
             if (step == 0 && form < 4) {
-                MercedTlbEntry *inserted = arrays[form];
+                Ia64TlbEntry *inserted = arrays[form];
                 bad |= !inserted[0].valid || inserted[0].pending_purge;
             }
             if (bad) {
@@ -1194,12 +1194,12 @@ static int purge_count_cases(void) {
                 break;
             }
         }
-        merced_destroy(m);
+        ia64_destroy(m);
         free(mem.ram);
         if (bad) return 1;
         cases++;
     }
-    printf("merced_jit: %u TLB purge replacement/erase cases preserve pending counts\n", cases);
+    printf("ia64_jit: %u TLB purge replacement/erase cases preserve pending counts\n", cases);
     return 0;
 }
 
@@ -1207,8 +1207,8 @@ static uint64_t total_slots, total_faulted, total_blocks_end;
 
 static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_unit) {
     Mem mem[2];
-    Merced *cpu[2];
-    MercedStatus st[2];
+    Ia64Cpu *cpu[2];
+    Ia64Status st[2];
     uint64_t slots[2];
     for (int e = 0; e < 2; e++) {
         mem[e].ram = fresh_ram(seed);
@@ -1224,15 +1224,15 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
                            m_unit ? NOP_MI : instruction, NOP_MI);
             put_deadloop(mem[e].ram + CODE_BASE + 16);
         }
-        MercedBus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
+        Ia64Bus bus = { .ud = &mem[e], .ram_size = RAM_SIZE,
                           .read = mem_read, .write = mem_write };
-        cpu[e] = merced_create(&bus);
+        cpu[e] = ia64_create(&bus);
         if (e == 1) {
-            if (merced_set_accel(cpu[e], MERCED_ACCEL_JIT) != MERCED_ACCEL_JIT) {
-                fprintf(stderr, "merced_jit: JIT unavailable on this host\n");
+            if (ia64_set_accel(cpu[e], IA64_ACCEL_JIT) != IA64_ACCEL_JIT) {
+                fprintf(stderr, "ia64_jit: JIT unavailable on this host\n");
                 exit(77);
             }
-            merced_set_direct_ram(cpu[e], mem_page);
+            ia64_set_direct_ram(cpu[e], mem_page);
         }
         init_state(cpu[e], seed);
         slots[e] = 0;
@@ -1241,17 +1241,17 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
             unsigned budget = !instruction && seed % 4 == 0
                             ? 1 + (unsigned)(seed % 24)
                             : 64 + (unsigned)(seed % 200);
-            if (e == 0) {               /* the reference: merced_step() itself */
-                st[e] = MERCED_OK;
-                while (n < budget && st[e] == MERCED_OK) {
-                    st[e] = merced_step(cpu[e]);
+            if (e == 0) {               /* the reference: ia64_step() itself */
+                st[e] = IA64_OK;
+                while (n < budget && st[e] == IA64_OK) {
+                    st[e] = ia64_step(cpu[e]);
                     n++;
                 }
             } else {
-                st[e] = merced_run_fast(cpu[e], budget, &n, 0, 0);
+                st[e] = ia64_run_fast(cpu[e], budget, &n, 0, 0);
             }
             slots[e] += n;
-        } while (st[e] == MERCED_OK && slots[e] < 200000);
+        } while (st[e] == IA64_OK && slots[e] < 200000);
     }
 
     int bad = 0;
@@ -1270,16 +1270,16 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
             }
         bad = 1;
     }
-    Merced *a = malloc(sizeof(Merced)), *b = malloc(sizeof(Merced));
-    memcpy(a, cpu[0], sizeof(Merced));
-    memcpy(b, cpu[1], sizeof(Merced));
+    Ia64Cpu *a = malloc(sizeof(Ia64Cpu)), *b = malloc(sizeof(Ia64Cpu));
+    memcpy(a, cpu[0], sizeof(Ia64Cpu));
+    memcpy(b, cpu[1], sizeof(Ia64Cpu));
     normalize(a);
     normalize(b);
-    if (memcmp(a, b, sizeof(Merced))) {
+    if (memcmp(a, b, sizeof(Ia64Cpu))) {
         const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
         unsigned shown = 0;
         static const struct { const char *name; size_t off, size; } fields[] = {
-#define FLD(f) { #f, offsetof(Merced, f), sizeof(((Merced *)0)->f) }
+#define FLD(f) { #f, offsetof(Ia64Cpu, f), sizeof(((Ia64Cpu *)0)->f) }
             FLD(ip), FLD(psr), FLD(cfm), FLD(pr), FLD(gr_static),
             FLD(gr_bank0), FLD(nat_static), FLD(nat_bank0), FLD(gr_stack),
             FLD(nat_stack), FLD(bof), FLD(bof_total), FLD(rse_flushed_regs),
@@ -1289,7 +1289,7 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
             FLD(halt_ip),
 #undef FLD
         };
-        for (size_t i = 0; i < sizeof(Merced) && shown < 6; i++) {
+        for (size_t i = 0; i < sizeof(Ia64Cpu) && shown < 6; i++) {
             if (pa[i] == pb[i]) continue;
             const char *name = "?";
             size_t base = i;
@@ -1316,7 +1316,7 @@ static int run_one(uint64_t seed, bool verbose, uint64_t instruction, bool m_uni
     free(a);
     free(b);
     for (int e = 0; e < 2; e++) {
-        merced_destroy(cpu[e]);
+        ia64_destroy(cpu[e]);
         free(mem[e].ram);
     }
     return bad;
@@ -1336,7 +1336,7 @@ int main(int argc, char **argv) {
         if (failures >= 10) break;
     }
     if (failures) {
-        fprintf(stderr, "merced_jit: %u of %u programs differ\n", failures, n);
+        fprintf(stderr, "ia64_jit: %u of %u programs differ\n", failures, n);
         return 1;
     }
     /* stf.spill / ldf.fill in each addressing form, one at a time from
@@ -1367,13 +1367,13 @@ int main(int argc, char **argv) {
                 int bad1 = run_one(first + 300000 + 1000 * form + k, false, raw, true);
                 prime_raw = 0;
                 if (bad1) {
-                    fprintf(stderr, "merced_jit: %s%s differs\n", names[form],
+                    fprintf(stderr, "ia64_jit: %s%s differs\n", names[form],
                             be_mode ? " (big-endian)" : "");
                     return 1;
                 }
             }
         }
-        printf("merced_jit: 1800 stf.spill / ldf.fill cases identical%s\n",
+        printf("ia64_jit: 1800 stf.spill / ldf.fill cases identical%s\n",
                be_mode ? " (big-endian)" : "");
         if (be_mode) break;
     }
@@ -1387,27 +1387,27 @@ int main(int argc, char **argv) {
         if (run_one(first + 510000 + i, false, 0, false)) return 1;
     alat_mode = false;
     be_mode = false;
-    printf("merced_jit: 1300 big-endian programs identical\n");
+    printf("ia64_jit: 1300 big-endian programs identical\n");
     alat_mode = true;
     for (unsigned i = 0; i < 1000; i++)
         if (run_one(first + 200000 + i, false, 0, false)) return 1;
     alat_mode = false;
-    printf("merced_jit: 1000 ALAT-heavy programs identical\n");
+    printf("ia64_jit: 1000 ALAT-heavy programs identical\n");
     call_mode = true;
     uint64_t calls_before = total_slots;
     for (unsigned i = 0; i < 400; i++)
         if (run_one(first + 400000 + i, false, 0, false)) return 1;
     call_mode = false;
-    printf("merced_jit: 400 call/alloc/return programs identical (%" PRIu64 " slots)\n",
+    printf("ia64_jit: 400 call/alloc/return programs identical (%" PRIu64 " slots)\n",
            total_slots - calls_before);
     chain_mode = true;
     uint64_t before = total_slots;
     for (unsigned i = 0; i < 300; i++)
         if (run_one(first + 100000 + i, false, 0, false)) return 1;
     chain_mode = false;
-    printf("merced_jit: 300 block-chaining loops identical (%" PRIu64 " slots)\n",
+    printf("ia64_jit: 300 block-chaining loops identical (%" PRIu64 " slots)\n",
            total_slots - before);
-    printf("merced_jit: %u random programs identical under jit and "
+    printf("ia64_jit: %u random programs identical under jit and "
            "interpreter (%" PRIu64 " slots; %" PRIu64 " ran to the end, %"
            PRIu64 " took a fault)\n", n, total_slots, total_blocks_end,
            total_faulted);
@@ -1424,7 +1424,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    printf("merced_jit: %u extract edge cases identical\n", edge_cases);
+    printf("ia64_jit: %u extract edge cases identical\n", edge_cases);
     /* Every immediate value and every source/destination GR, including
      * r0, rotated stacked registers, NaT sources and out-of-frame writes. */
     static const unsigned ars[] = {32, 36, 40, 64, 65, 66};
@@ -1442,6 +1442,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-    printf("merced_jit: %u application-register cases identical\n", ar_cases);
+    printf("ia64_jit: %u application-register cases identical\n", ar_cases);
     return 0;
 }

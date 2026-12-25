@@ -49,7 +49,7 @@ static void complete(Ia64I2000State *s, uint8_t status) {
     s->cpu->time_base += I2000_IDE_LATENCY_TICKS;
     i2000_poll_interrupts(s);
     CHECK(irq(s));
-    merced_ack_external(s->cpu, VECTOR);
+    ia64_ack_external(s->cpu, VECTOR);
     CHECK(port_read(s, 0x1f7, 1) == status);
     i2000_poll_interrupts(s);
     CHECK(!irq(s));

@@ -1,5 +1,5 @@
 #include "i2000.h"
-#include "merced.h"
+#include "ia64.h"
 #include "bus/pci.h"
 #include "chipset/i460gx.h"
 #include "controller/i8259.h"
@@ -39,7 +39,7 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/space.h"
 #include "gemu/dev/state.h"
-#include "merced_state.h"
+#include "ia64_state.h"
 #include "rage128_state.h"
 #include "chipset/i460gx_state.h"
 #include "controller/i8259_state.h"
@@ -248,7 +248,7 @@ typedef struct {
 struct Ia64I2000State {
     GemuMonitor *monitor;
     GemuDisplay *display;
-    Merced      *cpu;
+    Ia64Cpu      *cpu;
 
     uint8_t  *ram;
     uint64_t  ram_size;
@@ -277,7 +277,7 @@ struct Ia64I2000State {
      * were CF9 hard resets; 2 additionally represents a CPU-only reset. */
     uint8_t   reset_requested; /* 0 = none, 1 = system, 2 = processor */
     bool      fw_shadow_enabled;
-    MercedStatus halt_status;
+    Ia64Status halt_status;
 
     /* front panel */
     uint32_t  fb[FB_W * FB_H];
@@ -584,7 +584,7 @@ static void i2000_kbd_feed(Ia64I2000State *s) {
            ps2_keyboard_room(&s->ps2_keyboard) >= 12) {
         uint32_t e = s->key_backlog[s->key_backlog_head];
         uint32_t keysym = e & 0xFFFFFFu;
-        uint64_t now = merced_get_time_base(s->cpu);
+        uint64_t now = ia64_get_time_base(s->cpu);
         if ((e >> 24) == 0 && now < s->key_next_itc)
             break;
         s->key_backlog_head++;
@@ -627,7 +627,7 @@ static void i2000_pit_out(void *ud, unsigned channel, bool level) {
 
 /* Advance the timer to the present ITC. */
 static void i2000_pit_run(Ia64I2000State *s) {
-    uint64_t clocks = clock_div_advance(&s->pit_div, merced_get_time_base(s->cpu));
+    uint64_t clocks = clock_div_advance(&s->pit_div, ia64_get_time_base(s->cpu));
     s->pit_clock += clocks;
     while (clocks) {
         uint32_t step = clocks > UINT32_MAX ? UINT32_MAX : (uint32_t)clocks;
@@ -642,7 +642,7 @@ static void i2000_pit_reset(Ia64I2000State *s) {
     i8253_reset(&s->pit);
     pc_sysctl_init(&s->sysctl, &s->pit);    /* channel 2 ungated */
     clock_div_init(&s->pit_div, I2000_ITC_HZ, I8254_INPUT_HZ,
-                   s->cpu ? merced_get_time_base(s->cpu) : 0);
+                   s->cpu ? ia64_get_time_base(s->cpu) : 0);
     s->pit_clock = 0;
 }
 
@@ -657,7 +657,7 @@ static bool atapi_debug_enabled(void) {
 }
 
 static uint64_t i2000_now_ticks(void *ctx) {
-    return merced_get_time_base(((Ia64I2000State *)ctx)->cpu);
+    return ia64_get_time_base(((Ia64I2000State *)ctx)->cpu);
 }
 
 /* The IDE devices' wiring: the -hda disk and the -cdrom drive, each busy
@@ -863,7 +863,7 @@ static void i2000_con_rx(Ia64I2000State *s, uint8_t c) {
  * instruction count. */
 static uint64_t i2000_rtc_clock(void *opaque) {
     Ia64I2000State *s = opaque;
-    return s->cpu ? merced_get_time_base(s->cpu) : 0;
+    return s->cpu ? ia64_get_time_base(s->cpu) : 0;
 }
 
 /* IRQ8 changed level. An assertion is also the IFB's RTC_STS event. */
@@ -1025,7 +1025,7 @@ static void i2000_pic_sync(Ia64I2000State *s) {
 static void i2000_pic_raise(Ia64I2000State *s) {
     i2000_pic_sync(s);
     if (i8259_pair_intr(&s->pic))
-        merced_raise_external(s->cpu, 0);
+        ia64_raise_external(s->cpu, 0);
 }
 /* The pair as the board resets it: everything masked, and the vector bases
  * the firmware's legacy thunk uses until it programs ICW2 itself. */
@@ -1172,7 +1172,7 @@ static bool io_pci_cfg(Ia64I2000State *s, bool write, uint64_t port, unsigned si
          * a dead loop for the platform reset to arrive. */
         if (*v & 0x04) {
             s->reset_requested = (*v & 0x02) ? 1 : 2;
-            merced_request_exit(s->cpu);   /* handled after this slot */
+            ia64_request_exit(s->cpu);   /* handled after this slot */
         }
         return true;
     }
@@ -1293,7 +1293,7 @@ static void iosapic_raise_gsi(Ia64I2000State *s, unsigned gsi) {
         if (getenv("IOSAPIC_DEBUG"))
             fprintf(stderr, "i2000: iosapic delivering ExtINT vector=%#x "
                     "ninsts=%" PRIu64 "\n", s->pic.master.vector_base, s->cpu->ninsts);
-        merced_raise_external(s->cpu, s->pic.master.vector_base);
+        ia64_raise_external(s->cpu, s->pic.master.vector_base);
         return;
     }
     /* Fixed SAPIC mode (000/001, the LSB is a redirection hint this model
@@ -1301,7 +1301,7 @@ static void iosapic_raise_gsi(Ia64I2000State *s, unsigned gsi) {
     if (getenv("IOSAPIC_DEBUG"))
         fprintf(stderr, "i2000: iosapic delivering fixed vector=%#x "
                 "ninsts=%" PRIu64 "\n", (unsigned)vector, s->cpu->ninsts);
-    merced_raise_external(s->cpu, vector);
+    ia64_raise_external(s->cpu, vector);
 }
 
 /* ── Interrupt lines (stage G3) ───────────────────────────────────────────
@@ -1444,7 +1444,7 @@ static bool i2000_state_register(Ia64I2000State *s, const Ia64Config *cfg) {
     I2000Core *c = s->core;
     GemuDevice *d;
     bool ok = i2000_state_board(s, c->board);
-    ok &= merced_state_add(c->cpu, s->cpu);
+    ok &= ia64_state_add(c->cpu, s->cpu);
     ok &= i8259_pair_state_add(c->pic, "", &s->pic);
     ok &= (d = i2000_part(s, &i2000_ram_type, "ram")) &&
           gemu_state_add(d, "ram", s->ram, 1, (size_t)s->ram_size);
@@ -1557,22 +1557,22 @@ static void i2000_run_slice(Ia64I2000State *s);
 static uint64_t i2000_cpu_run(void *ud, uint64_t budget) {
     Ia64I2000State *s = ud;
     I2000Core *c = s->core;
-    uint64_t start = merced_get_time_base(s->cpu);
+    uint64_t start = ia64_get_time_base(s->cpu);
     c->run_tb = start;
     if (c->owed) {
         uint64_t pay = c->owed < budget ? c->owed : budget;
-        merced_advance_itc(s->cpu, pay);
+        ia64_advance_itc(s->cpu, pay);
         c->owed -= pay;
     }
     if (!c->owed_only && !s->halted && !s->cpu_stopped &&
-        merced_get_time_base(s->cpu) - start < budget)
+        ia64_get_time_base(s->cpu) - start < budget)
         i2000_run_slice(s);
-    return merced_get_time_base(s->cpu) - start;
+    return ia64_get_time_base(s->cpu) - start;
 }
 
 static uint64_t i2000_cpu_elapsed(void *ud) {
     Ia64I2000State *s = ud;
-    return merced_get_time_base(s->cpu) - s->core->run_tb;
+    return ia64_get_time_base(s->cpu) - s->core->run_tb;
 }
 
 /* Time passing with no instructions run: a processor in Stop-Grant, and the
@@ -1654,7 +1654,7 @@ static bool i2000_lines_create(Ia64I2000State *s, const Ia64Config *cfg) {
 /* SAL restores its top-of-RAM scratch words through sign-extended
  * addresses; map them onto the top of installed RAM. */
 static inline uint64_t i2000_normalize_pa(Ia64I2000State *s, uint64_t addr) {
-    addr &= MERCED_PHYS_MASK;
+    addr &= IA64_PHYS_MASK;
     if ((addr & UINT64_C(0x000fffff00000000)) ==
         UINT64_C(0x000fffff00000000)) {
         addr = ((s->ram_size - UINT64_C(0x10000)) & ~UINT64_C(0xffff)) |
@@ -1692,7 +1692,7 @@ static bool i2000_card_claims(const Ia64I2000State *s, uint64_t addr) {
     return pci_bus_mem_claims(&s->pci, addr);
 }
 
-/* The physical address space's addresses: MERCED_PHYS_MASK's 52 bits.  An
+/* The physical address space's addresses: IA64_PHYS_MASK's 52 bits.  An
  * address beyond (region-6 uncached aliases) is the chipset's business. */
 #define I2000_MEM_BITS 52
 
@@ -1823,7 +1823,7 @@ static void i2000_memory_changed(Ia64I2000State *s) {
     i2000_ifb_decode_update(s);
     i2000_pcache_clear();
     if (s->cpu)
-        merced_direct_ram_changed(s->cpu);
+        ia64_direct_ram_changed(s->cpu);
 }
 
 /* Bus 0's add-in functions.  Also after a state load, which brings the
@@ -1957,15 +1957,15 @@ static bool mem_pib(Ia64I2000State *s, bool write, uint64_t addr, unsigned size,
         *v = 0;
         return true;
     }
-    uint64_t off = addr - I2000_PIB_BASE, lid = s->cpu->cr[MERCED_CR_LID];
+    uint64_t off = addr - I2000_PIB_BASE, lid = s->cpu->cr[IA64_CR_LID];
     if (((off >> 12) & 0xFF) != ((lid >> 24) & 0xFF) ||
         ((off >> 4) & 0xFF) != ((lid >> 16) & 0xFF))
         return true;
     unsigned mode = (unsigned)((*v >> 8) & 7);
     if (mode == 0) {
-        merced_raise_external(s->cpu, (uint8_t)*v);
+        ia64_raise_external(s->cpu, (uint8_t)*v);
     } else if (mode == 7) {
-        merced_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
+        ia64_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
     } else {
         static bool warned;
         if (!warned)
@@ -2046,7 +2046,7 @@ static uint8_t i2000_legacy_ack(Ia64I2000State *s) {
      * as returning the 8259's vector.  Leaving vector zero pending made
      * the IRQ0 handler's STI immediately re-enter the same interrupt,
      * corrupting its real-mode IRET frame before the eventual PIC EOI. */
-    merced_ack_external(s->cpu, 0);
+    ia64_ack_external(s->cpu, 0);
     if (getenv("MOUSE_DEBUG"))
         fprintf(stderr, "MOUSE_DEBUG: ack read pit_pending=%d "
                 "mouse_pending=%d ninsts=%" PRIu64 "\n",
@@ -2058,7 +2058,7 @@ static uint8_t i2000_legacy_ack(Ia64I2000State *s) {
     switch (irq) {
     case 0:
         s->irq[I2000_IRQ_PIT].legacy = false;
-        /* merced_ack_external() just cleared the ONE shared CPU-level
+        /* ia64_ack_external() just cleared the ONE shared CPU-level
          * pending bit for vector 0, which both IRQ0 and IRQ12 share.
          * If IRQ12 is also still latched, don't re-raise synchronously
          * here - see the mouse branch below for why that corrupts the
@@ -2127,10 +2127,10 @@ static uint8_t i2000_legacy_ack(Ia64I2000State *s) {
             fprintf(stderr, "i2000: ATAPI IRQ15 acknowledged vector=%#04x "
                     "ip=%016" PRIx64 " itc=%" PRIu64 " ninsts=%" PRIu64 "\n",
                     (unsigned)vector, s->cpu->ip,
-                    merced_get_itc(s->cpu), s->cpu->ninsts);
+                    ia64_get_itc(s->cpu), s->cpu->ninsts);
             if (getenv("ATA_IRQ_TRACE")) {
                 fprintf(stderr, "i2000: ATAPI IRQ15 ack call history:\n");
-                merced_dump_calls(s->cpu, 24, stderr);
+                ia64_dump_calls(s->cpu, 24, stderr);
                 s->cpu->trace_n = 4000;
             }
         }
@@ -2307,16 +2307,16 @@ static __attribute__((noinline)) void bus_write_slow(Ia64I2000State *s, uint64_t
 }
 
 uint8_t ia64_i2000_phys_read8(Ia64I2000State *s, uint64_t addr) {
-    return (uint8_t)bus_read(s, addr & MERCED_PHYS_MASK, 1);
+    return (uint8_t)bus_read(s, addr & IA64_PHYS_MASK, 1);
 }
 void ia64_i2000_phys_write8(Ia64I2000State *s, uint64_t addr, uint8_t val) {
-    bus_write(s, addr & MERCED_PHYS_MASK, val, 1);
+    bus_write(s, addr & IA64_PHYS_MASK, val, 1);
 }
 uint32_t ia64_i2000_phys_read32(Ia64I2000State *s, uint64_t addr) {
-    return (uint32_t)bus_read(s, addr & MERCED_PHYS_MASK, 4);
+    return (uint32_t)bus_read(s, addr & IA64_PHYS_MASK, 4);
 }
 void ia64_i2000_phys_write32(Ia64I2000State *s, uint64_t addr, uint32_t val) {
-    bus_write(s, addr & MERCED_PHYS_MASK, val, 4);
+    bus_write(s, addr & IA64_PHYS_MASK, val, 4);
 }
 
 static bool i2000_bus_fill(void *ud, uint64_t addr, uint8_t val, uint64_t len) {
@@ -2416,7 +2416,7 @@ static void i2000_nvram_save(Ia64I2000State *s) {
  * advances exactly as fast as the guest does. */
 static uint64_t i2000_rage_clock(void *opaque) {
     Ia64I2000State *s = opaque;
-    return s->cpu ? merced_get_time_base(s->cpu) : 0;
+    return s->cpu ? ia64_get_time_base(s->cpu) : 0;
 }
 
 /* The Rage 128 (00:02.0) INTA# is GSI 39: the firmware's PCI0 _PRT routes
@@ -2484,7 +2484,7 @@ static bool i2000_lsi_dma_write(void *opaque, uint64_t addr, const void *buf, ui
         unsigned n = (len >= 8 && !(addr & 7)) ? 8 : 1;
         uint64_t v = 0;
         memcpy(&v, p, n);
-        merced_bus_write(s->cpu, addr, v, n);
+        ia64_bus_write(s->cpu, addr, v, n);
         p += n; addr += n; len -= n;
     }
     return true;
@@ -2585,7 +2585,7 @@ static bool i2000_rage_dma_write(void *opaque, uint64_t addr, const void *buf,
         i2000_card_claims(s, addr)) return false;
     const uint8_t *p = buf;
     for (unsigned i = 0; i < len; i++)
-        merced_bus_write(s->cpu, addr + i, p[i], 1);
+        ia64_bus_write(s->cpu, addr + i, p[i], 1);
     return true;
 }
 
@@ -2700,7 +2700,7 @@ static void panel_text(Ia64I2000State *s, int col, int row,
 
 static void panel_render(Ia64I2000State *s) {
     char line[COLS + 1];
-    Merced *m = s->cpu;
+    Ia64Cpu *m = s->cpu;
 
     for (int i = 0; i < PANEL_W * PANEL_H; i++)
         s->fb[i] = C_BG;
@@ -2755,7 +2755,7 @@ static void panel_render(Ia64I2000State *s) {
 
 static void i2000_cpu_state(void *ud, char *buf, size_t buf_len) {
     Ia64I2000State *s = ud;
-    merced_dump_state(s->cpu, buf, buf_len);
+    ia64_dump_state(s->cpu, buf, buf_len);
 }
 
 
@@ -2995,7 +2995,7 @@ static bool i2000_save_snapshot(Ia64I2000State *s, const char *path) {
 /* What a load leaves to the machine: state that is worked out from the
  * saved state, not saved itself. */
 static void i2000_post_load(Ia64I2000State *s) {
-    merced_flush_translation_cache(s->cpu);
+    ia64_flush_translation_cache(s->cpu);
     i2000_kbc_wire(s);
     s->core->owed = 0;
     /* The processor's in-interrupt state isn't part of the CPU's state.
@@ -3110,7 +3110,7 @@ static GemuMonCmd i2000_cmd_input(GemuMonitor *mon, const char *args, void *ud) 
     gemu_monitor_printf(mon, "key backlog: %u waiting, next tap at itc %" PRIu64
            " (now %" PRIu64 ")\n",
            (unsigned)(uint8_t)(s->key_backlog_tail - s->key_backlog_head),
-           s->key_next_itc, merced_get_time_base(s->cpu));
+           s->key_next_itc, ia64_get_time_base(s->cpu));
     i8042_monitor_print(mon, &s->kbc);
     gemu_monitor_printf(mon, "irq1: legacy=%u quiet for %" PRIu64 " ns\n",
            s->irq[I2000_IRQ_KBD].legacy,
@@ -3321,8 +3321,8 @@ static GemuMonCmd i2000_cmd_history(GemuMonitor *mon, const char *args, void *ud
     (void)mon;
     unsigned count = 128;
     (void)sscanf(args, "%u", &count);
-    if (count > MERCED_TRACE_HISTORY) count = MERCED_TRACE_HISTORY;
-    merced_dump_trace(s->cpu, count, stderr);
+    if (count > IA64_TRACE_HISTORY) count = IA64_TRACE_HISTORY;
+    ia64_dump_trace(s->cpu, count, stderr);
     return GEMU_MON_NONE;
 }
 
@@ -3330,11 +3330,11 @@ static GemuMonCmd i2000_cmd_history(GemuMonitor *mon, const char *args, void *ud
 static GemuMonCmd i2000_cmd_calls(GemuMonitor *mon, const char *args, void *ud) {
     Ia64I2000State *s = ud;
     (void)mon;
-    unsigned count = MERCED_CALL_HISTORY;
+    unsigned count = IA64_CALL_HISTORY;
     if (sscanf(args, "%u", &count) != 1)
-        count = MERCED_CALL_HISTORY;
-    if (count > MERCED_CALL_HISTORY) count = MERCED_CALL_HISTORY;
-    merced_dump_calls(s->cpu, count, stderr);
+        count = IA64_CALL_HISTORY;
+    if (count > IA64_CALL_HISTORY) count = IA64_CALL_HISTORY;
+    ia64_dump_calls(s->cpu, count, stderr);
     return GEMU_MON_NONE;
 }
 
@@ -3350,7 +3350,7 @@ static GemuMonCmd i2000_cmd_mousestate(GemuMonitor *mon, const char *args,
             !!(s->cpu->psr & (UINT64_C(1) << 14)),
             s->cpu->cr[66] /* CR_TPR */,
             !!(s->cpu->cr[66] & (UINT64_C(1) << 16)));
-    merced_dump_trace(s->cpu, 12, stderr);
+    ia64_dump_trace(s->cpu, 12, stderr);
     fflush(stderr);
     i8042_monitor_print(mon, &s->kbc);
     gemu_monitor_printf(mon, "host mouse: attached=%d accum=(%d,%d) buttons=%s%s "
@@ -3375,7 +3375,7 @@ static void i2000_mouse_pace(Ia64I2000State *s) {
      * handshake completes. */
     bool ready = s->mouse.streaming && i8042_empty(&s->kbc) &&
                  !i2000_mouse_quiet(s) &&
-                 (int64_t)(merced_get_time_base(s->cpu) -
+                 (int64_t)(ia64_get_time_base(s->cpu) -
                            s->mouse_next_report_itc) >= 0;
     bool idle = !s->mouse_accum_dx && !s->mouse_accum_dy &&
                 s->mouse_host_left == s->mouse.left &&
@@ -3564,7 +3564,7 @@ static GemuMonCmd i2000_cmd_vhptstats(GemuMonitor *mon, const char *args,
     (void)args;
     (void)ud;
     uint64_t calls, disabled, hit, unmapped, tagfail, np;
-    merced_vhpt_stats(&calls, &disabled, &hit, &unmapped, &tagfail, &np);
+    ia64_vhpt_stats(&calls, &disabled, &hit, &unmapped, &tagfail, &np);
     gemu_monitor_printf(mon, "vhpt: calls=%" PRIu64 " disabled=%" PRIu64
                         " hit=%" PRIu64 " unmapped=%" PRIu64 " tagfail=%" PRIu64
                         " np=%" PRIu64 "\n",
@@ -3577,7 +3577,7 @@ static GemuMonCmd i2000_cmd_faultstats(GemuMonitor *mon, const char *args,
     (void)args;
     (void)ud;
     uint64_t counts[0x5B] = {0};
-    merced_fault_stats(counts, sizeof(counts) / sizeof(counts[0]));
+    ia64_fault_stats(counts, sizeof(counts) / sizeof(counts[0]));
     static const struct { unsigned slot; const char *name; } vectors[] = {
         { 0x00, "vhpt" }, { 0x04, "itlb" }, { 0x08, "dtlb" },
         { 0x0c, "alt-itlb" }, { 0x10, "alt-dtlb" },
@@ -3605,7 +3605,7 @@ static GemuMonCmd i2000_cmd_ntsym(GemuMonitor *mon, const char *args, void *ud) 
         gemu_monitor_printf(mon, "usage: ntsym <hex va>\n");
         return GEMU_MON_NONE;
     }
-    merced_nt_identify(s->cpu, va);
+    ia64_nt_identify(s->cpu, va);
     return GEMU_MON_NONE;
 }
 
@@ -3852,7 +3852,7 @@ static uint8_t ratio_latch_read(void *ctx, bool ack) {
 /* RESET# samples the ratio latch onto the processor's ratio strap, which
  * PAL_FREQ_RATIOS reads from MSR 0x617. */
 static void i2000_sample_ratio_latch(Ia64I2000State *s) {
-    merced_set_clock_ratio_code(s->cpu, s->ratio_latch);
+    ia64_set_clock_ratio_code(s->cpu, s->ratio_latch);
 }
 
 /* One processor cartridge: its Scratch EEPROM at 50h and its PIROM at 51h
@@ -3890,7 +3890,7 @@ static void i2000_smbus_init(Ia64I2000State *s) {
 /* Board wiring for the reusable 460GX register model. */
 static uint64_t i2000_chipset_clock(void *opaque) {
     Ia64I2000State *s = opaque;
-    return s->cpu ? merced_get_time_base(s->cpu) : 0;
+    return s->cpu ? ia64_get_time_base(s->cpu) : 0;
 }
 
 /* The IFB's SMI# is the processor's PMI# pin. The firmware's own PMI handler
@@ -3899,7 +3899,7 @@ static uint64_t i2000_chipset_clock(void *opaque) {
 static void i2000_pm_smi(void *opaque, bool asserted) {
     Ia64I2000State *s = opaque;
     if (asserted && s->cpu)
-        merced_pmi_raise(s->cpu, 0);
+        ia64_pmi_raise(s->cpu, 0);
 }
 
 static void i2000_pm_sci(void *opaque, unsigned irq, bool level) {
@@ -3972,12 +3972,12 @@ static void i2000_devices_reset(Ia64I2000State *s, bool warm) {
 }
 
 /* -cpu ...,vendor=,family=,model=,stepping=,archrev= (cpu_id.h). */
-static void i2000_apply_cpu_id(Merced *m, const Ia64CpuId *id) {
-    if (id->vendor[0])   merced_set_cpu_vendor(m, id->vendor);
-    if (id->has_family)  merced_set_cpu_family(m, id->family);
-    if (id->has_model)   merced_set_cpu_model(m, id->model);
-    if (id->has_stepping) merced_set_cpu_revision(m, id->stepping);
-    if (id->has_archrev) merced_set_cpu_archrev(m, id->archrev);
+static void i2000_apply_cpu_id(Ia64Cpu *m, const Ia64CpuId *id) {
+    if (id->vendor[0])   ia64_set_cpu_vendor(m, id->vendor);
+    if (id->has_family)  ia64_set_cpu_family(m, id->family);
+    if (id->has_model)   ia64_set_cpu_model(m, id->model);
+    if (id->has_stepping) ia64_set_cpu_revision(m, id->stepping);
+    if (id->has_archrev) ia64_set_cpu_archrev(m, id->archrev);
 }
 
 Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
@@ -4020,14 +4020,14 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
         ia64_i2000_destroy(s);
         return NULL;
     }
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ud = s, .ram_size = s->ram_size,
         .read = bus_read, .fetch = bus_fetch, .write = bus_write,
         .canonical = i2000_canonical_pa,
         .fill = i2000_bus_fill
     };
     if (s->ram && s->flash)
-        s->cpu = merced_create(&bus);
+        s->cpu = ia64_create(&bus);
     if (!s->ram || !s->flash || !s->cpu) {
         fprintf(stderr, "gemu: cannot allocate %" PRIu64 " MiB guest RAM\n",
                 cfg->ram_size >> 20);
@@ -4129,14 +4129,14 @@ Ia64I2000State *ia64_i2000_create(const Ia64Config *cfg) {
         s->audio_out = gemu_audio_open_channels(pci_audio_name(cfg->sound), 48000, 2);
     /* PAL's MSR command port and cache arrays (merced_msr.c, merced_cache.c). */
     merced_set_msr_model(s->cpu, true);
-    merced_set_cpu_revision(s->cpu, 6);             /* Merced C0 */
+    ia64_set_cpu_revision(s->cpu, 6);             /* Merced C0 */
     i2000_apply_cpu_id(s->cpu, &cfg->cpu_id);
-    merced_set_ia32_io_cycles(s->cpu, I2000_IA32_IO_CYCLES);
+    ia64_set_ia32_io_cycles(s->cpu, I2000_IA32_IO_CYCLES);
     bool jit = cfg->jit &&
-               merced_set_accel(s->cpu, MERCED_ACCEL_JIT) == MERCED_ACCEL_JIT;
+               ia64_set_accel(s->cpu, IA64_ACCEL_JIT) == IA64_ACCEL_JIT;
     irq_poll_quantum = jit ? JIT_IRQ_POLL_QUANTUM : IRQ_POLL_QUANTUM;
     if (jit)
-        merced_set_direct_ram(s->cpu, i2000_direct_page);
+        ia64_set_direct_ram(s->cpu, i2000_direct_page);
     {
         const char *q = getenv("GEMU_IRQ_QUANTUM");
         unsigned long v = q ? strtoul(q, NULL, 0) : 0;
@@ -4197,7 +4197,7 @@ void ia64_i2000_destroy(Ia64I2000State *s) {
     i2000_nvram_save(s);
     gemu_display_destroy(s->display);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
-    merced_destroy(s->cpu);
+    ia64_destroy(s->cpu);
     if (i2000_net) {
         gemu_nic_set_link_cb(i2000_net, NULL, NULL);
         i2000_net = NULL;
@@ -4228,14 +4228,14 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
         e100_poll(&s->nic);
     if (s->lsi_enabled)
         lsi53c895a_poll(&s->lsi);
-    if (s->mouse_wait_return && !merced_in_external_interrupt(s->cpu)) {
+    if (s->mouse_wait_return && !ia64_in_external_interrupt(s->cpu)) {
         s->mouse_wait_return = 0;
         i2000_quiet(s, s->core->mouse_quiet, I2000_PS2_BYTE_TIME);
         if (!i8042_aux_pending(&s->kbc)) {
             unsigned rate = s->mouse.sample_rate ? s->mouse.sample_rate : 100;
             uint64_t interval = I2000_ITC_HZ / rate;
             if (interval < 5000) interval = 5000;
-            s->mouse_next_report_itc = merced_get_time_base(s->cpu) + interval;
+            s->mouse_next_report_itc = ia64_get_time_base(s->cpu) + interval;
         }
     }
     /* legacy_irq_routed is permanently false (nothing ever sets it) - this
@@ -4292,7 +4292,7 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
      * retry case leaves that latch set (on purpose, so ack
      * arbitration can still attribute the eventual ack to mouse) while it
      * still wants this loop to keep re-raising once the quiet time is
-     * over. merced_raise_external() is a plain OR of an
+     * over. ia64_raise_external() is a plain OR of an
      * already-possibly-set bit, so raising here on every poll between then
      * and the guest actually taking it is harmless, not a flood -
      * i2000_mouse_quiet() is the real rate limiter, not this flag. */
@@ -4315,7 +4315,7 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
         uint8_t vector;
         bool extint;
         if (i460gx_interrupt(&s->chipset, gsi, &vector, &extint) && !extint &&
-            !merced_external_pending(s->cpu, vector)) {
+            !ia64_external_pending(s->cpu, vector)) {
             gemu_line_pulse(s->core->sci);
             i2000_quiet(s, s->core->sci_quiet, I2000_REPRESENT_TIME);
         }
@@ -4331,7 +4331,7 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
         unsigned gsi = i2000_irq_lines[I2000_IRQ_RTC].gsi;
         if (i460gx_interrupt(&s->chipset, gsi, &vector, &extint) && !extint) {
             if (i460gx_gsi_level(&s->chipset, gsi)) {
-                if (!merced_external_pending(s->cpu, vector)) {
+                if (!ia64_external_pending(s->cpu, vector)) {
                     i2000_irq_gsi(s, I2000_IRQ_RTC);
                     i2000_quiet(s, s->core->rtc_quiet, I2000_REPRESENT_TIME);
                 }
@@ -4381,45 +4381,45 @@ static void i2000_poll_interrupts(Ia64I2000State *s) {
 }
 
 static void i2000_report_halt(Ia64I2000State *s) {
-    Merced *m = s->cpu;
+    Ia64Cpu *m = s->cpu;
     char buf[4096];
     fprintf(stderr, "\ni2000: CPU halted after %" PRIu64 " instructions\n"
                     "i2000: %s\n",
             m->ninsts, m->halt_msg);
-    uint64_t bpa = m->halt_ip & ~0xFull & MERCED_PHYS_MASK;
+    uint64_t bpa = m->halt_ip & ~0xFull & IA64_PHYS_MASK;
     fprintf(stderr, "i2000: bundle @ 0x%012" PRIX64 ":", bpa);
     for (int i = 0; i < 16; i++)
         fprintf(stderr, " %02X", (unsigned)bus_read(s, bpa + (uint64_t)i, 1));
     fprintf(stderr, "\n");
     fprintf(stderr, "i2000: recent instruction slots:\n");
-    merced_dump_trace(m, HALT_TRACE_LINES, stderr);
+    ia64_dump_trace(m, HALT_TRACE_LINES, stderr);
     fprintf(stderr, "i2000: recent calls/returns:\n");
-    merced_dump_calls(m, HALT_CALL_LINES, stderr);
+    ia64_dump_calls(m, HALT_CALL_LINES, stderr);
     fprintf(stderr, "i2000: translation registers:\n");
     /* The two TR files are different sizes (8 instruction, 48 data), so walk
      * them separately rather than indexing both with one counter. */
-    for (unsigned i = 0; i < MERCED_N_ITR; i++) {
-        const MercedTlbEntry *it = &m->itr[i];
+    for (unsigned i = 0; i < IA64_N_ITR; i++) {
+        const Ia64TlbEntry *it = &m->itr[i];
         if (it->valid)
             fprintf(stderr, "  itr[%u] rid=%06X va=%016" PRIX64
                             "-%016" PRIX64 " pa=%016" PRIX64 " ps=%u\n",
                     i, it->rid, it->va_start, it->va_end, it->pfn_base, it->ps);
     }
-    for (unsigned i = 0; i < MERCED_N_DTR; i++) {
-        const MercedTlbEntry *dt = &m->dtr[i];
+    for (unsigned i = 0; i < IA64_N_DTR; i++) {
+        const Ia64TlbEntry *dt = &m->dtr[i];
         if (dt->valid)
             fprintf(stderr, "  dtr[%u] rid=%06X va=%016" PRIX64
                             "-%016" PRIX64 " pa=%016" PRIX64 " ps=%u\n",
                     i, dt->rid, dt->va_start, dt->va_end, dt->pfn_base, dt->ps);
     }
-    merced_dump_state(m, buf, sizeof(buf));
+    ia64_dump_state(m, buf, sizeof(buf));
     fputs(buf, stderr);
 }
 
 
 /* The benchmark window and profile (gemu/dev/bench.h): GEMU_BENCH_NINSTS,
  * GEMU_BENCH_WARMUP and GEMU_PROFILE, counted in slots.  The warm-up matters
- * here because a few hand-patched fast paths in merced_step() (the SAL
+ * here because a few hand-patched fast paths in ia64_step() (the SAL
  * RAM-clear idiom) advance ninsts by hundreds of millions in a single call:
  * a window from 0 would measure that shortcut, not execution. */
 static uint64_t i2000_bench_count(void *ud) { return ((Ia64I2000State *)ud)->cpu->ninsts; }
@@ -4461,7 +4461,7 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
     GemuBench *bench = s->core->bench;
     bool profile = gemu_profile_on(bench);
     if (!enabled && !profile) return;
-    Merced *cpu = s->cpu;
+    Ia64Cpu *cpu = s->cpu;
     if (profile) {
         /* Idle: Windows Server 2003 IA-64's KiIdleLoop (ntoskrnl 5.2.3790). */
         gemu_profile_sample(bench, cpu->ip,
@@ -4469,13 +4469,13 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
                             cpu->ip <  UINT64_C(0xE000000083009800));
         gemu_profile_tick(bench);
     }
-    uint64_t dirty = merced_idle_dirty(cpu);
+    uint64_t dirty = ia64_idle_dirty(cpu);
     if (dirty != dirty_mark || cpu->ext_pending_count || cpu->timer_pending) {
         dirty_mark = dirty;
         n_seen = 0;
         return;
     }
-    uint64_t h = merced_state_hash(cpu);
+    uint64_t h = ia64_state_hash(cpu);
     bool repeat = false;
     for (unsigned i = 0; i < n_seen && i < 16; i++) repeat |= seen[i] == h;
     if (!repeat) {
@@ -4485,19 +4485,19 @@ static void i2000_idle_check(Ia64I2000State *s, uint64_t limit) {
     n_seen = 0;
     if (!enabled) return;
     /* The interval timer must be armed, unmasked and still ahead. */
-    uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = merced_get_itc(cpu);
+    uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = ia64_get_itc(cpu);
     if (!itm || (itv & (UINT64_C(1) << 16)) || (int64_t)(itm - itc) <= 0) return;
     uint64_t delta = itm - itc;
     if (delta > I2000_ITC_HZ) delta = I2000_ITC_HZ;   /* never more than 1 s at once */
     if (delta > limit) delta = limit;
     if (!delta) return;
-    merced_advance_itc(cpu, delta);
+    ia64_advance_itc(cpu, delta);
     if (getenv("GEMU_IDLE_DEBUG") && ++skips % 1000 == 0)
         fprintf(stderr, "i2000: idle skips %" PRIu64 " (last %" PRIu64 " ticks at %016" PRIX64 ")\n",
                 skips, delta, cpu->ip);
 }
 
-static bool i2000_after_step(Ia64I2000State *s, MercedStatus st) {
+static bool i2000_after_step(Ia64I2000State *s, Ia64Status st) {
     if (s->reset_requested) {
         fprintf(stderr, "i2000: firmware requested a platform reset\n");
         /* I2000_STOP_ON_RESET=N: pause at the Nth reset request, before
@@ -4523,7 +4523,7 @@ static bool i2000_after_step(Ia64I2000State *s, MercedStatus st) {
         } else {
             mc146818_clock_restart(&s->rtc);
             i2000_sample_ratio_latch(s);
-            merced_reset(s->cpu);
+            ia64_reset(s->cpu);
         }
         /* SAC CBNR bit 0 selects the second bootstrap phase, with the
          * firmware range shadowed in RAM: the flash image is copied to
@@ -4543,7 +4543,7 @@ static bool i2000_after_step(Ia64I2000State *s, MercedStatus st) {
                s->cpu->ip);
         return false;
     }
-    if (st != MERCED_OK) {
+    if (st != IA64_OK) {
         s->halted = true;
         s->halt_status = st;
         i2000_report_halt(s);
@@ -4562,23 +4562,23 @@ static void i2000_run_slice(Ia64I2000State *s) {
     s->mem_watch = check_mem;
     unsigned since_poll = 0;
     for (;;) {
-        uint64_t ran = merced_get_time_base(s->cpu) - c->run_tb;
+        uint64_t ran = ia64_get_time_base(s->cpu) - c->run_tb;
         uint64_t budget = gemu_executor_budget(c->exec);
         if (ran >= budget)
             return;
         uint64_t left = (budget - ran + c->slot_ticks - 1) / c->slot_ticks;
         /* Ordinary execution: one interrupt-poll quantum per call into the
          * CPU's fast path (less when the run ends sooner).  It stops after a
-         * slot that requests a reset (merced_request_exit()).  The
+         * slot that requests a reset (ia64_request_exit()).  The
          * slot-by-slot loop below runs whenever a breakpoint or watchpoint
          * is set. */
         if (!check_exec && !check_mem) {
             i2000_poll_interrupts(s);
             unsigned q = left < irq_poll_quantum ? (unsigned)left : irq_poll_quantum;
             unsigned n = 0;
-            MercedStatus st = merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0);
-            if (st == MERCED_OK) {
-                uint64_t now_ran = merced_get_time_base(s->cpu) - c->run_tb;
+            Ia64Status st = ia64_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0);
+            if (st == IA64_OK) {
+                uint64_t now_ran = ia64_get_time_base(s->cpu) - c->run_tb;
                 i2000_idle_check(s, now_ran < budget ? budget - now_ran : 0);
             }
             if (!i2000_after_step(s, st))
@@ -4595,7 +4595,7 @@ static void i2000_run_slice(Ia64I2000State *s) {
          * the modeled hardware while bounding delivery skew to 15 slots. */
         if (since_poll++ % irq_poll_quantum == 0)
             i2000_poll_interrupts(s);
-        MercedStatus st = merced_step(s->cpu);
+        Ia64Status st = ia64_step(s->cpu);
         /* A memory watchpoint can be raised from inside the bus callback.
          * Stop this execution slice immediately so the reported IP remains
          * the instruction that performed the access. */
@@ -4636,7 +4636,7 @@ static void i2000_reset(Ia64I2000State *s, bool warm) {
     bool nvram_explicit = s->nvram_explicit;
     mc146818_clock_restart(&s->rtc);        /* the RTC keeps running */
     i2000_sample_ratio_latch(s);
-    merced_reset(s->cpu);
+    ia64_reset(s->cpu);
     if (s->video_enabled && s->video_std)
         stdvga_reset(&s->stdvga);
     else if (s->video_enabled)
@@ -4704,15 +4704,15 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
     /* The ITC follows elapsed host time, so a firmware 10 ms input timer
      * takes 10 ms however slowly the guest runs.  It also counts within a
      * frame, as real hardware's does every cycle: the CPU charges the
-     * per-slot cycles (merced_set_cycles_per_slot()), and each frame tops
+     * per-slot cycles (ia64_set_cycles_per_slot()), and each frame tops
      * the platform time base up to host time when the guest is behind it.
      * PAL's AR self-test writes ar.itc and expects a later read to have
      * moved on; an ITC that only advanced between frames failed it and
      * sent C0 firmware into its dead loop. */
-    merced_set_external_itc(s->cpu, false);
+    ia64_set_external_itc(s->cpu, false);
     uint64_t itc_last_ns = gemu_host_ns();
     uint64_t itc_fraction = 0;
-    uint64_t itc_target = merced_get_time_base(s->cpu);
+    uint64_t itc_target = ia64_get_time_base(s->cpu);
     uint64_t itc_seen = itc_target;
     uint32_t display_keys_held = 0;
 
@@ -4727,7 +4727,7 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
      * waiting for it. */
     const char *cpi_text = getenv("GEMU_CPI");
     unsigned cpi = cpi_text ? (unsigned)strtoul(cpi_text, NULL, 0) : 0;
-    merced_set_cycles_per_slot(s->cpu, cpi ? cpi : 1);
+    ia64_set_cycles_per_slot(s->cpu, cpi ? cpi : 1);
     s->core->slot_ticks = cpi ? cpi : 1;
     bool host_itc = gemu_bench_target(s->core->bench) == 0 && !cpi;
 
@@ -4735,9 +4735,9 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
     while (running) {
         /* loadvm restores this CPU flag too, so reassert machine policy.
          * Paused time must not become one enormous timer jump on resume. */
-        merced_set_external_itc(s->cpu, false);
+        ia64_set_external_itc(s->cpu, false);
         uint64_t now_ns = gemu_host_ns();
-        uint64_t time_base = merced_get_time_base(s->cpu);
+        uint64_t time_base = ia64_get_time_base(s->cpu);
         if (time_base < itc_seen)           /* loadvm or reset: re-anchor */
             itc_target = time_base;
         itc_seen = time_base;
@@ -4856,8 +4856,8 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
                                                 (uint32_t)s->cpu->ip))
                         break;
                     i2000_poll_interrupts(s);
-                    MercedStatus st = merced_step(s->cpu);
-                    if (st != MERCED_OK) {
+                    Ia64Status st = ia64_step(s->cpu);
+                    if (st != IA64_OK) {
                         s->halted = true;
                         s->halt_status = st;
                         i2000_report_halt(s);
@@ -4881,7 +4881,7 @@ void ia64_i2000_run(Ia64I2000State *s, const Ia64Config *cfg) {
 
         if (!gemu_monitor_is_paused(s->monitor)) {
             i2000_cpu_slice(s);
-            itc_seen = merced_get_time_base(s->cpu);
+            itc_seen = ia64_get_time_base(s->cpu);
             i2000_rage_dma_poll(s);
             if (gemu_bench_check(s->core->bench))
                 exit(0);

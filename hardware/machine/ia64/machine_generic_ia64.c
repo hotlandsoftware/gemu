@@ -1,8 +1,8 @@
 #include "generic.h"
 #include "generic_vbe.h"
 #include "gemu_efi.h"
-#include "merced.h"
-#include "merced_state.h"
+#include "ia64.h"
+#include "ia64_state.h"
 #include "vga_ibm_state.h"
 #include "serial/ins8250_state.h"
 #include "storage/ide_state.h"
@@ -87,7 +87,7 @@ struct Ia64GenericState {
     struct GenericCore *core;   /* the core machine (stage I1) */
     GemuMonitor   *monitor;
     GemuDisplay   *display;
-    Merced        *cpu;
+    Ia64Cpu        *cpu;
 
     uint8_t  *ram;
     uint64_t  ram_size;
@@ -104,7 +104,7 @@ struct Ia64GenericState {
     GemuEfi  *efi;
 
     bool         halted;
-    MercedStatus halt_status;
+    Ia64Status halt_status;
 
     VgaIbm    vga;
     uint32_t  fb[FB_W * FB_H];
@@ -241,10 +241,10 @@ static bool path_ends_with(const char *path, const char *suffix) {
 }
 
 static void generic_qemu_firmware_reset(Ia64GenericState *s) {
-    Merced *m = s->cpu;
+    Ia64Cpu *m = s->cpu;
     if (!s->serial_enabled)
         s->serial_enabled = true;
-    merced_reset(m);
+    ia64_reset(m);
     m->ip = QEMU_IA64_FW_BASE;
     m->br[0] = QEMU_IA64_FW_BASE;
     m->cr[2] = UINT64_C(0x10000);       /* cr.iva */
@@ -352,7 +352,7 @@ static void generic_raise_irq(Ia64GenericState *s, unsigned irq) {
     uint32_t low = s->iosapic_redir[irq * 2];
     uint8_t vector = (uint8_t)low;
     if (!(low & (1u << 16)) && vector >= 0x10)
-        merced_raise_external(s->cpu, vector);
+        ia64_raise_external(s->cpu, vector);
 }
 
 static uint64_t generic_now(void *ctx) {
@@ -544,26 +544,26 @@ static bool sal_pci_decode(uint64_t addr, uint64_t size, uint64_t type,
     return true;
 }
 
-static bool generic_firmware_call(void *ud, Merced *m, uint64_t imm) {
+static bool generic_firmware_call(void *ud, Ia64Cpu *m, uint64_t imm) {
     Ia64GenericState *s = ud;
     if (s->efi && imm == GEMU_EFI_BREAK) {
         /* GEMU EFI's services; once it has the machine back (the image
          * returned or faulted) the processor stops here. */
         bool done = gemu_efi_call(s->efi, imm);
         if (done && !gemu_efi_cpu_runs(s->efi)) {
-            merced_request_exit(m);
+            ia64_request_exit(m);
             if (getenv("GEMU_EFI_DUMP")) {          /* how the image got there */
-                merced_dump_calls(m, 64, stderr);
-                merced_dump_trace(m, 400, stderr);
+                ia64_dump_calls(m, 64, stderr);
+                ia64_dump_trace(m, 400, stderr);
             }
         }
         return done;
     }
     if (!s->qemu_firmware || imm != UINT64_C(0x100005))
         return false;
-    uint64_t fid = (uint32_t)merced_gr(m, 32), a[8];
+    uint64_t fid = (uint32_t)ia64_gr(m, 32), a[8];
     for (unsigned i = 1; i < 8; i++)
-        a[i] = merced_gr(m, 32 + i);
+        a[i] = ia64_gr(m, 32 + i);
     uint64_t st = SAL_OK, v0 = 0, v1 = 0, v2 = 0;
     uint64_t ecam;
     switch (fid) {
@@ -609,10 +609,10 @@ static bool generic_firmware_call(void *ud, Merced *m, uint64_t imm) {
     if (getenv("GENERIC_SAL_DEBUG"))
         fprintf(stderr, "SAL %#" PRIx64 "(%#" PRIx64 ", %#" PRIx64 ", %#" PRIx64
                 ") -> %#" PRIx64 " %#" PRIx64 "\n", fid, a[1], a[2], a[3], st, v0);
-    merced_ia32_gr_write(m, 8, st);
-    merced_ia32_gr_write(m, 9, v0);
-    merced_ia32_gr_write(m, 10, v1);
-    merced_ia32_gr_write(m, 11, v2);
+    ia64_ia32_gr_write(m, 8, st);
+    ia64_ia32_gr_write(m, 9, v0);
+    ia64_ia32_gr_write(m, 10, v1);
+    ia64_ia32_gr_write(m, 11, v2);
     return true;
 }
 
@@ -673,7 +673,7 @@ static void generic_ps2_feed(Ia64GenericState *s) {
         }
         return;
     }
-    uint64_t now = merced_get_time_base(s->cpu);
+    uint64_t now = ia64_get_time_base(s->cpu);
     while (s->key_head != s->key_tail && ps2_keyboard_room(&s->kbd) >= 12 &&
            now >= s->key_next_tb) {
         uint32_t k = s->key_ring[s->key_head];
@@ -1242,7 +1242,7 @@ static bool generic_lsi_dma_read(void *opaque, uint64_t addr, void *buf, uint32_
         return true;
     }
     for (uint32_t i = 0; i < len; i++)
-        p[i] = (uint8_t)merced_bus_read(s->cpu, addr + i, 1);
+        p[i] = (uint8_t)ia64_bus_read(s->cpu, addr + i, 1);
     return true;
 }
 
@@ -1255,7 +1255,7 @@ static bool generic_lsi_dma_write(void *opaque, uint64_t addr, const void *buf, 
         unsigned n = (len >= 8 && !(addr & 7)) ? 8 : 1;
         uint64_t v = 0;
         memcpy(&v, p, n);
-        merced_bus_write(s->cpu, addr, v, n);
+        ia64_bus_write(s->cpu, addr, v, n);
         p += n; addr += n; len -= n;
     }
     return true;
@@ -1288,7 +1288,7 @@ static void generic_lsi_setup(Ia64GenericState *s) {
  * through the LSI's DMA path. */
 static uint64_t generic_dev_clock(void *opaque) {
     Ia64GenericState *s = opaque;
-    return s->cpu ? merced_get_time_base(s->cpu) : 0;
+    return s->cpu ? ia64_get_time_base(s->cpu) : 0;
 }
 static bool generic_dev_dma_read(void *opaque, uint64_t addr, void *buf, unsigned len) {
     return generic_lsi_dma_read(opaque, addr, buf, len);
@@ -1500,13 +1500,13 @@ static void generic_acpi_pm_write(Ia64GenericState *s, uint32_t off, uint64_t va
             uint16_t v = (uint16_t)((s->acpi_pm1_control & ~(0xFFu << sh)) | ((unsigned)b << sh));
             if (v & 0x2000u) {                  /* SLP_EN: S5, the only state offered */
                 s->poweroff_requested = true;
-                merced_request_exit(s->cpu);
+                ia64_request_exit(s->cpu);
                 v &= (uint16_t)~0x2000u;
             }
             s->acpi_pm1_control = v | 1u;
         } else if (off == 0x0C && b == 0x01) {  /* reset register */
             s->reset_requested = true;
-            merced_request_exit(s->cpu);
+            ia64_request_exit(s->cpu);
         }
     }
 }
@@ -1549,15 +1549,15 @@ static inline void ram_store(uint8_t *p, uint64_t v, unsigned size) {
  * (check_sal_cache_flush) and waits for it; stores for other processors
  * find none here.  Reads are 0. */
 static void generic_pib_write(Ia64GenericState *s, uint64_t addr, uint64_t val) {
-    uint64_t off = addr - GENERIC_PIB_BASE, lid = s->cpu->cr[MERCED_CR_LID];
+    uint64_t off = addr - GENERIC_PIB_BASE, lid = s->cpu->cr[IA64_CR_LID];
     if (((off >> 12) & 0xFF) != ((lid >> 24) & 0xFF) ||
         ((off >> 4) & 0xFF) != ((lid >> 16) & 0xFF))
         return;
     unsigned mode = (unsigned)((val >> 8) & 7);
     if (mode == 0) {
-        merced_raise_external(s->cpu, (uint8_t)val);
+        ia64_raise_external(s->cpu, (uint8_t)val);
     } else if (mode == 7) {
-        merced_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
+        ia64_raise_external(s->cpu, 0);       /* ExtINT: the 8259's, as its line */
     } else if (!s->warned_pib_mode) {
         s->warned_pib_mode = true;
         fprintf(stderr, "generic-ia64: interrupt block delivery mode %u not modelled\n", mode);
@@ -1894,7 +1894,7 @@ static uint64_t generic_efi_clock(void *ud) {
     uint64_t now = gemu_host_ns();
     if (generic_host_time(s))
         return now;
-    uint64_t tb = merced_get_time_base(s->cpu);
+    uint64_t tb = ia64_get_time_base(s->cpu);
     if (!s->efi_clk_ns)
         s->efi_clk_ns = now;
     else if (generic_cpu_runs(s))
@@ -1978,8 +1978,8 @@ static bool generic_efi_ram_range(void *ud, unsigned i, uint64_t *base, uint64_t
  * IDs 0x1000-0x1007 with 4 KB pages, ar.rsc 0, the firmware's vectors. */
 static void generic_efi_cpu_start(void *ud, const GemuEfiCpuStart *st) {
     Ia64GenericState *s = ud;
-    Merced *m = s->cpu;
-    merced_reset(m);
+    Ia64Cpu *m = s->cpu;
+    ia64_reset(m);
     m->ip = st->ip;
     m->psr = (UINT64_C(1) << 3) | (UINT64_C(1) << 13) | (UINT64_C(1) << 44);
     m->cr[0] = 4;                               /* cr.dcr: lc */
@@ -1990,26 +1990,26 @@ static void generic_efi_cpu_start(void *ud, const GemuEfiCpuStart *st) {
     m->ar[16] = 0;                              /* ar.rsc */
     m->ar[17] = m->ar[18] = st->bsp;            /* ar.bsp, ar.bspstore */
     m->gr_static[12] = st->sp;
-    merced_flush_translation_cache(m);
+    ia64_flush_translation_cache(m);
     s->halted = false;
 }
 
 static uint64_t generic_efi_cpu_get(void *ud, unsigned reg) {
-    Merced *m = ((Ia64GenericState *)ud)->cpu;
-    if (reg < 128) return merced_gr(m, reg);
+    Ia64Cpu *m = ((Ia64GenericState *)ud)->cpu;
+    if (reg < 128) return ia64_gr(m, reg);
     if (reg >= GEMU_EFI_REG_CR(0) && reg < GEMU_EFI_REG_CR(128)) return m->cr[reg - GEMU_EFI_REG_CR(0)];
     if (reg == GEMU_EFI_REG_IP) return m->ip;
     return 0;
 }
 
 static void generic_efi_cpu_set(void *ud, unsigned reg, uint64_t v) {
-    Merced *m = ((Ia64GenericState *)ud)->cpu;
-    if (reg >= 1 && reg < 32) merced_ia32_gr_write(m, reg, v);
+    Ia64Cpu *m = ((Ia64GenericState *)ud)->cpu;
+    if (reg >= 1 && reg < 32) ia64_ia32_gr_write(m, reg, v);
 }
 
 static void generic_efi_code_written(void *ud, uint64_t addr, uint64_t len) {
     (void)addr; (void)len;
-    merced_flush_translation_cache(((Ia64GenericState *)ud)->cpu);
+    ia64_flush_translation_cache(((Ia64GenericState *)ud)->cpu);
 }
 
 static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t count,
@@ -2102,7 +2102,7 @@ static void generic_efi_exit_boot(void *ud, unsigned cols, unsigned rows) {
 }
 
 static bool generic_efi_translate(void *ud, uint64_t va, uint64_t *pa) {
-    return merced_probe_data_pa(((Ia64GenericState *)ud)->cpu, va, pa);
+    return ia64_probe_data_pa(((Ia64GenericState *)ud)->cpu, va, pa);
 }
 
 static void generic_efi_reset(void *ud) {
@@ -2169,7 +2169,7 @@ static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
         .nvram_write = generic_efi_nvram_write,
         .pal_break = UINT64_C(0x100000),        /* Merced's own PAL (pal_dispatch) */
         .sal_break = UINT64_C(0x100005),        /* generic_firmware_call */
-        .fpswa_break = UINT64_C(0x100001),      /* the core's FPSWA (merced.c) */
+        .fpswa_break = UINT64_C(0x100001),      /* the core's FPSWA (ia64.c) */
         /* The ia64-vpc layout, as qemu-system-ia64's firmware describes it
          * to Windows: low memory kept (the x86 emulator's vectors, the VBE
          * stub at C0000), the device windows, the 8042, COM1's MMIO alias. */
@@ -2299,7 +2299,7 @@ bool ia64_generic_load_firmware(Ia64GenericState *s, const char *path) {
 
 static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
     Ia64GenericState *s = ud;
-    merced_dump_state(s->cpu, buf, buf_len);
+    ia64_dump_state(s->cpu, buf, buf_len);
 }
 
 /* The picture to show: our firmware draws through the legacy VGA; the
@@ -2371,8 +2371,8 @@ static GemuMonCmd generic_cmd_history(GemuMonitor *mon, const char *args, void *
     (void)mon;
     unsigned count = 128;
     (void)sscanf(args, "%u", &count);
-    if (count > MERCED_TRACE_HISTORY) count = MERCED_TRACE_HISTORY;
-    merced_dump_trace(s->cpu, count, stderr);
+    if (count > IA64_TRACE_HISTORY) count = IA64_TRACE_HISTORY;
+    ia64_dump_trace(s->cpu, count, stderr);
     return GEMU_MON_NONE;
 }
 
@@ -2381,7 +2381,7 @@ static GemuMonCmd generic_cmd_calls(GemuMonitor *mon, const char *args, void *ud
     Ia64GenericState *s = ud;
     (void)mon;
     (void)args;
-    merced_dump_calls(s->cpu, MERCED_CALL_HISTORY, stderr);
+    ia64_dump_calls(s->cpu, IA64_CALL_HISTORY, stderr);
     return GEMU_MON_NONE;
 }
 
@@ -2514,7 +2514,7 @@ static GemuMonCmd generic_cmd_regpoke(GemuMonitor *mon, const char *args, void *
     unsigned reg;
     uint64_t val;
     if (sscanf(args, "%u %" SCNx64, &reg, &val) == 2 && reg < 128) {
-        merced_ia32_gr_write(s->cpu, reg, val);
+        ia64_ia32_gr_write(s->cpu, reg, val);
         gemu_monitor_printf(mon, "regpoke r%u = 0x%" PRIx64 "\n", reg, val);
     } else {
         gemu_monitor_printf(mon, "regpoke: bad args (usage: regpoke <regnum> <hexvalue>)\n");
@@ -2552,7 +2552,7 @@ static GemuMonCmd generic_cmd_vhptstats(GemuMonitor *mon, const char *args,
     (void)args;
     (void)ud;
     uint64_t calls, disabled, hit, unmapped, tagfail, np;
-    merced_vhpt_stats(&calls, &disabled, &hit, &unmapped, &tagfail, &np);
+    ia64_vhpt_stats(&calls, &disabled, &hit, &unmapped, &tagfail, &np);
     gemu_monitor_printf(mon, "vhpt: calls=%" PRIu64 " disabled=%" PRIu64
                         " hit=%" PRIu64 " unmapped=%" PRIu64 " tagfail=%" PRIu64
                         " np=%" PRIu64 "\n",
@@ -2565,7 +2565,7 @@ static GemuMonCmd generic_cmd_faultstats(GemuMonitor *mon, const char *args,
     (void)args;
     (void)ud;
     uint64_t counts[0x5B] = {0};
-    merced_fault_stats(counts, sizeof(counts) / sizeof(counts[0]));
+    ia64_fault_stats(counts, sizeof(counts) / sizeof(counts[0]));
     static const struct { unsigned slot; const char *name; } vectors[] = {
         { 0x00, "vhpt" }, { 0x04, "itlb" }, { 0x08, "dtlb" },
         { 0x0c, "alt-itlb" }, { 0x10, "alt-dtlb" },
@@ -2650,16 +2650,16 @@ static void generic_monitor_setup(Ia64GenericState *s) {
 }
 
 static void generic_report_halt(Ia64GenericState *s) {
-    Merced *m = s->cpu;
+    Ia64Cpu *m = s->cpu;
     char buf[4096];
     fprintf(stderr, "\ngeneric: CPU halted after %" PRIu64 " instructions\n"
                     "generic: %s\n",
             m->ninsts, m->halt_msg);
     fprintf(stderr, "generic: recent instruction slots:\n");
-    merced_dump_trace(m, HALT_TRACE_LINES, stderr);
+    ia64_dump_trace(m, HALT_TRACE_LINES, stderr);
     fprintf(stderr, "generic: recent calls/returns:\n");
-    merced_dump_calls(m, HALT_CALL_LINES, stderr);
-    merced_dump_state(m, buf, sizeof(buf));
+    ia64_dump_calls(m, HALT_CALL_LINES, stderr);
+    ia64_dump_state(m, buf, sizeof(buf));
     fputs(buf, stderr);
 }
 
@@ -2704,7 +2704,7 @@ typedef struct GenericCore {
 } GenericCore;
 
 static uint64_t generic_ns(const Ia64GenericState *s) {
-    return merced_get_time_base(s->cpu) * (UINT64_C(1000000000) / GENERIC_ITC_HZ);
+    return ia64_get_time_base(s->cpu) * (UINT64_C(1000000000) / GENERIC_ITC_HZ);
 }
 
 static uint32_t generic_acpi_pm_ticks(Ia64GenericState *s) {
@@ -2784,7 +2784,7 @@ static bool generic_vbe_state_add(GemuDevice *d, GenericVbe *v) {
 
 static bool generic_state_register(Ia64GenericState *s) {
     GenericCore *c = s->core;
-    bool ok = generic_board_state(s, c->board) && merced_state_add(c->cpu, s->cpu);
+    bool ok = generic_board_state(s, c->board) && ia64_state_add(c->cpu, s->cpu);
     ok &= (c->ram = generic_part(s, &generic_ram_type, "ram")) &&
           gemu_state_add(c->ram, "ram", s->ram, 1, (size_t)s->ram_size);
     ok &= (c->vga = generic_part(s, &generic_vga_type, "vga")) &&
@@ -2838,12 +2838,12 @@ static bool generic_state_register(Ia64GenericState *s) {
 static bool generic_cpu_runs(const Ia64GenericState *s);
 
 /* A halt: the CPU stopped at an instruction it can't run. */
-static bool generic_after_step(Ia64GenericState *s, MercedStatus st) {
+static bool generic_after_step(Ia64GenericState *s, Ia64Status st) {
     /* Reset or power off asked for: the firmware now spins waiting for it
      * (not a dead loop to report); leave the slice so the run loop acts. */
     if (s->reset_requested || s->poweroff_requested) return false;
     if (!generic_cpu_runs(s)) return false;     /* GEMU EFI took the machine back */
-    if (st == MERCED_OK) return true;
+    if (st == IA64_OK) return true;
     s->halted = true;
     s->halt_status = st;
     generic_report_halt(s);
@@ -2860,10 +2860,10 @@ static void generic_run_slice(Ia64GenericState *s) {
     bool check_mem = gemu_monitor_has_mem_breakpoints(s->monitor);
     if (check_mem != s->direct_ram_off) {       /* watches need every access on the bus */
         s->direct_ram_off = check_mem;
-        merced_direct_ram_changed(s->cpu);
+        ia64_direct_ram_changed(s->cpu);
     }
     for (;;) {
-        uint64_t ran = merced_get_time_base(s->cpu) - c->run_tb;
+        uint64_t ran = ia64_get_time_base(s->cpu) - c->run_tb;
         uint64_t budget = gemu_executor_budget(c->exec);
         if (ran >= budget)
             return;
@@ -2871,7 +2871,7 @@ static void generic_run_slice(Ia64GenericState *s) {
         if (!check_exec && !check_mem) {
             unsigned q = left < GENERIC_IRQ_QUANTUM ? (unsigned)left : GENERIC_IRQ_QUANTUM;
             unsigned n = 0;
-            if (!generic_after_step(s, merced_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
+            if (!generic_after_step(s, ia64_run_fast_range(s->cpu, q, &n, 0, 0, 0, 0)))
                 break;
             generic_idle_check(s, budget - ran > (uint64_t)n * c->slot_ticks
                                   ? budget - ran - (uint64_t)n * c->slot_ticks : 0);
@@ -2883,7 +2883,7 @@ static void generic_run_slice(Ia64GenericState *s) {
         }
         if (check_exec && gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
             break;
-        if (!generic_after_step(s, merced_step(s->cpu)))
+        if (!generic_after_step(s, ia64_step(s->cpu)))
             break;
         if (check_mem && gemu_monitor_is_paused(s->monitor))
             break;
@@ -2913,14 +2913,14 @@ static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
     /* Sound still playing: skipping time would play the card's buffers
      * faster than the host does. */
     if (s->audio_out && gemu_audio_queued(s->audio_out)) return;
-    Merced *cpu = s->cpu;
-    uint64_t dirty = merced_idle_dirty(cpu);
+    Ia64Cpu *cpu = s->cpu;
+    uint64_t dirty = ia64_idle_dirty(cpu);
     if (dirty != s->idle_dirty || cpu->ext_pending_count || cpu->timer_pending) {
         s->idle_dirty = dirty;
         s->idle_n_seen = 0;
         return;
     }
-    uint64_t h = merced_state_hash(cpu);
+    uint64_t h = ia64_state_hash(cpu);
     bool repeat = false;
     for (unsigned i = 0; i < s->idle_n_seen && i < 16; i++)
         repeat |= s->idle_seen[i] == h;
@@ -2930,26 +2930,26 @@ static void generic_idle_check(Ia64GenericState *s, uint64_t limit) {
     }
     s->idle_n_seen = 0;
     /* The interval timer must be armed, unmasked and still ahead. */
-    uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = merced_get_itc(cpu);
+    uint64_t itm = cpu->cr[1], itv = cpu->cr[72], itc = ia64_get_itc(cpu);
     if (!itm || (itv & (UINT64_C(1) << 16)) || (int64_t)(itm - itc) <= 0) return;
     uint64_t delta = itm - itc;
     if (delta > GENERIC_ITC_HZ) delta = GENERIC_ITC_HZ;
     if (delta > limit) delta = limit;
-    if (delta) merced_advance_itc(cpu, delta);
+    if (delta) ia64_advance_itc(cpu, delta);
     s->core->prof_skip += delta;
 }
 
 static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
     Ia64GenericState *s = ud;
     GenericCore *c = s->core;
-    uint64_t start = merced_get_time_base(s->cpu);
+    uint64_t start = ia64_get_time_base(s->cpu);
     c->run_tb = start;
     if (c->owed) {
         uint64_t pay = c->owed < budget ? c->owed : budget;
-        merced_advance_itc(s->cpu, pay);
+        ia64_advance_itc(s->cpu, pay);
         c->owed -= pay;
     }
-    if (!s->halted && merced_get_time_base(s->cpu) - start < budget) {
+    if (!s->halted && ia64_get_time_base(s->cpu) - start < budget) {
         bool prof = gemu_profile_on(c->bench);
         uint64_t t0 = prof ? gemu_host_ns() : 0;
         generic_run_slice(s);
@@ -2966,12 +2966,12 @@ static uint64_t generic_cpu_run(void *ud, uint64_t budget) {
             }
         }
     }
-    return merced_get_time_base(s->cpu) - start;
+    return ia64_get_time_base(s->cpu) - start;
 }
 
 static uint64_t generic_cpu_elapsed(void *ud) {
     Ia64GenericState *s = ud;
-    return merced_get_time_base(s->cpu) - s->core->run_tb;
+    return ia64_get_time_base(s->cpu) - s->core->run_tb;
 }
 
 /* GEMU_PROFILE and the benchmark window GEMU_BENCH_WARMUP..GEMU_BENCH_NINSTS
@@ -3009,11 +3009,11 @@ static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
     unsigned cpi = cpi_text ? (unsigned)strtoul(cpi_text, NULL, 0) : 0;
     c->slot_ticks = cpi ? cpi : 1;
     c->host_time = !cpi;
-    merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
-    merced_set_external_itc(s->cpu, false);
-    merced_set_accel(s->cpu, cfg->jit ? MERCED_ACCEL_JIT : MERCED_ACCEL_INTERPRETER);
+    ia64_set_cycles_per_slot(s->cpu, c->slot_ticks);
+    ia64_set_external_itc(s->cpu, false);
+    ia64_set_accel(s->cpu, cfg->jit ? IA64_ACCEL_JIT : IA64_ACCEL_INTERPRETER);
     if (cfg->jit)
-        merced_set_direct_ram(s->cpu, generic_direct_page);
+        ia64_set_direct_ram(s->cpu, generic_direct_page);
     const char *fixed = getenv("GEMU_FIXED_TIME");
     time_t now = time(NULL);
     c->rtc_epoch = fixed ? strtoull(fixed, NULL, 0) : (now < 0 ? 0 : (uint64_t)now);
@@ -3067,12 +3067,12 @@ static void generic_frame(Ia64GenericState *s) {
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
 /* -cpu ...,vendor=,family=,model=,stepping=,archrev= (cpu_id.h). */
-static void generic_apply_cpu_id(Merced *m, const Ia64CpuId *id) {
-    if (id->vendor[0])   merced_set_cpu_vendor(m, id->vendor);
-    if (id->has_family)  merced_set_cpu_family(m, id->family);
-    if (id->has_model)   merced_set_cpu_model(m, id->model);
-    if (id->has_stepping) merced_set_cpu_revision(m, id->stepping);
-    if (id->has_archrev) merced_set_cpu_archrev(m, id->archrev);
+static void generic_apply_cpu_id(Ia64Cpu *m, const Ia64CpuId *id) {
+    if (id->vendor[0])   ia64_set_cpu_vendor(m, id->vendor);
+    if (id->has_family)  ia64_set_cpu_family(m, id->family);
+    if (id->has_model)   ia64_set_cpu_model(m, id->model);
+    if (id->has_stepping) ia64_set_cpu_revision(m, id->stepping);
+    if (id->has_archrev) ia64_set_cpu_archrev(m, id->archrev);
 }
 
 Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
@@ -3114,12 +3114,12 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     if (!cfg->builtin_firmware)
         generic_nvram_load(s);
 
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ud = s, .ram_size = s->ram_size,
         .read = bus_read, .fetch = bus_fetch, .write = bus_write,
         .fill = bus_fill, .firmware_call = generic_firmware_call
     };
-    s->cpu = merced_create(&bus);
+    s->cpu = ia64_create(&bus);
     if (!s->cpu) {
         ia64_generic_destroy(s);
         return NULL;
@@ -3127,12 +3127,12 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     /* Windows for Itanium refuses to proceed past "pre-B3 stepping" -
      * real historical behavior. This machine doesn't run i2000's
      * firmware, so its cpuid revision cross-check doesn't apply here
-     * (see the comment on cpuid[3] in cpu/ia64/merced.c). */
-    merced_set_cpu_revision(s->cpu, 6);
+     * (see the comment on cpuid[3] in cpu/ia64/ia64.c). */
+    ia64_set_cpu_revision(s->cpu, 6);
     s->cpu->ia32_int10_shim = true;   /* no video BIOS ROM to dispatch to */
-    merced_set_ia32_io_cycles(s->cpu, GENERIC_IA32_IO_CYCLES);
+    ia64_set_ia32_io_cycles(s->cpu, GENERIC_IA32_IO_CYCLES);
     if (cfg->cpu && strcmp(cfg->cpu, "mckinley") == 0)
-        merced_set_cpu_family(s->cpu, 0x1F);     /* Itanium 2, model 0: McKinley */
+        ia64_set_cpu_family(s->cpu, 0x1F);     /* Itanium 2, model 0: McKinley */
     generic_apply_cpu_id(s->cpu, &cfg->cpu_id);
 
     s->monitor = gemu_monitor_create();
@@ -3220,7 +3220,7 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     gemu_audio_close(s->audio_out);
     if (s->net) gemu_nic_set_link_cb(s->net, NULL, NULL);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
-    if (s->cpu) merced_destroy(s->cpu);
+    if (s->cpu) ia64_destroy(s->cpu);
     /* The drive table owns the drives; just stop them calling back here. */
     gemu_drive_set_change_cb(s->cdrom, NULL, NULL);
     atapi_cdrom_free(&s->cd);
@@ -3235,14 +3235,14 @@ void ia64_generic_destroy(Ia64GenericState *s) {
 static void generic_machine_reset(Ia64GenericState *s) {
     s->reset_requested = s->poweroff_requested = false;
     if (s->efi) {
-        merced_reset(s->cpu);               /* idle until it starts a loader */
+        ia64_reset(s->cpu);               /* idle until it starts a loader */
         generic_vbe_install_rom(s->ram);
     } else if (s->qemu_firmware) {
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
         generic_vbe_install_rom(s->ram);
     } else {
-        merced_reset(s->cpu);
+        ia64_reset(s->cpu);
     }
     vga_ibm_reset(&s->vga);
     generic_vbe_reset(&s->vbe);
@@ -3266,7 +3266,7 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
     GenericCore *c = s->core;
     uint64_t itc_last_ns = gemu_host_ns();
     uint64_t itc_fraction = 0;
-    uint64_t itc_target = merced_get_time_base(s->cpu);
+    uint64_t itc_target = ia64_get_time_base(s->cpu);
     uint64_t itc_seen = itc_target;
 
     bool running = true;
@@ -3287,8 +3287,8 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
                 for (uint32_t i = 0; i < n && !s->halted; i++) {
                     if (gemu_monitor_check_exec(s->monitor, (uint32_t)s->cpu->ip))
                         break;
-                    MercedStatus st = merced_step(s->cpu);
-                    if (st != MERCED_OK) {
+                    Ia64Status st = ia64_step(s->cpu);
+                    if (st != IA64_OK) {
                         s->halted = true;
                         s->halt_status = st;
                         generic_report_halt(s);
@@ -3310,10 +3310,10 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
             break;
 
         /* loadvm restores these CPU settings too: reassert them. */
-        merced_set_external_itc(s->cpu, false);
-        merced_set_cycles_per_slot(s->cpu, c->slot_ticks);
+        ia64_set_external_itc(s->cpu, false);
+        ia64_set_cycles_per_slot(s->cpu, c->slot_ticks);
         uint64_t now_ns = gemu_host_ns();
-        uint64_t time_base = merced_get_time_base(s->cpu);
+        uint64_t time_base = ia64_get_time_base(s->cpu);
         if (time_base < itc_seen)           /* loadvm: re-anchor */
             itc_target = time_base;
         itc_seen = time_base;

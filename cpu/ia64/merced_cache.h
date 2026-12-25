@@ -3,10 +3,10 @@
 /*
  * Merced cache arrays behind PAL's array-access MSRs (see merced_cache.c).
  *
- * This header is included by merced.h (after it has typedef'd Merced), which
+ * This header is included by ia64.h (after it has typedef'd Ia64Cpu), which
  * embeds MercedCache in the Merced struct: everything here is plain data, so a
  * raw copy of the Merced struct (a machine snapshot) carries the whole model,
- * and merced_reset()'s memset is the processor reset.
+ * and ia64_reset()'s memset is the processor reset.
  */
 
 #include <stdbool.h>
@@ -146,41 +146,41 @@ typedef struct {
 } MercedCache;
 
 /* Observes a write to one of the array / mode MSRs (others are ignored). */
-void merced_cache_msr_write(Merced *m, unsigned mi, uint64_t v);
+void merced_cache_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v);
 /* While m->cache.observe: a load served from a resident array line, in
  * memory byte order; false = not resident, use the bus. */
-bool merced_cache_load(Merced *m, uint64_t pa, unsigned size, uint64_t *raw);
+bool merced_cache_load(Ia64Cpu *m, uint64_t pa, unsigned size, uint64_t *raw);
 /* The same for a store (raw in memory byte order): true = the L2 took it
  * (a resident line was updated, or an error was raised), so it must not
  * reach memory. */
-bool merced_cache_store(Merced *m, uint64_t pa, unsigned size, uint64_t raw);
+bool merced_cache_store(Ia64Cpu *m, uint64_t pa, unsigned size, uint64_t raw);
 /* The 600h port's line write and read: the L3 line in (set of `addr`,
  * `way`). A written line holds `data` (memory byte order) in `state` (0
  * invalid) until fc or merced_cache_drop_injected; `mask` is 60Ch, which
  * supplies the bus check bytes when `ecc_given`. A read returns false for a
  * (set, way) holding nothing, else the line and the address it holds (615h
  * as written, or the line address of a fill). */
-void merced_l3_line_write(Merced *m, uint64_t addr, unsigned way, const uint64_t data[8],
+void merced_l3_line_write(Ia64Cpu *m, uint64_t addr, unsigned way, const uint64_t data[8],
                           uint64_t mask, bool ecc_given, unsigned state);
-bool merced_l3_line_read(Merced *m, uint64_t addr, unsigned way, uint64_t data[8],
+bool merced_l3_line_read(Ia64Cpu *m, uint64_t addr, unsigned way, uint64_t data[8],
                          uint64_t *mask, unsigned *state, uint64_t *line_addr);
-void merced_cache_drop_injected(Merced *m);
+void merced_cache_drop_injected(Ia64Cpu *m);
 /* fc on a (physical, write-back) address: a resident L2 line is checked,
  * written back if modified, and invalidated. */
-void merced_cache_fc(Merced *m, uint64_t pa);
+void merced_cache_fc(Ia64Cpu *m, uint64_t pa);
 /* A machine check the arrays raised during the last instruction, consumed. */
-bool merced_cache_take_mca(Merced *m);
+bool merced_cache_take_mca(Ia64Cpu *m);
 
 /* While m->cache.observe or ic_track: the fetch of the bundle at `pa` (`wb`:
  * a cacheable fetch). HIT fills *lo and *hi (the bundle's two words); MCA means
  * an array error was raised, take it with merced_cache_take_mca. */
 typedef enum { MERCED_IC_MISS, MERCED_IC_HIT, MERCED_IC_MCA } MercedIcResult;
-MercedIcResult merced_icache_fetch(Merced *m, uint64_t pa, bool wb,
+MercedIcResult merced_icache_fetch(Ia64Cpu *m, uint64_t pa, bool wb,
                                    uint64_t *lo, uint64_t *hi);
 /* A fetch the I-cache did not serve: the bundle at `pa` from the L2 or an
  * L3 line holding it (they can hold stores memory has not seen); false =
  * memory's. */
-bool merced_cache_fetch(Merced *m, uint64_t pa, uint64_t *lo, uint64_t *hi);
+bool merced_cache_fetch(Ia64Cpu *m, uint64_t pa, uint64_t *lo, uint64_t *hi);
 /* Called on every bundle the interpreter fetches while the model observes:
  * ends fill windows that have been open too long (merced_cache.c). */
-void merced_cache_tick(Merced *m);
+void merced_cache_tick(Ia64Cpu *m);

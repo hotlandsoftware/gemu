@@ -213,7 +213,7 @@ static void test_rtc(void) {
     rtc_write(s, 0x0b, 0x42);                        /* a poll point */
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x50));
-    merced_ack_external(s->cpu, 0x50);
+    ia64_ack_external(s->cpu, 0x50);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x50));                            /* not again at once */
     i2000_advance(s, REPRESENT_TICKS);
@@ -222,7 +222,7 @@ static void test_rtc(void) {
     CHECK(s->chipset.pm.pm1_sts & 0x0400);
     CHECK(rtc_read(s, 0x0c) & 0xc0);
     CHECK(rtc_read(s, 0x0c) == 0);
-    merced_ack_external(s->cpu, 0x50);
+    ia64_ack_external(s->cpu, 0x50);
     i2000_advance(s, REPRESENT_TICKS);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x50));                            /* reading C lowered it */
@@ -276,7 +276,7 @@ static void test_identify(void) {
     identify(s);
     CHECK(irq(s, 0x60) && !irq(s, 0));
     CHECK(irq15_requested(s));
-    merced_ack_external(s->cpu, 0x60);
+    ia64_ack_external(s->cpu, 0x60);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x60)); /* CPU acceptance must not produce another edge. */
     CHECK(io_port_read(s, 0x376, 1) == 0x48);
@@ -302,7 +302,7 @@ static void test_control(void) {
     CHECK(io_port_read(s, 0x376, 1) == 0x48 && irq15_requested(s));
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x60));                  /* held back, not lost */
-    merced_ack_external(s->cpu, 0x60);
+    ia64_ack_external(s->cpu, 0x60);
     io_port_read(s, 0x177, 1);
     CHECK(io_port_read(s, 0x170, 2) == 0x85c0);  /* nothing was read yet */
     /* Toggling nIEN without SRST keeps the transfer where it was. */
@@ -355,7 +355,7 @@ static void test_packet_phases(void) {
     while (remaining) {
         ready(s);
         CHECK(irq(s, 0x60));
-        merced_ack_external(s->cpu, 0x60);
+        ia64_ack_external(s->cpu, 0x60);
         CHECK(io_port_read(s, 0x177, 1) == 0x48);
         if (remaining == 36) {
             /* A software reset in between throws the transfer away; the
@@ -374,7 +374,7 @@ static void test_packet_phases(void) {
     }
     ready(s);
     CHECK(irq(s, 0x60)); /* Distinct PACKET command-complete interrupt. */
-    merced_ack_external(s->cpu, 0x60);
+    ia64_ack_external(s->cpu, 0x60);
     CHECK(io_port_read(s, 0x177, 1) == 0x40);
     CHECK(io_port_read(s, 0x172, 1) == 3);
     ready(s);
@@ -436,13 +436,13 @@ static void test_keyboard(void) {
     type_key(s, 'a');            /* make + break scancodes */
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x80) && !irq(s, 0));
-    merced_ack_external(s->cpu, 0x80);
+    ia64_ack_external(s->cpu, 0x80);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x80));              /* acceptance is not a new edge */
     CHECK(io_port_read(s, 0x60, 1) == 0x1e);
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x80));               /* second byte: fresh edge */
-    merced_ack_external(s->cpu, 0x80);
+    ia64_ack_external(s->cpu, 0x80);
     for (unsigned i = 0; i < 8 && kbc_output_full(s); i++)
         io_port_read(s, 0x60, 1);
     CHECK(!kbc_output_full(s));
@@ -481,7 +481,7 @@ static void test_keyboard(void) {
     Ia64I2000State *t = machine();
     CHECK(i2000_load_snapshot(t, "kbd.vmstate"));
     CHECK(irq(t, 0x80));
-    merced_ack_external(t->cpu, 0x80);
+    ia64_ack_external(t->cpu, 0x80);
     i2000_poll_interrupts(t);
     CHECK(!irq(t, 0x80));
     CHECK(io_port_read(t, 0x60, 1) == 0x30);   /* 'b' make */
@@ -508,17 +508,17 @@ static void test_mouse(void) {
     kbc_write_command_byte(s, command_byte | 0x02);
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x90));
-    merced_ack_external(s->cpu, 0x90);
+    ia64_ack_external(s->cpu, 0x90);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x90));              /* acceptance is not a new edge */
     type_key(s, 'a');            /* queued behind the aux bytes */
     CHECK(io_port_read(s, 0x60, 1) == 0xfa);
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x90));               /* next aux byte: fresh edge */
-    merced_ack_external(s->cpu, 0x90);
+    ia64_ack_external(s->cpu, 0x90);
     CHECK(io_port_read(s, 0x60, 1) == 0xaa);
     CHECK(io_port_read(s, 0x60, 1) == 0x00);
-    if (irq(s, 0x80)) merced_ack_external(s->cpu, 0x80);
+    if (irq(s, 0x80)) ia64_ack_external(s->cpu, 0x80);
     i2000_poll_interrupts(s);
     CHECK(!irq(s, 0x90));              /* aux drained */
     CHECK(irq(s, 0x80));               /* the keyboard byte is reachable */
@@ -645,7 +645,7 @@ static void test_snapshots(void) {
     Ia64I2000State *s = machine();
     route(s, 0x60);
     identify(s);
-    merced_ack_external(s->cpu, 0x60);
+    ia64_ack_external(s->cpu, 0x60);
     s->cpu->gr_static[8] = UINT64_C(0x123456789abcdef0);
     CHECK(i2000_save_snapshot(s, "irq-current.vmstate"));
     CHECK(io_port_read(s, 0x177, 1) == 0x48 && !irq15_requested(s));
@@ -785,7 +785,7 @@ static void test_chipset_snapshot(void) {
     io_port_write(s, 0xa04, 0x400, 2);        /* SCI_EN off on this board */
     CHECK(io_port_read(s, 0xa04, 2) == 0x400);
     CHECK(io_port_read(source, 0xa04, 2) == 0x401);
-    merced_advance_itc(s->cpu, I2000_ITC_HZ / 1000);   /* 1 ms passes */
+    ia64_advance_itc(s->cpu, I2000_ITC_HZ / 1000);   /* 1 ms passes */
     CHECK(io_port_read(s, 0xa08, 4) == 3579);
     CHECK(io_port_read(s, 0x1206, 2) == 43);
     CHECK(io_port_read(source, 0x1206, 2) == 42);
@@ -814,7 +814,7 @@ static uint8_t ata_take_irq(Ia64I2000State *s) {
     CHECK(!irq(s, 0x70));
     ata_wait(s);
     CHECK(irq(s, 0x70));
-    merced_ack_external(s->cpu, 0x70);
+    ia64_ack_external(s->cpu, 0x70);
     CHECK(irq14_requested(s));
     uint8_t alt = (uint8_t)io_port_read(s, 0x3F6, 1);
     CHECK(irq14_requested(s));               /* Alternate Status doesn't ack */
@@ -1017,7 +1017,7 @@ static void test_ata(void) {
     io_port_write(s, 0x3F6, 0, 1);
     i2000_poll_interrupts(s);
     CHECK(irq(s, 0x70));
-    merced_ack_external(s->cpu, 0x70);
+    ia64_ack_external(s->cpu, 0x70);
     CHECK(io_port_read(s, 0x1F7, 1) == 0x50);
 
     /* SRST: ATA disk signature, device 0 selected, no interrupt. */
@@ -1074,7 +1074,7 @@ static void test_cf9_reset(void) {
         CHECK(!s->reset_requested);
         io_port_write(s, RESET_CTRL_PORT, 6, 1);
         CHECK(s->reset_requested == 1);
-        CHECK(!i2000_after_step(s, MERCED_OK));
+        CHECK(!i2000_after_step(s, IA64_OK));
         CHECK(s->chipset.sac_cbnr == (warm ? 0x81u : 1u) && s->chipset.sac_ccsr == 0x80);
         CHECK(s->chipset.chipset_cfg[0][0][0x44] == 0x80 &&
               s->chipset.chipset_cfg[0][0][0x45] == 6);
@@ -1103,7 +1103,7 @@ static void test_cf9_reset(void) {
         route_gsi(s, 15, 0x60);
         io_port_write(s, RESET_CTRL_PORT, 4, 1);
         CHECK(s->reset_requested == 2);
-        CHECK(!i2000_after_step(s, MERCED_OK));
+        CHECK(!i2000_after_step(s, IA64_OK));
         CHECK(s->chipset.iosapic_rte[15] == 0x60);
         ia64_i2000_destroy(s);
     }
@@ -1139,7 +1139,7 @@ static void test_reset_snapshot(void) {
         io_port_write(s, RESET_CTRL_PORT, 0x02, 1);
         io_port_write(s, RESET_CTRL_PORT, 0x06, 1);
         CHECK(s->reset_requested);
-        CHECK(!i2000_after_step(s, MERCED_OK));
+        CHECK(!i2000_after_step(s, IA64_OK));
         CHECK(!s->reset_requested && s->fw_shadow_enabled);
         CHECK(s->cpu->ip == IA64_RESET_VECTOR);
         CHECK(i2000_save_snapshot(s, "reset.vmstate"));
@@ -1278,16 +1278,16 @@ static GemuTime clock_fired_at;
 static void clock_cb(void *ud, int param) {
     Ia64I2000State *s = ud;
     (void)param;
-    clock_fired_tb = merced_get_time_base(s->cpu);
+    clock_fired_tb = ia64_get_time_base(s->cpu);
     clock_fired_at = gemu_now(s->core->machine);
 }
 static void test_cpu_clock(void) {
     Ia64I2000State *s = machine();
     I2000Core *c = s->core;
-    uint64_t tb0 = merced_get_time_base(s->cpu), n0 = s->cpu->ninsts;
+    uint64_t tb0 = ia64_get_time_base(s->cpu), n0 = s->cpu->ninsts;
     GemuTime t0 = gemu_machine_time(c->machine);
     i2000_advance(s, 1000);
-    CHECK(merced_get_time_base(s->cpu) == tb0 + 1000);
+    CHECK(ia64_get_time_base(s->cpu) == tb0 + 1000);
     CHECK(s->cpu->ninsts == n0);
     CHECK(gemu_machine_time(c->machine) == t0 + gemu_clocks(I2000_ITC_HZ, 1000));
     GemuTimer *t = gemu_timer_new(c->board, clock_cb, s);
@@ -1295,7 +1295,7 @@ static void test_cpu_clock(void) {
     i2000_advance(s, 1000);
     CHECK(clock_fired_tb == tb0 + 1300);
     CHECK(clock_fired_at == t0 + gemu_clocks(I2000_ITC_HZ, 1300));
-    CHECK(merced_get_time_base(s->cpu) == tb0 + 2000);
+    CHECK(ia64_get_time_base(s->cpu) == tb0 + 2000);
     CHECK(c->owed == 0 && s->cpu->ninsts == n0);
     gemu_timer_free(t);
     ia64_i2000_destroy(s);
@@ -1316,7 +1316,7 @@ static void test_lines(void) {
     route_gsi(s, i2000_irq_lines[I2000_IRQ_RAGE].gsi, 0x70);
     i2000_irq_gsi(s, I2000_IRQ_RAGE);
     CHECK(irq(s, 0x70));
-    merced_ack_external(s->cpu, 0x70);
+    ia64_ack_external(s->cpu, 0x70);
     route_gsi(s, i2000_irq_lines[I2000_IRQ_RAGE].gsi, 0x70 | 0x10000);   /* masked */
     i2000_irq_gsi(s, I2000_IRQ_RAGE);
     CHECK(!irq(s, 0x70));

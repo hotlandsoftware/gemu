@@ -6,7 +6,7 @@
 /*
  * Host-neutral code generation for gemu's JIT translators.
  *
- * A guest translator (e.g. cpu/ia64/jit/merced_jit.c) describes each
+ * A guest translator (e.g. cpu/ia64/jit/ia64_jit.c) describes each
  * translated block with the operations below; a backend
  * (jit/jit_backend_<host>.c) turns them into host machine code.  The
  * translator never sees a host instruction or register, and the backend

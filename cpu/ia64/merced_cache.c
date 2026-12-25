@@ -60,7 +60,7 @@
  * memory op and 5EBh for its second, and the machine check is raised. A
  * store to a resident line updates the line (write-back), not memory.
  */
-#include "merced.h"
+#include "ia64.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -77,7 +77,7 @@ static uint8_t plru_touch(uint8_t s, unsigned way);
 
 /* Guest time in bundles, for the fill windows below: an interpreted slot is a
  * third of a bundle. */
-static uint64_t now_bundles(const Merced *m)
+static uint64_t now_bundles(const Ia64Cpu *m)
 {
     return m->ninsts / 3u;
 }
@@ -202,7 +202,7 @@ static bool l2_tracking(const MercedCache *mc)
            mc->l2_accesses < L2_TRACK_ACCESSES;
 }
 
-static void update_observe(Merced *m, const MercedCache *mc)
+static void update_observe(Ia64Cpu *m, const MercedCache *mc)
 {
     const bool on = mc->testmode || mc->nl3_planted != 0 || mc->nvalid != 0 ||
                     mc->nplanted != 0 || mc->nl1d_planted != 0 || mc->nstate != 0 ||
@@ -212,7 +212,7 @@ static void update_observe(Merced *m, const MercedCache *mc)
 
 static unsigned l3_set(uint64_t pa) { return (unsigned)(pa >> 6) & (MC_L3_SETS - 1u); }
 
-static void l3_recount(Merced *m, MercedCache *mc)
+static void l3_recount(Ia64Cpu *m, MercedCache *mc)
 {
     unsigned n = 0, p = 0;
     for (unsigned i = 0; i < MC_INJ_LINES; i++) {
@@ -252,13 +252,13 @@ static MercedL3Line *l3_slot(MercedCache *mc, unsigned set, unsigned way)
 }
 
 /* A filled line's words are memory's (it was a cacheable load). */
-static void l3_words(Merced *m, const MercedL3Line *l, uint64_t data[8])
+static void l3_words(Ia64Cpu *m, const MercedL3Line *l, uint64_t data[8])
 {
     if (l->planted) { memcpy(data, l->data, sizeof l->data); return; }
-    for (unsigned q = 0; q < 8; q++) { data[q] = merced_bus_read(m, l->pa + 8u * q, 8); }
+    for (unsigned q = 0; q < 8; q++) { data[q] = ia64_bus_read(m, l->pa + 8u * q, 8); }
 }
 
-void merced_l3_line_write(Merced *m, uint64_t addr, unsigned way, const uint64_t data[8],
+void merced_l3_line_write(Ia64Cpu *m, uint64_t addr, unsigned way, const uint64_t data[8],
                           uint64_t mask, bool ecc_given, unsigned state)
 {
     MercedCache *mc = &m->cache;
@@ -279,7 +279,7 @@ void merced_l3_line_write(Merced *m, uint64_t addr, unsigned way, const uint64_t
     l3_recount(m, mc);
 }
 
-bool merced_l3_line_read(Merced *m, uint64_t addr, unsigned way, uint64_t data[8],
+bool merced_l3_line_read(Ia64Cpu *m, uint64_t addr, unsigned way, uint64_t data[8],
                          uint64_t *mask, unsigned *state, uint64_t *line_addr)
 {
     MercedCache *mc = &m->cache;
@@ -307,7 +307,7 @@ bool merced_l3_line_read(Merced *m, uint64_t addr, unsigned way, uint64_t data[8
  * else a machine check (bit 0). INFERRED for anything the test does not
  * exercise: an uncorrectable syndrome is left uncorrected and signalled as
  * a machine check. */
-static void check_injected(Merced *m, MercedCache *mc, MercedL3Line *l)
+static void check_injected(Ia64Cpu *m, MercedCache *mc, MercedL3Line *l)
 {
     for (unsigned q = 0; q < 8; q++) {
         uint8_t syn = (uint8_t)(bus_ecc_of(l->pa, l->data[q]) ^ l->ecc[q]);
@@ -325,7 +325,7 @@ static void check_injected(Merced *m, MercedCache *mc, MercedL3Line *l)
         const uint64_t cmcv = m->cr[CR_CMCV];
         if (corrected && !((cmcv >> 16) & 1u)) {
             m->msr[MSR_BUS_STAT] = BUS_STAT_DATA | 4u;
-            merced_raise_external(m, (uint8_t)(cmcv & 0xFFu));
+            ia64_raise_external(m, (uint8_t)(cmcv & 0xFFu));
         } else {
             m->msr[MSR_BUS_STAT] = BUS_STAT_DATA | 1u;
             mc->mca_pending = true;
@@ -341,7 +341,7 @@ static void check_injected(Merced *m, MercedCache *mc, MercedL3Line *l)
  * test leaves behind (a machine check at SAL 0xFFFF3640). INFERRED: it
  * flushes and invalidates; the arrays keep their contents, the lines are
  * no longer valid. */
-void merced_cache_drop_injected(Merced *m)
+void merced_cache_drop_injected(Ia64Cpu *m)
 {
     MercedCache *mc = &m->cache;
     /* No write-back: 0xFFE0E100 leaves modified lines in the L3 (an L2
@@ -371,25 +371,25 @@ void merced_cache_drop_injected(Merced *m)
 #define MSR_IC_DATA  0x422u
 #define MSR_IC_LRU   0x423u
 #define MSR_IC_LOG   0x425u
-static void icache_msr_write(Merced *m, unsigned mi, uint64_t v);
+static void icache_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v);
 #define MSR_L2_CTL    0x5E4u
 #define MSR_L2_INV    0x5E5u
 #define L2_INVAL      (UINT64_C(1) << 17)   /* 0xFFDC0230 pulses it */
-static void l2_invalidate_all(Merced *m, MercedCache *mc);
+static void l2_invalidate_all(Ia64Cpu *m, MercedCache *mc);
 #define MSR_L1D_TAG   0x5D0u
 #define MSR_L1D_VALID 0x5D1u
 #define MSR_L1D_LRU   0x5D2u
 #define MSR_L1D_WP    0x5D3u
 #define MSR_L1D_DATA  0x5D8u
 #define L1D_INVAL     (UINT64_C(1) << 40)
-static void l1d_invalidate_all(Merced *m, MercedCache *mc);
+static void l1d_invalidate_all(Ia64Cpu *m, MercedCache *mc);
 static bool l1d_valid(const MercedCache *mc, unsigned set, unsigned way);
-static void l1d_recount(Merced *m, MercedCache *mc);
-static void l1d_msr_write(Merced *m, unsigned mi, uint64_t v);
-static int  l1d_load(Merced *m, MercedCache *mc, uint64_t pa, unsigned size, uint64_t *raw);
+static void l1d_recount(Ia64Cpu *m, MercedCache *mc);
+static void l1d_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v);
+static int  l1d_load(Ia64Cpu *m, MercedCache *mc, uint64_t pa, unsigned size, uint64_t *raw);
 static void l1d_store(MercedCache *mc, uint64_t pa, unsigned size, uint64_t raw);
 
-void merced_cache_msr_write(Merced *m, unsigned mi, uint64_t v)
+void merced_cache_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v)
 {
     switch (mi) {
     case MSR_IC_CTL:
@@ -505,7 +505,7 @@ void merced_cache_msr_write(Merced *m, unsigned mi, uint64_t v)
 /* Which of the bundle's memory ops this is: the first logs in 5EAh, the
  * second in 5EBh (0xFFE130C0 loads the bad line in slot 0 or 1 of one
  * bundle and expects r9 = 5EAh bit 0 << 16, or 5EBh bit 0 << 24). */
-static unsigned access_port(const Merced *m, MercedCache *mc)
+static unsigned access_port(const Ia64Cpu *m, MercedCache *mc)
 {
     const uint64_t ip = m->ip & ~UINT64_C(0xF);
     const unsigned ri = (unsigned)(m->ip & 3u);
@@ -521,14 +521,14 @@ static unsigned access_port(const Merced *m, MercedCache *mc)
  * (0xFFDB3000), which tests 5EAh bit 4 (r9 bit 19). Otherwise -- uncorrected,
  * or CMCV masked as PAL leaves it (0x10000) for the other phases -- it is a
  * machine check, logged with bit 0, which PALE_CHECK's handler tests. */
-static void log_error(Merced *m, MercedCache *mc, unsigned port, uint64_t log, bool corrected)
+static void log_error(Ia64Cpu *m, MercedCache *mc, unsigned port, uint64_t log, bool corrected)
 {
     const unsigned mi = port ? MSR_L2_LOG1 : MSR_L2_LOG;
     const uint64_t cmcv = m->cr[CR_CMCV];
     if (corrected && !((cmcv >> 16) & 1u)) {
         m->msr[mi] = (log & ~LOG_VALID) | LOG_CMC_VALID;
         m->msr_written[mi] = true;
-        merced_raise_external(m, (uint8_t)(cmcv & 0xFFu));
+        ia64_raise_external(m, (uint8_t)(cmcv & 0xFFu));
         return;
     }
     m->msr[mi] = log;
@@ -538,7 +538,7 @@ static void log_error(Merced *m, MercedCache *mc, unsigned port, uint64_t log, b
 
 /* A tag-parity error in the set of `pa`: log it and raise the machine
  * check. True when the access must not complete. */
-static bool check_set(Merced *m, MercedCache *mc, uint64_t pa, bool store, unsigned port)
+static bool check_set(Ia64Cpu *m, MercedCache *mc, uint64_t pa, bool store, unsigned port)
 {
     const unsigned set = (unsigned)(pa >> 6) & (MC_L2_SETS - 1u);
     const uint32_t tag = (uint32_t)((pa >> 14) & 0x3FFFFFFFu);
@@ -587,7 +587,7 @@ static void way_set_qword(MercedL2Way *w, unsigned q, uint64_t d)
 
 /* Check qword q of a hit line: corrects a single-bit error in place
  * (logging it and raising the machine check), returns the data. */
-static uint64_t checked_qword(Merced *m, MercedCache *mc, MercedL2Way *w, unsigned set,
+static uint64_t checked_qword(Ia64Cpu *m, MercedCache *mc, MercedL2Way *w, unsigned set,
                               unsigned way, unsigned q, bool store, unsigned port)
 {
     uint64_t d = way_qword(w, q);
@@ -676,7 +676,7 @@ static void l2_touch(MercedCache *mc, unsigned set, unsigned way)
     else          { mc->l2_inpair[set] = (uint8_t)(mc->l2_inpair[set] | (1u << p)); }
 }
 
-static void l2_recount(Merced *m, MercedCache *mc)
+static void l2_recount(Ia64Cpu *m, MercedCache *mc)
 {
     unsigned v = 0, s = 0;
     for (unsigned set = 0; set < MC_L2_SETS; set++) {
@@ -690,7 +690,7 @@ static void l2_recount(Merced *m, MercedCache *mc)
     update_observe(m, mc);
 }
 
-static void l2_invalidate_all(Merced *m, MercedCache *mc)
+static void l2_invalidate_all(Ia64Cpu *m, MercedCache *mc)
 {
     for (unsigned s = 0; s < MC_L2_SETS; s++) {
         for (unsigned w = 0; w < MC_L2_WAYS; w++) {
@@ -738,25 +738,25 @@ static MercedL3Line *l3_find(MercedCache *mc, uint64_t line)
 
 /* A modified L2 line leaves: into its L3 line (which turns modified, test
  * 0xFFE0E100), else to memory. */
-static void l2_writeback(Merced *m, MercedCache *mc, const MercedL2Way *w, unsigned set)
+static void l2_writeback(Ia64Cpu *m, MercedCache *mc, const MercedL2Way *w, unsigned set)
 {
     const uint64_t line = ((uint64_t)w->tag << 14) | ((uint64_t)set << 6);
     MercedL3Line *l = l3_find(mc, line);
     for (unsigned q = 0; q < 8; q++) {
         const uint64_t d = way_qword(w, q);
         if (l) { l->data[q] = d; l->ecc[q] = bus_ecc_of(line, d); }
-        else   { merced_bus_write(m, line + 8u * q, d, 8); }
+        else   { ia64_bus_write(m, line + 8u * q, d, 8); }
     }
     if (l) { l->planted = true; l->state = 3u; l3_recount(m, mc); }
 }
 
-static void l2_fill(Merced *m, MercedCache *mc, uint64_t line, const MercedL3Line *src)
+static void l2_fill(Ia64Cpu *m, MercedCache *mc, uint64_t line, const MercedL3Line *src)
 {
     const unsigned set = (unsigned)(line >> 6) & (MC_L2_SETS - 1u), v = l2_victim(mc, set);
     MercedL2Way *w = &mc->l2[set][v];
     if (way_valid(w) && w->modified) { l2_writeback(m, mc, w, set); }
     for (unsigned q = 0; q < 8; q++) {
-        const uint64_t d = src ? src->data[q] : merced_bus_read(m, line + 8u * q, 8);
+        const uint64_t d = src ? src->data[q] : ia64_bus_read(m, line + 8u * q, 8);
         way_set_qword(w, q, d);
         w->ecc[q] = ecc_of(d);
     }
@@ -772,7 +772,7 @@ static void l2_fill(Merced *m, MercedCache *mc, uint64_t line, const MercedL3Lin
 }
 
 /* Following ends: the fills' lines go (modified ones written back first). */
-static void l2_untrack(Merced *m, MercedCache *mc)
+static void l2_untrack(Ia64Cpu *m, MercedCache *mc)
 {
     for (unsigned s = 0; s < MC_L2_SETS; s++) {
         for (unsigned v = 0; v < MC_L2_WAYS; v++) {
@@ -787,13 +787,13 @@ static void l2_untrack(Merced *m, MercedCache *mc)
     l2_recount(m, mc);
 }
 
-static void l3_untrack(Merced *m, MercedCache *mc)
+static void l3_untrack(Ia64Cpu *m, MercedCache *mc)
 {
     for (unsigned i = 0; mc->ninj && i < MC_INJ_LINES; i++) {
         MercedL3Line *l = &mc->inj[i];
         if (!l->used || !l->owned) { continue; }
         if (l->planted && l->state == 3u) {
-            for (unsigned q = 0; q < 8; q++) { merced_bus_write(m, l->pa + 8u * q, l->data[q], 8); }
+            for (unsigned q = 0; q < 8; q++) { ia64_bus_write(m, l->pa + 8u * q, l->data[q], 8); }
         }
         l->used = false;
     }
@@ -801,7 +801,7 @@ static void l3_untrack(Merced *m, MercedCache *mc)
 }
 
 /* One cacheable access while the L2 is followed: true while it still is. */
-static bool l2_count(Merced *m, MercedCache *mc)
+static bool l2_count(Ia64Cpu *m, MercedCache *mc)
 {
     if (!l2_tracking(mc)) { return false; }
     if (++mc->l2_accesses >= L2_TRACK_ACCESSES) {
@@ -815,7 +815,7 @@ static bool l2_count(Merced *m, MercedCache *mc)
 /* The qword at `pa` as the level below the L1s has it: the L2, else a line
  * the L3 holds, else memory -- what a filled L1 line holds (the L1s fill
  * from the L2, and the L2 can hold stores memory has not seen). */
-static uint64_t below_l1_qword(Merced *m, MercedCache *mc, uint64_t pa)
+static uint64_t below_l1_qword(Ia64Cpu *m, MercedCache *mc, uint64_t pa)
 {
     if (mc->nvalid) {
         unsigned way = 0;
@@ -824,14 +824,14 @@ static uint64_t below_l1_qword(Merced *m, MercedCache *mc, uint64_t pa)
     }
     const MercedL3Line *l = mc->ninj ? l3_find(mc, pa & ~UINT64_C(63)) : NULL;
     if (l && l->planted) { return l->data[(pa >> 3) & 7u]; }
-    return merced_bus_read(m, pa & ~UINT64_C(7), 8);
+    return ia64_bus_read(m, pa & ~UINT64_C(7), 8);
 }
 
 /* An instruction fetch that misses the I-cache: the L2 is unified, so a
  * bundle a store left in it (the I-cache fill test 0xFFE0F860 copies its
  * chain with st8 and runs it) comes from there, else from a line the L3
  * holds, else from memory. */
-bool merced_cache_fetch(Merced *m, uint64_t pa, uint64_t *lo, uint64_t *hi)
+bool merced_cache_fetch(Ia64Cpu *m, uint64_t pa, uint64_t *lo, uint64_t *hi)
 {
     MercedCache *mc = &m->cache;
     const uint64_t line = pa & ~UINT64_C(63);
@@ -846,13 +846,13 @@ bool merced_cache_fetch(Merced *m, uint64_t pa, uint64_t *lo, uint64_t *hi)
     return false;
 }
 
-bool merced_cache_store(Merced *m, uint64_t pa, unsigned size, uint64_t raw)
+bool merced_cache_store(Ia64Cpu *m, uint64_t pa, unsigned size, uint64_t raw)
 {
     MercedCache *mc = &m->cache;
     if (((pa & 7u) + size) > 8u) {      /* not within one qword: byte by byte */
         for (unsigned k = 0; k < size; k++) {
             const uint64_t b = (raw >> (8u * k)) & 0xFFu;
-            if (!merced_cache_store(m, pa + k, 1, b)) { merced_bus_write(m, pa + k, (uint8_t)b, 1); }
+            if (!merced_cache_store(m, pa + k, 1, b)) { ia64_bus_write(m, pa + k, (uint8_t)b, 1); }
         }
         return true;
     }
@@ -892,7 +892,7 @@ bool merced_cache_store(Merced *m, uint64_t pa, unsigned size, uint64_t raw)
     if (!l) { return false; }
     if (!l->planted) {
         for (unsigned k = 0; k < 8; k++) {
-            l->data[k] = merced_bus_read(m, line + 8u * k, 8);
+            l->data[k] = ia64_bus_read(m, line + 8u * k, 8);
             l->ecc[k] = bus_ecc_of(line, l->data[k]);
         }
         l->planted = true;
@@ -916,9 +916,9 @@ bool merced_cache_store(Merced *m, uint64_t pa, unsigned size, uint64_t raw)
  * 20/21 store) and no way field -- and a later ld8 from the address to
  * return the corrected pattern from memory. So the line is checked,
  * corrected, written back when modified, and invalidated. */
-static void icache_fc(Merced *m, MercedCache *mc, uint64_t pa);
+static void icache_fc(Ia64Cpu *m, MercedCache *mc, uint64_t pa);
 
-void merced_cache_fc(Merced *m, uint64_t pa)
+void merced_cache_fc(Ia64Cpu *m, uint64_t pa)
 {
     MercedCache *mc = &m->cache;
     icache_fc(m, mc, pa);
@@ -947,7 +947,7 @@ void merced_cache_fc(Merced *m, uint64_t pa)
         const bool wb = l->planted && l->state == 3u;
         if (l->planted && l->state != 0u && !(m->psr & PSR_MC)) { check_injected(m, mc, l); }
         if (wb) {
-            for (unsigned q = 0; q < 8; q++) { merced_bus_write(m, l->pa + 8u * q, l->data[q], 8); }
+            for (unsigned q = 0; q < 8; q++) { ia64_bus_write(m, l->pa + 8u * q, l->data[q], 8); }
         }
         l->used = false;
     }
@@ -980,7 +980,7 @@ void merced_cache_fc(Merced *m, uint64_t pa)
                                    ((uint64_t)set << 25), corrected);
                 logged = true;
             }
-            if (w->modified) { merced_bus_write(m, (pa & ~UINT64_C(63)) + 8u * q, d, 8); }
+            if (w->modified) { ia64_bus_write(m, (pa & ~UINT64_C(63)) + 8u * q, d, 8); }
         }
         const bool was_valid = way_valid(w);
         w->stword = 0;
@@ -991,7 +991,7 @@ void merced_cache_fc(Merced *m, uint64_t pa)
     update_observe(m, mc);
 }
 
-bool merced_cache_take_mca(Merced *m)
+bool merced_cache_take_mca(Ia64Cpu *m)
 {
     MercedCache *mc = &m->cache;
     if (!mc->mca_pending) { return false; }
@@ -999,7 +999,7 @@ bool merced_cache_take_mca(Merced *m)
     return true;
 }
 
-bool merced_cache_load(Merced *m, uint64_t pa, unsigned size, uint64_t *raw)
+bool merced_cache_load(Ia64Cpu *m, uint64_t pa, unsigned size, uint64_t *raw)
 {
     MercedCache *mc = &m->cache;
     /* Not within one qword (phase-2 test 0xFFE0A0F0 loads 8 bytes at +31h
@@ -1009,7 +1009,7 @@ bool merced_cache_load(Merced *m, uint64_t pa, unsigned size, uint64_t *raw)
         uint64_t v = 0;
         for (unsigned k = 0; k < size; k++) {
             uint64_t b = 0;
-            if (!merced_cache_load(m, pa + k, 1, &b)) { b = merced_bus_read(m, pa + k, 1); }
+            if (!merced_cache_load(m, pa + k, 1, &b)) { b = ia64_bus_read(m, pa + k, 1); }
             v |= (b & 0xFFu) << (8u * k);
         }
         *raw = v;
@@ -1070,7 +1070,7 @@ bool merced_cache_load(Merced *m, uint64_t pa, unsigned size, uint64_t *raw)
              * lines modified, then fills the set with others and expects
              * their values in memory). */
             if (f->used && f->planted && f->state == 3u) {
-                for (unsigned q = 0; q < 8; q++) { merced_bus_write(m, f->pa + 8u * q, f->data[q], 8); }
+                for (unsigned q = 0; q < 8; q++) { ia64_bus_write(m, f->pa + 8u * q, f->data[q], 8); }
             }
             memset(f, 0, sizeof *f);
             f->used = true;
@@ -1140,7 +1140,7 @@ bool merced_cache_load(Merced *m, uint64_t pa, unsigned size, uint64_t *raw)
  * unmodelled.
  */
 #define IC_TRACK_FETCHES 65536u
-static void icache_untracked(Merced *m);
+static void icache_untracked(Ia64Cpu *m);
 #define IC_INVAL      (UINT64_C(1) << 0)
 #define IC_DISABLE    (UINT64_C(1) << 1)
 #define IC_REPORT     (UINT64_C(1) << 6)
@@ -1168,7 +1168,7 @@ static bool parity_odd(uint64_t v, unsigned p)
 
 /* A way's validity and origin; keeps nplanted (which gates the model's
  * observation: only planted lines differ from memory). */
-static void icache_set_state(Merced *m, MercedCache *mc, MercedL1IWay *w, bool valid, bool planted)
+static void icache_set_state(Ia64Cpu *m, MercedCache *mc, MercedL1IWay *w, bool valid, bool planted)
 {
     /* Every change to a way's tag or words ends here: refresh its parity
      * verdicts, which every fetch consults. */
@@ -1193,7 +1193,7 @@ static void icache_update_track(MercedCache *mc)
     mc->ic_track = mc->ic_known && !(mc->icctl & IC_DISABLE);
 }
 
-static void icache_invalidate_all(Merced *m, MercedCache *mc)
+static void icache_invalidate_all(Ia64Cpu *m, MercedCache *mc)
 {
     for (unsigned s = 0; s < MC_L1I_SETS; s++) {
         for (unsigned w = 0; w < MC_L1I_WAYS; w++) {
@@ -1224,7 +1224,7 @@ static uint8_t plru_touch(uint8_t s, unsigned way)
 
 /* The line's array words: planted ones as written, filled ones from the
  * memory they copy (the I-cache holds clean lines only). */
-static void icache_words(Merced *m, MercedCache *mc, const MercedL1IWay *w, unsigned set,
+static void icache_words(Ia64Cpu *m, MercedCache *mc, const MercedL1IWay *w, unsigned set,
                          uint64_t out[MC_L1I_WORDS], uint8_t *par)
 {
     /* Only a valid filled line names memory (a fill is a cacheable fetch). */
@@ -1250,7 +1250,7 @@ static void icache_words(Merced *m, MercedCache *mc, const MercedL1IWay *w, unsi
     }
 }
 
-static void icache_msr_write(Merced *m, unsigned mi, uint64_t v)
+static void icache_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v)
 {
     MercedCache *mc = &m->cache;
     if (mi == MSR_IC_CTL) {
@@ -1334,7 +1334,7 @@ static void icache_msr_write(Merced *m, unsigned mi, uint64_t v)
  * tag, then a tag one bit away from the address it flushes) and runs
  * "fc; sync.i" on it with 420h bit 6 set, expecting PALE_CHECK with 425h
  * bit 0 and IIP = the fc's bundle, 425h = 30h after the handler. */
-static void icache_fc(Merced *m, MercedCache *mc, uint64_t pa)
+static void icache_fc(Ia64Cpu *m, MercedCache *mc, uint64_t pa)
 {
     MercedL1IWay *ways = mc->l1i[(pa >> 5) & (MC_L1I_SETS - 1u)];
     for (unsigned w = 0; w < MC_L1I_WAYS; w++) {
@@ -1355,7 +1355,7 @@ static void icache_fc(Merced *m, MercedCache *mc, uint64_t pa)
 
 /* Code is about to run without icache fetches being seen, or the window
  * closed: the fill history stops being known. */
-static void icache_untracked(Merced *m)
+static void icache_untracked(Ia64Cpu *m)
 {
     MercedCache *mc = &m->cache;
     mc->ic_known = false;
@@ -1364,7 +1364,7 @@ static void icache_untracked(Merced *m)
     icache_update_track(mc);
 }
 
-MercedIcResult merced_icache_fetch(Merced *m, uint64_t pa, bool wb,
+MercedIcResult merced_icache_fetch(Ia64Cpu *m, uint64_t pa, bool wb,
                                    uint64_t *lo, uint64_t *hi)
 {
     MercedCache *mc = &m->cache;
@@ -1493,7 +1493,7 @@ static void l1d_set_valid(MercedCache *mc, unsigned set, unsigned way, bool v)
     if (v) { mc->l1d_valid[set & 0x3Fu] |= bit; } else { mc->l1d_valid[set & 0x3Fu] &= (uint8_t)~bit; }
 }
 
-static void l1d_recount(Merced *m, MercedCache *mc)
+static void l1d_recount(Ia64Cpu *m, MercedCache *mc)
 {
     unsigned n = 0, p = 0;
     for (unsigned s = 0; s < MC_L1D_SETS; s++) {
@@ -1508,7 +1508,7 @@ static void l1d_recount(Merced *m, MercedCache *mc)
     update_observe(m, mc);
 }
 
-static void l1d_invalidate_all(Merced *m, MercedCache *mc)
+static void l1d_invalidate_all(Ia64Cpu *m, MercedCache *mc)
 {
     memset(mc->l1d_valid, 0, sizeof mc->l1d_valid);
     mc->nl1d = 0;            /* the caller updates the observation */
@@ -1524,7 +1524,7 @@ static uint8_t byte_parity(uint64_t q);
  * starts from when it writes part of the line. Only a valid filled line
  * names memory (a fill is a cacheable load); any other way keeps what the
  * array holds. */
-static void l1d_own(Merced *m, MercedCache *mc, MercedL1DWay *w, unsigned set, unsigned way)
+static void l1d_own(Ia64Cpu *m, MercedCache *mc, MercedL1DWay *w, unsigned set, unsigned way)
 {
     if (w->planted) { return; }
     w->planted = true;
@@ -1552,7 +1552,7 @@ static uint64_t l1d_qword(const MercedL1DWay *w, unsigned q)
            ((uint64_t)w->chunk[4u * q + 2u] << 32) | ((uint64_t)w->chunk[4u * q + 3u] << 48);
 }
 
-static void l1d_msr_write(Merced *m, unsigned mi, uint64_t v)
+static void l1d_msr_write(Ia64Cpu *m, unsigned mi, uint64_t v)
 {
     MercedCache *mc = &m->cache;
     const unsigned set = (unsigned)(v & 0x7FFu) % MC_L1D_SETS, way = cmd_way(v);
@@ -1638,7 +1638,7 @@ static void l1d_msr_write(Merced *m, unsigned mi, uint64_t v)
 
 /* -1: not an L1D hit, the caller goes on; 1: served (or a machine check
  * raised -- *raw is then 0 and the instruction does not complete). */
-static int l1d_load(Merced *m, MercedCache *mc, uint64_t pa, unsigned size, uint64_t *raw)
+static int l1d_load(Ia64Cpu *m, MercedCache *mc, uint64_t pa, unsigned size, uint64_t *raw)
 {
     if ((mc->l2mode & L1D_DISABLE) || ((pa & 7u) + size) > 8u) { return -1; }
     const unsigned set = (unsigned)(pa >> 5) & (MC_L1D_SETS - 1u);
@@ -1722,7 +1722,7 @@ static void l1d_store(MercedCache *mc, uint64_t pa, unsigned size, uint64_t raw)
  * model's, like the budget. */
 #define MC_WINDOW_BUNDLES UINT64_C(4000000)
 
-void merced_cache_tick(Merced *m)
+void merced_cache_tick(Ia64Cpu *m)
 {
     MercedCache *mc = &m->cache;
     const uint64_t now = now_bundles(m);

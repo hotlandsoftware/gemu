@@ -7,7 +7,7 @@
 `configure` (TESTS).  Each test runs in its own new directory under --work
 (tests create scratch images there), headless, with a timeout.  One line is
 printed per test; a failing test's output follows its line.  Arguments after
-`--` go to every test (useful with a single test, e.g. merced_jit's
+`--` go to every test (useful with a single test, e.g. ia64_jit's
 [programs] [seed]).  A test that can't run on this host exits with 77 and
 counts as skipped.  Exits non-zero if any test fails.
 """

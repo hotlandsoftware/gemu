@@ -1,6 +1,6 @@
 /*
  * MMX and SSE (Pentium III level) for Merced's IA-32 engine.  #included by
- * merced_ia32.c, after its helpers.
+ * ia64_ia32.c, after its helpers.
  *
  * Itanium state mapping (SDM Vol.1 6.2.2; the same as Linux's ia64 IA-32
  * support): MM0-MM7 are the significands of FR8-FR15 - an MMX write sets the
@@ -24,21 +24,21 @@ typedef struct { uint64_t lo, hi; } X128;
 
 /* ---- register state ------------------------------------------------------ */
 
-static uint64_t mm_get(Merced *m, unsigned i) { return m->fr[8 + (i & 7)].sig; }
-static void mm_set(Merced *m, unsigned i, uint64_t v) {
-    m->fr[8 + (i & 7)] = (MercedFpReg){ .sig = v, .exp = 0x1ffff, .sign = 1 };
+static uint64_t mm_get(Ia64Cpu *m, unsigned i) { return m->fr[8 + (i & 7)].sig; }
+static void mm_set(Ia64Cpu *m, unsigned i, uint64_t v) {
+    m->fr[8 + (i & 7)] = (Ia64FpReg){ .sig = v, .exp = 0x1ffff, .sign = 1 };
 }
 /* Every MMX instruction but EMMS: TOS = 0 and all eight tags valid. */
-static void mmx_state(Merced *m) {
+static void mmx_state(Ia64Cpu *m) {
     x87_set_top(m, 0);
     x87_set_empty_tags(m, 0);
 }
-static X128 xmm_get(Merced *m, unsigned i) {
+static X128 xmm_get(Ia64Cpu *m, unsigned i) {
     return (X128){ m->fr[16 + 2 * (i & 7)].sig, m->fr[17 + 2 * (i & 7)].sig };
 }
-static void xmm_set(Merced *m, unsigned i, X128 v) {
-    m->fr[16 + 2 * (i & 7)] = (MercedFpReg){ .sig = v.lo, .exp = 0x1003e };
-    m->fr[17 + 2 * (i & 7)] = (MercedFpReg){ .sig = v.hi, .exp = 0x1003e };
+static void xmm_set(Ia64Cpu *m, unsigned i, X128 v) {
+    m->fr[16 + 2 * (i & 7)] = (Ia64FpReg){ .sig = v.lo, .exp = 0x1003e };
+    m->fr[17 + 2 * (i & 7)] = (Ia64FpReg){ .sig = v.hi, .exp = 0x1003e };
 }
 static uint32_t x128_f(X128 v, unsigned i) {
     return (uint32_t)((i < 2 ? v.lo : v.hi) >> (32 * (i & 1)));
@@ -51,10 +51,10 @@ static void x128_setf(X128 *v, unsigned i, uint32_t f) {
 
 enum { MX_IE = 1, MX_DE = 2, MX_ZE = 4, MX_OE = 8, MX_UE = 16, MX_PE = 32,
        MX_FZ = 0x8000 };
-static uint32_t mxcsr(Merced *m) {
+static uint32_t mxcsr(Ia64Cpu *m) {
     return (uint32_t)((m->ar[21] >> 32) & 0xff80) | (uint32_t)((m->ar[28] >> 32) & 0x3f);
 }
-static void set_mxcsr(Merced *m, uint32_t v) {
+static void set_mxcsr(Ia64Cpu *m, uint32_t v) {
     m->ar[21] = (m->ar[21] & ~(UINT64_C(0xffff) << 32)) | ((uint64_t)(v & 0xff80) << 32);
     m->ar[28] = (m->ar[28] & ~(UINT64_C(0x3f) << 32)) | ((uint64_t)(v & 0x3f) << 32);
 }
@@ -62,18 +62,18 @@ static void set_mxcsr(Merced *m, uint32_t v) {
 /* ---- availability -------------------------------------------------------- */
 
 /* MMX: #UD with CR0.EM, #NM with CR0.TS, #MF for a pending x87 exception. */
-static bool mmx_ready(X86 *x, MercedStatus *st) {
+static bool mmx_ready(X86 *x, Ia64Status *st) {
     if (cr0(x) & 4) { *st = ia32_ud(x); return false; }
     return x87_ready(x, true, false, st);
 }
 /* SSE: #UD with CR0.EM or without CR4.OSFXSR, #NM with CR0.TS. */
-static bool sse_ready(X86 *x, MercedStatus *st) {
+static bool sse_ready(X86 *x, Ia64Status *st) {
     if (x->m->psr & (UINT64_C(1) << 18)) {      /* PSR.dfl: FR8-FR31 disabled */
-        *st = merced_ia32_disabled_fp(x->m);
+        *st = ia64_ia32_disabled_fp(x->m);
         return false;
     }
     if ((cr0(x) & 4) || !(cr4(x) & 0x200)) { *st = ia32_ud(x); return false; }
-    if (cr0(x) & 8) { *st = merced_ia32_fp_exception(x->m, 7); return false; }
+    if (cr0(x) & 8) { *st = ia64_ia32_fp_exception(x->m, 7); return false; }
     return true;
 }
 
@@ -230,7 +230,7 @@ static uint32_t i32_to_f32(int32_t v, uint32_t csr, unsigned *flags) {
 
 /* After all elements: record the flags, or raise #XM (#UD without
  * CR4.OSXMMEXCPT) for an unmasked one - the destination is then unchanged. */
-static bool sse_commit(X86 *x, unsigned flags, MercedStatus *st) {
+static bool sse_commit(X86 *x, unsigned flags, Ia64Status *st) {
     uint32_t csr = mxcsr(x->m);
     set_mxcsr(x->m, csr | flags);
     if (flags & ~(csr >> 7) & 0x3f) {
@@ -343,7 +343,7 @@ static bool mm_src(X86 *x, RM *rm, unsigned bytes, uint64_t *v) {
     return mem_read(x, rm->addr, bytes, v);
 }
 /* xmm/m128 (aligned when required) or xmm/m32. */
-static bool xmm_src(X86 *x, RM *rm, unsigned bytes, bool aligned, X128 *v, MercedStatus *st, bool *gp) {
+static bool xmm_src(X86 *x, RM *rm, unsigned bytes, bool aligned, X128 *v, Ia64Status *st, bool *gp) {
     *gp = false;
     if (rm->is_reg) { *v = xmm_get(x->m, rm->reg); return true; }
     if (aligned && (rm->addr & 15)) { *gp = true; *st = ia32_fault(x, 13, 0); return false; }
@@ -371,8 +371,8 @@ static int sse_arith_op(uint8_t op2) {
 
 /* ---- FXSAVE / FXRSTOR ---------------------------------------------------- */
 
-static int fxsave(X86 *x, RM *rm, bool restore, MercedStatus *st) {
-    Merced *m = x->m;
+static int fxsave(X86 *x, RM *rm, bool restore, Ia64Status *st) {
+    Ia64Cpu *m = x->m;
     bool xmm = (cr4(x) & 0x200) != 0;           /* CR4.OSFXSR: SSE state too */
     unsigned len = xmm ? 288 : 160;
     uint8_t buf[288] = {0};
@@ -392,7 +392,7 @@ static int fxsave(X86 *x, RM *rm, bool restore, MercedStatus *st) {
         x87_put_le(buf + 20, 2, (uint16_t)(fdr >> 32));
         if (xmm) x87_put_le(buf + 24, 4, mxcsr(m));
         for (unsigned j = 0; j < 8; j++) {
-            MercedFpReg f = m->fr[8 + x87_phys(m, j)];
+            Ia64FpReg f = m->fr[8 + x87_phys(m, j)];
             x87_put_le(buf + 32 + 16 * j, 8, f.sig);
             x87_put_le(buf + 40 + 16 * j, 2, x87_m80_sign_exp(f));
         }
@@ -431,8 +431,8 @@ static int fxsave(X86 *x, RM *rm, bool restore, MercedStatus *st) {
 
 /* MMX/SSE opcode 0F op2.  SIMD_NONE for an encoding a Pentium III does not
  * have (the caller raises #UD); SIMD_FAULT for a memory fault. */
-static int ia32_simd(X86 *x, uint8_t op2, MercedStatus *st) {
-    Merced *m = x->m;
+static int ia32_simd(X86 *x, uint8_t op2, Ia64Status *st) {
+    Ia64Cpu *m = x->m;
     if (!simd_opcode(op2)) return SIMD_NONE;
     bool f3 = x->rep == 0xf3;
     /* 66 and F2 select SSE2 forms, which a Pentium III lacks; F3 selects a
@@ -459,8 +459,8 @@ static int ia32_simd(X86 *x, uint8_t op2, MercedStatus *st) {
         }
         if (reg <= 1) {
             if (cr0(x) & 4) { *st = ia32_ud(x); return SIMD_RETURN; }
-            if (cr0(x) & 8) { *st = merced_ia32_fp_exception(m, 7); return SIMD_RETURN; }
-            if (m->psr & (UINT64_C(1) << 18)) { *st = merced_ia32_disabled_fp(m); return SIMD_RETURN; }
+            if (cr0(x) & 8) { *st = ia64_ia32_fp_exception(m, 7); return SIMD_RETURN; }
+            if (m->psr & (UINT64_C(1) << 18)) { *st = ia64_ia32_disabled_fp(m); return SIMD_RETURN; }
             return fxsave(x, &rm, reg == 1, st);
         }
         if (reg > 3) return SIMD_NONE;
@@ -694,7 +694,7 @@ static int ia32_simd(X86 *x, uint8_t op2, MercedStatus *st) {
         uint32_t di = xr(x, 7, x->addr32 ? 4 : 2);
         uint32_t base = sbase(x, seg) + di;
         for (unsigned i = 0; i < 8; i++)
-            if (((b >> (8 * i + 7)) & 1) && !merced_ia32_probe_write(m, base + i, 1))
+            if (((b >> (8 * i + 7)) & 1) && !ia64_ia32_probe_write(m, base + i, 1))
                 return SIMD_FAULT;
         for (unsigned i = 0; i < 8; i++)
             if (((b >> (8 * i + 7)) & 1) && !wb(x, base + i, 1, (uint8_t)(a >> (8 * i))))

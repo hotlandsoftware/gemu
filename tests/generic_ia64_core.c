@@ -30,10 +30,10 @@ static FILE *rep;
 /* The machine to time base tb (or a halt, a breakpoint, a watchpoint). */
 static void generic_run_to(Ia64GenericState *s, uint64_t tb) {
     GemuMachine *m = s->core->machine;
-    while (!s->halted && merced_get_time_base(s->cpu) < tb) {
-        uint64_t before = merced_get_time_base(s->cpu);
+    while (!s->halted && ia64_get_time_base(s->cpu) < tb) {
+        uint64_t before = ia64_get_time_base(s->cpu);
         gemu_machine_run_until(m, gemu_machine_time(m) + gemu_clocks(GENERIC_ITC_HZ, tb - before));
-        if (merced_get_time_base(s->cpu) == before) break;      /* stopped */
+        if (ia64_get_time_base(s->cpu) == before) break;      /* stopped */
         if (gemu_monitor_is_paused(s->monitor)) break;
     }
 }
@@ -67,7 +67,7 @@ static void report(Ia64GenericState *s, uint64_t tb) {
     }
     fprintf(rep, " ip %016llX insts %llu tb %llu halted %d\n", (unsigned long long)s->cpu->ip,
             (unsigned long long)s->cpu->ninsts,
-            (unsigned long long)merced_get_time_base(s->cpu), s->halted);
+            (unsigned long long)ia64_get_time_base(s->cpu), s->halted);
 }
 
 /* ENV=FILE, or NAME in roms/ from the run directory (ninja check runs
@@ -131,7 +131,7 @@ void generic_ia64_core_checks(GenericConfig *c, const char *fw) {
     gemu_device_describe(s->core->cpu, buf, sizeof buf);
     CHECK(s->core->vga && s->core->com1 && s->core->ram);
     /* the clock: the PM timer and the RTC follow the time base */
-    merced_advance_itc(s->cpu, GENERIC_ITC_HZ * 3 + 7);     /* 3 s and 35 ns */
+    ia64_advance_itc(s->cpu, GENERIC_ITC_HZ * 3 + 7);     /* 3 s and 35 ns */
     CHECK(generic_rtc_seconds(s) == FAKE_EPOCH + 3);
     CHECK(generic_acpi_pm_ticks(s) == (uint32_t)(3 * GENERIC_ACPI_PM_HZ + 35 * GENERIC_ACPI_PM_HZ / 1000000000u));
     CHECK(bus_read(s, GENERIC_ACPI_PM_BASE + 8, 4) == generic_acpi_pm_ticks(s));
@@ -143,9 +143,9 @@ void generic_ia64_core_checks(GenericConfig *c, const char *fw) {
     s = ia64_generic_create(c);
     Ia64GenericState *t = ia64_generic_create(c);
     CHECK(s && t && ia64_generic_load_firmware(s, fw) && ia64_generic_load_firmware(t, fw));
-    uint64_t tb0 = merced_get_time_base(s->cpu);
+    uint64_t tb0 = ia64_get_time_base(s->cpu);
     generic_frame(s);
-    CHECK(merced_get_time_base(s->cpu) - tb0 == INSTR_PER_FRAME && s->cpu->ninsts == INSTR_PER_FRAME);
+    CHECK(ia64_get_time_base(s->cpu) - tb0 == INSTR_PER_FRAME && s->cpu->ninsts == INSTR_PER_FRAME);
     generic_run_to(s, 50000000);
     uint8_t *a, *b;
     size_t na, nb;

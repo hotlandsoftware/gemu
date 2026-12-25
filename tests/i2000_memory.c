@@ -2,7 +2,7 @@
  * Uses the public physical bus interface; no firmware image is required.
  * Run with: python3 tools/ia64/run_i2000_memory_test.py */
 #include "i2000.h"
-#include "merced.h"
+#include "ia64.h"
 #include "gemu/monitor.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -672,11 +672,11 @@ static void handoff_write(void *ud, uint64_t addr, uint64_t value,
     (void)ud; (void)addr; (void)value; (void)size;
 }
 
-static MercedStatus handoff_step(Merced *cpu, bool fast) {
+static Ia64Status handoff_step(Ia64Cpu *cpu, bool fast) {
     if (!fast)
-        return merced_step(cpu);
+        return ia64_step(cpu);
     unsigned executed;
-    return merced_run_fast(cpu, 1, &executed, 0, 0);
+    return ia64_run_fast(cpu, 1, &executed, 0, 0);
 }
 
 static void handoff_expect(uint64_t actual, uint64_t expected,
@@ -693,12 +693,12 @@ static void handoff_expect(uint64_t actual, uint64_t expected,
 
 static void check_efi_handoff(unsigned ram_mb, bool fast, bool timer,
                               uint64_t entry) {
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ram_size = (uint64_t)ram_mb << 20,
         .read = handoff_read,
         .write = handoff_write,
     };
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -706,7 +706,7 @@ static void check_efi_handoff(unsigned ram_mb, bool fast, bool timer,
     cpu->ip = entry;
     cpu->cr[72] = UINT64_C(1) << 16; /* ITV: mask timer during cache warmup. */
     for (unsigned slot = 0; slot < 3; slot++)
-        handoff_expect(handoff_step(cpu, fast), MERCED_OK, "cache warmup",
+        handoff_expect(handoff_step(cpu, fast), IA64_OK, "cache warmup",
                        ram_mb, fast, timer);
 
     cpu->ip = entry;
@@ -716,9 +716,9 @@ static void check_efi_handoff(unsigned ram_mb, bool fast, bool timer,
         cpu->cr[72] = 0x40;
         cpu->timer_pending = true;
     } else {
-        merced_raise_external(cpu, 0); /* Legacy ExtINT, as at EFI CD entry. */
+        ia64_raise_external(cpu, 0); /* Legacy ExtINT, as at EFI CD entry. */
     }
-    handoff_expect(handoff_step(cpu, fast), MERCED_OK, "EFI entry executes",
+    handoff_expect(handoff_step(cpu, fast), IA64_OK, "EFI entry executes",
                    ram_mb, fast, timer);
     handoff_expect(cpu->ip, entry + 1, "IRQ does not vector through unset IVA",
                    ram_mb, fast, timer);
@@ -731,7 +731,7 @@ static void check_efi_handoff(unsigned ram_mb, bool fast, bool timer,
     cpu->cr[2] = 0x10000; /* IVA */
     cpu->ip = entry;
     cpu->group_start = 1;
-    handoff_expect(handoff_step(cpu, fast), MERCED_OK, "IRQ after IVT install",
+    handoff_expect(handoff_step(cpu, fast), IA64_OK, "IRQ after IVT install",
                    ram_mb, fast, timer);
     handoff_expect(cpu->ip, 0x13000, "external-interrupt vector",
                    ram_mb, fast, timer);
@@ -739,16 +739,16 @@ static void check_efi_handoff(unsigned ram_mb, bool fast, bool timer,
                    ram_mb, fast, timer);
     handoff_expect(cpu->cr[19], entry, "saved interrupted IP",
                    ram_mb, fast, timer);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_efi_range_stop(unsigned ram_mb) {
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ram_size = (uint64_t)ram_mb << 20,
         .read = handoff_read,
         .write = handoff_write,
     };
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -756,17 +756,17 @@ static void check_efi_range_stop(unsigned ram_mb) {
     uint64_t entry = bus.ram_size - UINT64_C(0x0106e000);
     cpu->ip = entry - 16;
     unsigned executed = 0;
-    handoff_expect(merced_run_fast_range(cpu, 16, &executed, 0, 0,
+    handoff_expect(ia64_run_fast_range(cpu, 16, &executed, 0, 0,
                                         entry, entry + 0x1000),
-                   MERCED_OK, "range stop status", ram_mb, true, false);
+                   IA64_OK, "range stop status", ram_mb, true, false);
     handoff_expect(executed, 3, "stop before application instruction",
                    ram_mb, true, false);
     handoff_expect(cpu->ip, entry, "range stop entry IP", ram_mb, true, false);
-    handoff_expect(handoff_step(cpu, true), MERCED_OK,
+    handoff_expect(handoff_step(cpu, true), IA64_OK,
                    "ordinary fast API resumes", ram_mb, true, false);
     handoff_expect(cpu->ip, entry + 1, "disabled range permits execution",
                    ram_mb, true, false);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_rejected_memory(unsigned ram_mb) {
@@ -831,8 +831,8 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
         .itir = itir | bad_itir,
         .tag = (UINT64_C(3) << 39) ^ 0x200,
     };
-    MercedBus bus = {.ud = &fixture, .read = vhpt_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Bus bus = {.ud = &fixture, .read = vhpt_read, .write = handoff_write};
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -844,14 +844,14 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
     cpu->rr[0] = cpu->rr[2] = itir | 1;
     uint64_t table_va = long_format ? UINT64_C(0x10000)
                                    : UINT64_C(0x4000000000010000);
-    cpu->dtr[0] = (MercedTlbEntry) {
+    cpu->dtr[0] = (Ia64TlbEntry) {
         .va_start = table_va, .va_end = table_va + 0xffff,
         .pfn_base = 0x20000, .rid = 3, .ps = 16, .valid = 1,
         .itir = (3 << 8) | (16 << 2), .pte = 0x20461,
     };
 
     uint64_t value = 0;
-    vhpt_expect(merced_ia32_read(cpu, va, 8, ifetch, &value), false,
+    vhpt_expect(ia64_ia32_read(cpu, va, 8, ifetch, &value), false,
                 "reserved entry faults", long_format, ifetch, reserved);
     vhpt_expect(fixture.entry_reads, 1, "hardware read the VHPT entry",
                 long_format, ifetch, reserved);
@@ -861,9 +861,9 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
     vhpt_expect(ifetch ? cpu->itc_next : cpu->dtc_next, 0,
                 "reserved entry does not consume a TC slot",
                 long_format, ifetch, reserved);
-    MercedTlbEntry *tc = ifetch ? cpu->itc : cpu->dtc;
+    Ia64TlbEntry *tc = ifetch ? cpu->itc : cpu->dtc;
     unsigned occupied = 0;
-    for (unsigned i = 0; i < MERCED_N_TC; i++)
+    for (unsigned i = 0; i < IA64_N_TC; i++)
         occupied += tc[i].valid != 0;
     vhpt_expect(occupied, 0, "reserved entry is not cached",
                 long_format, ifetch, reserved);
@@ -872,7 +872,7 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
     fixture.itir = itir;
     cpu->ip = 0x4000;
     cpu->psr = psr;
-    vhpt_expect(merced_ia32_read(cpu, va, 8, ifetch, &value), true,
+    vhpt_expect(ia64_ia32_read(cpu, va, 8, ifetch, &value), true,
                 "repaired entry succeeds", long_format, ifetch, reserved);
     vhpt_expect(value, UINT64_C(0x123456789abcdef0), "translated backing data",
                 long_format, ifetch, reserved);
@@ -880,7 +880,7 @@ static void check_reserved_vhpt(bool long_format, bool ifetch,
                 long_format, ifetch, reserved);
     vhpt_expect(tc[0].pte, pte, "only the repaired entry is cached",
                 long_format, ifetch, reserved);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -927,9 +927,9 @@ static void check_region7_translation(bool fast, unsigned scenario) {
     Region7Fixture f = {.pte = UINT64_C(0x00100ffffc280671)};
     if (scenario == 1) f.pte &= ~UINT64_C(1); /* not present */
     if (scenario == 2) f.pte |= 2; /* reserved PTE: ordinary TLB miss */
-    MercedBus bus = {.ud = &f, .read = region7_read, .write = handoff_write,
+    Ia64Bus bus = {.ud = &f, .read = region7_read, .write = handoff_write,
                      .ram_size = UINT64_C(2) << 30};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x4000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17); /* IC, DT */
@@ -938,13 +938,13 @@ static void check_region7_translation(bool fast, unsigned scenario) {
     cpu->rr[7] = (1 << 8) | (13 << 2) | 1;
     cpu->cfm = 1;
     cpu->gr_stack[0] = va;
-    cpu->dtr[0] = (MercedTlbEntry) {
+    cpu->dtr[0] = (Ia64TlbEntry) {
         .va_start = UINT64_C(0xe000000000010000),
         .va_end = UINT64_C(0xe00000000001ffff),
         .pfn_base = 0x20000, .rid = 1, .ps = 16, .valid = 1,
         .itir = (1 << 8) | (16 << 2), .pte = 0x20461,
     };
-    handoff_expect(handoff_step(cpu, fast), MERCED_OK,
+    handoff_expect(handoff_step(cpu, fast), IA64_OK,
                    "region7 load status", 2048, fast, false);
     handoff_expect(f.alias_reads, 0, "OS virtual address never aliases RAM",
                    2048, fast, false);
@@ -966,7 +966,7 @@ static void check_region7_translation(bool fast, unsigned scenario) {
         handoff_expect(cpu->gr_stack[0], va, "fault preserves load destination",
                        2048, fast, false);
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static uint64_t fpcheck_read(void *ud, uint64_t addr, unsigned size) {
@@ -1023,8 +1023,8 @@ static void check_fp_check_load(unsigned x6, unsigned form, unsigned scenario,
     };
     fixture.data[0] = initial_data[fmt];
     fixture.data[1] = 0xC000;  /* ldfe's 80-bit -3.0: sign 1, exponent 0x4000 */
-    MercedBus bus = {.ud = &fixture, .read = fpcheck_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Bus bus = {.ud = &fixture, .read = fpcheck_read, .write = handoff_write};
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1035,7 +1035,7 @@ static void check_fp_check_load(unsigned x6, unsigned form, unsigned scenario,
     cpu->cr[2] = UINT64_C(0xe000000000100000);
     cpu->gr_static[28] = 16;
     cpu->gr_static[29] = 0x2000;
-    cpu->fr[9] = (MercedFpReg){.sig = 0x55, .exp = 0x123, .sign = 1, .nat = 1};
+    cpu->fr[9] = (Ia64FpReg){.sig = 0x55, .exp = 0x123, .sign = 1, .nat = 1};
     /* An integer r9 association must neither satisfy an f9 check nor be
      * cleared by its .clr completer. */
     cpu->alat[0].reg = 9;
@@ -1043,15 +1043,15 @@ static void check_fp_check_load(unsigned x6, unsigned form, unsigned scenario,
     cpu->alat[0].size = 8;
     cpu->alat[0].valid = 1;
     cpu->alat_valid_mask = 1;
-    merced_alat_changed(cpu);
+    ia64_alat_changed(cpu);
 #define FP_EXPECT(actual, expected, what) \
     fpcheck_expect((actual), (expected), (what), x6, form, scenario, fast)
-    FP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "decode-cache warmup nop");
+    FP_EXPECT(handoff_step(cpu, fast), IA64_OK, "decode-cache warmup nop");
     if (scenario == 1 || scenario == 2)
         cpu->nat_static[29] = 1;
     if (scenario == 1 || scenario == 3)
         cpu->psr |= UINT64_C(1) << 17; /* DT, with no data translation. */
-    FP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "check-load status");
+    FP_EXPECT(handoff_step(cpu, fast), IA64_OK, "check-load status");
     if (scenario) {
         FP_EXPECT(fixture.reads, 0, "no backing read when predicated off or faulted");
         FP_EXPECT(cpu->fr[9].sig, 0x55, "destination preserved");
@@ -1077,14 +1077,14 @@ static void check_fp_check_load(unsigned x6, unsigned form, unsigned scenario,
                 fixture.data[1]++;
                 cpu->ip = 0x1001;
                 cpu->gr_static[29] = 0x2000;
-                FP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repeat check-load");
+                FP_EXPECT(handoff_step(cpu, fast), IA64_OK, "repeat check-load");
             }
         }
     }
     FP_EXPECT(cpu->alat[0].valid, 1, "integer ALAT entry remains valid");
     FP_EXPECT(cpu->alat_valid_mask, 1, "integer ALAT occupancy is unchanged");
 #undef FP_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -1127,7 +1127,7 @@ static void load_restart_expect(uint64_t actual, uint64_t expected,
     failures++;
 }
 
-/* merced_in_external_interrupt(): from the delivery of an external interrupt
+/* ia64_in_external_interrupt(): from the delivery of an external interrupt
  * to the handler's rfi (the i2000's legacy-path mouse waits on it). */
 static void check_ext_interrupt_return(bool fast) {
     const __uint128_t nop = UINT64_C(0x08000000);
@@ -1137,11 +1137,11 @@ static void check_ext_interrupt_return(bool fast) {
         .handler_bundle = 17 | (nop << 5) | (nop << 46) |
                           ((__uint128_t)rfi << 87),  /* MIB: nop; nop; rfi */
     };
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ud = &fixture, .read = load_restart_read, .fetch = load_restart_fetch,
         .write = handoff_write,
     };
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1152,23 +1152,23 @@ static void check_ext_interrupt_return(bool fast) {
     cpu->cr[2] = 0x8000;                      /* external interrupt at 0xB000 */
     cpu->cr[72] = UINT64_C(1) << 16;           /* masked timer */
     int bad = 0;
-    bad |= handoff_step(cpu, fast) != MERCED_OK;
-    bad |= merced_in_external_interrupt(cpu);
-    merced_raise_external(cpu, 0x40);
+    bad |= handoff_step(cpu, fast) != IA64_OK;
+    bad |= ia64_in_external_interrupt(cpu);
+    ia64_raise_external(cpu, 0x40);
     cpu->group_start = 1;                     /* recognised at a group's start */
-    bad |= handoff_step(cpu, fast) != MERCED_OK;
+    bad |= handoff_step(cpu, fast) != IA64_OK;
     bad |= (cpu->ip & ~UINT64_C(0xF)) != 0xB000;
-    bad |= !merced_in_external_interrupt(cpu);
+    bad |= !ia64_in_external_interrupt(cpu);
     for (unsigned i = 0; i < 3 && (cpu->ip & ~UINT64_C(0xF)) == 0xB000; i++)
-        bad |= handoff_step(cpu, fast) != MERCED_OK;
+        bad |= handoff_step(cpu, fast) != IA64_OK;
     bad |= (cpu->ip & ~UINT64_C(0xF)) != 0x1000;   /* the rfi returned */
-    bad |= merced_in_external_interrupt(cpu);
+    bad |= ia64_in_external_interrupt(cpu);
     if (bad) {
         fprintf(stderr, "external interrupt return (%s): ip=%#" PRIx64 " in=%d\n",
-                fast ? "fast" : "step", cpu->ip, merced_in_external_interrupt(cpu));
+                fast ? "fast" : "step", cpu->ip, ia64_in_external_interrupt(cpu));
         failures++;
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* The PAL dispatcher walks three-word records with postincrement loads.
@@ -1197,11 +1197,11 @@ static void check_load_restart(bool fast, bool reg_update, unsigned scenario,
         .handler_bundle = 17 | ((__uint128_t)insert << 5) | (nop << 46) |
                           ((__uint128_t)rfi << 87), /* MIB: itc.d; nop; rfi */
     };
-    MercedBus bus = {
+    Ia64Bus bus = {
         .ud = &fixture, .read = load_restart_read, .fetch = load_restart_fetch,
         .write = handoff_write,
     };
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1221,8 +1221,8 @@ static void check_load_restart(bool fast, bool reg_update, unsigned scenario,
 #define LOAD_EXPECT(actual, expected, what) \
     load_restart_expect((actual), (expected), (what), fast, reg_update, \
                          scenario, initial_nat)
-    LOAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "decode-cache warmup nop");
-    LOAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "unmapped load status");
+    LOAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "decode-cache warmup nop");
+    LOAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "unmapped load status");
     LOAD_EXPECT(fixture.reads, 0, "fault/defer performs no backing read");
     if (scenario == 2) {
         LOAD_EXPECT(cpu->nfaults, 0, "speculative miss is deferred");
@@ -1241,10 +1241,10 @@ static void check_load_restart(bool fast, bool reg_update, unsigned scenario,
         LOAD_EXPECT(cpu->gr_static[10], va, "fault suppresses base update");
         LOAD_EXPECT(cpu->nat_static[10], 0, "fault preserves base NaT");
         for (unsigned slot = 0; slot < 3; slot++)
-            LOAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "handler maps and returns");
+            LOAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "handler maps and returns");
         LOAD_EXPECT(cpu->dtc_next, 1, "handler installed one data translation");
         LOAD_EXPECT(cpu->ip, 0x1001, "rfi retries the interrupted load");
-        LOAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "mapped retry succeeds");
+        LOAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "mapped retry succeeds");
         LOAD_EXPECT(cpu->ip, 0x1002, "retry advances to the following slot");
         LOAD_EXPECT(cpu->nfaults, 1, "retry needs no further fault");
         LOAD_EXPECT(fixture.reads, 1, "retry reads backing memory once");
@@ -1255,7 +1255,7 @@ static void check_load_restart(bool fast, bool reg_update, unsigned scenario,
         LOAD_EXPECT(cpu->nat_static[10], 0, "retry preserves base NaT");
     }
 #undef LOAD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -1299,9 +1299,9 @@ static void check_predicate_transfer(unsigned form, unsigned rrb,
     TestPredicateFixture fixture = {
         .bundle = {1 | (nop << 5) | ((__uint128_t)raw << 46) | (nop << 87), 0},
     };
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .fetch = test_predicate_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44);
@@ -1321,11 +1321,11 @@ static void check_predicate_transfer(unsigned form, unsigned rrb,
     if (qualified && !fault && form > 0)
         expected_pr = form <= 2 ? ((original & ~mask) | (source & mask) | 1)
                                : ((original & 0xffff) | rotated);
-    MercedStatus warm = handoff_step(cpu, fast);
-    MercedStatus status = handoff_step(cpu, fast);
+    Ia64Status warm = handoff_step(cpu, fast);
+    Ia64Status status = handoff_step(cpu, fast);
     uint64_t expected_dest = qualified && form == 0 ? original : old_dest;
     unsigned expected_nat = !(qualified && form == 0);
-    if (warm != MERCED_OK || status != MERCED_OK ||
+    if (warm != IA64_OK || status != IA64_OK ||
         cpu->pr != expected_pr || cpu->gr_static[8] != expected_dest ||
         cpu->nat_static[8] != expected_nat || cpu->nfaults != fault ||
         cpu->cfm != ((uint64_t)rrb << 32) ||
@@ -1339,7 +1339,7 @@ static void check_predicate_transfer(unsigned form, unsigned rrb,
                 cpu->nfaults, fault, cpu->ip);
         failures++;
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* epc promotes to the privilege level of its own page when that page has
@@ -1369,16 +1369,16 @@ static void check_epc(unsigned scenario, bool fast) {
         0x11 | (nop << 5) | (nop << 46) | (epc << 87),
         0x11 | (nop << 5) | (nop << 46) | (ret << 87),
     }};
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .fetch = test_predicate_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     const unsigned rid = 5;
     cpu->ip = 0x1000;
     cpu->cr[2] = 0x8000;                       /* IVA */
     cpu->cr[72] = UINT64_C(1) << 16;           /* ITV masked */
     cpu->rr[0] = ((uint64_t)rid << 8) | (13 << 2);
-    cpu->itr[0] = (MercedTlbEntry){
+    cpu->itr[0] = (Ia64TlbEntry){
         .va_start = 0, .va_end = 0x1fff, .pfn_base = 0, .rid = rid, .ps = 13,
         .valid = 1, .itir = 13 << 2,
         .pte = 1 | (UINT64_C(1) << 5) | ((uint64_t)cases[scenario].ar << 9) |
@@ -1391,7 +1391,7 @@ static void check_epc(unsigned scenario, bool fast) {
     cpu->br[0] = 0x3000;
     bool ok = true;
     for (unsigned i = 0; i < 3; i++)
-        ok &= handoff_step(cpu, fast) == MERCED_OK;
+        ok &= handoff_step(cpu, fast) == IA64_OK;
     unsigned cpl = (unsigned)((cpu->psr >> 32) & 3);
     bool faulted = cpu->nfaults != 0;
     if (!ok || faulted != cases[scenario].fault ||
@@ -1405,7 +1405,7 @@ static void check_epc(unsigned scenario, bool fast) {
     } else if (!cases[scenario].fault) {
         cpu->ar[64] = (uint64_t)cases[scenario].ret_ppl << 62;
         for (unsigned i = 0; i < 3; i++)
-            ok &= handoff_step(cpu, fast) == MERCED_OK;
+            ok &= handoff_step(cpu, fast) == IA64_OK;
         cpl = (unsigned)((cpu->psr >> 32) & 3);
         if (!ok || cpu->ip != 0x3000 || cpu->nfaults != 0 ||
             cpl != (cases[scenario].expect_ret_cpl > cases[scenario].expect_cpl
@@ -1417,7 +1417,7 @@ static void check_epc(unsigned scenario, bool fast) {
             failures++;
         }
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* The bundle holding an epc was fetched through an ITC entry that is gone
@@ -1433,33 +1433,33 @@ static void check_epc_evicted(bool fast) {
     TestPredicateFixture fixture = {.bundle = {
         0x11 | (nop << 5) | (nop << 46) | (epc << 87),
     }};
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .fetch = test_predicate_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     const unsigned rid = 5;
     cpu->ip = 0x1000;
     cpu->cr[2] = 0x8000;                       /* IVA */
     cpu->cr[72] = UINT64_C(1) << 16;           /* ITV masked */
     cpu->rr[0] = ((uint64_t)rid << 8) | (13 << 2);   /* VHPT walker off */
-    cpu->itc[0] = (MercedTlbEntry){
+    cpu->itc[0] = (Ia64TlbEntry){
         .va_start = 0, .va_end = 0x1fff, .pfn_base = 0, .rid = rid, .ps = 13,
         .valid = 1, .itir = 13 << 2,
         .pte = 1 | (UINT64_C(1) << 5) | (UINT64_C(7) << 9),   /* AR 7, PL 0 */
     };
-    merced_tlb_changed(cpu);
+    ia64_tlb_changed(cpu);
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44) | (UINT64_C(1) << 36) |
                (UINT64_C(3) << 32);
     cpu->ar[64] = UINT64_C(3) << 62;           /* ar.pfs.ppl 3 */
-    bool ok = handoff_step(cpu, fast) == MERCED_OK;   /* fetches the bundle */
+    bool ok = handoff_step(cpu, fast) == IA64_OK;   /* fetches the bundle */
     /* Evicted as a walker's insert does it: the entry and its soft-TLB
      * copies go, the bundle being executed stays fetched. */
     cpu->itc[0].valid = 0;
-    merced_tlb_changed(cpu);
-    merced_flush_translation_cache(cpu);
+    ia64_tlb_changed(cpu);
+    ia64_flush_translation_cache(cpu);
     cpu->bundle_cache_translation_valid = true;
     for (unsigned i = 0; i < 2; i++)
-        ok &= handoff_step(cpu, fast) == MERCED_OK;
+        ok &= handoff_step(cpu, fast) == IA64_OK;
     unsigned cpl = (unsigned)((cpu->psr >> 32) & 3);
     unsigned iri = (unsigned)((cpu->cr[16] >> 41) & 3);
     if (!ok || cpu->nfaults != 1 || cpu->ip != 0x8c00 ||
@@ -1470,7 +1470,7 @@ static void check_epc_evicted(bool fast) {
                 cpu->cr[19], iri);
         failures++;
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -1507,11 +1507,11 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
     const __uint128_t nop = UINT64_C(0x08000000);
     SpecFaultFixture fixture = {.bundle = 9 | (nop << 5) |
         ((__uint128_t)raw << 46) | (nop << 87)};
-    MercedBus bus = {.ud=&fixture, .read=spec_fault_read,
+    Ia64Bus bus = {.ud=&fixture, .read=spec_fault_read,
                     .fetch=spec_fault_fetch, .write=handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
-    if (engine == 2) merced_set_accel(cpu, MERCED_ACCEL_JIT);
+    if (engine == 2) ia64_set_accel(cpu, IA64_ACCEL_JIT);
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44) | 8;
     cpu->cr[2] = 0x8000;
@@ -1519,13 +1519,13 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
     cpu->gr_static[8] = 0x55;
     cpu->gr_static[10] = 0x2002;
     cpu->gr_static[14] = 8;
-    cpu->fr[8] = (MercedFpReg){0x55, 0x123, 1, 0};
+    cpu->fr[8] = (Ia64FpReg){0x55, 0x123, 1, 0};
     cpu->alat[0].reg = (fp ? 128 : 0) + 8;
     cpu->alat[0].phys_addr = 0x3000;
     cpu->alat[0].size = 4;
     cpu->alat[0].valid = 1;
     cpu->alat_valid_mask = 1;
-    merced_alat_changed(cpu);
+    ia64_alat_changed(cpu);
     if (debug) {
         cpu->psr |= UINT64_C(1) << 24;
         cpu->dbr[0] = 0x2002;
@@ -1539,18 +1539,18 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
                 "got %" PRIx64 " expected %" PRIx64 "\n", engine, fp, type, \
                 immediate, debug, what, a_, e_); } \
 } while (0)
-    SPEC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "warmup nop");
+    SPEC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "warmup nop");
     uint64_t handler = debug ? 0xd900 : 0xda00;
     if (engine == 2) {
         /* Allow a translated block to fit; stop before the fault handler
          * executes. A one-slot budget would force interpreter fallback. */
         unsigned executed;
-        SPEC_EXPECT(merced_run_fast_range(cpu, 64, &executed, 0, 0,
+        SPEC_EXPECT(ia64_run_fast_range(cpu, 64, &executed, 0, 0,
                                          handler, handler + 16),
-                    MERCED_OK, "JIT fault delivery");
+                    IA64_OK, "JIT fault delivery");
         SPEC_EXPECT(executed, 1, "fault ends the translated block");
     } else {
-        SPEC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "fault delivery");
+        SPEC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "fault delivery");
     }
     SPEC_EXPECT(cpu->ip, handler, "handler vector");
     SPEC_EXPECT((cpu->cr[17] >> 36) & 1, type != 0, "ISR.sp");
@@ -1564,7 +1564,7 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
     /* Model the OS's speculative recovery decision and return state. */
     cpu->ip = cpu->cr[19] | ((cpu->cr[16] >> 41) & 3);
     cpu->psr = cpu->cr[16] | (UINT64_C(1) << 43);
-    SPEC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "ED retry");
+    SPEC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "ED retry");
     SPEC_EXPECT(cpu->nfaults, type ? 1 : 2, "only speculative retry defers");
     if (type) {
         SPEC_EXPECT(fp ? cpu->fr[8].nat : cpu->nat_static[8], 1, "deferred NaT");
@@ -1574,7 +1574,7 @@ static void check_spec_fault(unsigned engine, bool fp, unsigned type,
     }
     SPEC_EXPECT(fixture.reads, 0, "retry performs no bus read");
 #undef SPEC_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* A decoded bundle or JIT block can outlive the ITC entry used to fetch it.
@@ -1600,24 +1600,24 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
     const __uint128_t branch = (UINT64_C(4) << 37) | (0x100 << 13);
     SpecFaultFixture fixture = {.bundle = 0x11 | (load << 5) |
                                           (nop << 46) | (branch << 87)};
-    MercedBus bus = {.ud=&fixture, .read=spec_fault_read,
+    Ia64Bus bus = {.ud=&fixture, .read=spec_fault_read,
                     .fetch=cached_code_ed_fetch, .write=handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
-    if (engine == 2) merced_set_accel(cpu, MERCED_ACCEL_JIT);
+    if (engine == 2) ia64_set_accel(cpu, IA64_ACCEL_JIT);
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44) |
                (UINT64_C(1) << 36) | 8;
     cpu->cr[2] = 0x8000;
     cpu->cr[72] = UINT64_C(1) << 16;
     cpu->rr[0] = (5 << 8) | (12 << 2);
-    cpu->itc[0] = (MercedTlbEntry){
+    cpu->itc[0] = (Ia64TlbEntry){
         .va_start=0x1000, .va_end=0x1fff, .pfn_base=0x1000,
         .rid=5, .ps=12, .valid=1, .itir=12 << 2,
         .pte=0x1000 | 1 | (1 << 5) | (3 << 9) | ((uint64_t)ed << 52),
     };
-    merced_tlb_changed(cpu);
-    cpu->itr[0] = (MercedTlbEntry){
+    ia64_tlb_changed(cpu);
+    cpu->itr[0] = (Ia64TlbEntry){
         .va_start=0x2000, .va_end=0x2fff, .pfn_base=0x2000,
         .rid=5, .ps=12, .valid=1, .itir=12 << 2,
         .pte=0x2000 | 1 | (1 << 5) | (3 << 9),
@@ -1636,8 +1636,8 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
             cpu->itc_next = 0;
             cpu->gr_static[15] = 0x1000 | 1 | (1 << 5) | (3 << 9) |
                                   ((uint64_t)current_ed << 52);
-            if (handoff_step(cpu, engine != 0) != MERCED_OK ||
-                handoff_step(cpu, engine != 0) != MERCED_OK || cpu->ip != 0x2002) {
+            if (handoff_step(cpu, engine != 0) != IA64_OK ||
+                handoff_step(cpu, engine != 0) != IA64_OK || cpu->ip != 0x2002) {
                 fprintf(stderr, "cached code ED: translation replacement failed\n");
                 failures++;
                 break;
@@ -1647,23 +1647,23 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
         cpu->gr_static[10] = phase ? 0x3001 : 0x3000;
         if (phase == 1) {                  /* simulate capacity eviction */
             cpu->itc[0].valid = 0;
-            merced_tlb_changed(cpu);
+            ia64_tlb_changed(cpu);
         }
         if (phase == 2) cpu->bundle_cache_valid = false;
         unsigned reads = fixture.reads;
         uint64_t faults = cpu->nfaults;
-        MercedStatus status = MERCED_OK;
+        Ia64Status status = IA64_OK;
         if (engine) {
             unsigned executed;
-            status = merced_run_fast_range(cpu, 64, &executed, 0, 0,
+            status = ia64_run_fast_range(cpu, 64, &executed, 0, 0,
                                            0x2000, 0xe000);
         } else {
             for (unsigned slot = 0; slot < 3 && cpu->ip < 0x2000; slot++)
-                status = merced_step(cpu);
+                status = ia64_step(cpu);
         }
         bool defer = phase && current_ed;
         bool fault = phase && !current_ed;
-        if (status != MERCED_OK || cpu->ip != (fault ? 0xda00 : 0x2000) ||
+        if (status != IA64_OK || cpu->ip != (fault ? 0xda00 : 0x2000) ||
             cpu->nfaults - faults != fault || fixture.reads - reads != !phase ||
             (!fault && (fp ? cpu->fr[8].nat : cpu->nat_static[8]) != defer)) {
             fprintf(stderr, "cached code ED engine=%u ed=%u fp=%u phase=%u: "
@@ -1674,7 +1674,7 @@ static void check_cached_code_ed(unsigned engine, bool ed, bool fp) {
             break;
         }
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void test_predicate_expect(uint64_t actual, uint64_t expected,
@@ -1721,8 +1721,8 @@ static void check_fp_lanes(unsigned sample, unsigned op, unsigned nat,
     FpCheckFixture fixture = {
         .bundle = 13 | (nop << 5) | ((__uint128_t)raw << 46) | (nop << 87),
     };
-    MercedBus bus = {.ud = &fixture, .read = fpcheck_read, .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Bus bus = {.ud = &fixture, .read = fpcheck_read, .write = handoff_write};
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1730,13 +1730,13 @@ static void check_fp_lanes(unsigned sample, unsigned op, unsigned nat,
     cpu->ip = 0x1000;
     cpu->psr = UINT64_C(1) << 13;
     cpu->cr[72] = UINT64_C(1) << 16;
-    cpu->fr[12] = (MercedFpReg){cases[sample].a, 0x1234, 1, nat == 1};
-    cpu->fr[13] = (MercedFpReg){cases[sample].b, 0x5678, 1, nat == 2};
-    cpu->fr[6] = (MercedFpReg){0x55, 0x123, 1, 1};
+    cpu->fr[12] = (Ia64FpReg){cases[sample].a, 0x1234, 1, nat == 1};
+    cpu->fr[13] = (Ia64FpReg){cases[sample].b, 0x5678, 1, nat == 2};
+    cpu->fr[6] = (Ia64FpReg){0x55, 0x123, 1, 1};
 #define LANE_EXPECT(actual, expected, what) \
     test_predicate_expect((actual), (expected), (what), raw, qualified, nat, fast)
-    LANE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "FP lane warmup nop");
-    LANE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "FP lane status");
+    LANE_EXPECT(handoff_step(cpu, fast), IA64_OK, "FP lane warmup nop");
+    LANE_EXPECT(handoff_step(cpu, fast), IA64_OK, "FP lane status");
     if (!qualified) {
         LANE_EXPECT(cpu->fr[6].sig, 0x55, "predicated-off significand");
         LANE_EXPECT(cpu->fr[6].exp, 0x123, "predicated-off exponent");
@@ -1753,7 +1753,7 @@ static void check_fp_lanes(unsigned sample, unsigned op, unsigned nat,
     }
     LANE_EXPECT(cpu->nfaults, 0, "FP lane does not consume NaTVal");
 #undef LANE_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_fp_predicate(unsigned engine, unsigned op, bool unconditional,
@@ -1774,33 +1774,33 @@ static void check_fp_predicate(unsigned engine, unsigned op, bool unconditional,
         13 | (nop << 5) | ((__uint128_t)raw << 46) | (nop << 87),
         17 | (nop << 5) | (nop << 46) | (branch << 87),
     }};
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
-    if (engine == 2) merced_set_accel(cpu, MERCED_ACCEL_JIT);
+    if (engine == 2) ia64_set_accel(cpu, IA64_ACCEL_JIT);
     cpu->ip = 0x1000;
     cpu->psr = UINT64_C(1) << 13;
     cpu->cr[72] = UINT64_C(1) << 16;
     cpu->pr = 1 | ((uint64_t)qualified << 1) | (1 << 2) | (1 << 3);
-    cpu->fr[6] = nonzero ? (MercedFpReg){UINT64_C(1) << 63, 0xffff, 0, 0}
-                         : (MercedFpReg){0};
+    cpu->fr[6] = nonzero ? (Ia64FpReg){UINT64_C(1) << 63, 0xffff, 0, 0}
+                         : (Ia64FpReg){0};
     if (!qualified && nonzero) {
         /* Neither disabled FP nor a signalling NaN may fault when qp=0,
          * even though the .unc instruction still writes predicates. */
         cpu->psr |= UINT64_C(1) << 18;
         cpu->ar[40] = 0;
-        cpu->fr[6] = (MercedFpReg){UINT64_C(0x8000000000000001), 0x1ffff, 0, 0};
+        cpu->fr[6] = (Ia64FpReg){UINT64_C(0x8000000000000001), 0x1ffff, 0, 0};
     }
 #define FPC_EXPECT(actual, expected, what) \
     test_predicate_expect((actual), (expected), (what), raw, qualified, nonzero, engine != 0)
     if (engine) {
         unsigned executed = 0;
-        FPC_EXPECT(merced_run_fast(cpu, 6, &executed, 0, 0), MERCED_OK, "FP predicate status");
+        FPC_EXPECT(ia64_run_fast(cpu, 6, &executed, 0, 0), IA64_OK, "FP predicate status");
         FPC_EXPECT(executed, 6, "FP predicate slots");
     } else {
         for (unsigned slot = 0; slot < 6; slot++)
-            FPC_EXPECT(merced_step(cpu), MERCED_OK, "FP predicate status");
+            FPC_EXPECT(ia64_step(cpu), IA64_OK, "FP predicate status");
     }
     bool first = qualified ? ((op == 0 || op == 2 || op == 4) && !nonzero)
                            : !unconditional;
@@ -1811,7 +1811,7 @@ static void check_fp_predicate(unsigned engine, unsigned op, bool unconditional,
     FPC_EXPECT(cpu->nfaults, 0, "unqualified FP sources do not fault");
     FPC_EXPECT(cpu->ip, second ? 0x1030 : 0x1020, "branch consumes FP predicate");
 #undef FPC_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_test_predicate(bool unconditional, bool tnat, bool qualified,
@@ -1829,9 +1829,9 @@ static void check_test_predicate(bool unconditional, bool tnat, bool qualified,
         1 | (nop << 5) | (nop << 46) | ((__uint128_t)raw << 87),
         17 | (nop << 5) | (nop << 46) | (branch << 87),
     }};
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1846,7 +1846,7 @@ static void check_test_predicate(bool unconditional, bool tnat, bool qualified,
 #define PRED_EXPECT(actual, expected, what) \
     test_predicate_expect((actual), (expected), (what), raw, qualified, nat, fast)
     for (unsigned slot = 0; slot < 3; slot++)
-        PRED_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+        PRED_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     unsigned first, second;
     if (!qualified) {
         first = second = !unconditional;
@@ -1861,11 +1861,11 @@ static void check_test_predicate(bool unconditional, bool tnat, bool qualified,
     PRED_EXPECT((cpu->pr >> 1) & 1, qualified, "qualifying predicate preserved");
     PRED_EXPECT(cpu->nfaults, 0, "test does not consume source NaT");
     for (unsigned slot = 0; slot < 3; slot++)
-        PRED_EXPECT(handoff_step(cpu, fast), MERCED_OK, "guarded branch status");
+        PRED_EXPECT(handoff_step(cpu, fast), IA64_OK, "guarded branch status");
     PRED_EXPECT(cpu->ip, first ? 0x1030 : 0x1020,
                 "branch follows updated predicate, not stale tracking state");
 #undef PRED_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_mux1(unsigned mode, unsigned sample, bool nat,
@@ -1890,9 +1890,9 @@ static void check_mux1(unsigned mode, unsigned sample, bool nat,
     TestPredicateFixture fixture = {.bundle = {
         1 | (nop << 5) | ((__uint128_t)raw << 46) | (nop << 87), 0,
     }};
-    MercedBus bus = {.ud = &fixture, .read = test_predicate_read,
+    Ia64Bus bus = {.ud = &fixture, .read = test_predicate_read,
                      .write = handoff_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -1909,8 +1909,8 @@ static void check_mux1(unsigned mode, unsigned sample, bool nat,
     cpu->nat_static[25] = !nat;
 #define MUX_EXPECT(actual, wanted, what) \
     test_predicate_expect((actual), (wanted), (what), raw, qualified, nat, fast)
-    MUX_EXPECT(handoff_step(cpu, fast), MERCED_OK, "mux1 decode-cache warmup");
-    MUX_EXPECT(handoff_step(cpu, fast), MERCED_OK, "mux1 instruction status");
+    MUX_EXPECT(handoff_step(cpu, fast), IA64_OK, "mux1 decode-cache warmup");
+    MUX_EXPECT(handoff_step(cpu, fast), IA64_OK, "mux1 instruction status");
     uint64_t result = sample == 0 ? expected[mode]
                     : mode == 0 ? UINT64_MAX
                     : mode == 4 ? UINT64_C(0xff00000000000000) : 0xff;
@@ -1921,7 +1921,7 @@ static void check_mux1(unsigned mode, unsigned sample, bool nat,
     MUX_EXPECT(cpu->gr_stack[1], source[sample], "mux1 preserves source");
     MUX_EXPECT(cpu->nfaults, 0, "mux1 does not consume source NaT");
 #undef MUX_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -1985,9 +1985,9 @@ static void check_rse_addressing(bool fast) {
     uint64_t read_store = (UINT64_C(1) << 37) | (UINT64_C(0x22) << 27) |
                           (18 << 20) | (8 << 6);
     rse_test_bundle(&fixture, 0x1000, 1, read_store, nop, nop);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->psr = UINT64_C(1) << 13;
     cpu->cr[72] = UINT64_C(1) << 16;
@@ -2006,14 +2006,14 @@ static void check_rse_addressing(bool fast) {
                 cpu->rse_anchor_addr = anchor;
                 cpu->rse_flushed_regs = delta;
                 uint64_t expected = rse_test_move(anchor, delta);
-                MercedStatus st = handoff_step(cpu, fast);
-                if (st != MERCED_OK || cpu->nfaults || cpu->gr_static[8] != expected) {
+                Ia64Status st = handoff_step(cpu, fast);
+                if (st != IA64_OK || cpu->nfaults || cpu->gr_static[8] != expected) {
                     fprintf(stderr, "RSE address %s anchor=%016" PRIx64
                             " delta=%d: got=%016" PRIx64 " expected=%016" PRIx64 "\n",
                             fast ? "fast" : "slow", anchor, delta,
                             cpu->gr_static[8], expected);
                     failures++;
-                    merced_destroy(cpu);
+                    ia64_destroy(cpu);
                     return;
                 }
                 checked++;
@@ -2022,7 +2022,7 @@ static void check_rse_addressing(bool fast) {
     }
     printf("Merced RSE address %s: %u slot-walker comparisons passed\n",
            fast ? "fast" : "slow", checked);
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void rse_test_expect(uint64_t actual, uint64_t expected,
@@ -2052,11 +2052,11 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
     uint64_t insert = (UINT64_C(1) << 37) | (UINT64_C(0x2e) << 27) | (13 << 13);
     rse_test_bundle(&fixture, 0x9010, 17, nop, nop, UINT64_C(8) << 27);
     rse_test_bundle(&fixture, 0xa000, 17, insert, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
-    if (engine == 2) merced_set_accel(cpu, MERCED_ACCEL_JIT);
+    if (engine == 2) ia64_set_accel(cpu, IA64_ACCEL_JIT);
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 27) |
                (UINT64_C(1) << 44); /* IC, RT, BN */
@@ -2077,7 +2077,7 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
         cpu->nat_stack[i] = i & 1;
     }
     if (prefix) {
-        cpu->dtr[0] = (MercedTlbEntry){.va_start=UINT64_C(0x4000000000004000),
+        cpu->dtr[0] = (Ia64TlbEntry){.va_start=UINT64_C(0x4000000000004000),
             .va_end=UINT64_C(0x4000000000005fff), .pfn_base=0x4000,
             .rid=3, .ps=13, .valid=1, .itir=13 << 2, .pte=0x4661};
     }
@@ -2090,11 +2090,11 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
 } while (0)
     if (engine == 2) {
         unsigned executed;
-        ALLOC_EXPECT(merced_run_fast_range(cpu, 64, &executed, 0, 0, 0x9000, 0x9010),
-                     MERCED_OK, "alloc JIT fault");
+        ALLOC_EXPECT(ia64_run_fast_range(cpu, 64, &executed, 0, 0, 0x9000, 0x9010),
+                     IA64_OK, "alloc JIT fault");
         ALLOC_EXPECT(executed, 1, "alloc stops at spill fault");
     } else {
-        ALLOC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "alloc fault");
+        ALLOC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "alloc fault");
     }
     ALLOC_EXPECT(cpu->ip, 0x9000, "alloc spill fault vector");
     ALLOC_EXPECT(cpu->cfm, 16 | (8 << 7), "fault preserves old CFM");
@@ -2108,7 +2108,7 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
     ALLOC_EXPECT(cpu->cr[20], UINT64_C(0x4000000000006000), "missing spill address");
     ALLOC_EXPECT((cpu->cr[17] >> 33) & 0x11, 0x11, "write/RSE fault");
     for (unsigned i = 0; i < 3; i++)
-        ALLOC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "handler covers old frame");
+        ALLOC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "handler covers old frame");
     ALLOC_EXPECT(cpu->cr[23], (UINT64_C(1) << 63) | 16 | (8 << 7), "IFS covers old frame");
     ALLOC_EXPECT(cpu->bof_total, 96, "handler fits physical register file");
     uint64_t saved_iip = cpu->cr[19], saved_ipsr = cpu->cr[16];
@@ -2120,7 +2120,7 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
     cpu->cr[16] = (UINT64_C(1) << 13) | (UINT64_C(1) << 27);
     cpu->cr[23] = UINT64_C(1) << 63;
     for (unsigned i = 0; i < 3; i++)
-        ALLOC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "enter common trap handler");
+        ALLOC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "enter common trap handler");
     ALLOC_EXPECT(cpu->ip, 0xa000, "kernel continuation reached before mapping");
     ALLOC_EXPECT(cpu->nfaults, 1, "no recursive spill in kernel trap entry");
     cpu->cr[19] = saved_iip;
@@ -2129,13 +2129,13 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
     cpu->cr[20] = saved_ifa;
     cpu->cr[21] = saved_itir;
     for (unsigned i = 0; i < 3; i++)
-        ALLOC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "handler maps and returns");
+        ALLOC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "handler maps and returns");
     ALLOC_EXPECT(cpu->ip, 0x1000, "rfi resumes alloc");
     ALLOC_EXPECT(cpu->nfaults, 1, "no recursive spill in handler");
-    ALLOC_EXPECT(handoff_step(cpu, engine != 0), MERCED_OK, "alloc retry");
+    ALLOC_EXPECT(handoff_step(cpu, engine != 0), IA64_OK, "alloc retry");
     ALLOC_EXPECT(cpu->cfm, 32 | (24 << 7), "retry commits requested frame");
     ALLOC_EXPECT(cpu->rse_flushed_regs, 16, "retry makes required room");
-    ALLOC_EXPECT(merced_gr(cpu, dest), 0x1234, "retry saves ar.pfs");
+    ALLOC_EXPECT(ia64_gr(cpu, dest), 0x1234, "retry saves ar.pfs");
     ALLOC_EXPECT(stacked ? cpu->nat_stack[99] : cpu->nat_static[8], 0, "retry clears NaT");
     for (unsigned i = 0; i < 16; i++) {
         uint64_t addr = rse_test_move(cpu->rse_anchor_addr, i) & UINT64_C(0xffff);
@@ -2143,7 +2143,7 @@ static void check_rse_alloc_fault(unsigned engine, bool prefix, bool stacked) {
     }
     ALLOC_EXPECT(cpu->nfaults, 1, "retry completes without another fault");
 #undef ALLOC_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* An interruption handler may select a different backing store and resume at
@@ -2206,9 +2206,9 @@ static void check_rse_interrupted_context(bool fast, bool nested,
         rse_test_write(&fixture, rse_test_move(store, (int)i - 4), 0x1110 + i, 8);
     rse_test_write(&fixture, store - 24, UINT64_C(1) << 62, 8); /* RNAT word */
     rse_test_write(&fixture, 0x6020, UINT64_C(0x778899aabbccddee), 8);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x3000;
     cpu->psr = psr;
@@ -2240,16 +2240,16 @@ static void check_rse_interrupted_context(bool fast, bool nested,
     rse_test_expect((actual), (expected), (what), fast, nested, switch_store, false, true)
     /* First execute the fault; stopping at 0x3001 afterwards means that rfi
      * has resumed it, rather than stopping before the original instruction. */
-    INTERRUPT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "initial nop");
-    INTERRUPT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "initial load fault");
+    INTERRUPT_EXPECT(handoff_step(cpu, fast), IA64_OK, "initial nop");
+    INTERRUPT_EXPECT(handoff_step(cpu, fast), IA64_OK, "initial load fault");
     for (unsigned step = 0; step < 100 &&
          (cpu->ip != 0x3001 || cpu->nfaults < (nested ? 2u : 1u)); step++)
-        INTERRUPT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "interrupted context transition");
+        INTERRUPT_EXPECT(handoff_step(cpu, fast), IA64_OK, "interrupted context transition");
     unsigned frame = nested ? 68 : 64;
     INTERRUPT_EXPECT(cpu->ip, 0x3001, "same IIP/IPSR resumes");
     INTERRUPT_EXPECT(cpu->bof_total, frame, "correct interrupted frame restored");
     for (unsigned i = 0; i < 4; i++) {
-        INTERRUPT_EXPECT(merced_gr(cpu, 32 + i), (switch_store ? 0x1110 : 0xaaa0) + i,
+        INTERRUPT_EXPECT(ia64_gr(cpu, 32 + i), (switch_store ? 0x1110 : 0xaaa0) + i,
                           "handler-selected saved register");
         INTERRUPT_EXPECT(cpu->nat_stack[frame + i], i == 1 || i == 2,
                           "handler-selected saved NaT");
@@ -2257,11 +2257,11 @@ static void check_rse_interrupted_context(bool fast, bool nested,
     uint64_t bsp = rse_test_move(cpu->rse_anchor_addr,
                                (int64_t)cpu->bof_total - cpu->rse_anchor_regs);
     INTERRUPT_EXPECT(bsp, rse_test_move(store, -4), "selected backing store retained");
-    INTERRUPT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "faulting load retries");
+    INTERRUPT_EXPECT(handoff_step(cpu, fast), IA64_OK, "faulting load retries");
     INTERRUPT_EXPECT(cpu->gr_static[8], UINT64_C(0x778899aabbccddee), "retried load result");
     INTERRUPT_EXPECT(cpu->nfaults, nested ? 2 : 1, "only the intended faults occur");
 #undef INTERRUPT_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* NT switches BSPSTORE with no loadrs, then br.ret exposes an incoming
@@ -2307,9 +2307,9 @@ static void check_rse_context_switch(bool fast, unsigned dirty, bool rewind,
     rse_test_write(&fixture, first_addr | 0x1f8,
                     big_endian ? __builtin_bswap64(first_rnat) : first_rnat, 8);
 
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -2342,14 +2342,14 @@ static void check_rse_context_switch(bool fast, unsigned dirty, bool rewind,
     rse_test_expect((actual), (expected), (what), fast, dirty, rewind, \
                      big_endian, fault)
     for (unsigned slot = 0; slot < 9; slot++)
-        RSE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "switch instruction");
+        RSE_EXPECT(handoff_step(cpu, fast), IA64_OK, "switch instruction");
     RSE_EXPECT(cpu->bof_total, 64, "BSPSTORE preserves current frame position");
     RSE_EXPECT(cpu->rse_flushed_regs, 64 - dirty, "BSPSTORE preserves dirty count");
     RSE_EXPECT(cpu->ar[17], rse_test_move(store, dirty), "BSP follows dirty count");
     RSE_EXPECT(cpu->gr_stack[cpu->bof], 0xfeed, "switch preserves current r32");
     RSE_EXPECT(cpu->nat_stack[cpu->bof], 1, "switch preserves current NaT");
     for (unsigned slot = 0; slot < 3; slot++)
-        RSE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "first return");
+        RSE_EXPECT(handoff_step(cpu, fast), IA64_OK, "first return");
     if (fault) {
         RSE_EXPECT(cpu->ip, 0x9000, "fill enters alternate DTLB handler");
         RSE_EXPECT(cpu->nfaults, 1, "one fill fault");
@@ -2362,7 +2362,7 @@ static void check_rse_context_switch(bool fast, unsigned dirty, bool rewind,
         RSE_EXPECT(cpu->gr_stack[60], 0xaaaa, "failed fill does not commit prefix");
         RSE_EXPECT(cpu->rse_flushed_regs, 64 - dirty, "failed fill keeps boundary");
         for (unsigned slot = 0; slot < 3; slot++)
-            RSE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "map and rfi retry");
+            RSE_EXPECT(handoff_step(cpu, fast), IA64_OK, "map and rfi retry");
     }
     RSE_EXPECT(cpu->ip, 0x2000, "target ready after required fills");
     RSE_EXPECT(cpu->bof_total, 60, "return frame popped exactly once");
@@ -2376,11 +2376,11 @@ static void check_rse_context_switch(bool fast, unsigned dirty, bool rewind,
     RSE_EXPECT(cpu->nat_stack[64], 1, "overlapping current NaT preserved");
     RSE_EXPECT(cpu->ar[19], first_rnat, "RNAT follows new spill boundary");
     for (unsigned slot = 0; slot < 6; slot++)
-        RSE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "restored parent returns");
+        RSE_EXPECT(handoff_step(cpu, fast), IA64_OK, "restored parent returns");
     RSE_EXPECT(cpu->ip, 0x3000, "return uses incoming r34 without loadrs");
     RSE_EXPECT(cpu->nfaults, fault ? 1 : 0, "no additional fault");
 #undef RSE_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* flushrs must spill parent frames only, replace stale RNAT bits, and emit
@@ -2389,9 +2389,9 @@ static void check_rse_flush(bool fast, bool big_endian) {
     RseFixture fixture = {0};
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&fixture, 0x1000, 1, UINT64_C(0x0c) << 27, nop, nop);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -2412,7 +2412,7 @@ static void check_rse_flush(bool fast, bool big_endian) {
     }
 #define FLUSH_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, 4, false, big_endian, false)
-    FLUSH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "flushrs status");
+    FLUSH_EXPECT(handoff_step(cpu, fast), IA64_OK, "flushrs status");
     FLUSH_EXPECT(cpu->rse_flushed_regs, 64, "flush stops at BSP, excluding current frame");
     for (unsigned i = 60; i < 64; i++) {
         uint64_t expected = cpu->gr_stack[i];
@@ -2429,7 +2429,7 @@ static void check_rse_flush(bool fast, bool big_endian) {
     FLUSH_EXPECT(rse_test_read(&fixture, 0x2410, 8), 0, "current frame is not spilled");
     FLUSH_EXPECT(cpu->nfaults, 0, "physical flush has no faults");
 #undef FLUSH_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* PSR.be: IA-64 data references in big-endian order (HP-UX runs so).  One
@@ -2437,13 +2437,13 @@ static void check_rse_flush(bool fast, bool big_endian) {
  * datum's big-endian image is its little-endian one reversed, the 10-byte
  * extended and 16-byte spill formats included (sign/exponent first). */
 #define BE_DATA 0x3000u
-static Merced *be_cpu(RseFixture *fx, uint64_t raw, bool be) {
+static Ia64Cpu *be_cpu(RseFixture *fx, uint64_t raw, bool be) {
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(fx, 0x1000, 1, raw, nop, nop);
-    static MercedBus bus;
-    bus = (MercedBus){.ud = fx, .read = rse_test_read, .fetch = rse_test_read,
+    static Ia64Bus bus;
+    bus = (Ia64Bus){.ud = fx, .read = rse_test_read, .fetch = rse_test_read,
                       .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) return NULL;
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (be ? UINT64_C(2) : 0);
@@ -2459,11 +2459,11 @@ static void be_expect(uint64_t actual, uint64_t expected, const char *what,
             what, fast ? "fast" : "slow", be ? "BE" : "LE", actual, expected);
 }
 /* Run raw once; false (and counted) unless it completed without a fault. */
-static bool be_run(Merced *cpu, bool fast, bool be, const char *what) {
-    MercedStatus st = handoff_step(cpu, fast);
-    be_expect(st, MERCED_OK, what, fast, be);
+static bool be_run(Ia64Cpu *cpu, bool fast, bool be, const char *what) {
+    Ia64Status st = handoff_step(cpu, fast);
+    be_expect(st, IA64_OK, what, fast, be);
     be_expect(cpu->nfaults, 0, what, fast, be);
-    return st == MERCED_OK && cpu->nfaults == 0;
+    return st == IA64_OK && cpu->nfaults == 0;
 }
 static void be_put(RseFixture *fx, const uint8_t *img, unsigned n, bool be) {
     for (unsigned i = 0; i < n; i++)
@@ -2486,24 +2486,24 @@ static void check_big_endian_data(bool fast, bool be) {
         unsigned n = 1u << lg;
         RseFixture *fx = calloc(1, sizeof *fx);
         be_put(fx, le8, n, be);                           /* the low n bytes of v8 */
-        Merced *cpu = be_cpu(fx, BE_M(4, lg, 0, 4, 0, 2), be);
+        Ia64Cpu *cpu = be_cpu(fx, BE_M(4, lg, 0, 4, 0, 2), be);
         if (cpu && be_run(cpu, fast, be, "ld"))
             be_expect(cpu->gr_static[4], n == 8 ? v8 : v8 & ((UINT64_C(1) << (8 * n)) - 1),
                       "ld value", fast, be);
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
         free(fx);
     }
     /* integer stores: st1/2/4/8 (M4, x6 0x30-0x33) and st8.spill (0x3B) */
     for (unsigned k = 0; k < 5; k++) {
         unsigned n = k == 4 ? 8 : 1u << k, x6 = k == 4 ? 0x3B : 0x30 + k;
         RseFixture *fx = calloc(1, sizeof *fx);
-        Merced *cpu = be_cpu(fx, BE_M(4, x6, 0, 0, 3, 2), be);
+        Ia64Cpu *cpu = be_cpu(fx, BE_M(4, x6, 0, 0, 3, 2), be);
         if (cpu) {
             cpu->gr_static[3] = v8;
             if (be_run(cpu, fast, be, "st"))
                 be_expect(be_same(fx, le8, n, be), 1, "st image", fast, be);
         }
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
         free(fx);
     }
     /* semaphores (M16, x=1): cmpxchg8.acq (0x03) compares and replaces in
@@ -2511,7 +2511,7 @@ static void check_big_endian_data(bool fast, bool be) {
     {
         RseFixture *fx = calloc(1, sizeof *fx);
         be_put(fx, le8, 8, be);
-        Merced *cpu = be_cpu(fx, BE_M(4, 0x03, 1, 4, 3, 2), be);
+        Ia64Cpu *cpu = be_cpu(fx, BE_M(4, 0x03, 1, 4, 3, 2), be);
         if (cpu) {
             cpu->ar[32] = v8;                               /* ar.ccv */
             cpu->gr_static[3] = UINT64_C(0x0102030405060708);
@@ -2521,7 +2521,7 @@ static void check_big_endian_data(bool fast, bool be) {
                 be_expect(be_same(fx, le_new, 8, be), 1, "cmpxchg8 swapped in", fast, be);
             }
         }
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
         static const uint8_t le_ff[4] = { 0xFF, 0x00, 0x00, 0x00 }, le_100[4] = { 0, 1, 0, 0 };
         memset(fx, 0, sizeof *fx);
         be_put(fx, le_ff, 4, be);
@@ -2530,7 +2530,7 @@ static void check_big_endian_data(bool fast, bool be) {
             be_expect(cpu->gr_static[4], 0xFF, "fetchadd4 old value", fast, be);
             be_expect(be_same(fx, le_100, 4, be), 1, "fetchadd4 carried", fast, be);
         }
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
         free(fx);
     }
     /* FP: each format loaded little-endian from its image and big-endian
@@ -2555,32 +2555,32 @@ static void check_big_endian_data(bool fast, bool be) {
         unsigned n = fmt[k].n;
         RseFixture *fx = calloc(1, sizeof *fx);
         be_put(fx, src, n, be);
-        Merced *cpu = be_cpu(fx, BE_M(6, fmt[k].ld, 0, 6, 0, 2), be);
+        Ia64Cpu *cpu = be_cpu(fx, BE_M(6, fmt[k].ld, 0, 6, 0, 2), be);
         if (cpu && be_run(cpu, fast, be, fmt[k].what)) {
-            MercedFpReg f = cpu->fr[6];
+            Ia64FpReg f = cpu->fr[6];
             /* the little-endian load, for comparison */
             RseFixture *lf = calloc(1, sizeof *lf);
             be_put(lf, src, n, false);
-            Merced *lc = be_cpu(lf, BE_M(6, fmt[k].ld, 0, 6, 0, 2), false);
+            Ia64Cpu *lc = be_cpu(lf, BE_M(6, fmt[k].ld, 0, 6, 0, 2), false);
             if (lc && be_run(lc, fast, false, fmt[k].what)) {
                 be_expect(f.sig, lc->fr[6].sig, fmt[k].what, fast, be);
                 be_expect(f.exp, lc->fr[6].exp, fmt[k].what, fast, be);
                 be_expect(f.sign, lc->fr[6].sign, fmt[k].what, fast, be);
                 be_expect(f.sig != 0, 1, "FP datum loaded at all", fast, be);
             }
-            merced_destroy(lc);
+            ia64_destroy(lc);
             free(lf);
             /* and stored back from f6 */
             memset(fx, 0, sizeof *fx);
-            Merced *sc = be_cpu(fx, BE_M(6, fmt[k].st, 0, 0, 6, 2), be);
+            Ia64Cpu *sc = be_cpu(fx, BE_M(6, fmt[k].st, 0, 0, 6, 2), be);
             if (sc) {
                 sc->fr[6] = f;
                 if (be_run(sc, fast, be, fmt[k].what))
                     be_expect(be_same(fx, src, n, be), 1, fmt[k].what, fast, be);
             }
-            merced_destroy(sc);
+            ia64_destroy(sc);
         }
-        merced_destroy(cpu);
+        ia64_destroy(cpu);
         free(fx);
     }
 }
@@ -2594,7 +2594,7 @@ static void check_ttag(bool fast) {
     RseFixture *fx = calloc(1, sizeof *fx);
     uint64_t raw = (UINT64_C(1) << 37) | (UINT64_C(0x1B) << 27) | (UINT64_C(2) << 20) |
                    (UINT64_C(4) << 6);
-    Merced *cpu = be_cpu(fx, raw, false);
+    Ia64Cpu *cpu = be_cpu(fx, raw, false);
     if (cpu) {
         const uint64_t rid = 0x3FFFF, va = UINT64_C(0x0000000123456000);
         cpu->rr[0] = (rid << 8) | (12 << 2) | 1;
@@ -2605,7 +2605,7 @@ static void check_ttag(bool fast) {
             be_expect(cpu->gr_static[4] >> 63, 0, "ttag leaves ti clear", fast, false);
         }
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
     /* Only Merced's 51 implemented VA bits count: HP-UX maps its IOSAPIC
      * at 0xFFFFFFFFFFFFE000 (rid 0xDEAD) and stores tag 0x6F56FFFFFFFFFE */
     memset(fx, 0, sizeof *fx);
@@ -2617,7 +2617,7 @@ static void check_ttag(bool fast) {
             be_expect(cpu->gr_static[4], UINT64_C(0x6F56FFFFFFFFFE),
                       "ttag of a top-of-region-7 address", fast, false);
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
     free(fx);
 }
 
@@ -2626,14 +2626,14 @@ static void check_ttag(bool fast) {
  * load into a PKR and miss on again forever. */
 static void check_key_miss_itir(bool fast) {
     RseFixture *fx = calloc(1, sizeof *fx);
-    Merced *cpu = be_cpu(fx, (UINT64_C(4) << 37) | (UINT64_C(3) << 30) | (UINT64_C(2) << 20) |
+    Ia64Cpu *cpu = be_cpu(fx, (UINT64_C(4) << 37) | (UINT64_C(3) << 30) | (UINT64_C(2) << 20) |
                              (UINT64_C(4) << 6), false);           /* ld8 r4=[r2] */
     if (cpu) {
         const uint64_t itir = (UINT64_C(0xBEEF) << 8) | (16 << 2);
         cpu->psr |= (UINT64_C(1) << 17) | (UINT64_C(1) << 15);   /* dt, pk */
         cpu->cr[2] = 0x8000;                                       /* iva */
         cpu->rr[0] = (UINT64_C(3) << 8) | (16 << 2) | 1;
-        cpu->dtr[0] = (MercedTlbEntry) {
+        cpu->dtr[0] = (Ia64TlbEntry) {
             .va_start = 0x10000, .va_end = 0x1ffff, .pfn_base = 0x10000, .rid = 3,
             .ps = 16, .valid = 1, .itir = itir, .pte = 0x10661,
         };
@@ -2642,7 +2642,7 @@ static void check_key_miss_itir(bool fast) {
         be_expect(cpu->ip, 0x8000 + 0x1C00, "key miss: data key miss vector", fast, false);
         be_expect(cpu->cr[21], itir, "key miss: itir is the translation's key and ps", fast, false);
     }
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
     free(fx);
 }
 
@@ -2676,10 +2676,10 @@ static void check_zero_fill(bool fast, unsigned scenario) {
                     store | (8 << 20), store | (9 << 20), loop);
     uint64_t insert = (UINT64_C(1) << 37) | (UINT64_C(0x2e) << 27) | (13 << 13);
     rse_test_bundle(&fixture.ram, 0x9000, 17, insert, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .fetch = rse_test_read, .write = rse_test_write,
                      .fill = zero_fill_bulk};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -2696,13 +2696,13 @@ static void check_zero_fill(bool fast, unsigned scenario) {
     cpu->gr_static[9] = va + 8;
     cpu->gr_static[13] = 0x6661;
     cpu->ar[65] = 1; /* ar.lc: two iterations, four eight-byte stores */
-    cpu->dtr[0] = (MercedTlbEntry){
+    cpu->dtr[0] = (Ia64TlbEntry){
         .va_start = UINT64_C(0x4000000000020000),
         .va_end = UINT64_C(0x4000000000021fff),
         .pfn_base = 0x6000, .rid = 3, .ps = 13, .valid = scenario == 1,
         .itir = (3 << 8) | (13 << 2), .pte = 0x6661,
     };
-    cpu->dtr[1] = (MercedTlbEntry){
+    cpu->dtr[1] = (Ia64TlbEntry){
         .va_start = UINT64_C(0x4000000000022000),
         .va_end = UINT64_C(0x4000000000023fff),
         .pfn_base = 0xa000, .rid = 3, .ps = 13, .valid = scenario != 0,
@@ -2711,7 +2711,7 @@ static void check_zero_fill(bool fast, unsigned scenario) {
 #define ZERO_EXPECT(actual, expected, what) \
     load_restart_expect((actual), (expected), (what), fast, false, scenario, 0)
     if (scenario == 2) {
-        ZERO_EXPECT(handoff_step(cpu, fast), MERCED_OK, "zero-loop translation fault status");
+        ZERO_EXPECT(handoff_step(cpu, fast), IA64_OK, "zero-loop translation fault status");
         ZERO_EXPECT(cpu->ip, 0x9000, "zero-loop fault preserves handler entry");
         ZERO_EXPECT(cpu->nfaults, 1, "zero-loop raises exactly one fault");
         ZERO_EXPECT(cpu->cr[19], 0x1000, "zero-loop faults at original store");
@@ -2721,15 +2721,15 @@ static void check_zero_fill(bool fast, unsigned scenario) {
         ZERO_EXPECT(cpu->ar[65], 1, "fault preserves loop count");
         ZERO_EXPECT(fixture.fills, 0, "fault performs no bulk memory write");
         if (cpu->ip != 0x9000) {
-            merced_destroy(cpu);
+            ia64_destroy(cpu);
             return;
         }
         for (unsigned slot = 0; slot < 3; slot++)
-            ZERO_EXPECT(handoff_step(cpu, fast), MERCED_OK, "zero-loop handler maps and returns");
+            ZERO_EXPECT(handoff_step(cpu, fast), IA64_OK, "zero-loop handler maps and returns");
         ZERO_EXPECT(cpu->ip, 0x1000, "zero-loop retries original store");
     }
     for (unsigned slot = 0; slot < 6 && cpu->ip != 0x1010; slot++)
-        ZERO_EXPECT(handoff_step(cpu, fast), MERCED_OK, "zero-loop execution");
+        ZERO_EXPECT(handoff_step(cpu, fast), IA64_OK, "zero-loop execution");
     ZERO_EXPECT(cpu->ip, 0x1010, "zero-loop finishes both iterations");
     ZERO_EXPECT(cpu->gr_static[8], va + 32, "first base advances once per store");
     ZERO_EXPECT(cpu->gr_static[9], va + 40, "second base advances once per store");
@@ -2747,7 +2747,7 @@ static void check_zero_fill(bool fast, unsigned scenario) {
     ZERO_EXPECT(rse_test_read(&fixture, 0x7fe8, 8), sentinel, "preceding bytes preserved");
     ZERO_EXPECT(cpu->nfaults, scenario == 2, "zero-loop has no extra faults");
 #undef ZERO_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -2792,9 +2792,9 @@ static void check_predicate_irq_pipeline(bool fast, bool interrupt) {
                     UINT64_C(0x016ff027fc0), UINT64_C(8) << 27);
     for (unsigned i = 0; i < 4; i++)
         rse_test_write(&fixture.ram, 0x6000 + i * 8, i + 1, 8);
-    MercedBus bus = {.ud = &fixture, .read = predicate_irq_read,
+    Ia64Bus bus = {.ud = &fixture, .read = predicate_irq_read,
                      .fetch = predicate_irq_read, .write = rse_test_write};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) {
         failures++;
         return;
@@ -2821,7 +2821,7 @@ static void check_predicate_irq_pipeline(bool fast, bool interrupt) {
             if (interrupt && arrivals == 2) {
                 saved_pr = cpu->pr;
                 saved_cfm = cpu->cfm;
-                merced_raise_external(cpu, 0x40);
+                ia64_raise_external(cpu, 0x40);
                 injected = true;
             } else if (injected && !returned) {
                 PIPE_EXPECT(cpu->pr, saved_pr, "IRQ restores physical predicates");
@@ -2829,7 +2829,7 @@ static void check_predicate_irq_pipeline(bool fast, bool interrupt) {
                 returned = true;
             }
         }
-        PIPE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "rotating pipeline instruction");
+        PIPE_EXPECT(handoff_step(cpu, fast), IA64_OK, "rotating pipeline instruction");
     }
     PIPE_EXPECT(cpu->ip, 0x1030, "rotating pipeline completes");
     PIPE_EXPECT(cpu->gr_static[20], 10, "all four produced values accumulated once");
@@ -2837,7 +2837,7 @@ static void check_predicate_irq_pipeline(bool fast, bool interrupt) {
     PIPE_EXPECT(cpu->nfaults, interrupt ? 1 : 0, "only the requested IRQ occurs");
     PIPE_EXPECT(returned, interrupt, "interrupt resumes the pipeline");
 #undef PIPE_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Windows disk.sys executes the literal chk.a.clr at +0x17ed0.  Its ALAT
@@ -2861,9 +2861,9 @@ static void check_advanced_branch(bool fast, unsigned form, bool backward,
     rse_test_bundle(&fixture, 0x1000, 9,
                     UINT64_C(0x08281d00780), nop, nop); /* ld4.a r30=[r29] */
     rse_test_write(&fixture, 0x5000, value, 4);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(fixture.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->psr = 0;
     cpu->ip = 0x1000;
@@ -2879,7 +2879,7 @@ static void check_advanced_branch(bool fast, unsigned form, bool backward,
     } \
 } while (0)
     if (warm) {
-        CHK_EXPECT(handoff_step(cpu, fast), MERCED_OK, "advanced load status");
+        CHK_EXPECT(handoff_step(cpu, fast), IA64_OK, "advanced load status");
         CHK_EXPECT(cpu->gr_static[30], value, "advanced load value");
         CHK_EXPECT(cpu->alat_valid_mask != 0, 1, "advanced load creates entry");
     }
@@ -2888,8 +2888,8 @@ static void check_advanced_branch(bool fast, unsigned form, bool backward,
     cpu->bof = cpu->bof_total = 8;
     cpu->ar[64] = UINT64_C(0x12345678); /* PFS */
     cpu->br[0] = 0x8760;
-    CHK_EXPECT(handoff_step(cpu, fast), MERCED_OK, "decode-cache warmup");
-    CHK_EXPECT(handoff_step(cpu, fast), MERCED_OK, "advanced check status");
+    CHK_EXPECT(handoff_step(cpu, fast), IA64_OK, "decode-cache warmup");
+    CHK_EXPECT(handoff_step(cpu, fast), IA64_OK, "advanced check status");
     bool hit = warm && form < 2;
     /* With translation off a missed check takes a Speculative Operation
      * fault (vector 0x5700) rather than branching to the recovery code. */
@@ -2907,7 +2907,7 @@ static void check_advanced_branch(bool fast, unsigned form, bool backward,
                warm && !(qualified && form == 1),
                "only a qualified integer clr consumes the integer entry");
 #undef CHK_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* The first GUI session executes (p15) chk.s f8,IP+0x670 in MMB slot 1.
@@ -2927,9 +2927,9 @@ static void check_control_branch(bool fast, unsigned source, bool backward,
         raw &= ~(UINT64_C(2) << 33); /* x3=1: chk.s.m */
     RseFixture fixture = {0};
     rse_test_bundle(&fixture, 0x3000, 0x19, nop, raw, 0);
-    MercedBus bus = {.ud = &fixture, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &fixture, .read = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(fixture.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x3000;
     cpu->psr = (UINT64_C(1) << 13) | ((uint64_t)disabled << 18);
@@ -2942,7 +2942,7 @@ static void check_control_branch(bool fast, unsigned source, bool backward,
     cpu->br[0] = 0x8760;
     cpu->gr_static[8] = UINT64_C(0x1122334455667788);
     cpu->nat_static[8] = fp ? !nat : nat; /* distinguish FR from GR */
-    MercedFpReg value = {.sig = UINT64_C(0xc000000000000000),
+    Ia64FpReg value = {.sig = UINT64_C(0xc000000000000000),
                          .exp = 0x1ffff, .nat = nat};
     if (source == 4 || source == 5) {
         /* Register-format NaTVal, plus its sign-one pseudo-zero neighbor. */
@@ -2961,8 +2961,8 @@ static void check_control_branch(bool fast, unsigned source, bool backward,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    CHKS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "decode-cache warmup");
-    CHKS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "speculation check status");
+    CHKS_EXPECT(handoff_step(cpu, fast), IA64_OK, "decode-cache warmup");
+    CHKS_EXPECT(handoff_step(cpu, fast), IA64_OK, "speculation check status");
     unsigned fault_code = fp && reg >= 2 ? (reg < 32 ? disabled & 1 : disabled & 2) : 0;
     bool fault = qualified && fault_code;
     bool branch = qualified && nat && !(fp && reg < 2) && source != 5;
@@ -2992,7 +2992,7 @@ static void check_control_branch(bool fast, unsigned source, bool backward,
         CHKS_EXPECT(cpu->cfm, original_cfm, "frame preserved across branch");
     }
 #undef CHKS_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -3040,9 +3040,9 @@ static void check_ia32_cmpxchg(bool fast, unsigned size, unsigned form,
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -3062,7 +3062,7 @@ static void check_ia32_cmpxchg(bool fast, unsigned size, unsigned form,
     cpu->cr[2] = 0x8000;
     cpu->cr[72] = UINT64_C(1) << 16;
     cpu->rr[0] = (1 << 8) | (12 << 2);
-    cpu->dtr[0] = (MercedTlbEntry) {
+    cpu->dtr[0] = (Ia64TlbEntry) {
         .va_start = 0x4000, .va_end = 0x4fff, .pfn_base = 0x5000,
         .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
         .pte = fault == 1 ? 0x5061 : fault == 2 ? 0x5460 : 0x5461,
@@ -3076,7 +3076,7 @@ static void check_ia32_cmpxchg(bool fast, unsigned size, unsigned form,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    CMPX_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    CMPX_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         CMPX_EXPECT(cpu->nfaults, 1, "one access fault");
         CMPX_EXPECT(cpu->ip, fault == 1 ? 0xd300 : 0xd000, "fault vector");
@@ -3090,11 +3090,11 @@ static void check_ia32_cmpxchg(bool fast, unsigned size, unsigned form,
         CMPX_EXPECT(f.reads, 0, "fault precedes backing read");
         CMPX_EXPECT(rse_test_read(&f.ram, 0x5000, size), dest, "fault preserves memory");
         cpu->dtr[0].pte = 0x5461;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            CMPX_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native handler rfi");
+            CMPX_EXPECT(handoff_step(cpu, fast), IA64_OK, "native handler rfi");
         CMPX_EXPECT(cpu->ip, 0x1000, "rfi resumes original IA32 instruction");
-        CMPX_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired retry");
+        CMPX_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired retry");
     }
     uint64_t expected_acc = sample ? (old_acc & ~(uint64_t)mask) | dest : old_acc;
     if (!sample && form == 2)
@@ -3111,7 +3111,7 @@ static void check_ia32_cmpxchg(bool fast, unsigned size, unsigned form,
     CMPX_EXPECT(rse_test_read(&f.ram, 0x5000, size),
                 form == 0 && !sample ? src : dest, "memory replacement or writeback");
 #undef CMPX_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* BT/BTS/BTR/BTC (0F A3/AB/B3/BB, 0F BA /4-/7): a register bit offset is
@@ -3131,9 +3131,9 @@ static void check_ia32_bittest(bool fast, const Ia32BitTest *c) {
     Ia32CmpxchgFixture f = {0};
     memcpy(&f.ram.memory[0x1000], c->code, c->len);
     rse_test_write(&f.ram, 0x5000 + c->mem_off, c->mem_in, 4);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     const uint64_t upper = UINT64_C(0xfedcba9800000000);
     const uint32_t flags = 0xed6;  /* every arithmetic flag but CF, IF, DF */
@@ -3147,7 +3147,7 @@ static void check_ia32_bittest(bool fast, const Ia32BitTest *c) {
     cpu->gr_static[11] = upper | c->ebx;
     cpu->cr[72] = UINT64_C(1) << 16;
     cpu->rr[0] = (1 << 8) | (12 << 2);
-    cpu->dtr[0] = (MercedTlbEntry) {
+    cpu->dtr[0] = (Ia64TlbEntry) {
         .va_start = 0x4000, .va_end = 0x4fff, .pfn_base = 0x5000,
         .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2), .pte = 0x5461,
     };
@@ -3158,7 +3158,7 @@ static void check_ia32_bittest(bool fast, const Ia32BitTest *c) {
                 c->name, fast ? "fast" : "slow", what, a_, e_); failures++; \
     } \
 } while (0)
-    BT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    BT_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     BT_EXPECT(cpu->nfaults, 0, "no fault");
     BT_EXPECT(cpu->ip, 0x1000 + c->len, "EIP advances");
     BT_EXPECT(cpu->ar[24], upper | flags | (c->cf ? 1 : 0), "CF = old bit, others kept");
@@ -3166,7 +3166,7 @@ static void check_ia32_bittest(bool fast, const Ia32BitTest *c) {
     BT_EXPECT(cpu->gr_static[11], upper | c->ebx_out, "register destination");
     BT_EXPECT(cpu->gr_static[9], upper | c->ecx, "offset register unchanged");
 #undef BT_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static const Ia32BitTest ia32_bittests[] = {
@@ -3199,15 +3199,15 @@ static const Ia32BitTest ia32_bittests[] = {
 enum { FL_TEST_CF = 1, FL_TEST_AF = 0x10, FL_TEST_ZF = 0x40 };
 typedef struct {
     Ia32CmpxchgFixture f;
-    Merced *cpu;
+    Ia64Cpu *cpu;
 } Ia32Run;
 
-static Merced *ia32_setup(Ia32Run *r, const uint8_t *code, unsigned len, unsigned ring) {
+static Ia64Cpu *ia32_setup(Ia32Run *r, const uint8_t *code, unsigned len, unsigned ring) {
     memset(r, 0, sizeof *r);
     memcpy(&r->f.ram.memory[0x1000], code, len);
-    MercedBus bus = {.ud = &r->f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &r->f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(r->f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return NULL; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) | (UINT64_C(1) << 34) |
@@ -3223,7 +3223,7 @@ static Merced *ia32_setup(Ia32Run *r, const uint8_t *code, unsigned len, unsigne
     cpu->cr[2] = 0x8000;
     cpu->cr[72] = UINT64_C(1) << 16;
     cpu->rr[0] = (1 << 8) | (12 << 2);
-    cpu->dtr[0] = (MercedTlbEntry) {
+    cpu->dtr[0] = (Ia64TlbEntry) {
         .va_start = 0x4000, .va_end = 0x4fff, .pfn_base = 0x5000,
         .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
         .pte = 0x5461 | (3 << 7),                   /* PL3: ring 3 may use it */
@@ -3248,7 +3248,7 @@ static unsigned ia32_checks;
 } while (0)
 /* Run one instruction; vector is 0 when it completed, else the IVT offset. */
 static uint64_t ia32_go(Ia32Run *r, bool fast) {
-    if (handoff_step(r->cpu, fast) != MERCED_OK) return UINT64_MAX;
+    if (handoff_step(r->cpu, fast) != IA64_OK) return UINT64_MAX;
     return r->cpu->ip >= 0x8000 && r->cpu->ip < 0x10000 ? r->cpu->ip - 0x8000 : 0;
 }
 #define EAX gr_static[8]
@@ -3260,49 +3260,49 @@ static uint64_t ia32_go(Ia32Run *r, bool fast) {
 
 static void check_ia32_misc(bool fast) {
     Ia32Run r;
-    Merced *c;
+    Ia64Cpu *c;
     /* DAA: 0x79 + 0x35 = 0xAE -> 0x14 with CF, AF. */
     c = ia32_setup(&r, (const uint8_t[]){0x27}, 1, 0); c->EAX = 0xae;
     IA_EXPECT("daa", ia32_go(&r, fast), 0);
     IA_EXPECT("daa", c->EAX & 0xff, 0x14);
     IA_EXPECT("daa", c->ar[24] & (FL_TEST_CF | FL_TEST_AF), FL_TEST_CF | FL_TEST_AF);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* AAA: AX 000F -> 0105; AAS: AX 0205 with AF -> 000F. */
     c = ia32_setup(&r, (const uint8_t[]){0x37}, 1, 0); c->EAX = 0x000f;
     IA_EXPECT("aaa", ia32_go(&r, fast), 0);
     IA_EXPECT("aaa", c->EAX & 0xffff, 0x0105);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x3f}, 1, 0); c->EAX = 0x0205; c->ar[24] |= FL_TEST_AF;
     IA_EXPECT("aas", ia32_go(&r, fast), 0);
     IA_EXPECT("aas", c->EAX & 0xffff, 0x000f);
     IA_EXPECT("aas", c->ar[24] & FL_TEST_CF, FL_TEST_CF);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* AAM 10: 63 -> AH 6 AL 3; AAD 10 back; AAM 0 is #DE. */
     c = ia32_setup(&r, (const uint8_t[]){0xd4, 10}, 2, 0); c->EAX = 63;
     IA_EXPECT("aam", ia32_go(&r, fast), 0);
     IA_EXPECT("aam", c->EAX & 0xffff, 0x0603);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0xd5, 10}, 2, 0); c->EAX = 0x0603;
     IA_EXPECT("aad", ia32_go(&r, fast), 0);
     IA_EXPECT("aad", c->EAX & 0xffff, 63);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0xd4, 0}, 2, 0);
     IA_EXPECT("aam 0", ia32_go(&r, fast), 0x6900);
     IA_EXPECT("aam 0", c->cr[17] & 0xffffff, 0);
     IA_EXPECT("aam 0", c->cr[19], 0x1000);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* SALC */
     c = ia32_setup(&r, (const uint8_t[]){0xd6}, 1, 0); c->ar[24] |= FL_TEST_CF;
     IA_EXPECT("salc", ia32_go(&r, fast), 0);
     IA_EXPECT("salc", c->EAX & 0xff, 0xff);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* ENTER 8,0 and ENTER 0,2 */
     c = ia32_setup(&r, (const uint8_t[]){0xc8, 8, 0, 0}, 4, 0); c->EBP = 0x1234;
     IA_EXPECT("enter", ia32_go(&r, fast), 0);
     IA_EXPECT("enter", ia32_mem32(&r, 0x4bfc), 0x1234);
     IA_EXPECT("enter", c->EBP, 0x4bfc);
     IA_EXPECT("enter", c->ESP, 0x4bf4);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0xc8, 0, 0, 2}, 4, 0); c->EBP = 0x4900;
     ia32_set_mem32(&r, 0x48fc, 0xaabbccdd);
     IA_EXPECT("enter 2", ia32_go(&r, fast), 0);
@@ -3311,7 +3311,7 @@ static void check_ia32_misc(bool fast) {
     IA_EXPECT("enter 2", ia32_mem32(&r, 0x4bf4), 0x4bfc);
     IA_EXPECT("enter 2", c->EBP, 0x4bfc);
     IA_EXPECT("enter 2", c->ESP, 0x4bf4);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* BOUND eax, [ebx]: inside, then outside (#BR, vector 5). */
     for (unsigned out = 0; out < 2; out++) {
         c = ia32_setup(&r, (const uint8_t[]){0x62, 0x03}, 2, 3);
@@ -3319,7 +3319,7 @@ static void check_ia32_misc(bool fast) {
         ia32_set_mem32(&r, 0x4800, (uint32_t)-5); ia32_set_mem32(&r, 0x4804, 10);
         IA_EXPECT("bound", ia32_go(&r, fast), out ? 0x6900 : 0);
         if (out) IA_EXPECT("bound", c->cr[17] & 0xffffff, 0x50000);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* CMOVZ eax, ebx */
     for (unsigned z = 0; z < 2; z++) {
@@ -3327,29 +3327,29 @@ static void check_ia32_misc(bool fast) {
         c->EAX = 1; c->EBX = 2; if (z) c->ar[24] |= FL_TEST_ZF;
         IA_EXPECT("cmovz", ia32_go(&r, fast), 0);
         IA_EXPECT("cmovz", c->EAX, z ? 2 : 1);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* RDTSC */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x31}, 2, 3);
     c->ar[44] = UINT64_C(0x123456789a);
     IA_EXPECT("rdtsc", ia32_go(&r, fast), 0);
     IA_EXPECT("rdtsc", ((c->EDX & 0xffffffff) << 32 | (c->EAX & 0xffffffff)) >= UINT64_C(0x123456789a), 1);
-    merced_destroy(c);
+    ia64_destroy(c);
 }
 
 static void check_ia32_descriptors(bool fast) {
     Ia32Run r;
-    Merced *c;
+    Ia64Cpu *c;
     /* LAR / LSL / VERR / VERW on GDT[2] (flat data, DPL 3) from ring 3. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x02, 0xc3}, 3, 3); c->EBX = 0x13;
     IA_EXPECT("lar", ia32_go(&r, fast), 0);
     IA_EXPECT("lar", c->EAX, 0x00c0f300);
     IA_EXPECT("lar", c->ar[24] & FL_TEST_ZF, FL_TEST_ZF);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x03, 0xc3}, 3, 3); c->EBX = 0x13;
     IA_EXPECT("lsl", ia32_go(&r, fast), 0);
     IA_EXPECT("lsl", c->EAX, 0xffffffff);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* The TSS (DPL 0) is not visible from ring 3; past the limit fails. */
     for (unsigned s = 0; s < 2; s++) {
         c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x03, 0xc3}, 3, 3);
@@ -3357,18 +3357,18 @@ static void check_ia32_descriptors(bool fast) {
         IA_EXPECT("lsl invisible", ia32_go(&r, fast), 0);
         IA_EXPECT("lsl invisible", c->ar[24] & FL_TEST_ZF, 0);
         IA_EXPECT("lsl invisible", c->EAX, 7);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x03, 0xc3}, 3, 0); c->EBX = 0x18;
     IA_EXPECT("lsl tss", ia32_go(&r, fast), 0);
     IA_EXPECT("lsl tss", c->EAX, 0x67);
-    merced_destroy(c);
+    ia64_destroy(c);
     for (unsigned w = 0; w < 2; w++) {
         c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x00, (uint8_t)(w ? 0xeb : 0xe3)}, 3, 3);
         c->EBX = 0x13;
         IA_EXPECT("verr/verw", ia32_go(&r, fast), 0);
         IA_EXPECT("verr/verw", c->ar[24] & FL_TEST_ZF, FL_TEST_ZF);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* A descriptor read that misses the TLB faults with the interrupted
      * context's CPL intact (the read itself is made at PL0). */
@@ -3377,18 +3377,18 @@ static void check_ia32_descriptors(bool fast) {
     IA_EXPECT("lar tlb miss", ia32_go(&r, fast) != 0, 1);
     IA_EXPECT("lar tlb miss", (c->cr[16] >> 32) & 3, 3);
     IA_EXPECT("lar tlb miss", c->cr[19], 0x1000);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* SLDT eax; SGDT [ebx] */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x00, 0xc0}, 3, 3);
     c->gr_static[17] = UINT64_C(0x0028) << 32;
     IA_EXPECT("sldt", ia32_go(&r, fast), 0);
     IA_EXPECT("sldt", c->EAX, 0x28);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x01, 0x03}, 3, 3); c->EBX = 0x4800;
     IA_EXPECT("sgdt", ia32_go(&r, fast), 0);
     IA_EXPECT("sgdt", ia32_mem32(&r, 0x4800), 0x4400003f);
     IA_EXPECT("sgdt", ia32_mem32(&r, 0x4804) & 0xffff, 0);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* Privileged: MOV EAX,CR0 / CLTS / HLT are #GP(0) in ring 3 and the
      * instruction intercept in ring 0. */
     static const struct { uint8_t code[3]; unsigned len; } priv[] = {
@@ -3399,7 +3399,7 @@ static void check_ia32_descriptors(bool fast) {
             c = ia32_setup(&r, priv[i].code, priv[i].len, ring);
             IA_EXPECT("privileged", ia32_go(&r, fast), ring ? 0x6900 : 0x6a00);
             if (ring) IA_EXPECT("privileged", c->cr[17] & 0xffffff, 0xd0000);
-            merced_destroy(c);
+            ia64_destroy(c);
         }
     /* #UD: UD2, MOV CR1, LOCK NOP-like misuse, LEA reg, FE /7. */
     static const struct { uint8_t code[4]; unsigned len; uint64_t iim; } ud[] = {
@@ -3412,30 +3412,30 @@ static void check_ia32_descriptors(bool fast) {
         IA_EXPECT("#UD", ia32_go(&r, fast), 0x6a00);
         IA_EXPECT("#UD", c->cr[19], 0x1000);
         if (ud[i].iim) IA_EXPECT("#UD", c->cr[24], ud[i].iim);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
 }
 
 static void check_ia32_fbcd(bool fast) {
     Ia32Run r;
-    Merced *c;
+    Ia64Cpu *c;
     /* FBLD [ebx]; FBSTP [ebx+16] - a signed 18-digit round trip. */
     c = ia32_setup(&r, (const uint8_t[]){0xdf, 0x23}, 2, 3); c->EBX = 0x4800;
     static const uint8_t bcd[10] = {0x78, 0x56, 0x34, 0x12, 0x90, 0x78, 0x56, 0x34, 0x12, 0x80};
     for (unsigned i = 0; i < 10; i++) r.f.ram.memory[0x5800 + i] = bcd[i];
     IA_EXPECT("fbld", ia32_go(&r, fast), 0);
     memcpy(&r.f.ram.memory[0x1002], (const uint8_t[]){0xdf, 0x73, 0x10}, 3);
-    merced_flush_translation_cache(c);
+    ia64_flush_translation_cache(c);
     IA_EXPECT("fbstp", ia32_go(&r, fast), 0);
     for (unsigned i = 0; i < 10; i++)
         IA_EXPECT("fbstp", r.f.ram.memory[0x5810 + i], bcd[i]);
     IA_EXPECT("fbstp pops", (c->ar[28] >> 11) & 7, 0);
-    merced_destroy(c);
+    ia64_destroy(c);
 }
 
 static void check_ia32_mmx(bool fast) {
     Ia32Run r;
-    Merced *c;
+    Ia64Cpu *c;
     static const struct {
         const char *name;
         uint8_t code[5];
@@ -3458,52 +3458,52 @@ static void check_ia32_mmx(bool fast) {
     };
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
         c = ia32_setup(&r, ops[i].code, ops[i].len, 3);
-        c->fr[8] = (MercedFpReg){.sig = ops[i].a, .exp = 0x1ffff, .sign = 1};
-        c->fr[9] = (MercedFpReg){.sig = ops[i].b, .exp = 0x1ffff, .sign = 1};
+        c->fr[8] = (Ia64FpReg){.sig = ops[i].a, .exp = 0x1ffff, .sign = 1};
+        c->fr[9] = (Ia64FpReg){.sig = ops[i].b, .exp = 0x1ffff, .sign = 1};
         c->ar[28] = (c->ar[28] & ~UINT64_C(0x3800)) | (5 << 11);   /* TOP 5 */
         IA_EXPECT(ops[i].name, ia32_go(&r, fast), 0);
         IA_EXPECT(ops[i].name, c->fr[8].sig, ops[i].expect);
         IA_EXPECT(ops[i].name, c->fr[8].exp, 0x1ffff);
         IA_EXPECT(ops[i].name, (c->ar[28] >> 11) & 7, 0);           /* TOP 0 */
         IA_EXPECT(ops[i].name, (c->ar[28] >> 16) & 0xffff, 0);      /* all valid */
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* MOVQ mm0, [ebx]; MOVD [ebx+8], mm0; EMMS empties the tags. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x6f, 0x03}, 3, 3); c->EBX = 0x4800;
     ia32_set_mem32(&r, 0x4800, 0x89abcdef); ia32_set_mem32(&r, 0x4804, 0x01234567);
     IA_EXPECT("movq", ia32_go(&r, fast), 0);
     IA_EXPECT("movq", c->fr[8].sig, 0x0123456789abcdefull);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x77}, 2, 3);
     c->ar[28] &= ~UINT64_C(0xffff0000);
     IA_EXPECT("emms", ia32_go(&r, fast), 0);
     IA_EXPECT("emms", c->ar[28] & UINT64_C(0x55550000), UINT64_C(0x55550000));
-    merced_destroy(c);
+    ia64_destroy(c);
     /* CR0.EM: MMX is #UD; CR0.TS: #NM. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xef, 0xc1}, 3, 3); c->ar[27] |= 4;
     IA_EXPECT("mmx em", ia32_go(&r, fast), 0x6a00);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xef, 0xc1}, 3, 3); c->ar[27] |= 8;
     IA_EXPECT("mmx ts", ia32_go(&r, fast), 0x6900);
     IA_EXPECT("mmx ts", c->cr[17] & 0xffffff, 0x70000);
-    merced_destroy(c);
+    ia64_destroy(c);
 }
 
 static uint32_t f32bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static void set_xmm(Merced *c, unsigned i, uint32_t a, uint32_t b, uint32_t d, uint32_t e) {
-    c->fr[16 + 2 * i] = (MercedFpReg){.sig = a | (uint64_t)b << 32, .exp = 0x1003e};
-    c->fr[17 + 2 * i] = (MercedFpReg){.sig = d | (uint64_t)e << 32, .exp = 0x1003e};
+static void set_xmm(Ia64Cpu *c, unsigned i, uint32_t a, uint32_t b, uint32_t d, uint32_t e) {
+    c->fr[16 + 2 * i] = (Ia64FpReg){.sig = a | (uint64_t)b << 32, .exp = 0x1003e};
+    c->fr[17 + 2 * i] = (Ia64FpReg){.sig = d | (uint64_t)e << 32, .exp = 0x1003e};
 }
-static uint32_t xmm_lane(Merced *c, unsigned i, unsigned l) {
+static uint32_t xmm_lane(Ia64Cpu *c, unsigned i, unsigned l) {
     return (uint32_t)(c->fr[16 + 2 * i + l / 2].sig >> (32 * (l & 1)));
 }
-static uint32_t test_mxcsr(Merced *c) {
+static uint32_t test_mxcsr(Ia64Cpu *c) {
     return (uint32_t)((c->ar[21] >> 32) & 0xff80) | (uint32_t)((c->ar[28] >> 32) & 0x3f);
 }
 
 static void check_ia32_sse(bool fast) {
     Ia32Run r;
-    Merced *c;
+    Ia64Cpu *c;
     /* ADDPS / MULSS / DIVPS lanes. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x58, 0xc1}, 3, 3);
     set_xmm(c, 0, f32bits(1.5f), f32bits(-2), f32bits(1e30f), f32bits(0.1f));
@@ -3514,13 +3514,13 @@ static void check_ia32_sse(bool fast) {
     IA_EXPECT("addps", xmm_lane(c, 0, 2), f32bits(2e30f));
     IA_EXPECT("addps", xmm_lane(c, 0, 3), f32bits(0.1f + 0.2f));
     IA_EXPECT("addps flags", test_mxcsr(c) & 0x3f, 0x20);          /* PE */
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0xf3, 0x0f, 0x59, 0xc1}, 4, 3);
     set_xmm(c, 0, f32bits(3), 7, 8, 9); set_xmm(c, 1, f32bits(-4), 1, 1, 1);
     IA_EXPECT("mulss", ia32_go(&r, fast), 0);
     IA_EXPECT("mulss", xmm_lane(c, 0, 0), f32bits(-12));
     IA_EXPECT("mulss keeps", xmm_lane(c, 0, 1), 7);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* Masked divide by zero: inf, ZE; unmasked: #XM (vector 19), no write. */
     for (unsigned unmasked = 0; unmasked < 2; unmasked++) {
         c = ia32_setup(&r, (const uint8_t[]){0xf3, 0x0f, 0x5e, 0xc1}, 4, 3);
@@ -3530,7 +3530,7 @@ static void check_ia32_sse(bool fast) {
         IA_EXPECT("divss 0", xmm_lane(c, 0, 0), unmasked ? f32bits(1) : 0x7f800000);
         IA_EXPECT("divss 0 flag", test_mxcsr(c) & 4, 4);
         if (unmasked) IA_EXPECT("divss #XM", c->cr[17] & 0xffffff, 0x130000);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* SQRTPS of -1 is the default NaN with IE; MINPS returns the second
      * operand for a NaN. */
@@ -3541,7 +3541,7 @@ static void check_ia32_sse(bool fast) {
     IA_EXPECT("sqrtps", xmm_lane(c, 0, 1), f32bits(2));
     IA_EXPECT("sqrtps", xmm_lane(c, 0, 2), 0x7fc00001);
     IA_EXPECT("sqrtps IE", test_mxcsr(c) & 1, 1);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x5d, 0xc1}, 3, 3);
     set_xmm(c, 0, 0x7fc00000, f32bits(1), f32bits(-0.0f), f32bits(5));
     set_xmm(c, 1, f32bits(2), 0x7fc00000, f32bits(0.0f), f32bits(4));
@@ -3550,7 +3550,7 @@ static void check_ia32_sse(bool fast) {
     IA_EXPECT("minps", xmm_lane(c, 0, 1), 0x7fc00000);
     IA_EXPECT("minps", xmm_lane(c, 0, 2), f32bits(0.0f));
     IA_EXPECT("minps", xmm_lane(c, 0, 3), f32bits(4));
-    merced_destroy(c);
+    ia64_destroy(c);
     /* CVTTSS2SI eax, xmm1: truncation; out of range is 0x80000000 + IE. */
     for (unsigned big = 0; big < 2; big++) {
         c = ia32_setup(&r, (const uint8_t[]){0xf3, 0x0f, 0x2c, 0xc1}, 4, 3);
@@ -3558,14 +3558,14 @@ static void check_ia32_sse(bool fast) {
         IA_EXPECT("cvttss2si", ia32_go(&r, fast), 0);
         IA_EXPECT("cvttss2si", c->EAX & 0xffffffff, big ? 0x80000000u : (uint32_t)-2);
         IA_EXPECT("cvttss2si", test_mxcsr(c) & 0x21, big ? 1 : 0x20);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* CVTSI2SS xmm0, eax with RC = down. */
     c = ia32_setup(&r, (const uint8_t[]){0xf3, 0x0f, 0x2a, 0xc0}, 4, 3);
     c->EAX = 16777217; c->ar[21] |= UINT64_C(0x2000) << 32;
     IA_EXPECT("cvtsi2ss", ia32_go(&r, fast), 0);
     IA_EXPECT("cvtsi2ss", xmm_lane(c, 0, 0), f32bits(16777216.0f));
-    merced_destroy(c);
+    ia64_destroy(c);
     /* COMISS: less, equal, unordered. */
     static const struct { uint32_t a, b, fl; } cmp[] = {
         {0x3f800000, 0x40000000, 1}, {0x3f800000, 0x3f800000, 0x40}, {0x7fc00000, 0, 0x45},
@@ -3576,7 +3576,7 @@ static void check_ia32_sse(bool fast) {
         c->ar[24] |= 0x8d4;                     /* OF SF AF PF ZF to be replaced */
         IA_EXPECT("comiss", ia32_go(&r, fast), 0);
         IA_EXPECT("comiss", c->ar[24] & 0x8d5, cmp[i].fl);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* CMPPS LE, SHUFPS, MOVMSKPS */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xc2, 0xc1, 2}, 4, 3);
@@ -3585,50 +3585,50 @@ static void check_ia32_sse(bool fast) {
     IA_EXPECT("cmpleps", ia32_go(&r, fast), 0);
     IA_EXPECT("cmpleps", c->fr[16].sig, 0x00000000ffffffffull);
     IA_EXPECT("cmpleps", c->fr[17].sig, 0xffffffff00000000ull);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xc6, 0xc1, 0x1b}, 4, 3);
     set_xmm(c, 0, 10, 11, 12, 13); set_xmm(c, 1, 20, 21, 22, 23);
     IA_EXPECT("shufps", ia32_go(&r, fast), 0);
     IA_EXPECT("shufps", c->fr[16].sig, (uint64_t)12 << 32 | 13);
     IA_EXPECT("shufps", c->fr[17].sig, (uint64_t)20 << 32 | 21);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x50, 0xc1}, 3, 3);
     set_xmm(c, 1, 0x80000000, 1, 0xbf800000, 0x3f800000);
     IA_EXPECT("movmskps", ia32_go(&r, fast), 0);
     IA_EXPECT("movmskps", c->EAX, 5);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* MOVAPS from a misaligned address is #GP(0); MOVUPS is fine. */
     for (unsigned u = 0; u < 2; u++) {
         c = ia32_setup(&r, (const uint8_t[]){0x0f, (uint8_t)(u ? 0x10 : 0x28), 0x03}, 3, 3);
         c->EBX = 0x4804;
         IA_EXPECT("movaps align", ia32_go(&r, fast), u ? 0 : 0x6900);
         if (!u) IA_EXPECT("movaps align", c->cr[17] & 0xffffff, 0xd0000);
-        merced_destroy(c);
+        ia64_destroy(c);
     }
     /* SSE needs CR4.OSFXSR. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0x57, 0xc0}, 3, 3); c->ar[27] &= ~(UINT64_C(0x200) << 32);
     IA_EXPECT("osfxsr", ia32_go(&r, fast), 0x6a00);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* LDMXCSR reserved bit is #GP; STMXCSR stores it. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xae, 0x13}, 3, 3); c->EBX = 0x4800;
     ia32_set_mem32(&r, 0x4800, 0x10000);
     IA_EXPECT("ldmxcsr", ia32_go(&r, fast), 0x6900);
-    merced_destroy(c);
+    ia64_destroy(c);
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xae, 0x1b}, 3, 3); c->EBX = 0x4800;
     IA_EXPECT("stmxcsr", ia32_go(&r, fast), 0);
     IA_EXPECT("stmxcsr", ia32_mem32(&r, 0x4800), 0x1f80);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* FXSAVE then FXRSTOR into a cleared machine. */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xae, 0x03}, 3, 3); c->EBX = 0x4800;
     set_xmm(c, 5, 1, 2, 3, 4);
-    c->fr[8 + 7] = (MercedFpReg){.sig = 0xc000000000000000ull, .exp = 0x10000};
+    c->fr[8 + 7] = (Ia64FpReg){.sig = 0xc000000000000000ull, .exp = 0x10000};
     c->ar[28] = (c->ar[28] & ~UINT64_C(0xffff3800)) | (7 << 11) |
                 (UINT64_C(0x1555) << 16);           /* TOP 7, physical 7 full */
     IA_EXPECT("fxsave", ia32_go(&r, fast), 0);
     IA_EXPECT("fxsave ftw", r.f.ram.memory[0x5804], 0x80);
     IA_EXPECT("fxsave mxcsr", ia32_mem32(&r, 0x4818), 0x1f80);
     IA_EXPECT("fxsave xmm5", ia32_mem32(&r, 0x4800 + 160 + 80 + 12), 4);
-    merced_destroy(c);
+    ia64_destroy(c);
     Ia32Run r2;
     c = ia32_setup(&r2, (const uint8_t[]){0x0f, 0xae, 0x0b}, 3, 3); c->EBX = 0x4800;
     memcpy(&r2.f.ram.memory[0x5800], &r.f.ram.memory[0x5800], 512);
@@ -3637,11 +3637,11 @@ static void check_ia32_sse(bool fast) {
     IA_EXPECT("fxrstor top", (c->ar[28] >> 11) & 7, 7);
     IA_EXPECT("fxrstor st0", c->fr[15].sig, 0xc000000000000000ull);
     IA_EXPECT("fxrstor tags", (c->ar[28] >> 16) & 0xffff, 0x1555);
-    merced_destroy(c);
+    ia64_destroy(c);
     /* Misaligned FXSAVE is #GP(0). */
     c = ia32_setup(&r, (const uint8_t[]){0x0f, 0xae, 0x03}, 3, 3); c->EBX = 0x4808;
     IA_EXPECT("fxsave align", ia32_go(&r, fast), 0x6900);
-    merced_destroy(c);
+    ia64_destroy(c);
 }
 #undef EAX
 #undef ECX
@@ -3669,9 +3669,9 @@ static void check_ia32_cmpxchg_cross_page(bool fast, unsigned size,
     rse_test_write(&f.ram, 0x6000, UINT32_C(0xdeadbeef), 4);
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -3686,7 +3686,7 @@ static void check_ia32_cmpxchg_cross_page(bool fast, unsigned size,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | (fault && i ? 0x61 : 0x461),
@@ -3701,7 +3701,7 @@ static void check_ia32_cmpxchg_cross_page(bool fast, unsigned size,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    CROSS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    CROSS_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         CROSS_EXPECT(cpu->ip, 0xd300, "second page write-permission fault");
         CROSS_EXPECT(cpu->cr[20], 0x5000, "fault names second page");
@@ -3713,11 +3713,11 @@ static void check_ia32_cmpxchg_cross_page(bool fast, unsigned size,
         CROSS_EXPECT(cpu->gr_static[8], acc, "fault preserves accumulator");
         CROSS_EXPECT(cpu->ar[24], 0xed7, "fault preserves flags");
         cpu->dtr[1].pte = 0x7461;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            CROSS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native handler rfi");
+            CROSS_EXPECT(handoff_step(cpu, fast), IA64_OK, "native handler rfi");
         CROSS_EXPECT(cpu->ip, 0x1000, "rfi resumes cross-page operand");
-        CROSS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "cross-page retry");
+        CROSS_EXPECT(handoff_step(cpu, fast), IA64_OK, "cross-page retry");
     }
     uint32_t expected = equal ? src : dest;
     CROSS_EXPECT(cpu->ip, 0x1000 + len, "complete instruction");
@@ -3733,7 +3733,7 @@ static void check_ia32_cmpxchg_cross_page(bool fast, unsigned size,
     CROSS_EXPECT(rse_test_read(&f.ram, 0x6000, 4), UINT32_C(0xdeadbeef),
                   "physical gap is never touched");
 #undef CROSS_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -3798,9 +3798,9 @@ static void check_ia32_string_restart(bool fast, unsigned kind, unsigned size,
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -3819,7 +3819,7 @@ static void check_ia32_string_restart(bool fast, unsigned kind, unsigned size,
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
         uint64_t pte = pa | 0x461;
         if (i == 1) pte &= ~(fault_mode == 2 ? UINT64_C(0x400) : UINT64_C(1));
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pte,
@@ -3835,7 +3835,7 @@ static void check_ia32_string_restart(bool fast, unsigned kind, unsigned size,
     } \
 } while (0)
     uint64_t vector = fault_mode == 2 ? 0xd300 : 0xd000;
-    STRING_EXPECT(handoff_step(cpu, fast), MERCED_OK, "fault delivery status");
+    STRING_EXPECT(handoff_step(cpu, fast), IA64_OK, "fault delivery status");
     STRING_EXPECT(cpu->ip, vector, "fault on inaccessible second page");
     STRING_EXPECT(cpu->cr[19], 0x1000, "repeat restarts at original prefixes");
     STRING_EXPECT(cpu->cr[20], 0x5000, "faulting byte address");
@@ -3858,13 +3858,13 @@ static void check_ia32_string_restart(bool fast, unsigned kind, unsigned size,
             STRING_EXPECT(rse_test_read(&f.ram, ia32_string_test_pa(destination + i), 1),
                           expected, "fault preserves incomplete element and destination guard");
         }
-    if (cpu->ip != vector) { merced_destroy(cpu); return; }
+    if (cpu->ip != vector) { ia64_destroy(cpu); return; }
     cpu->dtr[1].pte |= 0x401;
-    merced_flush_translation_cache(cpu);
+    ia64_flush_translation_cache(cpu);
     for (unsigned slot = 0; slot < 3; slot++)
-        STRING_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI resumes transfer");
+        STRING_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI resumes transfer");
     STRING_EXPECT(cpu->ip, 0x1000, "retry keeps instruction prefixes");
-    STRING_EXPECT(handoff_step(cpu, fast), MERCED_OK, "retry completes unread suffix");
+    STRING_EXPECT(handoff_step(cpu, fast), IA64_OK, "retry completes unread suffix");
     STRING_EXPECT(cpu->ip, 0x1000 + len, "completion advances instruction");
     STRING_EXPECT(cpu->nfaults, 1, "one expected fault");
     STRING_EXPECT(cpu->gr_static[9], old_cx & ~amask, "exact repeat count completed");
@@ -3894,7 +3894,7 @@ static void check_ia32_string_restart(bool fast, unsigned kind, unsigned size,
     STRING_EXPECT(rse_test_read(&f.ram, 0x6000, 8), UINT64_C(0xcccccccccccccccc),
                   "split accesses use mapped page, not physical neighbor");
 #undef STRING_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
@@ -3934,9 +3934,9 @@ static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
     }
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -3951,7 +3951,7 @@ static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
         bool writable = !(scenario == 2 && i == 0) && !(scenario == 3 && i == 1);
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x61 | (writable ? 0x600 : 0),
@@ -3966,7 +3966,7 @@ static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    XADD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    XADD_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         XADD_EXPECT(cpu->ip, 0xd300, "RMW permission fault");
         XADD_EXPECT(cpu->cr[19], 0x1000, "fault starts at original prefix");
@@ -3978,11 +3978,11 @@ static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
         XADD_EXPECT(f.reads, 0, "preflight before operand reads");
         XADD_EXPECT(f.writes, 0, "no partial write");
         cpu->dtr[scenario == 3].pte |= 0x600;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            XADD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI retry");
+            XADD_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI retry");
         XADD_EXPECT(cpu->ip, 0x1000, "RFI resumes XADD");
-        XADD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired operand");
+        XADD_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired operand");
     }
     XADD_EXPECT(cpu->ip, 0x1000 + len, "instruction completes");
     XADD_EXPECT(cpu->nfaults, fault, "fault count");
@@ -4003,7 +4003,7 @@ static void check_ia32_xadd(bool fast, unsigned size, unsigned form,
     XADD_EXPECT(f.reads, memory ? (crossing ? size : 1) : 0, "operand read count");
     XADD_EXPECT(f.writes, memory ? (crossing ? size : 1) : 0, "operand write count");
 #undef XADD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_xadd_locked_register(bool fast, unsigned size) {
@@ -4014,9 +4014,9 @@ static void check_ia32_xadd_locked_register(bool fast, unsigned size) {
     f.memory[0x1000 + len++] = 0x0f;
     f.memory[0x1000 + len++] = size == 1 ? 0xc0 : 0xc1;
     f.memory[0x1000 + len++] = 0xcb;
-    MercedBus bus = {.ud = &f, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4028,7 +4028,7 @@ static void check_ia32_xadd_locked_register(bool fast, unsigned size) {
     cpu->cr[72] = UINT64_C(1) << 16;
 #define XADD_BAD_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, false, false, false)
-    XADD_BAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "invalid LOCK XADD intercept");
+    XADD_BAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "invalid LOCK XADD intercept");
     XADD_BAD_EXPECT(cpu->ip, 0xea00, "LOCK register form is invalid");
     XADD_BAD_EXPECT(cpu->cr[19], 0x1000, "intercept restarts prefixes");
     XADD_BAD_EXPECT(cpu->cr[24], size == 1 ? 0xcbc00f : 0xcbc10f, "intercept opcode bytes");
@@ -4037,7 +4037,7 @@ static void check_ia32_xadd_locked_register(bool fast, unsigned size) {
     XADD_BAD_EXPECT(cpu->gr_static[11], 4, "invalid form preserves destination");
     XADD_BAD_EXPECT(cpu->ar[24], 0xed7, "invalid form preserves flags");
 #undef XADD_BAD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static uint64_t ia32_scas_read(void *ud, uint64_t addr, unsigned size) {
@@ -4075,9 +4075,9 @@ static void check_ia32_split_operand(bool fast, unsigned size, unsigned first,
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -4095,7 +4095,7 @@ static void check_ia32_split_operand(bool fast, unsigned size, unsigned first,
         uint64_t pte = pa | (kind ? 0x461 : 0x61);
         if (i && fault == 1) pte &= ~UINT64_C(1);
         if (i && fault == 2) pte &= ~UINT64_C(0x400);
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2), .pte = pte,
         };
@@ -4108,7 +4108,7 @@ static void check_ia32_split_operand(bool fast, unsigned size, unsigned first,
                 fast ? "fast" : "slow", size, first, kind, fault, what, a_, e_); failures++; \
     } \
 } while (0)
-    OPERAND_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    OPERAND_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         uint64_t vector = fault == 1 ? 0xd000 : 0xd300;
         OPERAND_EXPECT(cpu->ip, vector, "second-page fault vector");
@@ -4120,13 +4120,13 @@ static void check_ia32_split_operand(bool fast, unsigned size, unsigned first,
         for (unsigned i = 0; i < size; i++)
             OPERAND_EXPECT(rse_test_read(&f.ram, ia32_string_test_pa(address + i), 1),
                             (initial >> (8 * i)) & 0xff, "incomplete operand unchanged");
-        if (cpu->ip != vector) { merced_destroy(cpu); return; }
+        if (cpu->ip != vector) { ia64_destroy(cpu); return; }
         cpu->dtr[1].pte |= kind ? 0x401 : 1;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            OPERAND_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI resumes operand");
+            OPERAND_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI resumes operand");
         OPERAND_EXPECT(cpu->ip, 0x1000, "retry retains opcode and prefixes");
-        OPERAND_EXPECT(handoff_step(cpu, fast), MERCED_OK, "retry completes full operand");
+        OPERAND_EXPECT(handoff_step(cpu, fast), IA64_OK, "retry completes full operand");
     }
     OPERAND_EXPECT(cpu->ip, 0x1000 + len, "complete instruction length");
     OPERAND_EXPECT(cpu->nfaults, !!fault, "only expected translation fault");
@@ -4143,7 +4143,7 @@ static void check_ia32_split_operand(bool fast, unsigned size, unsigned first,
     if (kind == 3) OPERAND_EXPECT(cpu->ar[24], flags & ~UINT64_C(0x8d5),
                                    "ADC retry uses original carry and updates flags once");
 #undef OPERAND_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -4194,9 +4194,9 @@ static void check_ia32_sib_no_base(bool fast, bool code32, unsigned index,
     f.size = size;
     f.addresses[0] = address;
     f.values[0] = size == 4 ? UINT32_C(0x89abcdef) : 0xcdef;
-    MercedBus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
                      .write = ia32_cmps_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4216,7 +4216,7 @@ static void check_ia32_sib_no_base(bool fast, bool code32, unsigned index,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    SIB_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    SIB_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     SIB_EXPECT(cpu->ip, 0x1000 + len, "all four displacement bytes consumed");
     SIB_EXPECT(cpu->nfaults, 0, "no unexpected fault");
     uint64_t mask = size == 4 ? UINT32_MAX : UINT16_MAX;
@@ -4228,7 +4228,7 @@ static void check_ia32_sib_no_base(bool fast, bool code32, unsigned index,
     SIB_EXPECT(f.reads, lea ? 0 : 1, "correct effective address read once");
     SIB_EXPECT(f.writes, 0, "no memory write");
 #undef SIB_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_sib_ntdll_jump(bool fast) {
@@ -4242,9 +4242,9 @@ static void check_ia32_sib_ntdll_jump(bool fast) {
     f.values[0] = UINT32_C(0x907da883);
     f.addresses[1] = UINT32_C(0x7da882f8);
     f.values[1] = UINT32_C(0x7da8832c);
-    MercedBus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
                      .write = ia32_cmps_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4255,7 +4255,7 @@ static void check_ia32_sib_ntdll_jump(bool fast) {
     cpu->cr[72] = UINT64_C(1) << 16;
 #define SIB_JUMP_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, 4, false, false, false)
-    SIB_JUMP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "ntdll SIB jump status");
+    SIB_JUMP_EXPECT(handoff_step(cpu, fast), IA64_OK, "ntdll SIB jump status");
     SIB_JUMP_EXPECT(cpu->ip, UINT32_C(0x7da8832c), "scaled index selects valid memcpy branch");
     SIB_JUMP_EXPECT(cpu->gr_static[8], 2, "jump preserves index register");
     SIB_JUMP_EXPECT(cpu->gr_static[12], 0x2000, "jump preserves stack pointer");
@@ -4263,7 +4263,7 @@ static void check_ia32_sib_ntdll_jump(bool fast) {
     SIB_JUMP_EXPECT(f.reads, 1, "jump table read once");
     SIB_JUMP_EXPECT(f.writes, 0, "jump does not write memory");
 #undef SIB_JUMP_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_cmps(bool fast, bool code32, bool op_prefix,
@@ -4300,9 +4300,9 @@ static void check_ia32_cmps(bool fast, bool code32, bool op_prefix,
         f.values[2 * i] = src;
         f.values[2 * i + 1] = equal ? src : 1;
     }
-    MercedBus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
                      .write = ia32_cmps_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4325,7 +4325,7 @@ static void check_ia32_cmps(bool fast, bool code32, bool op_prefix,
                 backward, repeat, scenario, segment, what, a_, e_); failures++; \
     } \
 } while (0)
-    CMPS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    CMPS_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     CMPS_EXPECT(cpu->ip, 0x1000 + len, "complete instruction");
     CMPS_EXPECT(cpu->nfaults, 0, "no unexpected fault");
     CMPS_EXPECT(f.reads, 2 * iterations, "exact source and destination reads");
@@ -4345,7 +4345,7 @@ static void check_ia32_cmps(bool fast, bool code32, bool op_prefix,
     }
     CMPS_EXPECT(cpu->ar[24], result_flags, "source-minus-destination flags; zero count preserves flags");
 #undef CMPS_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Count both mapped data regions; instruction fetches use a separate callback. */
@@ -4402,10 +4402,10 @@ static void check_ia32_cmps_fault(bool fast, unsigned size, bool address32,
     }
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmps_fault_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmps_fault_read,
                      .fetch = rse_test_read, .write = ia32_cmps_fault_write,
                      .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -4423,7 +4423,7 @@ static void check_ia32_cmps_fault(bool fast, unsigned size, bool address32,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 3; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x60 | (i != 1),
@@ -4438,7 +4438,7 @@ static void check_ia32_cmps_fault(bool fast, unsigned size, bool address32,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    CMPS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "fault delivery status");
+    CMPS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "fault delivery status");
     CMPS_FAULT_EXPECT(cpu->ip, 0xd000, "incomplete pair faults on absent page");
     CMPS_FAULT_EXPECT(cpu->cr[19], 0x1000, "fault preserves original prefixes");
     CMPS_FAULT_EXPECT(cpu->cr[20], 0x5000, "faulting byte address");
@@ -4455,13 +4455,13 @@ static void check_ia32_cmps_fault(bool fast, unsigned size, bool address32,
     CMPS_FAULT_EXPECT(f.reads, 2 * completed + !source_fault,
                       "source read precedes destination fault; split operand is preflighted");
     CMPS_FAULT_EXPECT(f.writes, 0, "neither operand is written on fault");
-    if (cpu->ip != 0xd000) { merced_destroy(cpu); return; }
+    if (cpu->ip != 0xd000) { ia64_destroy(cpu); return; }
     cpu->dtr[1].pte |= 1; /* Repair presence only: page remains read-only. */
-    merced_flush_translation_cache(cpu);
+    ia64_flush_translation_cache(cpu);
     for (unsigned slot = 0; slot < 3; slot++)
-        CMPS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI resumes CMPS");
+        CMPS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI resumes CMPS");
     CMPS_FAULT_EXPECT(cpu->ip, 0x1000, "retry restarts original prefixed instruction");
-    CMPS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "retry finishes remaining comparison");
+    CMPS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "retry finishes remaining comparison");
     CMPS_FAULT_EXPECT(cpu->ip, 0x1000 + len, "repeat terminates at changed comparison result");
     CMPS_FAULT_EXPECT(cpu->nfaults, 1, "read-only operands cause no extra faults");
     CMPS_FAULT_EXPECT(cpu->gr_static[9], (old_cx & ~amask) | 1, "one element remains unscanned");
@@ -4478,7 +4478,7 @@ static void check_ia32_cmps_fault(bool fast, unsigned size, bool address32,
     CMPS_FAULT_EXPECT(rse_test_read(&f.ram, 0x6000, 8), UINT64_C(0xcccccccccccccccc),
                       "noncontiguous page neighbor remains untouched");
 #undef CMPS_FAULT_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_cmps_locked(bool fast, unsigned size, bool repeated) {
@@ -4491,9 +4491,9 @@ static void check_ia32_cmps_locked(bool fast, unsigned size, bool repeated) {
     f.size = size;
     f.addresses[0] = 0x3000;
     f.addresses[1] = 0x4000;
-    MercedBus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmps_read, .fetch = rse_test_read,
                      .write = ia32_cmps_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4506,7 +4506,7 @@ static void check_ia32_cmps_locked(bool fast, unsigned size, bool repeated) {
     cpu->cr[72] = UINT64_C(1) << 16;
 #define CMPS_BAD_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, repeated, false, false)
-    CMPS_BAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "invalid LOCK CMPS intercept");
+    CMPS_BAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "invalid LOCK CMPS intercept");
     CMPS_BAD_EXPECT(cpu->ip, 0xea00, "LOCK CMPS is invalid");
     CMPS_BAD_EXPECT(cpu->cr[19], 0x1000, "intercept restarts prefixes");
     CMPS_BAD_EXPECT(cpu->cr[24], size == 1 ? 0xa6 : 0xa7, "intercept opcode byte");
@@ -4519,7 +4519,7 @@ static void check_ia32_cmps_locked(bool fast, unsigned size, bool repeated) {
     CMPS_BAD_EXPECT(f.reads, 0, "invalid form does not read operands");
     CMPS_BAD_EXPECT(f.writes, 0, "invalid form does not write operands");
 #undef CMPS_BAD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_scas(bool fast, bool code32, bool op_prefix,
@@ -4551,9 +4551,9 @@ static void check_ia32_scas(bool fast, bool code32, bool op_prefix,
         bool equal = repeat == 1 ? (scenario == 1 || i < 2) : repeat == 2 && i == 2;
         f.values[i] = equal ? acc : 1;
     }
-    MercedBus bus = {.ud = &f, .read = ia32_scas_read, .fetch = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_scas_read, .fetch = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4574,7 +4574,7 @@ static void check_ia32_scas(bool fast, bool code32, bool op_prefix,
                 backward, repeat, scenario, what, a_, e_); failures++; \
     } \
 } while (0)
-    SCAS_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    SCAS_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     SCAS_EXPECT(cpu->ip, 0x1000 + len, "complete instruction");
     SCAS_EXPECT(cpu->nfaults, 0, "no unexpected fault");
     SCAS_EXPECT(f.reads, iterations, "correct number of comparisons");
@@ -4591,7 +4591,7 @@ static void check_ia32_scas(bool fast, bool code32, bool op_prefix,
     }
     SCAS_EXPECT(cpu->ar[24], result_flags, "accumulator-minus-memory flags; zero count preserves flags");
 #undef SCAS_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
@@ -4619,9 +4619,9 @@ static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
     }
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -4638,7 +4638,7 @@ static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x60 | !i,
@@ -4646,7 +4646,7 @@ static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
     }
 #define SCAS_FAULT_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, address32, repe, crossing)
-    SCAS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "SCAS fault status");
+    SCAS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "SCAS fault status");
     SCAS_FAULT_EXPECT(cpu->ip, 0xd000, "SCAS page-not-present fault");
     SCAS_FAULT_EXPECT(cpu->cr[19], 0x1000, "repeat resumes at original prefixes");
     SCAS_FAULT_EXPECT(cpu->cr[20], 0x5000, "fault reports unreadable element page");
@@ -4658,11 +4658,11 @@ static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
     SCAS_FAULT_EXPECT(cpu->ar[24], flags, "fault restores entry comparison flags");
     SCAS_FAULT_EXPECT(f.reads, completed, "incomplete element does not partially read");
     cpu->dtr[1].pte |= 1;
-    merced_flush_translation_cache(cpu);
+    ia64_flush_translation_cache(cpu);
     for (unsigned slot = 0; slot < 3; slot++)
-        SCAS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI resumes repeat");
+        SCAS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI resumes repeat");
     SCAS_FAULT_EXPECT(cpu->ip, 0x1000, "repeat retry at original instruction");
-    SCAS_FAULT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repeat reads remaining suffix");
+    SCAS_FAULT_EXPECT(handoff_step(cpu, fast), IA64_OK, "repeat reads remaining suffix");
     SCAS_FAULT_EXPECT(cpu->ip, 0x1000 + len, "repeat completes after repaired fault");
     SCAS_FAULT_EXPECT(cpu->nfaults, 1, "only expected fault");
     SCAS_FAULT_EXPECT(cpu->gr_static[15], (old_di & ~(uint64_t)amask) | (address + 2 * size),
@@ -4673,7 +4673,7 @@ static void check_ia32_scas_fault(bool fast, unsigned size, bool address32,
     SCAS_FAULT_EXPECT(f.reads, crossing ? size + 1 : 2, "completed elements are not reread");
     SCAS_FAULT_EXPECT(f.writes, 0, "SCAS does not write operands");
 #undef SCAS_FAULT_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
@@ -4704,9 +4704,9 @@ static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
     rse_test_write(&f.ram, 0x6000, UINT64_C(0xdeadbeef12345678), 8);
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -4726,7 +4726,7 @@ static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
         bool writable = !(scenario == 2 && i == 0) && !(scenario == 3 && i == 1);
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x61 | (writable ? 0x600 : 0),
@@ -4741,7 +4741,7 @@ static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
                 sample, scenario, what, a_, e_); failures++; \
     } \
 } while (0)
-    C8_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    C8_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         C8_EXPECT(cpu->ip, 0xd300, "read-only operand faults even on mismatch");
         C8_EXPECT(cpu->cr[19], 0x1000, "fault restarts instruction including prefixes");
@@ -4756,11 +4756,11 @@ static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
         C8_EXPECT(f.reads, 0, "all operand bytes checked before reading");
         C8_EXPECT(f.writes, 0, "no partial operand write");
         cpu->dtr[scenario == 3].pte |= 0x600;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            C8_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI retry");
+            C8_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI retry");
         C8_EXPECT(cpu->ip, 0x1000, "RFI resumes locked instruction");
-        C8_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired instruction");
+        C8_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired instruction");
     }
     C8_EXPECT(cpu->ip, 0x1000 + len, "instruction completes");
     C8_EXPECT(cpu->nfaults, fault, "exact fault count");
@@ -4784,7 +4784,7 @@ static void check_ia32_cmpxchg8b(bool fast, bool code32, bool op_prefix,
     C8_EXPECT(f.reads, crossing ? 8 : 1, "operand read count");
     C8_EXPECT(f.writes, crossing ? 8 : 1, "both outcomes write memory");
 #undef C8_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_cmpxchg8b_invalid(bool fast, bool locked,
@@ -4798,9 +4798,9 @@ static void check_ia32_cmpxchg8b_invalid(bool fast, bool locked,
     f.memory[0x1000 + len++] = 0x0f;
     f.memory[0x1000 + len++] = 0xc7;
     f.memory[0x1000 + len++] = 0xc8; /* Invalid register operand, /1. */
-    MercedBus bus = {.ud = &f, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -4811,7 +4811,7 @@ static void check_ia32_cmpxchg8b_invalid(bool fast, bool locked,
     cpu->cr[72] = UINT64_C(1) << 16;
 #define C8_BAD_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, locked, op_prefix, addr_prefix, false)
-    C8_BAD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "invalid CMPXCHG8B intercept status");
+    C8_BAD_EXPECT(handoff_step(cpu, fast), IA64_OK, "invalid CMPXCHG8B intercept status");
     C8_BAD_EXPECT(cpu->ip, 0xea00, "invalid register form is instruction intercept");
     C8_BAD_EXPECT(cpu->cr[19], 0x1000, "intercept starts at first prefix");
     C8_BAD_EXPECT(cpu->cr[24], 0xc8c70f, "intercept instruction bytes");
@@ -4821,7 +4821,7 @@ static void check_ia32_cmpxchg8b_invalid(bool fast, bool locked,
     C8_BAD_EXPECT(cpu->gr_static[8], UINT64_C(0x123456789abcdef0), "invalid form does not modify EAX");
     C8_BAD_EXPECT(cpu->ar[24], 0xed7, "invalid form preserves flags");
 #undef C8_BAD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_leave(bool fast, bool code32, bool stack32,
@@ -4851,9 +4851,9 @@ static void check_ia32_leave(bool fast, bool code32, bool stack32,
     }
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -4870,7 +4870,7 @@ static void check_ia32_leave(bool fast, bool code32, bool stack32,
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = page + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
         bool present = !(scenario == 1 && i == 0) && !(scenario == 3 && i == 1);
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x60 | present, /* Read-only stack is sufficient. */
@@ -4885,7 +4885,7 @@ static void check_ia32_leave(bool fast, bool code32, bool stack32,
                 address_prefix, scenario, what, a_, e_); failures++; \
     } \
 } while (0)
-    LEAVE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    LEAVE_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (fault) {
         LEAVE_EXPECT(cpu->ip, 0xd000, "stack read fault");
         LEAVE_EXPECT(cpu->cr[19], 0x1000, "fault restarts at first prefix");
@@ -4898,11 +4898,11 @@ static void check_ia32_leave(bool fast, bool code32, bool stack32,
         LEAVE_EXPECT(cpu->ar[24], flags, "fault preserves flags");
         LEAVE_EXPECT(f.reads, 0, "all pages preflight before reading");
         cpu->dtr[scenario == 3].pte |= 1;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            LEAVE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native handler rfi");
+            LEAVE_EXPECT(handoff_step(cpu, fast), IA64_OK, "native handler rfi");
         LEAVE_EXPECT(cpu->ip, 0x1000, "rfi resumes LEAVE");
-        LEAVE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired retry");
+        LEAVE_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired retry");
     }
     uint64_t stack_mask = stack32 ? UINT32_MAX : UINT16_MAX;
     uint64_t operand_mask = size == 4 ? UINT32_MAX : UINT16_MAX;
@@ -4916,7 +4916,7 @@ static void check_ia32_leave(bool fast, bool code32, bool stack32,
     LEAVE_EXPECT(f.reads, crossing ? size : 1, "saved frame read exactly once");
     LEAVE_EXPECT(f.writes, 0, "LEAVE does not write stack memory");
 #undef LEAVE_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Windows' IA-32 NTDLL enters its native helper with direct JMPE (0F B8).
@@ -4949,9 +4949,9 @@ static void check_ia32_jmpe(bool fast, bool code32, bool op_prefix,
             f.ram.memory[0x1000 + len++] = 0x5000u >> (8 * i);
         rse_test_write(&f.ram, 0x5000, offset, size);
     }
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -4984,7 +4984,7 @@ static void check_ia32_jmpe(bool fast, bool code32, bool op_prefix,
                 wrap, disabled, what, a_, e_); failures++; \
     } \
 } while (0)
-    JMPE_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    JMPE_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (disabled) {
         JMPE_EXPECT(cpu->ip, 0xd400, "disabled transition is General Exception");
         JMPE_EXPECT(cpu->cr[17] & 0xffff, 0x40, "disabled-transition fault code");
@@ -5018,7 +5018,7 @@ static void check_ia32_jmpe(bool fast, bool code32, bool op_prefix,
     JMPE_EXPECT(cpu->rse_flushed_regs, 32, "BSPSTORE position preserved");
     JMPE_EXPECT(f.writes, 0, "no operand writes");
 #undef JMPE_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_jmpe_fetch(bool fast, unsigned size, bool fault,
@@ -5038,9 +5038,9 @@ static void check_ia32_jmpe_fetch(bool fast, unsigned size, bool fault,
     }
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = rse_test_read,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read,
                      .write = rse_test_write, .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1ffd;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5053,21 +5053,21 @@ static void check_ia32_jmpe_fetch(bool fast, unsigned size, bool fault,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x1000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->itr[i] = (MercedTlbEntry) {
+        cpu->itr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x660 | !(fault && i == 1),
         };
     }
     /* Instruction translation remains enabled in this fault handler. */
-    cpu->itr[2] = (MercedTlbEntry) {
+    cpu->itr[2] = (Ia64TlbEntry) {
         .va_start = 0xd000, .va_end = 0xdfff, .pfn_base = 0xd000,
         .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
         .pte = 0xd661,
     };
 #define JFETCH_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, fault, indirect, disabled)
-    JFETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "JMPE fetch status");
+    JFETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "JMPE fetch status");
     if (fault) {
         JFETCH_EXPECT(cpu->ip, 0xd000, "immediate continuation page faults");
         JFETCH_EXPECT(cpu->cr[19], 0x1ffd, "fetch fault restarts JMPE");
@@ -5075,18 +5075,18 @@ static void check_ia32_jmpe_fetch(bool fast, unsigned size, bool fault,
         JFETCH_EXPECT(cpu->gr_static[1], 0xbad, "no partial native transition");
         cpu->itr[1].pte |= 1;
         cpu->cr[16] &= ~(UINT64_C(1) << 22); /* Repair DI too before retry. */
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            JFETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native fetch handler rfi");
+            JFETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "native fetch handler rfi");
         JFETCH_EXPECT(cpu->ip, 0x1ffd, "rfi resumes direct JMPE");
-        JFETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired immediate fetch");
+        JFETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired immediate fetch");
     }
     JFETCH_EXPECT(cpu->ip, target & UINT32_C(0xfffffff0), "discontiguous immediate target");
     JFETCH_EXPECT(cpu->gr_static[1], 0x1ffd + 2 + indirect + size,
                    "cross-page return address");
     JFETCH_EXPECT(cpu->nfaults, fault, "exactly the intended fetch fault");
 #undef JFETCH_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 typedef struct {
@@ -5154,10 +5154,10 @@ static void check_ia32_split_instruction(bool fast, unsigned size,
     const uint64_t nop = UINT64_C(0x08000000);
     const uint32_t vector = fault == 2 ? 0xd200 : 0xd000;
     rse_test_bundle(&f.ram, vector, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_fetch_io_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_fetch_io_read,
                      .fetch = ia32_fetch_io_fetch, .write = ia32_fetch_io_write,
                      .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = start;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5171,21 +5171,21 @@ static void check_ia32_split_instruction(bool fast, unsigned size,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x1000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->itr[i] = (MercedTlbEntry) {
+        cpu->itr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | (i == 1 && fault == 2 ? 0x461 : 0x661),
         };
         if (i == 1 && fault == 1) cpu->itr[i].pte &= ~UINT64_C(1);
     }
-    cpu->itr[2] = (MercedTlbEntry) {
+    cpu->itr[2] = (Ia64TlbEntry) {
         .va_start = 0xd000, .va_end = 0xdfff, .pfn_base = 0xd000,
         .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
         .pte = 0xd661,
     };
 #define FETCH_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, call, fault, 0)
-    FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "split instruction status");
+    FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "split instruction status");
     if (fault) {
         FETCH_EXPECT(cpu->ip, vector, "continuation instruction-page fault vector");
         FETCH_EXPECT(cpu->cr[19], start, "instruction fault retains first prefix IP");
@@ -5198,11 +5198,11 @@ static void check_ia32_split_instruction(bool fast, unsigned size,
         FETCH_EXPECT(f.stack_reads, 0, "no stack read during instruction fault");
         FETCH_EXPECT(f.stack_writes, 0, "no CALL stack write during instruction fault");
         cpu->itr[1].pte = 0x7661;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native fetch repair RFI");
+            FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "native fetch repair RFI");
         FETCH_EXPECT(cpu->ip, start, "RFI restarts entire instruction");
-        FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "retried split instruction");
+        FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "retried split instruction");
     }
     uint64_t mask = size == 4 ? UINT32_MAX : UINT16_MAX;
     FETCH_EXPECT(cpu->ip, call ? 0x3000 : next, "correct target or full instruction length");
@@ -5220,7 +5220,7 @@ static void check_ia32_split_instruction(bool fast, unsigned size,
     FETCH_EXPECT(cpu->ar[24], initial_flags, "MOV and CALL preserve all flags");
     FETCH_EXPECT(cpu->nfaults, !!fault, "one intended fault only");
 #undef FETCH_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* RET imm16 must fetch its whole immediate before consuming any stack
@@ -5250,9 +5250,9 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
     const uint64_t nop = UINT64_C(0x08000000);
     rse_test_bundle(&f.ram, 0xd000, 0x11, nop, nop, UINT64_C(8) << 27);
     rse_test_bundle(&f.ram, 0xd300, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -5277,7 +5277,7 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
         uint64_t pte = pa | (kind ? 0x61 : 0x461);
         if (i && (scenario == 1 || scenario == 3)) pte &= ~UINT64_C(1);
         if (i && scenario == 2) pte &= ~UINT64_C(0x400);
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2), .pte = pte,
         };
@@ -5296,7 +5296,7 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    X87_CONTROL_EXPECT(handoff_step(cpu, fast), MERCED_OK, "control instruction status");
+    X87_CONTROL_EXPECT(handoff_step(cpu, fast), IA64_OK, "control instruction status");
     if (fp_fault || memory_fault) {
         uint64_t vector = fp_fault ? (scenario == 5 ? 0xd500 : 0xe900) :
                           scenario == 2 ? 0xd300 : 0xd000;
@@ -5314,11 +5314,11 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
             X87_CONTROL_EXPECT(cpu->cr[24], 0x234567, "numeric fault leaves IIM unchanged");
         } else if (cpu->ip == vector) {
             cpu->dtr[1].pte |= kind ? 1 : 0x401;
-            merced_flush_translation_cache(cpu);
+            ia64_flush_translation_cache(cpu);
             for (unsigned slot = 0; slot < 3; slot++)
-                X87_CONTROL_EXPECT(handoff_step(cpu, fast), MERCED_OK, "control operand RFI retry");
+                X87_CONTROL_EXPECT(handoff_step(cpu, fast), IA64_OK, "control operand RFI retry");
             X87_CONTROL_EXPECT(cpu->ip, 0x1000, "control retry preserves prefixes");
-            X87_CONTROL_EXPECT(handoff_step(cpu, fast), MERCED_OK, "control operand retries once");
+            X87_CONTROL_EXPECT(handoff_step(cpu, fast), IA64_OK, "control operand retries once");
         }
     }
     if (!fp_fault) {
@@ -5335,7 +5335,7 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
                                 "fixed two-byte control transfer");
         if (kind == 1 && unmask) {
             f.ram.memory[0x1000 + len] = 0x9b;
-            X87_CONTROL_EXPECT(handoff_step(cpu, fast), MERCED_OK, "newly unmasked flag waits until next FWAIT");
+            X87_CONTROL_EXPECT(handoff_step(cpu, fast), IA64_OK, "newly unmasked flag waits until next FWAIT");
             X87_CONTROL_EXPECT(cpu->ip, 0xe900, "following FWAIT reports delayed numeric exception");
             X87_CONTROL_EXPECT(cpu->cr[19], 0x1000 + len, "delayed fault names FWAIT, not FLDCW");
             X87_CONTROL_EXPECT(cpu->cr[17] & 0xffffff, 16 << 16, "delayed #MF metadata");
@@ -5347,7 +5347,7 @@ static void check_ia32_x87_control(bool fast, unsigned kind, bool op_prefix,
     X87_CONTROL_EXPECT(rse_test_read(&f.ram, 0x6000, 8), UINT64_C(0xcccccccccccccccc),
                         "control operand never touches physical gap");
 #undef X87_CONTROL_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_ret_fetch(bool fast, unsigned size, bool far_return,
@@ -5363,10 +5363,10 @@ static void check_ia32_ret_fetch(bool fast, unsigned size, bool far_return,
     const uint64_t nop = UINT64_C(0x08000000);
     uint32_t vector = fault == 2 ? 0xd200 : 0xd000;
     rse_test_bundle(&f.ram, vector, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_fetch_io_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_fetch_io_read,
                      .fetch = ia32_fetch_io_fetch, .write = ia32_fetch_io_write,
                      .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = start;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5383,14 +5383,14 @@ static void check_ia32_ret_fetch(bool fast, unsigned size, bool far_return,
         uint64_t pa = i == 2 ? 0xd000 : 0x5000 + i * 0x2000;
         uint64_t pte = pa | (i == 1 && fault == 2 ? 0x461 : 0x661);
         if (i == 1 && fault == 1) pte &= ~UINT64_C(1);
-        cpu->itr[i] = (MercedTlbEntry) {
+        cpu->itr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2), .pte = pte,
         };
     }
 #define RET_FETCH_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, far_return, fault, false)
-    RET_FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "RET split immediate status");
+    RET_FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "RET split immediate status");
     if (fault) {
         RET_FETCH_EXPECT(cpu->ip, vector, "RET immediate continuation faults");
         RET_FETCH_EXPECT(cpu->cr[19], start, "RET fault restarts original prefixes");
@@ -5399,13 +5399,13 @@ static void check_ia32_ret_fetch(bool fast, unsigned size, bool far_return,
         RET_FETCH_EXPECT(cpu->gr_static[17], 0x1b, "RETF leaves CS unchanged before full fetch");
         RET_FETCH_EXPECT(f.stack_reads, 0, "RET does not pop before immediate fetch succeeds");
         RET_FETCH_EXPECT(f.immediate_reads, 0, "RET preflights both immediate bytes");
-        if (cpu->ip != vector) { merced_destroy(cpu); return; }
+        if (cpu->ip != vector) { ia64_destroy(cpu); return; }
         cpu->itr[1].pte = 0x7661;
-        merced_flush_translation_cache(cpu);
+        ia64_flush_translation_cache(cpu);
         for (unsigned slot = 0; slot < 3; slot++)
-            RET_FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "RET immediate native RFI repair");
+            RET_FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "RET immediate native RFI repair");
         RET_FETCH_EXPECT(cpu->ip, start, "RET retries original instruction");
-        RET_FETCH_EXPECT(handoff_step(cpu, fast), MERCED_OK, "RET retry status");
+        RET_FETCH_EXPECT(handoff_step(cpu, fast), IA64_OK, "RET retry status");
     }
     RET_FETCH_EXPECT(cpu->ip, far_return ? 0x3200 : 0x3000, "RET uses the original return address");
     RET_FETCH_EXPECT(cpu->gr_static[12], 0x4010 + size + (far_return ? 2 : 0),
@@ -5417,7 +5417,7 @@ static void check_ia32_ret_fetch(bool fast, unsigned size, bool far_return,
     RET_FETCH_EXPECT(cpu->ar[24], 0x247, "RET leaves flags unchanged");
     RET_FETCH_EXPECT(cpu->nfaults, !!fault, "one intended RET fault only");
 #undef RET_FETCH_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Real IN/OUT instructions must retain the high AR.KR0 aperture bits and
@@ -5436,10 +5436,10 @@ static void check_ia32_wide_io(bool fast, unsigned size, bool crossing) {
                                       (port & 0xfff);
     const uint64_t old_eax = UINT64_C(0x1234567876543210);
     const uint64_t mask = size == 4 ? UINT32_MAX : UINT16_MAX;
-    MercedBus bus = {.ud = &f, .read = ia32_fetch_io_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_fetch_io_read,
                      .fetch = ia32_fetch_io_fetch, .write = ia32_fetch_io_write,
                      .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -5451,13 +5451,13 @@ static void check_ia32_wide_io(bool fast, unsigned size, bool crossing) {
     cpu->cr[72] = UINT64_C(1) << 16;
 #define IO_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, size, crossing, 0, 0)
-    IO_EXPECT(handoff_step(cpu, fast), MERCED_OK, "wide IN status");
+    IO_EXPECT(handoff_step(cpu, fast), IA64_OK, "wide IN status");
     IO_EXPECT(f.io_reads, 1, "one wide I/O read transaction");
     IO_EXPECT(f.io_address, expected_address, "IN preserves high aperture address bits");
     IO_EXPECT(f.io_size, size, "IN preserves bus transaction width");
     IO_EXPECT(cpu->gr_static[8], (old_eax & ~mask) | (UINT32_C(0x89abcdef) & mask),
                  "IN commits the correct accumulator width");
-    IO_EXPECT(handoff_step(cpu, fast), MERCED_OK, "wide OUT status");
+    IO_EXPECT(handoff_step(cpu, fast), IA64_OK, "wide OUT status");
     IO_EXPECT(f.io_writes, 1, "one wide I/O write transaction");
     IO_EXPECT(f.io_address, expected_address, "OUT preserves high aperture address bits");
     IO_EXPECT(f.io_size, size, "OUT preserves bus transaction width");
@@ -5466,7 +5466,7 @@ static void check_ia32_wide_io(bool fast, unsigned size, bool crossing) {
     IO_EXPECT(cpu->ar[24], 0x247, "I/O preserves flags");
     IO_EXPECT(cpu->nfaults, 0, "I/O does not introduce address truncation faults");
 #undef IO_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Independent FWAIT state/priority matrix. Insert before production main. */
@@ -5510,9 +5510,9 @@ static void check_ia32_fwait_priority(bool fast, unsigned sample) {
     if (locked) f.memory[0x1001] = 0x9b;
     const uint64_t nop = UINT64_C(0x08000000);
     if (vector) rse_test_bundle(&f, vector, 0x11, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
                      .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5529,7 +5529,7 @@ static void check_ia32_fwait_priority(bool fast, unsigned sample) {
     cpu->cr[24] = UINT64_C(0x8877665544332211);
 #define WAIT_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, sample, 0, 0, 0)
-    WAIT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "FWAIT status");
+    WAIT_EXPECT(handoff_step(cpu, fast), IA64_OK, "FWAIT status");
     WAIT_EXPECT(cpu->ip, vector ? vector : 0x1001, "FWAIT native vector or one-byte completion");
     WAIT_EXPECT(cpu->ar[21], fcr, "FWAIT preserves FCR and SSE controls");
     WAIT_EXPECT(cpu->ar[28], fsr, "FWAIT preserves FSR and pending exception information");
@@ -5552,14 +5552,14 @@ static void check_ia32_fwait_priority(bool fast, unsigned sample) {
         cpu->ar[28] &= ~UINT64_C(0x80ff);
         if (locked) f.memory[0x1000] = 0x66; /* replace LOCK with harmless prefix */
         for (unsigned slot = 0; slot < 3; slot++)
-            WAIT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native FP handler RFI");
+            WAIT_EXPECT(handoff_step(cpu, fast), IA64_OK, "native FP handler RFI");
         WAIT_EXPECT(cpu->ip, 0x1000, "RFI retries the waiting instruction");
-        WAIT_EXPECT(handoff_step(cpu, fast), MERCED_OK, "FWAIT completes after repair");
+        WAIT_EXPECT(handoff_step(cpu, fast), IA64_OK, "FWAIT completes after repair");
         WAIT_EXPECT(cpu->ip, 0x1001 + locked, "repaired FWAIT advances exactly once");
         WAIT_EXPECT(cpu->nfaults, 1, "retry does not duplicate FP fault");
     }
 #undef WAIT_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_actual_control87_sequence(bool fast) {
@@ -5570,9 +5570,9 @@ static void check_actual_control87_sequence(bool fast) {
     rse_test_write(&f, 0x4ffc, 0xfeedbeef, 4);
     rse_test_write(&f, 0x500c, 0x037f, 2);
     rse_test_write(&f, 0x5ffc, 0xdeadbeef, 4); /* distinct DS address */
-    MercedBus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
                      .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5590,14 +5590,14 @@ static void check_actual_control87_sequence(bool fast) {
     cpu->cr[72] = UINT64_C(1) << 16;
 #define CONTROL87_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, 0, 0, 0, 0)
-    CONTROL87_EXPECT(handoff_step(cpu, fast), MERCED_OK, "MSVCRT FWAIT executes");
+    CONTROL87_EXPECT(handoff_step(cpu, fast), IA64_OK, "MSVCRT FWAIT executes");
     CONTROL87_EXPECT(cpu->ip, 0x1001, "FWAIT advances one byte");
-    CONTROL87_EXPECT(handoff_step(cpu, fast), MERCED_OK, "MSVCRT FNSTCW [EBP-4] executes");
+    CONTROL87_EXPECT(handoff_step(cpu, fast), IA64_OK, "MSVCRT FNSTCW [EBP-4] executes");
     CONTROL87_EXPECT(rse_test_read(&f, 0x4ffc, 4), UINT32_C(0xfeed027f),
                         "FNSTCW stores exactly FCW to SS:EBP-4");
     CONTROL87_EXPECT(rse_test_read(&f, 0x5ffc, 4), UINT32_C(0xdeadbeef),
                         "FNSTCW does not use DS for EBP base");
-    CONTROL87_EXPECT(handoff_step(cpu, fast), MERCED_OK, "MSVCRT FLDCW [EBP+12] executes");
+    CONTROL87_EXPECT(handoff_step(cpu, fast), IA64_OK, "MSVCRT FLDCW [EBP+12] executes");
     CONTROL87_EXPECT(cpu->ip, 0x1007, "three literal instructions consume seven bytes");
     CONTROL87_EXPECT(cpu->ar[21], UINT64_C(0x00001f800000037f),
                         "FLDCW changes precision while preserving SSE controls");
@@ -5607,7 +5607,7 @@ static void check_actual_control87_sequence(bool fast) {
     CONTROL87_EXPECT(cpu->ar[24], 0x247, "control sequence preserves EFLAGS");
     CONTROL87_EXPECT(cpu->nfaults, 0, "actual quiet state does not fault");
 #undef CONTROL87_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Independent bit-at-a-time oracle for SHLD/SHRD; undefined flags/results
@@ -5707,9 +5707,9 @@ static void check_ia32_shiftd(bool fast, unsigned size, unsigned opcode,
     }
     unsigned vector = scenario == 3 ? 0xd000 : 0xd300;
     rse_test_bundle(&f.ram, vector, 0x11, 0x08000000, 0x08000000, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = ia32_cmpxchg_read,
+    Ia64Bus bus = {.ud = &f, .read = ia32_cmpxchg_read,
                      .write = ia32_cmpxchg_write, .ram_size = sizeof(f.ram.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 17) |
@@ -5722,7 +5722,7 @@ static void check_ia32_shiftd(bool fast, unsigned size, unsigned opcode,
     cpu->rr[0] = (1 << 8) | (12 << 2);
     for (unsigned i = 0; i < 2; i++) {
         uint64_t va = 0x4000 + 0x1000 * i, pa = 0x5000 + 0x2000 * i;
-        cpu->dtr[i] = (MercedTlbEntry) {
+        cpu->dtr[i] = (Ia64TlbEntry) {
             .va_start = va, .va_end = va + 0xfff, .pfn_base = pa,
             .rid = 1, .ps = 12, .valid = 1, .itir = (1 << 8) | (12 << 2),
             .pte = pa | 0x461,
@@ -5740,7 +5740,7 @@ static void check_ia32_shiftd(bool fast, unsigned size, unsigned opcode,
                 what, a_, e_); failures++; \
     } \
 } while (0)
-    SHIFTD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "instruction status");
+    SHIFTD_EXPECT(handoff_step(cpu, fast), IA64_OK, "instruction status");
     if (locked || fault) {
         SHIFTD_EXPECT(cpu->ip, locked ? 0xea00 : vector, "fault vector");
         SHIFTD_EXPECT(cpu->cr[19], 0x1000, "restart prefix address");
@@ -5756,11 +5756,11 @@ static void check_ia32_shiftd(bool fast, unsigned size, unsigned opcode,
             SHIFTD_EXPECT(cpu->cr[20], crossing ? 0x5000 : address, "faulting byte");
             SHIFTD_EXPECT(cpu->cr[17] & (UINT64_C(3) << 33), UINT64_C(3) << 33, "RMW metadata");
             cpu->dtr[scenario != 2].pte |= 0x461;
-            merced_flush_translation_cache(cpu);
+            ia64_flush_translation_cache(cpu);
             for (unsigned slot = 0; slot < 3; slot++)
-                SHIFTD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "native RFI");
+                SHIFTD_EXPECT(handoff_step(cpu, fast), IA64_OK, "native RFI");
             SHIFTD_EXPECT(cpu->ip, 0x1000, "RFI resumes original instruction");
-            SHIFTD_EXPECT(handoff_step(cpu, fast), MERCED_OK, "repaired operand succeeds");
+            SHIFTD_EXPECT(handoff_step(cpu, fast), IA64_OK, "repaired operand succeeds");
         }
     }
     if (!locked) {
@@ -5784,7 +5784,7 @@ static void check_ia32_shiftd(bool fast, unsigned size, unsigned opcode,
     SHIFTD_EXPECT(rse_test_read(&f.ram, 0x6000, 8), UINT64_C(0xa5a5a5a5a5a5a5a5), "physical gap guard");
     if (crossing) SHIFTD_EXPECT(rse_test_read(&f.ram, 0x7000 + size - 1, 1), 0xa5, "operand end guard");
 #undef SHIFTD_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_actual_comctl_dpi_sequence(bool fast, unsigned initial_top,
@@ -5816,9 +5816,9 @@ static void check_actual_comctl_dpi_sequence(bool fast, unsigned initial_top,
     rse_test_write(&f, 0x2020, UINT64_C(0xa5c35a3ca5c35a3c), 8);
     rse_test_write(&f, 0x4f90, (uint32_t)dpi_x, 4);
     rse_test_write(&f, 0x3f90, UINT32_C(0x7fffffff), 4); /* wrong DS local */
-    MercedBus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
                      .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5836,14 +5836,14 @@ static void check_actual_comctl_dpi_sequence(bool fast, unsigned initial_top,
 #define DPI_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, initial_top, (unsigned)dpi_x, (unsigned)dpi_y, 0)
     for (unsigned i = 0; i < 3; i++)
-        DPI_EXPECT(handoff_step(cpu, fast), MERCED_OK, "COMCTL32 X FILD/FMUL/FSTP executes");
+        DPI_EXPECT(handoff_step(cpu, fast), IA64_OK, "COMCTL32 X FILD/FMUL/FSTP executes");
     DPI_EXPECT(cpu->ip, 0x100f, "first DPI sequence instruction lengths");
     DPI_EXPECT(rse_test_read(&f, 0x2010, 8), expected_x, "DPI X scale binary64 result");
     DPI_EXPECT((cpu->ar[28] >> 11) & 7, initial_top, "first FSTP balances stack");
     DPI_EXPECT((cpu->ar[28] >> 16) & 0xffff, 0xffff, "first FSTP empties stack");
     rse_test_write(&f, 0x4f90, (uint32_t)dpi_y, 4);
     for (unsigned i = 0; i < 6; i++)
-        DPI_EXPECT(handoff_step(cpu, fast), MERCED_OK, "COMCTL32 Y/compare sequence executes");
+        DPI_EXPECT(handoff_step(cpu, fast), IA64_OK, "COMCTL32 Y/compare sequence executes");
     DPI_EXPECT(cpu->ip, 0x102c, "second DPI sequence instruction lengths");
     DPI_EXPECT(rse_test_read(&f, 0x2018, 8), expected_y, "DPI Y scale binary64 result");
     DPI_EXPECT((cpu->ar[28] >> 11) & 7, (initial_top + 7) & 7,
@@ -5854,13 +5854,13 @@ static void check_actual_comctl_dpi_sequence(bool fast, unsigned initial_top,
                "FNSTSW AX preserves upper accumulator");
     if (dpi_x <= 96) {
         for (unsigned i = 0; i < 2; i++)
-            DPI_EXPECT(handoff_step(cpu, fast), MERCED_OK, "COMCTL32 Y FCOMP/FNSTSW executes");
+            DPI_EXPECT(handoff_step(cpu, fast), IA64_OK, "COMCTL32 Y FCOMP/FNSTSW executes");
         uint32_t y_cc = dpi_y < 96 ? 0x100 : dpi_y == 96 ? 0x4000 : 0;
         DPI_EXPECT(cpu->gr_static[8] & 0x4500, y_cc, "FNSTSW exposes Y comparison");
     } else {
         /* The real TEST/Jcc skips the second FCOMP when X already exceeds1. */
         cpu->ip = 0x1034;
-        DPI_EXPECT(handoff_step(cpu, fast), MERCED_OK, "COMCTL32 FSTP ST0 cleanup executes");
+        DPI_EXPECT(handoff_step(cpu, fast), IA64_OK, "COMCTL32 FSTP ST0 cleanup executes");
     }
     DPI_EXPECT((cpu->ar[28] >> 11) & 7, initial_top, "DPI sequence leaves balanced TOP");
     DPI_EXPECT((cpu->ar[28] >> 16) & 0xffff, 0xffff, "DPI sequence leaves all tags empty");
@@ -5871,7 +5871,7 @@ static void check_actual_comctl_dpi_sequence(bool fast, unsigned initial_top,
     DPI_EXPECT(rse_test_read(&f, 0x2020, 8), UINT64_C(0xa5c35a3ca5c35a3c), "DPI output guard unchanged");
     DPI_EXPECT(cpu->nfaults, 0, "ordinary DPI calculation has no native faults");
 #undef DPI_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_fp_dirty_exit(bool fast, unsigned kind, bool dfl,
@@ -5894,9 +5894,9 @@ static void check_ia32_fp_dirty_exit(bool fast, unsigned kind, bool dfl,
     const uint64_t nop = UINT64_C(0x08000000);
     unsigned vector = kind == 2 ? 0xea00 : 0xb000;
     rse_test_bundle(&f, vector, 17, nop, nop, UINT64_C(8) << 27);
-    MercedBus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
                      .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) |
@@ -5913,24 +5913,24 @@ static void check_ia32_fp_dirty_exit(bool fast, unsigned kind, bool dfl,
 #define DIRTY_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, kind, dfl, mfl, mfh)
     if (!dfl) {
-        DIRTY_EXPECT(handoff_step(cpu, fast), MERCED_OK, "FP value created before native exit");
+        DIRTY_EXPECT(handoff_step(cpu, fast), IA64_OK, "FP value created before native exit");
         DIRTY_EXPECT(cpu->fr[15].sig, UINT64_C(0xc000000000000000), "FILD exact significand");
         DIRTY_EXPECT(cpu->fr[15].exp, 0x10000, "FILD exact exponent");
     }
     if (kind == 3) {
         cpu->psr |= UINT64_C(1) << 14;
-        merced_raise_external(cpu, 0x30);
+        ia64_raise_external(cpu, 0x30);
     }
-    DIRTY_EXPECT(handoff_step(cpu, fast), MERCED_OK, "IA32 native transition");
+    DIRTY_EXPECT(handoff_step(cpu, fast), IA64_OK, "IA32 native transition");
     DIRTY_EXPECT(cpu->ip, kind < 2 ? 0x2000 : vector, "transition destination");
     DIRTY_EXPECT((cpu->psr >> 4) & 1, mfl || !dfl, "native handler has sticky low FP dirty bit");
     DIRTY_EXPECT((cpu->psr >> 5) & 1, mfh, "high FP dirty bit unchanged");
     if (kind >= 2) {
         DIRTY_EXPECT((cpu->cr[16] >> 4) & 1, mfl || !dfl, "saved process retains low FP dirty bit");
         DIRTY_EXPECT((cpu->cr[16] >> 5) & 1, mfh, "saved high FP dirty bit unchanged");
-        merced_ack_external(cpu, 0x30);
+        ia64_ack_external(cpu, 0x30);
         for (unsigned slot = 0; slot < 3; slot++)
-            DIRTY_EXPECT(handoff_step(cpu, fast), MERCED_OK, "dirty FP context native RFI");
+            DIRTY_EXPECT(handoff_step(cpu, fast), IA64_OK, "dirty FP context native RFI");
         DIRTY_EXPECT(cpu->ip, entry, "RFI restores interrupted IA32 instruction");
         DIRTY_EXPECT((cpu->psr >> 4) & 1, mfl || !dfl, "RFI retains dirty indication");
         DIRTY_EXPECT((cpu->psr >> 18) & 1, dfl, "RFI restores disabled state");
@@ -5940,7 +5940,7 @@ static void check_ia32_fp_dirty_exit(bool fast, unsigned kind, bool dfl,
         DIRTY_EXPECT(cpu->ar[28], UINT64_C(0xbfff3800), "TOP and physical empty tag survive transition");
     }
 #undef DIRTY_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Private numeric edge fixtures: expected encodings are literal binary80/
@@ -5954,8 +5954,8 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     uint16_t cw = 0x037f;
     uint8_t op = 0xdd, mr = 0;
     uint64_t memory = 1, wanted_memory = 1;
-    MercedFpReg initial = {UINT64_C(0xc000000000000000),0x10000,0,0};
-    MercedFpReg wanted = initial;
+    Ia64FpReg initial = {UINT64_C(0xc000000000000000),0x10000,0,0};
+    Ia64FpReg wanted = initial;
     bool push = false, pop = false, changed = false, pending = false;
     bool compare = false, store = false, no_wait = false, check_value = true;
     bool masked = !(sample & 1);
@@ -5967,11 +5967,11 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
         pending = !masked;
         if (sample < 2) {
             push = changed = true; /* FLD commits even an unmasked DE */
-            wanted = (MercedFpReg){UINT64_C(0x8000000000000000),0xfbcd,0,0};
+            wanted = (Ia64FpReg){UINT64_C(0x8000000000000000),0xfbcd,0,0};
         } else if (sample < 4) {
             op = 0xdc; mr = 0x08;
             changed = masked;
-            wanted = masked ? (MercedFpReg){UINT64_C(0xc000000000000000),0xfbce,0,0} : initial;
+            wanted = masked ? (Ia64FpReg){UINT64_C(0xc000000000000000),0xfbce,0,0} : initial;
         } else {
             op = 0xdc; mr = 0x18; compare = true;
             pop = masked; conditions = masked ? 0 : conditions;
@@ -5984,12 +5984,12 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
             op = 0xdb; mr = 0; memory = wanted_memory = 3;
             old_fsr &= ~(UINT64_C(1) << 28); /* full target for FILD push */
             c1 = 0x200; push = changed = masked;
-            wanted = (MercedFpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0};
+            wanted = (Ia64FpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0};
         } else {
             old_fsr |= UINT64_C(1) << 30; /* empty ST0 */
             if (sample < 10) {
                 op = 0xdc; mr = 0x08; changed = masked;
-                wanted = (MercedFpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0};
+                wanted = (Ia64FpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0};
             } else if (sample < 12) {
                 op = 0xdc; mr = 0x18; compare = true;
                 pop = masked; conditions = masked ? 0x4500 : conditions;
@@ -6008,17 +6008,17 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
         exceptions = sample == 18 ? 0 : 1;
         pending = sample == 17;
         push = changed = !pending;
-        wanted = (MercedFpReg){UINT64_C(0xc00000000091a000),0x1ffff,0,0};
+        wanted = (Ia64FpReg){UINT64_C(0xc00000000091a000),0x1ffff,0,0};
     } else if (sample < 23) {
         masked = sample == 19 || sample == 21;
         if (!masked) cw &= ~1u;
         exceptions = 1; pending = !masked;
         op = 0xdc;
         if (sample < 21) {
-            mr = 0x08; initial = (MercedFpReg){0,0,0,0};
+            mr = 0x08; initial = (Ia64FpReg){0,0,0,0};
             memory = wanted_memory = UINT64_C(0x7ff0000000000000);
             changed = masked;
-            wanted = masked ? (MercedFpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0} : initial;
+            wanted = masked ? (Ia64FpReg){UINT64_C(0xc000000000000000),0x1ffff,1,0} : initial;
         } else {
             mr = 0x18; compare = true; pop = masked;
             memory = wanted_memory = UINT64_C(0x7ff8000000001234);
@@ -6030,7 +6030,7 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
         cw = 0x037f | (rc << 10);
         if (!masked) cw &= ~0x20u;
         op = 0xdd; mr = 0x18; store = true; pop = true;
-        initial = (MercedFpReg){UINT64_C(0x8000000000000001),0xffff,sign,0};
+        initial = (Ia64FpReg){UINT64_C(0x8000000000000001),0xffff,sign,0};
         wanted = initial;
         memory = UINT64_C(0xdeadbeefdeadbeef);
         bool increment = rc == (sign ? 1 : 2);
@@ -6043,13 +6043,13 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
         memory = UINT64_C(0xdeadbeefdeadbeef);
         if (sample < 41) {
             if (!masked) cw &= ~8u;
-            initial = (MercedFpReg){UINT64_C(0x8000000000000000),0x103ff,0,0};
+            initial = (Ia64FpReg){UINT64_C(0x8000000000000000),0x103ff,0,0};
             wanted_memory = masked ? UINT64_C(0x7ff0000000000000) : memory;
             exceptions = masked ? 0x28 : 8;
             c1 = masked ? 0x200 : 0;
         } else {
             if (!masked) cw &= ~0x10u;
-            initial = (MercedFpReg){sample < 43 ? UINT64_C(0x8000000000000000) : UINT64_C(0xc000000000000000),
+            initial = (Ia64FpReg){sample < 43 ? UINT64_C(0x8000000000000000) : UINT64_C(0xc000000000000000),
                                     sample < 43 ? 0xfbcd : 0xfbcc,0,0};
             wanted_memory = masked ? 1 : memory;
             exceptions = masked ? (sample < 43 ? 0 : 0x30) : 0x10;
@@ -6066,16 +6066,16 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
         op = 0xdc; mr = 0x08;
         memory = wanted_memory = UINT64_C(0x7ff8000000001234);
         changed = true;
-        wanted = (MercedFpReg){UINT64_C(0xc00000000091a000),0x1ffff,0,0};
+        wanted = (Ia64FpReg){UINT64_C(0xc00000000091a000),0x1ffff,0,0};
     } else if (sample == 47) {
         memory = wanted_memory = UINT64_C(0xfff0000000000000);
         push = changed = true;
-        wanted = (MercedFpReg){UINT64_C(0x8000000000000000),0x1ffff,1,0};
+        wanted = (Ia64FpReg){UINT64_C(0x8000000000000000),0x1ffff,1,0};
     } else {
         op = 0xdc; mr = 0x08;
-        initial = (MercedFpReg){0,0,1,0};
+        initial = (Ia64FpReg){0,0,1,0};
         memory = wanted_memory = UINT64_C(0xc000000000000000); /* -2 */
-        changed = true; wanted = (MercedFpReg){0,0,0,0};
+        changed = true; wanted = (Ia64FpReg){0,0,0,0};
     }
     wanted_fsr = (old_fsr & ~UINT64_C(0x82ff)) | exceptions | c1;
     if (pending) wanted_fsr |= 0x8080;
@@ -6095,8 +6095,8 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     rse_test_write(&f.ram,0x4ff8,UINT64_C(0xa5a5a5a5a5a5a5a5),8);
     rse_test_write(&f.ram,0x5008,UINT64_C(0xa5a5a5a5a5a5a5a5),8);
     rse_test_bundle(&f.ram,0xe900,0x11,0x08000000,0x08000000,UINT64_C(8)<<27);
-    MercedBus bus = {.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
-    Merced *cpu=merced_create(&bus);
+    Ia64Bus bus = {.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
+    Ia64Cpu *cpu=ia64_create(&bus);
     if(!cpu){failures++;return;}
     cpu->ip=0x1000;
     cpu->psr=(UINT64_C(1)<<13)|(UINT64_C(1)<<17)|(UINT64_C(1)<<19)|
@@ -6106,7 +6106,7 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     cpu->gr_static[17]=0x33; cpu->gr_static[16]=0x2b;
     cpu->gr_static[8]=UINT64_C(0x1234567800003000);
     cpu->fr[15]=initial;
-    cpu->fr[14]=(MercedFpReg){UINT64_C(0x8000000000000000),0x10002,0,0};
+    cpu->fr[14]=(Ia64FpReg){UINT64_C(0x8000000000000000),0x10002,0,0};
     cpu->ar[21]=(UINT64_C(0x1f80)<<32)|cw;
     cpu->ar[28]=old_fsr;
     const uint64_t old_fir=UINT64_C(0x1234005500000600),old_fdr=UINT64_C(0x004400003333);
@@ -6114,11 +6114,11 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     cpu->ar[24]=UINT64_C(0x7654321000000247);
     cpu->cr[2]=0x8000;cpu->cr[72]=UINT64_C(1)<<16;
     cpu->rr[0]=(1<<8)|(12<<2);
-    cpu->dtr[0]=(MercedTlbEntry){.va_start=0x4000,.va_end=0x4fff,.pfn_base=0x5000,
+    cpu->dtr[0]=(Ia64TlbEntry){.va_start=0x4000,.va_end=0x4fff,.pfn_base=0x5000,
         .rid=1,.ps=12,.valid=1,.itir=(1<<8)|(12<<2),.pte=0x5461};
 #define X87_EDGE(actual,expected,what) \
     rse_test_expect((actual),(expected),(what),fast,sample,false,false,false)
-    X87_EDGE(handoff_step(cpu,fast),MERCED_OK,"x87 numeric edge completes");
+    X87_EDGE(handoff_step(cpu,fast),IA64_OK,"x87 numeric edge completes");
     X87_EDGE(cpu->ip,0x1002,"new numeric exception is delayed");
     uint64_t fsr_mask=UINT64_MAX;
     if(!compare && !no_wait) fsr_mask &= ~UINT64_C(0x4500); /* undefined C0/C2/C3 */
@@ -6126,8 +6126,8 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     X87_EDGE(cpu->ar[21],(UINT64_C(0x1f80)<<32)|cw,"preserve FCR and MXCSR");
     X87_EDGE(cpu->ar[24],UINT64_C(0x7654321000000247),"numeric preserves integer flags");
     if (check_value && (changed || !pop)) {
-        MercedFpReg actual=cpu->fr[8 + target];
-        MercedFpReg expected=changed?wanted:initial;
+        Ia64FpReg actual=cpu->fr[8 + target];
+        Ia64FpReg expected=changed?wanted:initial;
         X87_EDGE(actual.sig,expected.sig,"binary80 significand");
         X87_EDGE(actual.exp,expected.exp,"binary80 exponent");
         X87_EDGE(actual.sign,expected.sign,"binary80 sign");
@@ -6140,24 +6140,24 @@ static void check_ia32_x87_numeric_edge(bool fast, unsigned sample) {
     uint64_t fdr=(mr>=0xc0)?old_fdr:(UINT64_C(0x2b)<<32)|0x3000;
     X87_EDGE(cpu->ar[29],fir,"numeric FIR opcode/selector/offset");
     if(mr<0xc0 || no_wait) X87_EDGE(cpu->ar[30],fdr,"numeric FDR selector/effective offset");
-    X87_EDGE(handoff_step(cpu,fast),MERCED_OK,"FNSTSW executes with pending exception");
+    X87_EDGE(handoff_step(cpu,fast),IA64_OK,"FNSTSW executes with pending exception");
     X87_EDGE(cpu->gr_static[8]&0xffff,wanted_fsr&0xffff,"FNSTSW exposes pending status");
     X87_EDGE(cpu->gr_static[8]&~UINT64_C(0xffff),UINT64_C(0x1234567800000000),"FNSTSW preserves high EAX");
     X87_EDGE(cpu->ar[29],fir,"FNSTSW preserves FIR");
-    X87_EDGE(handoff_step(cpu,fast),MERCED_OK,"waiting instruction status");
+    X87_EDGE(handoff_step(cpu,fast),IA64_OK,"waiting instruction status");
     if(pending) {
         X87_EDGE(cpu->ip,0xe900,"new exception delivered at following FWAIT");
         X87_EDGE(cpu->cr[19],0x1004,"delayed fault IIP");
         X87_EDGE(cpu->cr[17],UINT64_C(16)<<16,"delayed #MF vector");
         X87_EDGE(cpu->ar[29],fir,"delayed fault preserves originating FIR");
         cpu->ar[28]&=~UINT64_C(0x80ff);
-        for(unsigned i=0;i<3;i++) X87_EDGE(handoff_step(cpu,fast),MERCED_OK,"numeric recovery RFI");
+        for(unsigned i=0;i<3;i++) X87_EDGE(handoff_step(cpu,fast),IA64_OK,"numeric recovery RFI");
         X87_EDGE(cpu->ip,0x1004,"numeric recovery replays FWAIT");
-        X87_EDGE(handoff_step(cpu,fast),MERCED_OK,"cleared pending condition retries");
+        X87_EDGE(handoff_step(cpu,fast),IA64_OK,"cleared pending condition retries");
     }
     X87_EDGE(cpu->ip,0x1005,"numeric edge sequence finished");
 #undef X87_EDGE
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 static void check_ia32_bswap(bool fast, bool code32, bool prefix, bool locked,
@@ -6168,9 +6168,9 @@ static void check_ia32_bswap(bool fast, bool code32, bool prefix, bool locked,
     if (prefix) f.memory[0x1000 + len++] = 0x66;
     f.memory[0x1000 + len++] = 0x0f;
     f.memory[0x1000 + len++] = 0xc8 + reg;
-    MercedBus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
+    Ia64Bus bus = {.ud = &f, .read = rse_test_read, .write = rse_test_write,
                      .ram_size = sizeof(f.memory)};
-    Merced *cpu = merced_create(&bus);
+    Ia64Cpu *cpu = ia64_create(&bus);
     if (!cpu) { failures++; return; }
     cpu->ip = 0x1000;
     cpu->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 34) | (UINT64_C(1) << 44);
@@ -6182,7 +6182,7 @@ static void check_ia32_bswap(bool fast, bool code32, bool prefix, bool locked,
         cpu->gr_static[8 + r] = UINT64_C(0xfeedface80010203) + ((uint64_t)r << 8);
 #define BSWAP_EXPECT(actual, expected, what) \
     rse_test_expect((actual), (expected), (what), fast, reg, code32, prefix, locked)
-    BSWAP_EXPECT(handoff_step(cpu, fast), MERCED_OK, "BSWAP status");
+    BSWAP_EXPECT(handoff_step(cpu, fast), IA64_OK, "BSWAP status");
     BSWAP_EXPECT(cpu->ip, locked ? 0xea00 : 0x1000 + len, "BSWAP advances or intercepts LOCK");
     for (unsigned r = 0; r < 8; r++) {
         uint64_t before = UINT64_C(0xfeedface80010203) + ((uint64_t)r << 8);
@@ -6203,7 +6203,7 @@ static void check_ia32_bswap(bool fast, bool code32, bool prefix, bool locked,
                      "BSWAP prefix and size intercept metadata");
     }
 #undef BSWAP_EXPECT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Each numeric memory operand crosses a virtual page boundary whose PAs are
@@ -6222,8 +6222,8 @@ static void check_ia32_x87_numeric_fault(bool fast, unsigned kind) {
     rse_test_write(&f.ram,0x5ffe,0xa5,1);
     for(unsigned i=0;i<size;i++)rse_test_write(&f.ram,i?0x6fff+i:0x5fff,operand>>(8*i),1);
     rse_test_bundle(&f.ram,vector,0x11,0x08000000,0x08000000,UINT64_C(8)<<27);
-    MercedBus bus={.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
-    Merced *cpu=merced_create(&bus);if(!cpu){failures++;return;}
+    Ia64Bus bus={.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
+    Ia64Cpu *cpu=ia64_create(&bus);if(!cpu){failures++;return;}
     cpu->ip=0x1000;
     cpu->psr=(UINT64_C(1)<<13)|(UINT64_C(1)<<17)|(UINT64_C(1)<<34)|(UINT64_C(1)<<44);
     cpu->gr_static[25]=UINT64_C(1)<<62;cpu->gr_static[15]=0x4fff;
@@ -6232,18 +6232,18 @@ static void check_ia32_x87_numeric_fault(bool fast, unsigned kind) {
     const uint64_t fir=UINT64_C(0x1234005500000600),fdr=UINT64_C(0x004400003333);
     cpu->ar[21]=fcr;cpu->ar[28]=fsr;cpu->ar[29]=fir;cpu->ar[30]=fdr;
     cpu->ar[24]=0x247;
-    MercedFpReg original={overflow?UINT64_C(0x8000000000000000):UINT64_C(0xc000000000000000),
+    Ia64FpReg original={overflow?UINT64_C(0x8000000000000000):UINT64_C(0xc000000000000000),
                            overflow?0x103ff:0x10000,0,0};
     cpu->fr[15]=original;
     cpu->cr[2]=0x8000;cpu->cr[72]=UINT64_C(1)<<16;cpu->rr[0]=(1<<8)|(12<<2);
     for(unsigned i=0;i<2;i++) {
         uint64_t va=0x4000+0x1000*i,pa=0x5000+0x2000*i;
-        cpu->dtr[i]=(MercedTlbEntry){.va_start=va,.va_end=va+0xfff,.pfn_base=pa,
+        cpu->dtr[i]=(Ia64TlbEntry){.va_start=va,.va_end=va+0xfff,.pfn_base=pa,
             .rid=1,.ps=12,.valid=1,.itir=(1<<8)|(12<<2),.pte=pa|0x461};
     }
     cpu->dtr[1].pte&=~(store?UINT64_C(0x600):UINT64_C(1));
 #define X87_FAULT(a,e,w) rse_test_expect((a),(e),(w),fast,kind,false,false,true)
-    X87_FAULT(handoff_step(cpu,fast),MERCED_OK,"numeric operand fault status");
+    X87_FAULT(handoff_step(cpu,fast),IA64_OK,"numeric operand fault status");
     X87_FAULT(cpu->ip,vector,"numeric operand fault vector");
     X87_FAULT(cpu->cr[19],0x1000,"numeric fault original instruction");
     X87_FAULT(cpu->cr[20],0x5000,"numeric second-page byte");
@@ -6255,10 +6255,10 @@ static void check_ia32_x87_numeric_fault(bool fast, unsigned kind) {
     X87_FAULT(cpu->ar[30],fdr,"fault preserves previous numeric FDR");
     X87_FAULT(cpu->fr[15].sig,original.sig,"fault preserves numeric value");
     X87_FAULT(cpu->fr[15].exp,original.exp,"fault preserves numeric exponent");
-    cpu->dtr[1].pte|=0x461;merced_flush_translation_cache(cpu);
-    for(unsigned i=0;i<3;i++)X87_FAULT(handoff_step(cpu,fast),MERCED_OK,"numeric operand repair RFI");
+    cpu->dtr[1].pte|=0x461;ia64_flush_translation_cache(cpu);
+    for(unsigned i=0;i<3;i++)X87_FAULT(handoff_step(cpu,fast),IA64_OK,"numeric operand repair RFI");
     X87_FAULT(cpu->ip,0x1000,"numeric operand repair replays once");
-    X87_FAULT(handoff_step(cpu,fast),MERCED_OK,"repaired numeric operand completes");
+    X87_FAULT(handoff_step(cpu,fast),IA64_OK,"repaired numeric operand completes");
     X87_FAULT(cpu->ip,0x1002,"repaired numeric next instruction");
     X87_FAULT(cpu->nfaults,1,"single recoverable numeric fault");
     X87_FAULT((cpu->ar[28]>>11)&7,push?6:pop?0:7,"numeric stack commits once");
@@ -6276,7 +6276,7 @@ static void check_ia32_x87_numeric_fault(bool fast, unsigned kind) {
     X87_FAULT(rse_test_read(&f.ram,0x5ffe,1),0xa5,"numeric preceding guard");
     X87_FAULT(rse_test_read(&f.ram,0x7000+size-1,1),0xa5,"numeric ending guard");
 #undef X87_FAULT
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* A register FSTP transfers binary80 encodings without numeric conversion.
@@ -6285,27 +6285,27 @@ static void check_ia32_x87_numeric_fault(bool fast, unsigned kind) {
 static void check_ia32_x87_register_copy(bool fast, unsigned sample,
                                         bool alias, bool masked) {
     RseFixture f={0};
-    const MercedFpReg values[]={
+    const Ia64FpReg values[]={
         {UINT64_C(0x8000000000001234),0x1ffff,0,0},
         {UINT64_C(0x4000000000000000),0x10000,0,0},
         {0,0xffff,0,0},
     };
     f.memory[0x1000]=0xdd;f.memory[0x1001]=alias?0xd8:0xd9;
     f.memory[0x1002]=0x9b;
-    MercedBus bus={.ud=&f,.read=rse_test_read,.write=rse_test_write,.ram_size=sizeof(f.memory)};
-    Merced *cpu=merced_create(&bus);if(!cpu){failures++;return;}
+    Ia64Bus bus={.ud=&f,.read=rse_test_read,.write=rse_test_write,.ram_size=sizeof(f.memory)};
+    Ia64Cpu *cpu=ia64_create(&bus);if(!cpu){failures++;return;}
     cpu->ip=0x1000;
     cpu->psr=(UINT64_C(1)<<13)|(UINT64_C(1)<<19)|(UINT64_C(1)<<34)|(UINT64_C(1)<<44);
     cpu->gr_static[25]=UINT64_C(1)<<62;
     cpu->fr[14]=values[sample];
-    cpu->fr[15]=(MercedFpReg){UINT64_C(0x8000000000000000),0xffff,0,0};
+    cpu->fr[15]=(Ia64FpReg){UINT64_C(0x8000000000000000),0xffff,0,0};
     cpu->ar[21]=(UINT64_C(0x1f80)<<32)|(masked?0x37f:0x37e);
     uint64_t tags=UINT64_C(0x55550000)&~(UINT64_C(1)<<28)&~(UINT64_C(1)<<30);
     cpu->ar[28]=tags|0x3200; /* TOP6, C1 initially set */
     cpu->ar[24]=UINT64_C(0x3456789000000247);
     cpu->cr[2]=0x8000;cpu->cr[72]=UINT64_C(1)<<16;
 #define X87_COPY(a,e,w) rse_test_expect((a),(e),(w),fast,sample,alias,masked,false)
-    X87_COPY(handoff_step(cpu,fast),MERCED_OK,"raw FSTP status");
+    X87_COPY(handoff_step(cpu,fast),IA64_OK,"raw FSTP status");
     X87_COPY(cpu->ip,0x1002,"raw FSTP completes");
     X87_COPY(cpu->ar[28]&~UINT64_C(0x4500),(tags|(UINT64_C(1)<<28)|0x3800),"raw FSTP tags/TOP/status");
     if(!alias) {
@@ -6318,11 +6318,11 @@ static void check_ia32_x87_register_copy(bool fast, unsigned sample,
         X87_COPY(cpu->fr[15].exp,0xffff,"FSTP ST0 preserves other exponent");
     }
     X87_COPY(cpu->ar[24],UINT64_C(0x3456789000000247),"raw FSTP preserves integer flags");
-    X87_COPY(handoff_step(cpu,fast),MERCED_OK,"raw FSTP has no pending #MF");
+    X87_COPY(handoff_step(cpu,fast),IA64_OK,"raw FSTP has no pending #MF");
     X87_COPY(cpu->ip,0x1003,"raw FSTP followed by FWAIT succeeds");
     X87_COPY(cpu->nfaults,0,"raw FSTP no exception even for SNaN");
 #undef X87_COPY
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 /* Architectural assertions cover index/ZF and untouched state. Additional
@@ -6361,8 +6361,8 @@ static void check_ia32_bit_scan(bool fast, unsigned size, bool reverse,
         rse_test_write(&f.ram,pa,value>>(8*i),1);
     }
     rse_test_bundle(&f.ram,0xd000,0x11,0x08000000,0x08000000,UINT64_C(8)<<27);
-    MercedBus bus={.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
-    Merced *cpu=merced_create(&bus);if(!cpu){failures++;return;}
+    Ia64Bus bus={.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,.ram_size=sizeof(f.ram.memory)};
+    Ia64Cpu *cpu=ia64_create(&bus);if(!cpu){failures++;return;}
     cpu->ip=0x1000;
     cpu->psr=(UINT64_C(1)<<13)|(UINT64_C(1)<<17)|(UINT64_C(1)<<34)|(UINT64_C(1)<<44);
     cpu->gr_static[25]=UINT64_C(1)<<62;
@@ -6372,7 +6372,7 @@ static void check_ia32_bit_scan(bool fast, unsigned size, bool reverse,
     cpu->rr[0]=(1<<8)|(12<<2);
     for(unsigned i=0;i<2;i++) {
         uint64_t va=0x4000+0x1000*i,pa=0x5000+0x2000*i;
-        cpu->dtr[i]=(MercedTlbEntry){.va_start=va,.va_end=va+0xfff,.pfn_base=pa,
+        cpu->dtr[i]=(Ia64TlbEntry){.va_start=va,.va_end=va+0xfff,.pfn_base=pa,
             .rid=1,.ps=12,.valid=1,.itir=(1<<8)|(12<<2),.pte=pa|0x61}; /* read-only */
         if((fault&&i)||locked)cpu->dtr[i].pte&=~UINT64_C(1);
     }
@@ -6382,7 +6382,7 @@ static void check_ia32_bit_scan(bool fast, unsigned size, bool reverse,
                 fast?"fast":"slow",size,reverse,sample,form,scenario,w,av,ev);failures++; \
     } \
 } while(0)
-    BIT_SCAN(handoff_step(cpu,fast),MERCED_OK,"bit scan status");
+    BIT_SCAN(handoff_step(cpu,fast),IA64_OK,"bit scan status");
     if(fault||locked) {
         BIT_SCAN(cpu->ip,locked?0xea00:0xd000,"bit scan fault vector");
         BIT_SCAN(cpu->cr[19],0x1000,"bit scan fault original prefix");
@@ -6391,10 +6391,10 @@ static void check_ia32_bit_scan(bool fast, unsigned size, bool reverse,
         BIT_SCAN(f.reads,0,"bit scan validates full operand before read");
         if(fault) {
             BIT_SCAN(cpu->cr[20],0x5000,"bit scan absent second-page byte");
-            cpu->dtr[1].pte|=1;merced_flush_translation_cache(cpu);
-            for(unsigned s=0;s<3;s++)BIT_SCAN(handoff_step(cpu,fast),MERCED_OK,"bit scan RFI");
+            cpu->dtr[1].pte|=1;ia64_flush_translation_cache(cpu);
+            for(unsigned s=0;s<3;s++)BIT_SCAN(handoff_step(cpu,fast),IA64_OK,"bit scan RFI");
             BIT_SCAN(cpu->ip,0x1000,"bit scan resumes original instruction");
-            BIT_SCAN(handoff_step(cpu,fast),MERCED_OK,"bit scan repaired operand");
+            BIT_SCAN(handoff_step(cpu,fast),IA64_OK,"bit scan repaired operand");
         } else {
             BIT_SCAN(cpu->cr[24],0x0f|((reverse?0xbd:0xbc)<<8)|(mods[form]<<16),"LOCK bit scan bytes");
             BIT_SCAN(cpu->cr[17]&0xffff,size==2?0x200c:0x100e,"LOCK bit scan prefixes");
@@ -6412,7 +6412,7 @@ static void check_ia32_bit_scan(bool fast, unsigned size, bool reverse,
     BIT_SCAN(f.writes,0,"bit scan never writes source memory");
     BIT_SCAN(rse_test_read(&f.ram,0x6000,8),UINT64_C(0xa5a5a5a5a5a5a5a5),"bit scan physical gap guard");
 #undef BIT_SCAN
-    merced_destroy(cpu);
+    ia64_destroy(cpu);
 }
 
 
@@ -6540,9 +6540,9 @@ static void check_ia32_x87_differential(bool fast) {
             memcpy(f.ram.memory + 0x1000, code, n);
             memcpy(f.ram.memory + 0x5000, state, sizeof(state));
             memcpy(f.ram.memory + 0x5100, mem, sizeof(mem));
-            MercedBus bus = {.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,
+            Ia64Bus bus = {.ud=&f,.read=ia32_cmpxchg_read,.write=ia32_cmpxchg_write,
                              .ram_size=sizeof(f.ram.memory)};
-            Merced *cpu = merced_create(&bus);
+            Ia64Cpu *cpu = ia64_create(&bus);
             if (!cpu) { failures++; break; }
             cpu->ip = 0x1000;
             cpu->psr = (UINT64_C(1)<<13)|(UINT64_C(1)<<17)|(UINT64_C(1)<<19)|
@@ -6557,10 +6557,10 @@ static void check_ia32_x87_differential(bool fast) {
             cpu->ar[24] = UINT64_C(0x246);
             cpu->cr[2] = 0x8000; cpu->cr[72] = UINT64_C(1)<<16;
             cpu->rr[0] = (1<<8)|(12<<2);
-            cpu->dtr[0] = (MercedTlbEntry){.va_start=0x4000,.va_end=0x4fff,.pfn_base=0x5000,
+            cpu->dtr[0] = (Ia64TlbEntry){.va_start=0x4000,.va_end=0x4fff,.pfn_base=0x5000,
                 .rid=1,.ps=12,.valid=1,.itir=(1<<8)|(12<<2),.pte=0x5461};
             for (unsigned s = 0; s < 8 && cpu->ip != 0x1000 + n; s++)
-                if (handoff_step(cpu, fast) != MERCED_OK) break;
+                if (handoff_step(cpu, fast) != IA64_OK) break;
             const uint8_t *es = f.ram.memory + 0x5000, *em = f.ram.memory + 0x5100;
             cases++;
             bool host_c2 = hstate[0x45] & 4;
@@ -6610,7 +6610,7 @@ static void check_ia32_x87_differential(bool fast) {
                     fprintf(stderr, "\n");
                 }
             }
-            merced_destroy(cpu);
+            ia64_destroy(cpu);
         }
     }
     munmap(host, 4096);

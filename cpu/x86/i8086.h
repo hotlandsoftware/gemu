@@ -5,7 +5,7 @@
 
 /* Intel 8086/8088 interpreter. Meant to grow in place through later
  * generations (186/286/386/486/Pentium) by feature-gating on `type`
- * rather than forking into new files - see merced.c's history for the
+ * rather than forking into new files - see ia64.c's history for the
  * shape this is expected to take once protected mode shows up. */
 
 typedef enum {

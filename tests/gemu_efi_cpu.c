@@ -8,7 +8,7 @@
  * PAL_PROC: a static procedure returns with br b0 to a caller that set b0
  * and branched, a stacked one with br.ret to a caller that came by br.call,
  * each with the caller's register frame as it was.  Linux 2.6 uses both. */
-#include "merced.h"
+#include "ia64.h"
 #include "gemu_efi.h"
 #include "efi_priv.h"
 
@@ -99,14 +99,14 @@ int main(void) {
     put(CODE + 0x60, 0x01, chk_s_m(14, -4), NOP, NOP);
     spin(CODE + 0x70);                                   /* not reached */
 
-    MercedBus bus = { .ud = NULL, .ram_size = RAM_SIZE, .read = mem_read, .write = mem_write };
-    Merced *m = merced_create(&bus);
+    Ia64Bus bus = { .ud = NULL, .ram_size = RAM_SIZE, .read = mem_read, .write = mem_write };
+    Ia64Cpu *m = ia64_create(&bus);
     m->ip = CODE;
     m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44);   /* ic, bn; translation off */
     m->cr[2] = IVA;
     m->nat_static[14] = 1;
     for (unsigned i = 0; i < 200 && m->ip != CODE + 0x30; i++)
-        merced_step(m);
+        ia64_step(m);
     CHECK(m->ip == CODE + 0x30);
     CHECK(m->gr_static[10] == 1);          /* before the chk.a, in its bundle */
     CHECK(m->gr_static[11] == 0);          /* after it: skipped by the branch */
@@ -115,7 +115,7 @@ int main(void) {
     CHECK((m->psr & (UINT64_C(3) << 41)) == 0);   /* ei: recovery from slot 0 */
     CHECK((m->psr & (UINT64_C(1) << 13)) && (m->psr & (UINT64_C(1) << 44)));  /* rfi */
 
-    merced_destroy(m);
+    ia64_destroy(m);
 
     /* PAL: a caller per convention with a local (r36) to keep, reached
      * by br.call from an outer function with a frame (and an r36) of its
@@ -132,7 +132,7 @@ int main(void) {
         put(CALLER + 0x20, 0x11, NOP, NOP, stacked ? CALL_B7 : BR_B7);
         put(CALLER + 0x30, 0x01, adds_r(15, 0, 36), NOP, NOP);
         spin(CALLER + 0x40);
-        m = merced_create(&bus);
+        m = ia64_create(&bus);
         m->ip = OUTER;
         m->psr = (UINT64_C(1) << 13) | (UINT64_C(1) << 44);
         m->cr[2] = IVA;
@@ -140,10 +140,10 @@ int main(void) {
         m->br[7] = PAL;
         m->gr_static[9] = CALLER + 0x30;   /* a static caller's return address */
         for (unsigned i = 0; i < 100 && m->ip != CALLER + 0x40; i++)
-            merced_step(m);
+            ia64_step(m);
         CHECK(m->ip == CALLER + 0x40);
         CHECK(m->gr_static[15] == (uint64_t)(0x55 + stacked));   /* its own frame */
-        merced_destroy(m);
+        ia64_destroy(m);
     }
 
     free(ram);
