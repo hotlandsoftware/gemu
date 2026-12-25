@@ -89,18 +89,22 @@ static inline void x64_rex(X64Buf *b, int w, int reg, int index, int base,
     if (rex != 0x40 || force) x64_b(b, rex);
 }
 
-/* ModRM (+SIB) + disp32 for [base + index*scale + disp]. */
+/* ModRM (+SIB) + disp8 or disp32 for [base + index*scale + disp].  Mod 00
+ * (no displacement) is never used, so RBP/R13 as base need no special case. */
 static inline void x64_modrm_mem(X64Buf *b, int reg, int base, int index,
                                  int scale, int32_t disp) {
+    bool d8 = disp >= -128 && disp <= 127;
+    uint8_t mod = d8 ? 0x40 : 0x80;
     if (index < 0 && (base & 7) != X64_RSP) {
-        x64_b(b, (uint8_t)(0x80 | ((reg & 7) << 3) | (base & 7)));
+        x64_b(b, (uint8_t)(mod | ((reg & 7) << 3) | (base & 7)));
     } else {
         unsigned ss = scale == 8 ? 3 : scale == 4 ? 2 : scale == 2 ? 1 : 0;
         int idx = index < 0 ? X64_RSP : index;   /* RSP = no index */
-        x64_b(b, (uint8_t)(0x80 | ((reg & 7) << 3) | 4));
+        x64_b(b, (uint8_t)(mod | ((reg & 7) << 3) | 4));
         x64_b(b, (uint8_t)((ss << 6) | ((idx & 7) << 3) | (base & 7)));
     }
-    x64_d(b, (uint32_t)disp);
+    if (d8) x64_b(b, (uint8_t)disp);
+    else    x64_d(b, (uint32_t)disp);
 }
 
 /* Generic "opcode reg, [mem]" with a 1- or 2-byte opcode (op2 < 0: none). */
@@ -218,14 +222,24 @@ static inline void x64_alu_ri(X64Buf *b, int op, int dst, int32_t imm) {
 /* 32-bit form */
 static inline void x64_alu_ri32(X64Buf *b, int op, int dst, int32_t imm) {
     x64_rex(b, 0, -1, -1, dst, false);
-    x64_b(b, 0x81); x64_b(b, (uint8_t)(0xC0 | (op << 3) | (dst & 7)));
-    x64_d(b, (uint32_t)imm);
+    if (imm >= -128 && imm <= 127) {
+        x64_b(b, 0x83); x64_b(b, (uint8_t)(0xC0 | (op << 3) | (dst & 7)));
+        x64_b(b, (uint8_t)imm);
+    } else {
+        x64_b(b, 0x81); x64_b(b, (uint8_t)(0xC0 | (op << 3) | (dst & 7)));
+        x64_d(b, (uint32_t)imm);
+    }
 }
 /* qword [mem] <op>= simm32 */
 static inline void x64_alu_mi(X64Buf *b, int op, int base, int32_t disp,
                               int32_t imm) {
-    x64_op_mem(b, 1, 0x81, -1, op, base, -1, 1, disp, false);
-    x64_d(b, (uint32_t)imm);
+    if (imm >= -128 && imm <= 127) {
+        x64_op_mem(b, 1, 0x83, -1, op, base, -1, 1, disp, false);
+        x64_b(b, (uint8_t)imm);
+    } else {
+        x64_op_mem(b, 1, 0x81, -1, op, base, -1, 1, disp, false);
+        x64_d(b, (uint32_t)imm);
+    }
 }
 /* qword [mem] <op>= reg */
 static inline void x64_alu_mr(X64Buf *b, int op, int base, int32_t disp,
