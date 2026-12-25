@@ -98,8 +98,8 @@ static const GemuArgsDef def = {
         "  -microprogram F run an architectural microprogram on a bare core\n"
         "                  and print the resulting state\n"
         "  -serial tcp:HOST:PORT\n"
-        "                  attach COM1 to a listening TCP socket (a clean full-duplex\n 
-        "                  "byte stream, for a real Windows kernel debugger to connect to)\n"
+        "                  attach COM1 to a listening TCP socket (a clean full-duplex\n"
+        "                  byte stream, for a real Windows kernel debugger to connect to)\n"
         "\nExample commands:\n"
         "  ./bin/gemu -M i2000 -rom roms/bios130.BIN -cdrom disc.iso\n"
         "  ./bin/gemu -M generic-ia64 -m 4G -display sdl -cdrom disc.iso -boot d\n",
