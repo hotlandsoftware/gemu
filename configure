@@ -142,6 +142,7 @@ FAMILY_SRC = {
     ],
     'ia64': [
         'cpu/ia64/ia64.c',
+        'cpu/ia64/ia64_model.c',
         'cpu/ia64/merced_cache.c',
         'cpu/ia64/ia64_fp.c',
         'cpu/ia64/merced_msr.c',

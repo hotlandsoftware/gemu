@@ -104,6 +104,8 @@ bool ia64_state_add(GemuDevice *d, Ia64Cpu *m) {
      *   cpu_family, cpu_archrev, cpu_vendor
      *                       configuration (-cpu ...,family= etc.): cpuid[]
      *                       holds what they produced and is saved
+     *   model               configuration (-cpu NAME): the machine sets it
+     *                       again before a load; cpuid[] is saved
      *   translation_cache   host pointer: the decoded/JIT code cache, dropped
      *                       with ia64_flush_translation_cache() after a load
      */

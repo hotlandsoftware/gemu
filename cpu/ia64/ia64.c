@@ -2315,8 +2315,10 @@ Ia64Cpu *ia64_create(const Ia64Bus *bus) {
     m->translation_cache = calloc(1, sizeof(Ia64TranslationCache));
     if (!m->translation_cache) { free(m); return NULL; }
     m->bus = *bus;
-    m->cpu_family = 7;                         /* Itanium */
     memcpy(m->cpu_vendor, "GenuineIntel", 12);
+    m->model = &ia64_model_merced;
+    m->cpu_family = m->model->family;
+    m->cpu_model = m->model->model;
     watch_init();
     ia64_reset(m);
     return m;
@@ -2337,6 +2339,7 @@ void ia64_reset(Ia64Cpu *m) {
     uint8_t cpu_revision = m->cpu_revision;
     uint8_t cpu_model = m->cpu_model;
     uint8_t cpu_family = m->cpu_family, cpu_archrev = m->cpu_archrev;
+    const Ia64Model *model = m->model;
     char cpu_vendor[sizeof m->cpu_vendor];
     memcpy(cpu_vendor, m->cpu_vendor, sizeof cpu_vendor);
     bool ia32_int10_shim = m->ia32_int10_shim;
@@ -2354,6 +2357,7 @@ void ia64_reset(Ia64Cpu *m) {
     m->cpu_model = cpu_model;
     m->cpu_family = cpu_family;
     m->cpu_archrev = cpu_archrev;
+    m->model = model;
     memcpy(m->cpu_vendor, cpu_vendor, sizeof cpu_vendor);
     m->ia32_int10_shim = ia32_int10_shim;
     m->clock_ratio_code = clock_ratio_code;
@@ -2390,7 +2394,7 @@ void ia64_reset(Ia64Cpu *m) {
      * emulator bug - so the machines expose revision 6 (Merced C0). */
     cpuid_build(m);
     m->cpuid[2] = 0;
-    m->cpuid[4] = 0;
+    m->cpuid[4] = model->cpuid4;
     m->cr[CR_LID] = 0;               /* cpu 0 */
     strcpy(m->halt_msg, "never ran");
 }
@@ -2419,6 +2423,14 @@ void ia64_set_cpu_vendor(Ia64Cpu *m, const char *vendor) {
     memset(m->cpu_vendor, 0, sizeof m->cpu_vendor);
     for (size_t i = 0; i < sizeof m->cpu_vendor && vendor[i]; i++)
         m->cpu_vendor[i] = vendor[i];
+    cpuid_build(m);
+}
+
+void ia64_set_model(Ia64Cpu *m, const Ia64Model *model) {
+    m->model = model;
+    m->cpu_family = model->family;
+    m->cpu_model = model->model;
+    m->cpuid[4] = model->cpuid4;
     cpuid_build(m);
 }
 
@@ -2694,26 +2706,10 @@ static bool m_sys_x6_privileged(unsigned x6) {
 
 /* ── Performance monitors ────────────────────────────────────────────────── */
 
-/* Which PMC / PMD bits are implemented (Itanium Processor Reference Manual for
- * Software Development, 245320-003, ch. 6): PMC4-7 are the generic counter
- * controls, PMC8/9 the opcode matchers, PMC10-13 the event address registers
- * and the branch trace buffer.  Writing a register stores only these bits. */
-static uint64_t pmc_value_for_write(unsigned idx, uint64_t v) {
-    static const uint64_t mask[14] = {
-        [0]  = UINT64_C(0x00000000000000F1),
-        [1]  = 0, [2] = 0, [3] = 0,
-        [4]  = UINT64_C(0x00000000037F7F7F),
-        [5]  = UINT64_C(0x00000000037F7F7F),
-        [6]  = UINT64_C(0x00000000033F7F7F),
-        [7]  = UINT64_C(0x00000000033F7F7F),
-        [8]  = UINT64_C(0xFFFFFFFE3FFFFFF8),
-        [9]  = UINT64_C(0xFFFFFFFE3FFFFFF8),
-        [10] = UINT64_C(0x00000000030F00CF),
-        [11] = UINT64_C(0x00000000130F00CF),
-        [12] = UINT64_C(0x000000000000FFCF),
-        [13] = UINT64_C(0x0000000000000001),
-    };
-    return idx < 14u ? v & mask[idx] : v;
+/* Writing a PMC stores only the bits the model implements (its
+ * pmc_write_mask; Merced's layout is described in ia64_model.c). */
+static uint64_t pmc_value_for_write(const Ia64Cpu *m, unsigned idx, uint64_t v) {
+    return idx < 14u ? v & m->model->pmc_write_mask[idx] : v;
 }
 
 /* The address fields hold a 51-bit virtual address: bits 60:51 read as
@@ -3913,22 +3909,28 @@ void ia64_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
     *tagfail = dbg_vhpt_tagfail; *np = dbg_vhpt_np;
 }
 
-/* Merced implements 51 virtual address bits (PAL_VM_SUMMARY's impl_va_msb
- * 50): the VHPT hash and tag see only those - HP-UX builds its tags so, and
- * a kernel address near the top of region 7 (all of bits 50-60 set, where
- * HP-UX maps device registers) must hash and tag alike either way. */
-#define IA64_IMPL_VA_BITS 51
-#define IA64_IMPL_VA_MASK ((UINT64_C(1) << IA64_IMPL_VA_BITS) - 1)
+/* The VHPT hash and tag see only the implemented virtual address bits
+ * (the model's impl_va_bits; Merced has 51, PAL_VM_SUMMARY's impl_va_msb
+ * 50) - HP-UX builds its tags so, and a kernel address near the top of
+ * region 7 (all of bits 50-60 set, where HP-UX maps device registers) must
+ * hash and tag alike either way. */
+static inline uint64_t impl_va_mask(const Ia64Cpu *m) {
+    return (UINT64_C(1) << m->model->impl_va_bits) - 1;
+}
 
-/* The long-format VHPT tag of va's page in region register rr's region:
- * Itanium's (Merced) tag, vpn ^ rid << 39 - HP-UX's ttag_assign_Itanium
- * computes the same - with ti (bit 63) always clear: a tag that sets it
- * would mark every entry an OS builds with ttag invalid. */
-static uint64_t vhpt_tag(uint64_t rr, uint64_t va) {
+/* The long-format VHPT tag of va's page in region register rr's region,
+ * by the model's formula (IA64_VHPT_MERCED: vpn ^ rid << 39 - HP-UX's
+ * ttag_assign_Itanium computes the same), with ti (bit 63) always clear: a
+ * tag that sets it would mark every entry an OS builds with ttag invalid. */
+static uint64_t vhpt_tag(const Ia64Cpu *m, uint64_t rr, uint64_t va) {
     unsigned rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;
-    uint64_t vpn = (va & IA64_IMPL_VA_MASK) >> ps;
+    uint64_t vpn = (va & impl_va_mask(m)) >> ps;
     uint64_t rid = (rr >> 8) & 0xFFFFFFull;
+    switch (m->model->vhpt) {
+    case IA64_VHPT_MERCED:
+        break;
+    }
     return (vpn ^ (rid << 39)) & ~(1ull << 63);
 }
 
@@ -3951,9 +3953,9 @@ static uint64_t vhpt_hash_address(Ia64Cpu *m, uint64_t va) {
     rr_ps = (unsigned)((rr >> 2) & 0x3F);
     unsigned ps = rr_ps < 12 ? 12 : rr_ps;    /* region's preferred page size */
 
-    /* Only the implemented VA bits (IA64_IMPL_VA_BITS) enter the hash,
-     * as on Merced: the unimplemented ones are copies of the top one. */
-    uint64_t payload = va & IA64_IMPL_VA_MASK;
+    /* Only the implemented VA bits (impl_va_mask()) enter the hash: the
+     * unimplemented ones are copies of the top one. */
+    uint64_t payload = va & impl_va_mask(m);
     uint64_t hpn = payload >> ps;
     uint32_t rid = (uint32_t)((rr >> 8) & 0xFFFFFFull);
 
@@ -3967,8 +3969,8 @@ static uint64_t vhpt_hash_address(Ia64Cpu *m, uint64_t va) {
     {
         uint64_t base = pta & ~0x7FFFull;
         uint64_t entries = 1ull << (size - 5);
-        /* Itanium's (Merced) long-format hash, as HP-UX's
-         * thash_assign_Itanium computes it */
+        /* The long-format hash; IA64_VHPT_MERCED (the only formula so
+         * far) is Itanium's, as HP-UX's thash_assign_Itanium computes it */
         uint64_t hash = (hpn ^ rid) & (entries - 1);
         uint64_t offset = hash << 5;
         uint64_t mask = (1ull << size) - 1;
@@ -4046,7 +4048,7 @@ static int vhpt_walk(Ia64Cpu *m, uint64_t va, bool ifetch) {
         pte = vhpt_load_u64(m, entry_pa);
         itir = vhpt_load_u64(m, entry_pa + 8);
         uint64_t tag = vhpt_load_u64(m, entry_pa + 16);
-        if ((tag & (1ull << 63)) || tag != vhpt_tag(rr, va)) {
+        if ((tag & (1ull << 63)) || tag != vhpt_tag(m, rr, va)) {
             dbg_vhpt_tagfail++;
             return VHPT_MISS; /* collision slot / stale memory, not our entry */
         }
@@ -4403,15 +4405,6 @@ static Ia64Status rse_load(Ia64Cpu *m, uint64_t loadrs_bytes) {
 #define PAL_BEYOND_MAX   ((uint64_t)-8)
 #define PAL_NEXT_HIGHER  UINT64_C(1)
 
-/* Page sizes itr/itc can insert, and the extra 4 GiB size ptr can purge. */
-#define PAL_INSERTABLE_PS_MASK                                            \
-    ((UINT64_C(1) << 12) | (UINT64_C(1) << 13) | (UINT64_C(1) << 14) |    \
-     (UINT64_C(1) << 16) | (UINT64_C(1) << 18) | (UINT64_C(1) << 20) |    \
-     (UINT64_C(1) << 22) | (UINT64_C(1) << 24) | (UINT64_C(1) << 26) |    \
-     (UINT64_C(1) << 28) | (UINT64_C(1) << 30))
-#define PAL_PURGEABLE_PS_MASK (PAL_INSERTABLE_PS_MASK | (UINT64_C(1) << 32))
-
-#define PAL_IMPL_PA_BITS   50
 #define PAL_LOCAL_SAPIC_PA UINT64_C(0x00000000FEE00000)
 #define PAL_IO_BLOCK_PA    UINT64_C(0x000080000C000000)
 
@@ -4422,48 +4415,30 @@ typedef struct {
     uint32_t size;
 } PalCacheInfo;
 
-/* The cache hierarchy PAL_CACHE_INFO / PAL_CACHE_PROT_INFO describe.  Merced
- * has a split L1 (level 0) but unified L2/L3, so a level-1 query is only
- * meaningful for the data/unified type. */
-static bool pal_cache_model(uint64_t level, uint64_t type, PalCacheInfo *ci) {
-    if (type < 1 || type > 2 || level >= 3)
+/* The cache PAL_CACHE_INFO / PAL_CACHE_PROT_INFO describe at (level, type),
+ * from the model's table: false for one it does not have. */
+static bool pal_cache_model(const Ia64Cpu *m, uint64_t level, uint64_t type,
+                            PalCacheInfo *ci) {
+    const Ia64Model *mod = m->model;
+    if (type < 1 || type > 2 || level >= mod->cache_levels)
         return false;
-    memset(ci, 0, sizeof(*ci));
-    ci->tag_msb = PAL_IMPL_PA_BITS - 1;
-    switch (level) {
-    case 0:
-        ci->associativity = 4;
-        ci->line_shift = ci->stride_shift = 6;
-        ci->store_latency = (type == 1) ? 0xFF : 1;
-        ci->load_latency = 1;
-        ci->tag_lsb = 12;
-        ci->size = 16u << 10;
-        return true;
-    case 1:
-        if (type != 2)
-            return false;
-        ci->unified = true;
-        ci->attribute = 1;
-        ci->associativity = 8;
-        ci->line_shift = ci->stride_shift = 7;
-        ci->store_latency = 1;
-        ci->load_latency = 5;
-        ci->tag_lsb = 15;
-        ci->size = 256u << 10;
-        return true;
-    default:                                   /* level 2 */
-        if (type != 2)
-            return false;
-        ci->unified = true;
-        ci->attribute = 1;
-        ci->associativity = 12;
-        ci->line_shift = ci->stride_shift = 7;
-        ci->store_latency = 1;
-        ci->load_latency = 12;
-        ci->tag_lsb = 18;
-        ci->size = 3u << 20;
+    for (unsigned i = 0; i < mod->ncaches; i++) {
+        const Ia64CacheDesc *c = &mod->caches[i];
+        if (c->level != level || c->type != type)
+            continue;
+        memset(ci, 0, sizeof(*ci));
+        ci->unified = c->unified;
+        ci->attribute = c->attribute;
+        ci->associativity = c->associativity;
+        ci->line_shift = ci->stride_shift = c->line_shift;
+        ci->store_latency = c->store_latency;
+        ci->load_latency = c->load_latency;
+        ci->tag_lsb = c->tag_lsb;
+        ci->tag_msb = (uint8_t)(mod->impl_pa_bits - 1);
+        ci->size = c->size;
         return true;
     }
+    return false;
 }
 
 /* PAL buffer arguments are ordinary data references: honour the MMU so a
@@ -4514,6 +4489,7 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     uint64_t status = PAL_NOT_IMPL;
     uint64_t r9 = 0, r10 = 0, r11 = 0;
     PalCacheInfo ci;
+    const Ia64Model *mod = m->model;
 
     switch (index) {
     case 0x01:                                  /* PAL_CACHE_FLUSH */
@@ -4526,7 +4502,7 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
             status = PAL_OK;
         break;
     case 0x02:                                  /* PAL_CACHE_INFO */
-        if (a3 != 0 || !pal_cache_model(a1, a2, &ci)) {
+        if (a3 != 0 || !pal_cache_model(m, a1, a2, &ci)) {
             status = PAL_INVALID_ARG;
         } else {
             status = PAL_OK;
@@ -4551,8 +4527,8 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     case 0x04:                                  /* PAL_CACHE_SUMMARY */
         if (reserved_zero) {
             status = PAL_OK;
-            r9 = 3;                             /* cache levels */
-            r10 = 4;                            /* unique caches */
+            r9 = mod->cache_levels;
+            r10 = mod->unique_caches;
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4580,31 +4556,31 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
             status = PAL_INVALID_ARG;
         } else {
             status = PAL_OK;
-            if (a1 == 0) {
-                r9 = UINT64_C(1) | (UINT64_C(32) << 8) | (UINT64_C(32) << 16);
-                r10 = UINT64_C(1) << 12;        /* 4 KiB only at level 0 */
-            } else {
-                r9 = UINT64_C(1) | (UINT64_C(128) << 8) | (UINT64_C(128) << 16) |
-                     (UINT64_C(1) << 32) | (UINT64_C(1) << 34);
-                r10 = PAL_INSERTABLE_PS_MASK;
-            }
+            /* tc_info: one set, entries ways (fully associative). */
+            uint64_t n = a2 == 1 ? mod->tlb_itlb[a1] : mod->tlb_dtlb[a1];
+            r9 = UINT64_C(1) | (n << 8) | (n << 16) |
+                 ((uint64_t)mod->tlb_flags[a1] << 32);
+            r10 = a1 == 0 ? mod->tlb0_ps : mod->insertable_ps;
         }
         break;
     case 0x08:                                  /* PAL_VM_SUMMARY */
         if (reserved_zero) {
             status = PAL_OK;
-            /* phys_addr_size=50, key_bits=24, pkr_count-1=15, hash_tag_id=8,
-             * vw=4, keys=2.  max_itr-1/max_dtr-1 MUST match our actual
-             * TR file sizes: an OS installs pinned translations at the slot
-             * numbers it reads back from here, and itr.i/itr.d fault on
-             * anything past the end of the file. */
-            r9 = UINT64_C(1) | ((uint64_t)PAL_IMPL_PA_BITS << 1) |
-                 (UINT64_C(24) << 8) | (UINT64_C(15) << 16) |
-                 (UINT64_C(8) << 24) |
-                 ((uint64_t)(IA64_N_ITR - 1) << 32) |
-                 ((uint64_t)(IA64_N_DTR - 1) << 40) |
-                 (UINT64_C(4) << 48) | (UINT64_C(2) << 56);
-            r10 = (IA64_IMPL_VA_BITS - 1) | (UINT64_C(24) << 8);  /* impl_va_msb, rid_bits */
+            /* vm_info_1: vw, phys_add_size, key_size, max_pkr,
+             * hash_tag_id, max_dtr_entry, max_itr_entry, num_unique_tcs,
+             * num_tc_levels.  The TR maxima MUST match the TR files: an OS
+             * installs pinned translations at the slot numbers it reads
+             * back from here, and itr.i/itr.d fault on anything past the
+             * end of the file. */
+            unsigned itrs = mod->itrs < IA64_N_ITR ? mod->itrs : IA64_N_ITR;
+            unsigned dtrs = mod->dtrs < IA64_N_DTR ? mod->dtrs : IA64_N_DTR;
+            r9 = UINT64_C(1) | ((uint64_t)mod->impl_pa_bits << 1) |
+                 ((uint64_t)mod->key_size << 8) | ((uint64_t)mod->max_pkr << 16) |
+                 ((uint64_t)mod->hash_tag_id << 24) |
+                 ((uint64_t)(dtrs - 1) << 32) | ((uint64_t)(itrs - 1) << 40) |
+                 ((uint64_t)mod->unique_tcs << 48) | ((uint64_t)mod->tc_levels << 56);
+            /* vm_info_2: impl_va_msb, rid_size */
+            r10 = (mod->impl_va_bits - 1) | ((uint64_t)mod->rid_size << 8);
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4621,8 +4597,8 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     case 0x0B:                                  /* PAL_DEBUG_INFO */
         if (reserved_zero) {
             status = PAL_OK;
-            r9 = 4;                             /* instruction debug pairs */
-            r10 = 4;                            /* data debug pairs */
+            r9 = mod->debug_ibr_pairs;
+            r10 = mod->debug_dbr_pairs;
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4647,8 +4623,9 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
         if (reserved_zero) {
             status = PAL_OK;
             /* (numerator << 32) | denominator, relative to FREQ_BASE:
-             * 800 MHz processor, 133.33 MHz bus, 200 MHz ITC. */
-            r9  = (UINT64_C(8) << 32) | UINT64_C(1);
+             * the model's processor clock, and the platform's 133.33 MHz
+             * bus and 200 MHz ITC. */
+            r9  = ((uint64_t)mod->proc_ratio_num << 32) | mod->proc_ratio_den;
             r10 = (UINT64_C(4) << 32) | UINT64_C(3);
             r11 = (UINT64_C(2) << 32) | UINT64_C(1);
         } else {
@@ -4660,17 +4637,18 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
             status = PAL_INVALID_ARG;
             break;
         }
-        /* Four 48-bit generic counters at PMC/PMD 4..7. */
+        /* The buffer: implemented PMCs, PMDs, and the counters that count
+         * cycles and retired instructions, 256 bits each. */
         for (int i = 0; i < 16; i++)
             if (!pal_store8(m, a1 + (uint64_t)i * 8, 0))
                 return IA64_OK;               /* fault already delivered */
-        if (!pal_store8(m, a1 + 0x00, UINT64_C(0x3FFF)) ||
-            !pal_store8(m, a1 + 0x20, UINT64_C(0x3FFFF)) ||
-            !pal_store8(m, a1 + 0x40, UINT64_C(0xF0)) ||
-            !pal_store8(m, a1 + 0x60, UINT64_C(0xF0)))
+        if (!pal_store8(m, a1 + 0x00, mod->pmc_impl) ||
+            !pal_store8(m, a1 + 0x20, mod->pmd_impl) ||
+            !pal_store8(m, a1 + 0x40, mod->pmc_cycles) ||
+            !pal_store8(m, a1 + 0x60, mod->pmc_retired))
             return IA64_OK;
         status = PAL_OK;
-        r9 = UINT64_C(0x08123004);
+        r9 = mod->perf_mon_info;
         break;
     }
     case 0x10: {                                /* PAL_PLATFORM_ADDR */
@@ -4716,8 +4694,8 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     case 0x13:                                  /* PAL_RSE_INFO */
         if (reserved_zero) {
             status = PAL_OK;
-            r9 = 96;                            /* num_phys_stacked */
-            r10 = 16;                           /* rse hints */
+            r9 = mod->rse_phys_stacked;
+            r10 = mod->rse_hints;
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4725,8 +4703,7 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     case 0x14:                                  /* PAL_VERSION */
         if (reserved_zero) {
             status = PAL_OK;
-            r9 = (UINT64_C(2) << 40) | (UINT64_C(0x23) << 32) |
-                 (UINT64_C(1) << 24) | (UINT64_C(2) << 8) | UINT64_C(0x23);
+            r9 = mod->pal_version;
             r10 = r9;
         } else {
             status = PAL_INVALID_ARG;
@@ -4802,8 +4779,8 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
     case 0x22:                                  /* PAL_VM_PAGE_SIZE */
         if (reserved_zero) {
             status = PAL_OK;
-            r9 = PAL_INSERTABLE_PS_MASK;
-            r10 = PAL_PURGEABLE_PS_MASK;
+            r9 = mod->insertable_ps;
+            r10 = mod->purgeable_ps;
         } else {
             status = PAL_INVALID_ARG;
         }
@@ -4817,7 +4794,7 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
         }
         break;
     case 0x26:                                  /* PAL_CACHE_PROT_INFO */
-        if (a3 != 0 || !pal_cache_model(a1, a2, &ci)) {
+        if (a3 != 0 || !pal_cache_model(m, a1, a2, &ci)) {
             status = PAL_INVALID_ARG;
         } else {
             /* No protection on data; tag protection covers the tag field. */
@@ -4835,17 +4812,18 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
             status = PAL_OK;
             switch (a1) {
             case 0:                             /* AR implemented */
-                r9 = UINT64_C(0x000011117F2F00FF);
-                r10 = UINT64_C(0x7);
+                r9 = mod->ar_impl[0];
+                r10 = mod->ar_impl[1];
                 break;
             case 1:                             /* AR read side effects */
                 break;
             case 2:                             /* CR implemented */
-                r9 = UINT64_C(0x0000000003FB0107);
-                r10 = UINT64_C(0x307FF);
+                r9 = mod->cr_impl[0];
+                r10 = mod->cr_impl[1];
                 break;
             default:                            /* CR read side effects */
-                r10 = UINT64_C(0x2);
+                r9 = mod->cr_read_effects[0];
+                r10 = mod->cr_read_effects[1];
                 break;
             }
         }
@@ -5250,7 +5228,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
          * implement, is a Reserved Register/Field fault. */
         bool bad = x6 == 0
             ? ((v & UINT64_C(0xFFFFFFFF00000002)) ||
-               !((PAL_INSERTABLE_PS_MASK >> ((v >> 2) & 0x3F)) & 1))
+               !((m->model->insertable_ps >> ((v >> 2) & 0x3F)) & 1))
             : (v & UINT64_C(0xFFFFFFFF000000F0)) != 0;
         if (bad)
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
@@ -5289,7 +5267,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
     }
     case 0x04: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 31);
-        m->pmc[idx] = pmc_value_for_write(idx, gr_read(m, r2, &n2));
+        m->pmc[idx] = pmc_value_for_write(m, idx, gr_read(m, r2, &n2));
         if (idx == 0 || (idx >= 4 && idx <= 7))
             pmu_update(m);
         return IA64_OK;
@@ -5484,7 +5462,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
     }
     case 0x1B: {                                    /* ttag */
         uint64_t va = gr_read(m, r3, &n3);
-        uint64_t tag = vhpt_tag(m->rr[va >> 61], va);   /* as the walker checks */
+        uint64_t tag = vhpt_tag(m, m->rr[va >> 61], va);   /* as the walker checks */
         gr_write(m, r1, tag, 0);
         return IA64_OK;
     }

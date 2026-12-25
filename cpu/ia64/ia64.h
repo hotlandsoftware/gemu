@@ -9,6 +9,7 @@
 #define IA64_CR_LID 64
 
 typedef struct Ia64Cpu Ia64Cpu;
+#include "ia64_model.h"
 #include "merced_cache.h"
 
 /*
@@ -324,6 +325,12 @@ struct Ia64Cpu {
     uint8_t  cpu_archrev;
     char     cpu_vendor[16];
 
+    /* The processor model (ia64_model.h): what the PAL procedures report,
+     * the implemented address bits and page sizes, the VHPT formula.
+     * ia64_create() makes it Merced; ia64_set_model() changes it, and it
+     * survives ia64_reset().  Configuration, not saved. */
+    const Ia64Model *model;
+
     /* A machine with no video BIOS ROM sets this to have `int 10h` from
      * IA-32 code serviced by a built-in text-mode shim instead of being
      * dispatched through the real-mode IVT. Survives ia64_reset(). */
@@ -426,6 +433,11 @@ void    ia64_set_cpu_model(Ia64Cpu *m, uint8_t model);
 void    ia64_set_cpu_family(Ia64Cpu *m, uint8_t family);
 void    ia64_set_cpu_archrev(Ia64Cpu *m, uint8_t archrev);
 void    ia64_set_cpu_vendor(Ia64Cpu *m, const char *vendor);
+
+/* Makes the processor `model`: its cpuid[3] family and model and cpuid[4]
+ * features, and everything else ia64_model.h lists.  Call it before any
+ * ia64_set_cpu_family() / _model() override, which it resets. */
+void    ia64_set_model(Ia64Cpu *m, const Ia64Model *model);
 
 /* Sets the board's clock-ratio strap (4 bits). Takes effect immediately and
  * persists across ia64_reset(). */

@@ -2149,11 +2149,10 @@ static void generic_efi_nvram_load(Ia64GenericState *s) {
     }
 }
 
-static bool generic_efi_create(Ia64GenericState *s, const char *cpu) {
+static bool generic_efi_create(Ia64GenericState *s) {
     GemuEfiPlatform p = {
         .ud = s, .machine = "generic-ia64",
-        .processor = cpu && !strcmp(cpu, "mckinley") ? "Itanium 2 (McKinley)"
-                                                     : "Itanium (Merced)",
+        .processor = s->cpu->model->processor,
         .ram_size = s->ram_size,
         .screen = generic_efi_screen, .clock_ns = generic_efi_clock,
         .screen_base = GENERIC_QEMU_VGA_FB_BASE,    /* the standard VGA's FB BAR */
@@ -3124,6 +3123,13 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         ia64_generic_destroy(s);
         return NULL;
     }
+    const Ia64Model *model = ia64_model_find(cfg->cpu);
+    if (!model) {
+        fprintf(stderr, "gemu: generic-ia64 has no CPU model '%s'\n", cfg->cpu);
+        ia64_generic_destroy(s);
+        return NULL;
+    }
+    ia64_set_model(s->cpu, model);
     /* Windows for Itanium refuses to proceed past "pre-B3 stepping" -
      * real historical behavior. This machine doesn't run i2000's
      * firmware, so its cpuid revision cross-check doesn't apply here
@@ -3131,8 +3137,6 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     ia64_set_cpu_revision(s->cpu, 6);
     s->cpu->ia32_int10_shim = true;   /* no video BIOS ROM to dispatch to */
     ia64_set_ia32_io_cycles(s->cpu, GENERIC_IA32_IO_CYCLES);
-    if (cfg->cpu && strcmp(cfg->cpu, "mckinley") == 0)
-        ia64_set_cpu_family(s->cpu, 0x1F);     /* Itanium 2, model 0: McKinley */
     generic_apply_cpu_id(s->cpu, &cfg->cpu_id);
 
     s->monitor = gemu_monitor_create();
@@ -3150,7 +3154,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     if (s->lsi_enabled)
         generic_lsi_setup(s);
     if (!generic_boot_parse(s, cfg->boot) ||
-        (cfg->builtin_firmware && !generic_efi_create(s, cfg->cpu))) {
+        (cfg->builtin_firmware && !generic_efi_create(s))) {
         ia64_generic_destroy(s);
         return NULL;
     }
