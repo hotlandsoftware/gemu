@@ -25,9 +25,17 @@ static uint8_t *ram(GemuEfi *e) {
 static uint64_t phys_of(GemuEfi *e, uint64_t addr, uint64_t len) {
     if (!e->xlate || !e->p.translate) return EFI_PHYS(addr);
     uint64_t pa, next;
-    if (!e->p.translate(e->p.ud, addr, &pa)) return UINT64_MAX;
-    for (uint64_t v = (addr | (EFI_PAGE - 1)) + 1; len && v - addr < len; v += EFI_PAGE)
-        if (!e->p.translate(e->p.ud, v, &next) || next != pa + (v - addr)) return UINT64_MAX;
+    if (!e->p.translate(e->p.ud, addr, &pa)) {
+        if (!e->untranslated) e->untranslated = addr;
+        return UINT64_MAX;
+    }
+    for (uint64_t v = (addr | (EFI_PAGE - 1)) + 1; len && v - addr < len; v += EFI_PAGE) {
+        if (!e->p.translate(e->p.ud, v, &next)) {
+            if (!e->untranslated) e->untranslated = v;
+            return UINT64_MAX;
+        }
+        if (next != pa + (v - addr)) return UINT64_MAX;
+    }
     return pa;
 }
 

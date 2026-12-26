@@ -95,6 +95,9 @@ static uint64_t i_cmp_ltu(unsigned p1, unsigned p2, unsigned r2, unsigned r3) { 
     return F(0xD, 37, 4) | F(p2, 27, 6) | F(r3, 20, 7) | F(r2, 13, 7) | F(p1, 6, 6);
 }
 static uint64_t i_rfi(void) { return F(0x08, 27, 6); }               /* B8 */
+static uint64_t i_ld1(unsigned r1, unsigned r3) {                   /* M1 */
+    return F(4, 37, 4) | F(r3, 20, 7) | F(r1, 6, 7);
+}
 static uint64_t i_extr(unsigned r1, unsigned r3, unsigned pos, unsigned len) {  /* I11, signed */
     return i_extr_u(r1, r3, pos, len) | F(1, 13, 1);
 }
@@ -149,6 +152,17 @@ unsigned efi_ia64_service_routine(uint8_t *at, uint64_t retry) {
     put(at + 0xA0, T_MII_S, NOP_M, i_mov_to_br(0, 41), i_mov_to_ar_i(AR_PFS, 40));
     put(at + 0xB0, T_MIB_S, NOP_M, NOP_I, i_br_ret(0));
     return 0xC0;
+}
+
+/* The touch routine, which a service routine calls (as it calls a notify
+ * function) when a runtime service met a guest address with no translation
+ * the firmware can see - not in the TLB or the VHPT, or paged out: it loads
+ * a byte from there (out0, its in0), so the OS takes the miss or the page
+ * fault as it would on a real firmware's access, and the service runs
+ * again. */
+unsigned efi_ia64_touch_routine(uint8_t *at) {
+    put(at, T_MIB_S, i_ld1(8, 32), NOP_I, i_br_ret(0));
+    return 0x10;
 }
 
 /* StartImage(ImageHandle, ExitDataSize, ExitData): the firmware (START)

@@ -1411,6 +1411,7 @@ bool efi_run_init(GemuEfi *e) {
     at += efi_ia64_launch_routine(efi_mem(e, at, 0x70), at);
     r->ret_stub = at;
     at += efi_ia64_ret_stub(efi_mem(e, at, 0x10));
+    efi_ia64_touch_routine(efi_mem(e, r->code + EFI_TOUCH_ROUTINE_OFF, 0x10));
     uint64_t pal = 0, sal = 0, fpswa = 0;
     if (e->p.pal_break && e->p.sal_break) {
         /* PAL_PROC in a PAL code region of its own: the OS maps it. */
@@ -1552,6 +1553,33 @@ static uint64_t reg(GemuEfi *e, unsigned n) {
     return e->p.cpu_get(e->p.ud, GEMU_EFI_REG_GR(n));
 }
 
+/* A runtime call that failed on a guest address it couldn't translate
+ * (e->untranslated): the guest touches it - the touch routine, where the OS
+ * takes the TLB miss or page fault - and the call runs again.  Once per
+ * address: a second failure there is the call's answer.  Services make
+ * their checks before they change anything, so running one again is safe;
+ * not SetVirtualAddressMap, which runs notify functions itself. */
+static void touch_untranslated(GemuEfi *e, unsigned id, EfiCall *c) {
+    EfiRun *r = &e->st.run;
+    uint64_t va = e->untranslated;
+    if (!va || c->retry || c->status == EFI_SUCCESS || id == EFI_SVC_SetVirtualAddressMap ||
+        va == e->touched) {
+        e->touched = 0;
+        return;
+    }
+    uint64_t pa = r->code + EFI_TOUCH_ROUTINE_OFF, entry = pa;
+    uint8_t want[16];
+    efi_ia64_touch_routine(want);
+    const uint8_t *have = efi_mem(e, pa, sizeof want);
+    if (!have || memcmp(have, want, sizeof want) ||
+        (r->virtual_mode && !to_virtual(r, pa, &entry)))
+        return;                                 /* a state from before it */
+    e->touched = va;
+    c->retry = true;
+    c->call_entry = entry;
+    c->call_arg[0] = va;
+}
+
 bool gemu_efi_call(GemuEfi *e, uint64_t imm) {
     if (imm != GEMU_EFI_BREAK || !e->st.run.active || !e->p.cpu_get || !e->p.cpu_set)
         return false;
@@ -1570,8 +1598,10 @@ bool gemu_efi_call(GemuEfi *e, uint64_t imm) {
     /* The OS's runtime calls pass its pointers, virtual once it has turned
      * translation on. */
     e->xlate = e->st.run.exited && id >= EFI_SVC_GetTime && id < EFI_SVC_GetTime + 11;
+    e->untranslated = 0;
     service_fns[id](e, &c);
     e->xlate = false;
+    touch_untranslated(e, id, &c);
     static int trace = -1;
     if (trace < 0) trace = getenv("GEMU_EFI_TRACE") != NULL;
     if (trace && !(c.retry || c.is_retry))
@@ -1591,7 +1621,13 @@ bool gemu_efi_call(GemuEfi *e, uint64_t imm) {
     }
     e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(8), c.status);
     e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(9), c.retry ? EFI_RETRY : 0);
-    e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(10), c.retry && c.call_fn);
+    e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(10), c.retry && (c.call_fn || c.call_entry));
+    if (c.retry && c.call_entry) {
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(14), c.call_entry);
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(15), reg(e, 1));
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(16), c.call_arg[0]);
+        e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(17), 0);
+    }
     if (c.retry && c.call_fn) {                 /* the service routine calls it */
         e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(14), efi_rd(e, c.call_fn, 8));
         e->p.cpu_set(e->p.ud, GEMU_EFI_REG_GR(15), efi_rd(e, c.call_fn + 8, 8));

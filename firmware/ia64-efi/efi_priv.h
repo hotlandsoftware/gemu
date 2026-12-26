@@ -206,6 +206,10 @@ struct GemuEfi {
     uint32_t  nv_used;                  /* what each reset starts with */
     bool      xlate;            /* in a runtime call from the OS: guest
                                  * pointers are virtual (p.translate) */
+    uint64_t  untranslated;     /* in it: the first guest address that had no
+                                 * translation (0: none) */
+    uint64_t  touched;          /* the address the touch routine last loaded
+                                 * from, for the call that is running again */
     unsigned  n_dev;
     GemuEfiDevice dev[EFI_MAX_DEVICES];
     unsigned  dev_index[EFI_MAX_DEVICES];   /* the platform's number for each */
@@ -354,8 +358,9 @@ typedef struct {
     uint64_t status;            /* r8 */
     bool     retry;             /* run the service again (it waits) */
     bool     is_retry;          /* this is such a run */
-    /* With retry: call fn(arg0, arg1) first - fn a function descriptor */
-    uint64_t call_fn, call_arg[2];
+    /* With retry: call fn(arg0, arg1) first - fn a function descriptor,
+     * or (call_entry) code of the firmware's own at that address */
+    uint64_t call_fn, call_arg[2], call_entry;
 } EfiCall;
 
 typedef void EfiServiceFn(GemuEfi *e, EfiCall *c);
@@ -376,6 +381,11 @@ enum { EFI_ROUTINE_START = 0x1000, EFI_ROUTINE_START_DONE, EFI_ROUTINE_LAUNCH,
 void     efi_ia64_thunk(uint8_t *at, unsigned service, int64_t to_routine);
 #define EFI_SERVICE_ROUTINE_SIZE 0xC0u
 unsigned efi_ia64_service_routine(uint8_t *at, uint64_t retry);
+/* the touch routine, at a fixed place in the runtime code (EfiRun has no
+ * field for it: older saved states lack it, and the firmware checks it is
+ * there before using it) */
+#define EFI_TOUCH_ROUTINE_OFF 0x7F00u   /* from EfiRun.code */
+unsigned efi_ia64_touch_routine(uint8_t *at);
 /* The start routine (StartImage), the launch routine and the return stub;
  * sizes in bytes. */
 unsigned efi_ia64_start_routine(uint8_t *at);

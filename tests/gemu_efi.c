@@ -727,8 +727,16 @@ static void test_boot(void) {
 
 /* The OS's view after SetVirtualAddressMap: everything at VOFF + pa. */
 #define VOFF UINT64_C(0xE000000080000000)
+/* and one page the OS has yet to fault in (paged_in once it has) */
+#define PAGED_VA UINT64_C(0x8000000074710E40)
+static bool paged_in;
+static uint64_t paged_pa;
 static bool fake_translate(void *ud, uint64_t va, uint64_t *pa) {
     (void)ud;
+    if (paged_in && va >> 13 == PAGED_VA >> 13) {
+        *pa = paged_pa + (va & 0x1FFF);
+        return true;
+    }
     if (va < VOFF || va - VOFF >= RAM_SIZE) return false;
     *pa = va - VOFF;
     return true;
@@ -903,7 +911,26 @@ static void test_os_handover(void) {
     /* The OS's runtime calls: its pointers are virtual. */
     CHECK(SVC(GetTime, VOFF + sc + 0x100, 0, 0, 0, 0) == EFI_SUCCESS);
     CHECK(rd_le(ram + sc + 0x100, 2) == 2001 && ram[sc + 0x102] == 6);
+    /* A pointer with no translation: the guest touches it (the touch
+     * routine, at its virtual address, loads from it - the OS's TLB miss or
+     * page fault) and the call runs again; still unmapped, it fails. */
+    uint64_t touch = VOFF + thunks + EFI_TOUCH_ROUTINE_OFF;
     CHECK(SVC(GetTime, sc + 0x100, 0, 0, 0, 0) == EFI_INVALID_PARAMETER);   /* unmapped */
+    CHECK(last_retry && regs[10] == 1 && regs[14] == touch && regs[16] == sc + 0x100);
+    CHECK(svc(EFI_SVC_GetTime, sc + 0x100, 0, 0, 0, 0, true) == EFI_INVALID_PARAMETER);
+    CHECK(!last_retry);
+    /* paged in by the OS meanwhile: the call that runs again succeeds */
+    paged_pa = (sc + 0x2000) & ~UINT64_C(0x1FFF);
+    CHECK(SVC(GetTime, PAGED_VA, 0, 0, 0, 0) == EFI_INVALID_PARAMETER);
+    CHECK(last_retry && regs[14] == touch && regs[16] == PAGED_VA);
+    paged_in = true;
+    CHECK(svc(EFI_SVC_GetTime, PAGED_VA, 0, 0, 0, 0, true) == EFI_SUCCESS && !last_retry);
+    CHECK(rd_le(ram + paged_pa + (PAGED_VA & 0x1FFF), 2) == 2001);
+    paged_in = false;
+    /* the routine is there: ld1 r8 = [r32]; br.ret b0 */
+    uint8_t want[16];
+    efi_ia64_touch_routine(want);
+    CHECK(!memcmp(ram + thunks + EFI_TOUCH_ROUTINE_OFF, want, 16));
     uint64_t ptr = sc + 0x200;
     le(ram + ptr, gettime_entry, 8);
     CHECK(SVC(ConvertPointer, 0, VOFF + ptr, 0, 0, 0) == EFI_SUCCESS && m64(ptr) == VOFF + gettime_entry);
