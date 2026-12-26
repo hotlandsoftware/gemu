@@ -88,7 +88,6 @@ static const Ia64TlbDesc mckinley_tlbs[] = {
 /* What the two generations share: the architected register files and
  * the values no source here tells apart. */
 #define COMMON_FIELDS                                                      \
-    .impl_va_bits = 51,             /* impl_va_msb 50 (unverified) */      \
     .impl_pa_bits = 50,             /* Itanium 2: Table 6-1 */             \
     .cache_levels = 3, .unique_caches = 4,                                 \
     .key_size = 24, .max_pkr = 15,  /* 16 PKRs of 24 bits: Table 6-1 */    \
@@ -111,6 +110,7 @@ const Ia64Model ia64_model_merced = {
     .name = "merced", .processor = "Itanium (Merced)",
     .family = 7, .model = 0,
     .cpuid4 = 0,                    /* no brl: the OS emulates it */
+    .impl_va_bits = 51,             /* impl_va_msb 50 (unverified) */
     .insertable_ps = BASE_PS,
     .purgeable_ps = BASE_PS | PS(32),
     .caches = merced_caches,
@@ -131,6 +131,11 @@ const Ia64Model ia64_model_mckinley = {
     .name = "mckinley", .processor = "Itanium 2 (McKinley)",
     .family = 0x1F, .model = 0,
     .cpuid4 = 1,                    /* lb */
+    /* Table 6-1: a 64-bit virtual address, i.e. all 61 bits below the
+     * region number, impl_va_msb 60.  Windows Server 2008's winload
+     * refuses any other value (0xC00000BB), which is what keeps it off
+     * Merced. */
+    .impl_va_bits = 61,
     .insertable_ps = BASE_PS | PS(32),
     .purgeable_ps = BASE_PS | PS(32),
     .caches = mckinley_caches,

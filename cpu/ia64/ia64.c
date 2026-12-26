@@ -2712,11 +2712,14 @@ static uint64_t pmc_value_for_write(const Ia64Cpu *m, unsigned idx, uint64_t v) 
     return idx < 14u ? v & m->model->pmc_write_mask[idx] : v;
 }
 
-/* The address fields hold a 51-bit virtual address: bits 60:51 read as
- * copies of bit 50. */
-static uint64_t pmd_va_sext(uint64_t v) {
-    const uint64_t unimpl = UINT64_C(0x3FF) << 51;
-    return (v & (UINT64_C(1) << 50)) ? (v | unimpl) : (v & ~unimpl);
+/* The address fields hold the model's implemented virtual address: the
+ * unimplemented bits below the region number (60:51 on Merced) read as
+ * copies of the top implemented one.  Itanium 2 implements all 61. */
+static uint64_t pmd_va_sext(const Ia64Cpu *m, uint64_t v) {
+    unsigned bits = m->model->impl_va_bits;
+    if (bits >= 61) return v;
+    const uint64_t unimpl = ((UINT64_C(1) << 61) - 1) & ~((UINT64_C(1) << bits) - 1);
+    return (v & (UINT64_C(1) << (bits - 1))) ? (v | unimpl) : (v & ~unimpl);
 }
 
 /* A generic counter's value: width bits, the rest copies of the top one. */
@@ -2729,14 +2732,14 @@ static uint64_t pmd_counter(const Ia64Cpu *m, uint64_t v) {
 
 static uint64_t pmd_value_for_write(const Ia64Cpu *m, unsigned idx, uint64_t v) {
     switch (idx) {
-    case 0:  return pmd_va_sext(v & ~UINT64_C(0x1C));       /* IEAR address, tlb, v */
+    case 0:  return pmd_va_sext(m, v & ~UINT64_C(0x1C));    /* IEAR address, tlb, v */
     case 1:  return v & UINT64_C(0xFFF);                    /* IEAR latency */
-    case 2:  return pmd_va_sext(v);                         /* DEAR data address */
+    case 2:  return pmd_va_sext(m, v);                      /* DEAR data address */
     case 3:  return v & UINT64_C(0xC000000000000FFF);       /* DEAR level, latency */
     case 4: case 5: case 6: case 7:                         /* counters, sign-extended */
         return pmd_counter(m, v);
     case 16: return v & UINT64_C(0xF);                      /* BTB full, bbi */
-    case 17: return pmd_va_sext(v & ~UINT64_C(0x2));        /* DEAR instruction address */
+    case 17: return pmd_va_sext(m, v & ~UINT64_C(0x2));     /* DEAR instruction address */
     default: return v;                                      /* 8-15: BTB, full width */
     }
 }
@@ -3920,7 +3923,7 @@ void ia64_vhpt_stats(uint64_t *calls, uint64_t *disabled, uint64_t *hit,
 
 /* The VHPT hash and tag see only the implemented virtual address bits
  * (the model's impl_va_bits; Merced has 51, PAL_VM_SUMMARY's impl_va_msb
- * 50) - HP-UX builds its tags so, and a kernel address near the top of
+ * 50, and Itanium 2 all 61) - HP-UX builds its tags so, and a kernel address near the top of
  * region 7 (all of bits 50-60 set, where HP-UX maps device registers) must
  * hash and tag alike either way. */
 static inline uint64_t impl_va_mask(const Ia64Cpu *m) {
