@@ -30,6 +30,8 @@
 #include "serial/ins8250.h"
 #include "storage/atapi_cdrom.h"
 #include "storage/ata_disk.h"
+#include "storage/cmd649.h"
+#include "bus/pci.h"
 #include "storage/ide.h"
 #include <ctype.h>
 #include <inttypes.h>
@@ -125,7 +127,9 @@ struct Ia64GenericState {
     uint16_t acpi_pm1_control;
     uint32_t pci_cfg_addr;
     uint8_t  ide_cfg[256];
-    uint8_t  qemu_ide_cfg[256];
+    /* The ia64-vpc's CMD646 at 0:0.0 (the CMD649 model as a 646): config
+     * space, the channels at its BARs and its interrupt status. */
+    Cmd649   ide_ctl;
     uint8_t  qemu_vga_cfg[256];
     /* LSI53C895A on PCI 0:4.0 (the slot QEMU's ia64-vpc and its firmware
      * use), with -drive if=scsi disks and CD-ROMs on IDs 0-6. */
@@ -371,14 +375,15 @@ static uint32_t generic_ide_epoch(const Ia64GenericState *s, unsigned i) {
                                    : ata_disk_irq_epoch(&s->ide_hd[i]);
 }
 
-/* A channel in native mode (its prog-if bit; the CMD646 starts with both)
- * interrupts on the controller's INTA# - GSI 16, the firmware's _PRT entry
- * for slot 0 - which is what an ACPI OS uses; in compatibility mode on
- * IRQ14 (primary) or IRQ15 (secondary).  A native channel also raises its
+/* A channel in native mode (its prog-if bit, which an OS may set; the
+ * CMD646 starts with both in compatibility mode) interrupts on the
+ * controller's INTA# - GSI 16, the firmware's _PRT entry for slot 0 -
+ * which is what an ACPI OS uses; in compatibility mode on IRQ14 (primary)
+ * or IRQ15 (secondary).  A native channel also raises its
  * legacy IRQ: an I/O SAPIC entry nobody programmed is masked and takes
  * nothing, and a driver that set one up expects it. */
 static bool generic_ide_native(const Ia64GenericState *s, unsigned ch) {
-    const uint8_t *cfg = s->qemu_firmware ? s->qemu_ide_cfg : s->ide_cfg;
+    const uint8_t *cfg = s->qemu_firmware ? s->ide_ctl.cfg : s->ide_cfg;
     return (cfg[0x09] >> (ch * 2)) & 1;
 }
 
@@ -416,15 +421,18 @@ static void generic_ide_rte_written(Ia64GenericState *s, unsigned gsi) {
             generic_raise_irq(s, gsi);
 }
 
-/* The channel and register (0-7, 8 = control/alternate status) a legacy
- * I/O port reaches, or NULL. */
-static IdeChannel *generic_ide_port(Ia64GenericState *s, unsigned port, unsigned *reg) {
-    if (!s->ide_present) return NULL;
-    if (port >= 0x1F0 && port <= 0x1F7) { *reg = port - 0x1F0; return &s->ide[0]; }
-    if (port == 0x3F6)                  { *reg = 8;            return &s->ide[0]; }
-    if (port >= 0x170 && port <= 0x177) { *reg = port - 0x170; return &s->ide[1]; }
-    if (port == 0x376)                  { *reg = 8;            return &s->ide[1]; }
-    return NULL;
+/* An I/O port of the CMD646 - a channel at its BARs (or, in legacy mode,
+ * the legacy ports), or the bus-master block - read or written. */
+static bool generic_ide_io(Ia64GenericState *s, bool write, unsigned port, unsigned size,
+                           uint64_t *v) {
+    if (!s->ide_present || port > 0xFFFF ||
+        !cmd649_pci_ops.io_access(&s->ide_ctl, write, (uint16_t)port, size, v))
+        return false;
+    if (size == 1 && getenv("IDE_DEBUG"))       /* not the data port's words */
+        fprintf(stderr, "IDE: io %s port=%#x size=%u val=%#" PRIx64 "\n",
+                write ? "write" : "read", port, size, *v);
+    generic_ide_update(s);
+    return true;
 }
 
 static void generic_serial_tx(Ia64GenericState *s, uint8_t byte);
@@ -481,7 +489,7 @@ static uint8_t *qemu_pci_cfg_space(Ia64GenericState *s, unsigned bus,
     if (bus != 0 || fun != 0)
         return NULL;
     if (dev == 0 && s->ide_present)
-        return s->qemu_ide_cfg;
+        return s->ide_ctl.cfg;
     if (dev == 5)
         return s->qemu_vga_cfg;
     return NULL;
@@ -502,6 +510,12 @@ static uint64_t qemu_pci_cfg_read(Ia64GenericState *s, uint64_t addr,
     if (bus == 0 && fun == 0 && dev == GENERIC_AUDIO_PCI_DEV)
         return reg + size <= 256 ? pci_audio_cfg_read(&s->audio, reg, size)
                                  : size_mask(size);
+    if (s->ide_present && bus == 0 && dev == 0 && fun == 0) {
+        uint32_t v = reg + size <= 256 ? cmd649_cfg_read(&s->ide_ctl, reg, size) : 0;
+        if (getenv("IDE_DEBUG"))
+            fprintf(stderr, "IDE: cmd646 cfg read reg=%#x size=%u -> %#x\n", reg, size, v);
+        return v;
+    }
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
     if (getenv("IDE_DEBUG")) {
         static unsigned n;
@@ -554,6 +568,13 @@ static void qemu_pci_cfg_write(Ia64GenericState *s, uint64_t addr,
     }
     if (bus == 0 && fun == 0 && dev == GENERIC_AUDIO_PCI_DEV) {
         if (reg + size <= 256) pci_audio_cfg_write(&s->audio, reg, size, (uint32_t)val);
+        return;
+    }
+    if (s->ide_present && bus == 0 && dev == 0 && fun == 0) {
+        if (getenv("IDE_DEBUG"))
+            fprintf(stderr, "IDE: cmd646 cfg write reg=%#x size=%u val=%#x\n", reg, size,
+                    (unsigned)val);
+        if (reg + size <= 256) cmd649_cfg_write(&s->ide_ctl, reg, size, (uint32_t)val);
         return;
     }
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
@@ -824,13 +845,9 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         }
         return size_mask(size);
     }
-    unsigned ide_reg;
-    IdeChannel *ide = generic_ide_port(s, port, &ide_reg);
-    if (ide) {
-        uint64_t v = ide_read(ide, ide_reg, size);
-        generic_ide_update(s);
-        return v;
-    }
+    uint64_t ide_v = 0;
+    if (generic_ide_io(s, false, (unsigned)port, size, &ide_v))
+        return ide_v;
     if (s->serial_enabled && port >= GENERIC_COM1_PORT && port < GENERIC_COM1_PORT + 8) {
         ins8250_tick(&s->uart, 1);
         return ins8250_read(&s->uart, port - GENERIC_COM1_PORT);
@@ -889,13 +906,9 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
                     s->ide_cfg[reg + i] = (uint8_t)(val >> (i * 8));
         return;
     }
-    unsigned ide_reg;
-    IdeChannel *ide = generic_ide_port(s, port, &ide_reg);
-    if (ide) {
-        ide_write(ide, ide_reg, val, size);
-        generic_ide_update(s);
+    uint64_t ide_v = val;
+    if (generic_ide_io(s, true, (unsigned)port, size, &ide_v))
         return;
-    }
     if (s->serial_enabled && port >= GENERIC_COM1_PORT && port < GENERIC_COM1_PORT + 8) {
         ins8250_tick(&s->uart, 1);
         ins8250_write(&s->uart, port - GENERIC_COM1_PORT, (uint8_t)val);
@@ -1180,16 +1193,15 @@ static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
 /* The drives the firmware sees for the letter tried now (all of them once
  * the OS runs). */
 static void generic_boot_apply(Ia64GenericState *s) {
-    if (s->efi) return;                         /* GEMU EFI does -boot itself */
-    char l = s->in_firmware && s->boot_seq[0] ? s->boot_seq[s->boot_pos] : '*';
+    /* GEMU EFI does -boot itself: every drive stays on its bus */
+    char l = !s->efi && s->in_firmware && s->boot_seq[0] ? s->boot_seq[s->boot_pos] : '*';
     for (unsigned i = 0; i < 4; i++) {
-        if (!s->ide_drive[i]) continue;
         bool cd = generic_ide_is_cd(s, i);
-        bool hide = (l == 'c' && cd) || (l == 'd' && !cd);
+        bool hide = !s->ide_drive[i] || (l == 'c' && cd) || (l == 'd' && !cd);
         s->ide[i / 2].dev[i % 2] = hide ? NULL
                                  : cd ? &s->ide_cd[i].ide : &s->ide_hd[i].ide;
     }
-    if (!s->lsi_enabled) return;
+    if (!s->lsi_enabled || s->efi) return;
     for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
         if (!s->scsi_drive[id]) continue;
         bool cd = gemu_drive_media(s->scsi_drive[id]) == GEMU_DRIVE_MEDIA_CDROM;
@@ -1203,6 +1215,7 @@ static void generic_boot_start(Ia64GenericState *s) {
     s->in_firmware = true;
     if (s->efi) {
         gemu_efi_reset(s->efi);
+        generic_boot_apply(s);                  /* the drives onto their buses */
         return;
     }
     s->boot_failed_ns = 0;
@@ -1894,22 +1907,35 @@ static bool bus_fill(void *ud, uint64_t addr, uint8_t val, uint64_t len) {
     return false;
 }
 
+/* The CMD646 as the firmware leaves it: the CMD649 model (the 646's
+ * successor, same registers) with the 646's identity - device 0646h,
+ * revision 7, as the reference machine's - BARs at the legacy addresses,
+ * bus-master block at C000h, I/O decoding on.  CNTRL (51h) has both
+ * channels enabled: Windows' cmdide.sys creates no channel otherwise.
+ * Both channels are in compatibility mode (prog-if 8Ah, native mode
+ * selectable), as a PC BIOS leaves them, on IRQ 14 and 15: with prog-if
+ * 8Fh (both native, the reference machine's) Server 2008 R2 drives the
+ * primary but never creates the secondary channel - the -cdrom one - and
+ * Setup finds no CD drive.  QEMU's firmware uses the legacy ports either
+ * way. */
+static void generic_cmd646_reset(Ia64GenericState *s) {
+    Cmd649 *c = &s->ide_ctl;
+    cmd649_init(c, &s->ide[0], &s->ide[1]);
+    c->cfg[0x02] = 0x46; c->cfg[0x03] = 0x06;
+    c->cfg[0x08] = 0x07;
+    c->cfg[0x09] = 0x8A;
+    static const uint32_t bars[5] = { 0x1f1, 0x3f5, 0x171, 0x375, 0xc001 };
+    memcpy(c->cfg + 0x10, bars, sizeof bars);
+    c->cfg[0x04] = 0x01;
+    c->cfg[0x3C] = 14;
+}
+
 /* The ia64-vpc platform both firmwares run on.  PCI bus 0: CMD646 IDE in
  * slot 0 and standard VGA in slot 5, as wired by the reference ia64-vpc
  * machine. */
 static void generic_vpc_setup(Ia64GenericState *s) {
     s->qemu_firmware = true;
-    memset(s->qemu_ide_cfg, 0, sizeof(s->qemu_ide_cfg));
-    s->qemu_ide_cfg[0x00] = 0x95; s->qemu_ide_cfg[0x01] = 0x10;
-    s->qemu_ide_cfg[0x02] = 0x46; s->qemu_ide_cfg[0x03] = 0x06;
-    s->qemu_ide_cfg[0x04] = 0x01;
-    s->qemu_ide_cfg[0x08] = 0x07;   /* Revision ID: matches real CMD646 (qemu-system-ia64 hw/ide/cmd646.c) */
-    s->qemu_ide_cfg[0x09] = 0x8f; s->qemu_ide_cfg[0x0a] = 0x01;
-    s->qemu_ide_cfg[0x0b] = 0x01;
-    s->qemu_ide_cfg[0x0e] = 0x00;
-    { uint32_t bars[5] = { 0x1f1, 0x3f5, 0x171, 0x375, 0xc001 };
-      memcpy(s->qemu_ide_cfg + 0x10, bars, sizeof(bars)); }
-    s->qemu_ide_cfg[0x3c] = 14; s->qemu_ide_cfg[0x3d] = 1;
+    generic_cmd646_reset(s);
 
     memset(s->qemu_vga_cfg, 0, sizeof(s->qemu_vga_cfg));
     s->qemu_vga_cfg[0x00] = 0x34; s->qemu_vga_cfg[0x01] = 0x12;
@@ -2826,7 +2852,10 @@ GENERIC_DEVICE_TYPE(generic_mouse_type, "ps2-mouse", "PS/2 mouse");
 static bool generic_board_state(Ia64GenericState *s, GemuDevice *d) {
     bool ok = true;
     B(halted); B(iosapic_select); B(iosapic_redir); B(acpi_pm1_control); B(pci_cfg_addr);
-    B(ide_cfg); B(qemu_ide_cfg); B(qemu_vga_cfg); B(qemu_nvram); B(fb);
+    B(ide_cfg);
+    /* the CMD646's config space, under its name from before the model */
+    ok &= gemu_state_add_named(d, "", "qemu_ide_cfg", s->ide_ctl.cfg, sizeof s->ide_ctl.cfg, 1);
+    B(qemu_vga_cfg); B(qemu_nvram); B(fb);
     B(ide_irq_delivered); B(uart_rx); B(uart_rx_head); B(uart_rx_tail);
     return ok;
 }
@@ -3350,6 +3379,8 @@ static void generic_machine_reset(Ia64GenericState *s) {
                           GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
     }
     generic_devices_reset(s);
+    if (s->qemu_firmware)
+        generic_cmd646_reset(s);
     for (unsigned i = 0; i < 4; i++) {
         if (!s->ide_drive[i]) continue;
         if (generic_ide_is_cd(s, i)) atapi_cdrom_reset(&s->ide_cd[i]);

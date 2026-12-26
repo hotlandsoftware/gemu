@@ -8,8 +8,11 @@
  * advertised).  BARs 0-4 are I/O BARs (task file, control, task file,
  * control, bus master) whose type and alignment bits are fixed, so a
  * sizing probe reads the size mask back; BAR5 is unimplemented.  Identity,
- * revision, class and header type are read-only.  CNTRL (51h) resets with
- * both channels enabled, which drivers check before creating them.
+ * revision, class and header type are read-only; the status register's
+ * bits clear on a written 1.  CNTRL (51h) resets with both channels
+ * enabled, which drivers check before creating them.  generic-ia64 uses
+ * it as that machine's CMD646 (the 649's predecessor, same registers),
+ * changing the identity bytes after a reset.
  *
  * I/O: each channel at its BARs once they're assigned and I/O decoding is
  * enabled - the task file at BAR0/BAR2, alternate status / device control

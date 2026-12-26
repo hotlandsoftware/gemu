@@ -56,6 +56,10 @@ void cmd649_cfg_write(Cmd649 *c, unsigned reg, unsigned size, uint32_t val) {
         if (off < 4 || (off >= 8 && off < 16) || (off >= 0x24 && off < 0x28))
             continue;                           /* read-only */
         uint8_t b = (uint8_t)(val >> (i * 8));
+        if (off == 6 || off == 7) {             /* status: its error bits clear on a 1 */
+            c->cfg[off] &= (uint8_t)~b;
+            continue;
+        }
         if (off == 0x50) b &= ~4u;              /* the live interrupt bits */
         if (off == 0x57) b &= ~0x10u;
         if (off == 0x71) b &= ~0x0Cu;

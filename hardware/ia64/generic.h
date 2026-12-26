@@ -119,9 +119,9 @@ typedef struct {
     GemuDisplayType display_type;
     int             display_scale;
     bool            no_shutdown;
-    /* Disks come from the shared drive table (gemu/drive.h): SCSI by
-     * default (-hda is scsi0-hd0, -cdrom scsi0-cd2, on the LSI53C895A);
-     * if=ide index=2 is the CD-ROM on the CMD646-compatible IDE port. */
+    /* Disks come from the shared drive table (gemu/drive.h): IDE by
+     * default, on the CMD646's two channels (-hda ide0-hd0, -cdrom
+     * ide1-cd0); if=scsi puts one on the LSI53C895A. */
     const char     *cpu;        /* NULL or "merced" (default), "mckinley" */
     Ia64CpuId       cpu_id;     /* -cpu NAME,family=... overrides */
     /* -serial SPEC: attach a 16550-style COM1 UART (port 0x3F8, inside
