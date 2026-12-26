@@ -2477,8 +2477,16 @@ static void mj_gen_sem(MJGen *g, Ia64Jit *j, const Ia64JitBlock *blk,
         JitLabel eq = jit_label(b);
         jit_ld_env(b, JIT_S0, MOFF(ar) + 8 * AR_CCV, 8);
         jit_br(b, JIT_EQ, JIT_T1, JIT_S0, 64, eq);
+        /* The failed compare writes r1 on its own path: the facts that
+         * write sets (NaT clear, r1 under the dirty boundary) must not
+         * reach the code for the successful one, or its r1 write skips
+         * lowering rse_flushed_regs and a spill/fill brings back a stale
+         * r1 - NT then takes a lock it already holds (Npfs's VCB push
+         * lock in Server 2008 R2's wininit). */
+        MJFacts before_write = g->facts;
         mj_gr_write(g, r1, JIT_T1, JIT_NREGS);
         jit_jmp(b, done);
+        g->facts = before_write;
         jit_bind(b, eq);
         mj_gr_read(g, r2, JIT_S1, JIT_NREGS);
     } else if (x6 <= 0x0B) {                            /* xchg */

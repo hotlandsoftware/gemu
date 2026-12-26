@@ -29,6 +29,7 @@
 #include "gemu/util.h"
 #include "serial/ins8250.h"
 #include "storage/atapi_cdrom.h"
+#include "storage/ata_disk.h"
 #include "storage/ide.h"
 #include <ctype.h>
 #include <inttypes.h>
@@ -184,20 +185,22 @@ struct Ia64GenericState {
     bool        mouse_left, mouse_right;
     uint8_t  qemu_nvram[GENERIC_QEMU_NVRAM_SIZE];
 
-    /* The primary IDE channel: the -cdrom drive as device 0 (when there is
-     * one), on IRQ14.  ide_irq_delivered is the CD's interrupt epoch last
-     * raised (generic_ide_update()). */
-    IdeChannel ide;
-    AtapiCdrom cd;
-    uint32_t  ide_irq_delivered;
-
-    /* ide1-cd0 (-cdrom) from the drive table.  NULL = no CD-ROM device
-     * (no IDE controller either); present but !gemu_drive_inserted() =
-     * empty tray.  cdrom_file/cdrom_size mirror the current medium
-     * (generic_cdrom_changed) for messages only - I/O asks the drive. */
-    GemuDrive *cdrom;
-    char     cdrom_file[512];
-    uint64_t cdrom_size;
+    /* The CMD646's two IDE channels (primary 1F0/3F6, secondary 170/376)
+     * and the -drive if=ide devices on them, QEMU's PC numbering: index =
+     * channel * 2 + device, so -hda is 0 (primary master), -hdb 1, -cdrom
+     * 2 (secondary master), -hdd 3.  Each position is a disk (ide_hd) or a
+     * CD-ROM (ide_cd), by its drive's media; ide_drive[i] NULL = nothing
+     * there.  The controller is on the PCI bus only with ide_present (some
+     * drive).  ide_irq_sent: the interrupt epoch each position last raised
+     * (generic_ide_update()).  ide_irq_delivered is no longer used; it stays
+     * in the board's state so saves from before the second channel load. */
+    IdeChannel ide[2];
+    AtaDisk    ide_hd[4];
+    AtapiCdrom ide_cd[4];
+    GemuDrive *ide_drive[4];
+    bool       ide_present;
+    uint32_t   ide_irq_sent[4];
+    uint32_t   ide_irq_delivered;
 
     /* -serial: a 16550-style UART at COM1 (port 0x3F8, inside the legacy
      * I/O window). Register semantics ported from i2000's COM1
@@ -359,17 +362,69 @@ static uint64_t generic_now(void *ctx) {
     return ((Ia64GenericState *)ctx)->cpu->ninsts;
 }
 
-/* IRQ14 follows the CD's INTRQ: each new interrupt is raised once, as soon
- * as it is visible (the drive has no latency here). */
+static bool generic_ide_is_cd(const Ia64GenericState *s, unsigned i) {
+    return s->ide_drive[i] && gemu_drive_media(s->ide_drive[i]) == GEMU_DRIVE_MEDIA_CDROM;
+}
+
+static uint32_t generic_ide_epoch(const Ia64GenericState *s, unsigned i) {
+    return generic_ide_is_cd(s, i) ? atapi_cdrom_irq_epoch(&s->ide_cd[i])
+                                   : ata_disk_irq_epoch(&s->ide_hd[i]);
+}
+
+/* A channel in native mode (its prog-if bit; the CMD646 starts with both)
+ * interrupts on the controller's INTA# - GSI 16, the firmware's _PRT entry
+ * for slot 0 - which is what an ACPI OS uses; in compatibility mode on
+ * IRQ14 (primary) or IRQ15 (secondary).  A native channel also raises its
+ * legacy IRQ: an I/O SAPIC entry nobody programmed is masked and takes
+ * nothing, and a driver that set one up expects it. */
+static bool generic_ide_native(const Ia64GenericState *s, unsigned ch) {
+    const uint8_t *cfg = s->qemu_firmware ? s->qemu_ide_cfg : s->ide_cfg;
+    return (cfg[0x09] >> (ch * 2)) & 1;
+}
+
+static void generic_ide_raise(Ia64GenericState *s, unsigned ch) {
+    generic_raise_irq(s, ch ? 15 : 14);
+    if (generic_ide_native(s, ch))
+        generic_raise_irq(s, GENERIC_IDE_GSI);
+}
+
+/* Each channel's interrupt follows its selected device's INTRQ: each new
+ * interrupt is raised once, as soon as it is visible (the drives have no
+ * latency here). */
 static void generic_ide_update(Ia64GenericState *s) {
-    atapi_cdrom_poll(&s->cd);
-    if (!ide_intrq(&s->ide))
-        return;
-    uint32_t epoch = atapi_cdrom_irq_epoch(&s->cd);
-    if (epoch != s->ide_irq_delivered) {
-        s->ide_irq_delivered = epoch;
-        generic_raise_irq(s, 14);
+    for (unsigned i = 0; i < 4; i++)
+        if (generic_ide_is_cd(s, i)) atapi_cdrom_poll(&s->ide_cd[i]);
+    for (unsigned ch = 0; ch < 2; ch++) {
+        IdeDevice *sel = ide_selected(&s->ide[ch]);
+        if (!sel || !ide_intrq(&s->ide[ch]))
+            continue;
+        unsigned i = ch * 2 + (sel == s->ide[ch].dev[1]);
+        uint32_t epoch = generic_ide_epoch(s, i);
+        if (epoch != s->ide_irq_sent[i]) {
+            s->ide_irq_sent[i] = epoch;
+            generic_ide_raise(s, ch);
+        }
     }
+}
+
+/* An I/O SAPIC entry (re)programmed while a channel's INTRQ is up: real
+ * hardware presents the level at once. */
+static void generic_ide_rte_written(Ia64GenericState *s, unsigned gsi) {
+    for (unsigned ch = 0; ch < 2; ch++)
+        if (ide_intrq(&s->ide[ch]) &&
+            (gsi == (ch ? 15u : 14u) || (gsi == GENERIC_IDE_GSI && generic_ide_native(s, ch))))
+            generic_raise_irq(s, gsi);
+}
+
+/* The channel and register (0-7, 8 = control/alternate status) a legacy
+ * I/O port reaches, or NULL. */
+static IdeChannel *generic_ide_port(Ia64GenericState *s, unsigned port, unsigned *reg) {
+    if (!s->ide_present) return NULL;
+    if (port >= 0x1F0 && port <= 0x1F7) { *reg = port - 0x1F0; return &s->ide[0]; }
+    if (port == 0x3F6)                  { *reg = 8;            return &s->ide[0]; }
+    if (port >= 0x170 && port <= 0x177) { *reg = port - 0x170; return &s->ide[1]; }
+    if (port == 0x376)                  { *reg = 8;            return &s->ide[1]; }
+    return NULL;
 }
 
 static void generic_serial_tx(Ia64GenericState *s, uint8_t byte);
@@ -425,7 +480,7 @@ static uint8_t *qemu_pci_cfg_space(Ia64GenericState *s, unsigned bus,
                                    unsigned dev, unsigned fun) {
     if (bus != 0 || fun != 0)
         return NULL;
-    if (dev == 0 && s->cdrom)
+    if (dev == 0 && s->ide_present)
         return s->qemu_ide_cfg;
     if (dev == 5)
         return s->qemu_vga_cfg;
@@ -769,8 +824,10 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         }
         return size_mask(size);
     }
-    if (s->cdrom && ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)) {
-        uint64_t v = ide_read(&s->ide, port == 0x3F6 ? 8 : port - 0x1F0, size);
+    unsigned ide_reg;
+    IdeChannel *ide = generic_ide_port(s, port, &ide_reg);
+    if (ide) {
+        uint64_t v = ide_read(ide, ide_reg, size);
         generic_ide_update(s);
         return v;
     }
@@ -778,7 +835,7 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         ins8250_tick(&s->uart, 1);
         return ins8250_read(&s->uart, port - GENERIC_COM1_PORT);
     }
-    if (port == 0x1F7 || port == 0x3F6) return 0;
+    if (port == 0x1F7 || port == 0x3F6 || port == 0x177 || port == 0x376) return 0;
     return size_mask(size);
 }
 
@@ -832,8 +889,10 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
                     s->ide_cfg[reg + i] = (uint8_t)(val >> (i * 8));
         return;
     }
-    if (s->cdrom && ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)) {
-        ide_write(&s->ide, port == 0x3F6 ? 8 : port - 0x1F0, val, size);
+    unsigned ide_reg;
+    IdeChannel *ide = generic_ide_port(s, port, &ide_reg);
+    if (ide) {
+        ide_write(ide, ide_reg, val, size);
         generic_ide_update(s);
         return;
     }
@@ -1024,30 +1083,20 @@ static void generic_serial_tx(Ia64GenericState *s, uint8_t byte) {
 
 /* ── Drives ────────────────────────────────────────────────────────────────
  *
- * This machine's HDD window and CD-ROM controller aren't a real IDE pair,
- * but they take the same drive-table slots QEMU's PC gives -hda and
- * -cdrom: ide0-hd0 (index=0) is the HDD, ide1-cd0 (index=2) the CD-ROM.
- * Anything else stays unclaimed and is rejected by
- * gemu_drive_check_unclaimed(). */
+ * if=ide (the default interface, so -hda/-cdrom and -drive without if=):
+ * the CMD646's channels, QEMU PC numbering - ide0-hd0 (index 0, -hda) and
+ * ide0-hd1 on the primary, ide1-cd0 (index 2, -cdrom) and ide1-hd1 on the
+ * secondary.  if=scsi: the LSI53C895A.  Anything else stays unclaimed and
+ * is rejected by gemu_drive_check_unclaimed(). */
 
-static void generic_cdrom_changed(void *ud, bool inserted) {
-    Ia64GenericState *s = ud;
-    snprintf(s->cdrom_file, sizeof(s->cdrom_file), "%s",
-             gemu_drive_filename(s->cdrom));
-    s->cdrom_size = gemu_drive_size(s->cdrom);
-    (void)inserted;
-}
+static const char *const generic_ide_pos[4] = {
+    "primary master", "primary slave", "secondary master", "secondary slave",
+};
 
 static bool generic_claim_drives(Ia64GenericState *s) {
-    s->cdrom = gemu_drive_get(GEMU_DRIVE_IF_IDE, 1, 0);
-    if (s->cdrom && gemu_drive_media(s->cdrom) != GEMU_DRIVE_MEDIA_CDROM) {
-        fprintf(stderr, "gemu: generic-ia64: %s: index 2 is the CD-ROM, "
-                "not a hard disk\n", gemu_drive_name(s->cdrom));
-        return false;
-    }
-    if (s->cdrom) {
-        gemu_drive_set_change_cb(s->cdrom, generic_cdrom_changed, s);
-        generic_cdrom_changed(s, gemu_drive_inserted(s->cdrom));
+    for (unsigned i = 0; i < 4; i++) {
+        s->ide_drive[i] = gemu_drive_get(GEMU_DRIVE_IF_IDE, (int)(i / 2), (int)(i % 2));
+        if (s->ide_drive[i]) s->ide_present = true;
     }
     /* if=scsi: the LSI53C895A's bus, unit = SCSI ID (7 is the adapter). */
     for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
@@ -1131,8 +1180,16 @@ static bool generic_boot_parse(Ia64GenericState *s, const char *spec) {
 /* The drives the firmware sees for the letter tried now (all of them once
  * the OS runs). */
 static void generic_boot_apply(Ia64GenericState *s) {
-    if (!s->lsi_enabled || s->efi) return;      /* GEMU EFI does -boot itself */
+    if (s->efi) return;                         /* GEMU EFI does -boot itself */
     char l = s->in_firmware && s->boot_seq[0] ? s->boot_seq[s->boot_pos] : '*';
+    for (unsigned i = 0; i < 4; i++) {
+        if (!s->ide_drive[i]) continue;
+        bool cd = generic_ide_is_cd(s, i);
+        bool hide = (l == 'c' && cd) || (l == 'd' && !cd);
+        s->ide[i / 2].dev[i % 2] = hide ? NULL
+                                 : cd ? &s->ide_cd[i].ide : &s->ide_hd[i].ide;
+    }
+    if (!s->lsi_enabled) return;
     for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++) {
         if (!s->scsi_drive[id]) continue;
         bool cd = gemu_drive_media(s->scsi_drive[id]) == GEMU_DRIVE_MEDIA_CDROM;
@@ -1778,8 +1835,8 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
             /* A level may already be active when NT unmasks/reprograms its
              * redirection entry.  Real I/O SAPIC hardware presents it
              * immediately; the old edge-only model silently discarded it. */
-            if (reg == 0x10 + 14 * 2 && ide_intrq(&s->ide))
-                generic_raise_irq(s, 14);
+            if (reg >= 0x10 && reg < 0x40 && !(reg & 1))
+                generic_ide_rte_written(s, (reg - 0x10) / 2);
         }
         return;
     }
@@ -1910,20 +1967,27 @@ static uint64_t generic_efi_time(void *ud) {
     return generic_rtc_seconds(ud);
 }
 
-/* Device i: a SCSI target, or (last) the IDE CD-ROM. */
-static GemuDrive *generic_efi_drive(Ia64GenericState *s, unsigned i, unsigned *scsi_id) {
-    for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++)
-        if (s->scsi_drive[id] && !i--) {
-            *scsi_id = id;
-            return s->scsi_drive[id];
+/* Device i: a SCSI target (*id its SCSI ID), then the IDE devices (*id
+ * LSI_MAX_TARGETS + their index). */
+static GemuDrive *generic_efi_drive(Ia64GenericState *s, unsigned i, unsigned *id) {
+    for (unsigned t = 0; t < LSI_MAX_TARGETS - 1; t++)
+        if (s->scsi_drive[t] && !i--) {
+            *id = t;
+            return s->scsi_drive[t];
         }
-    *scsi_id = LSI_MAX_TARGETS;
-    return i == 0 ? s->cdrom : NULL;
+    for (unsigned t = 0; t < 4; t++)
+        if (s->ide_drive[t] && !i--) {
+            *id = LSI_MAX_TARGETS + t;
+            return s->ide_drive[t];
+        }
+    return NULL;
 }
 
 static unsigned generic_efi_device_count(void *ud) {
     Ia64GenericState *s = ud;
-    unsigned n = s->cdrom != NULL;
+    unsigned n = 0;
+    for (unsigned i = 0; i < 4; i++)
+        n += s->ide_drive[i] != NULL;
     for (unsigned id = 0; id < LSI_MAX_TARGETS - 1; id++)
         n += s->scsi_drive[id] != NULL;
     return n;
@@ -1944,8 +2008,12 @@ static bool generic_efi_device_info(void *ud, unsigned i, GemuEfiDevice *out) {
         out->pci_dev = GENERIC_LSI_PCI_DEV;
         out->target = (uint16_t)id;
     } else {
-        snprintf(out->name, sizeof out->name, "IDE CD-ROM");
-        out->atapi = true;                      /* the CMD646 at 00:00.0, primary master */
+        unsigned idx = id - LSI_MAX_TARGETS;
+        snprintf(out->name, sizeof out->name, "IDE %s (%s)", cd ? "CD-ROM" : "disk",
+                 generic_ide_pos[idx]);
+        out->atapi = true;                      /* the CMD646 at 00:00.0 */
+        out->pci_dev = 0;
+        out->target = (uint16_t)idx;            /* channel * 2 + device */
     }
     return true;
 }
@@ -2825,11 +2893,20 @@ static bool generic_state_register(Ia64GenericState *s) {
                                     generic_audio_model_check, generic_audio_model_load,
                                     &s->audio) &&
               pci_audio_state_add(d, "", &s->audio);
-    if (s->cdrom) {
+    if (s->ide_present) {
         ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
-              ide_channel_state_add(c->ide, "", &s->ide) &&
-              atapi_cdrom_state_add(c->ide, "cd.", &s->cd) &&
-              gemu_drive_add_state(c->ide, "cdrom", &s->cdrom);
+              ide_channel_state_add(c->ide, "ch0.", &s->ide[0]) &&
+              ide_channel_state_add(c->ide, "ch1.", &s->ide[1]) &&
+              gemu_state_add(c->ide, "irq_sent", s->ide_irq_sent, 1, sizeof s->ide_irq_sent);
+        for (unsigned i = 0; i < 4 && c->ide; i++) {
+            if (!s->ide_drive[i]) continue;
+            char name[16];
+            snprintf(name, sizeof name, generic_ide_is_cd(s, i) ? "cd%u." : "hd%u.", i);
+            ok &= generic_ide_is_cd(s, i) ? atapi_cdrom_state_add(c->ide, name, &s->ide_cd[i])
+                                          : ata_disk_state_add(c->ide, name, &s->ide_hd[i]);
+            snprintf(name, sizeof name, "ide%u", i);
+            ok &= gemu_drive_add_state(c->ide, name, &s->ide_drive[i]);
+        }
     }
     return ok;
 }
@@ -3148,7 +3225,8 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         ia64_generic_destroy(s);
         return NULL;
     }
-    gemu_drive_attach_monitor(s->cdrom, s->monitor);
+    for (unsigned i = 0; i < 4; i++)
+        if (s->ide_drive[i]) gemu_drive_attach_monitor(s->ide_drive[i], s->monitor);
     for (unsigned id = 0; id < LSI_MAX_TARGETS; id++)
         if (s->scsi_drive[id]) gemu_drive_attach_monitor(s->scsi_drive[id], s->monitor);
     if (s->lsi_enabled)
@@ -3158,9 +3236,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         ia64_generic_destroy(s);
         return NULL;
     }
-    generic_boot_start(s);
-    generic_devices_setup(s, cfg);
-    if (s->cdrom) {
+    if (s->ide_present) {
         /* PCI bus 0, device 4, function 0: a compatibility-mode PIIX IDE
          * controller matching the device path exported by our EFI ROM. */
         s->ide_cfg[0x00] = 0x86; s->ide_cfg[0x01] = 0x80;
@@ -3170,14 +3246,31 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         s->ide_cfg[0x0B] = 0x01;
         s->ide_cfg[0x0E] = 0x00;
         s->ide_cfg[0x3C] = 14; s->ide_cfg[0x3D] = 1;
-        atapi_cdrom_init(&s->cd, &(AtapiCdromConfig){
-            .drive = s->cdrom, .now = generic_now, .ctx = s, .latency = 0,
-            .debug = getenv("IDE_DEBUG") != NULL,
-        });
-        s->ide.dev[0] = &s->cd.ide;
-        ide_reset(&s->ide);
-        atapi_cdrom_monitor_bind(s->monitor, "atapistate", &s->cd);
+        bool bound = false;
+        for (unsigned i = 0; i < 4; i++) {
+            if (!s->ide_drive[i]) continue;
+            if (generic_ide_is_cd(s, i)) {
+                atapi_cdrom_init(&s->ide_cd[i], &(AtapiCdromConfig){
+                    .drive = s->ide_drive[i], .now = generic_now, .ctx = s, .latency = 0,
+                    .debug = getenv("IDE_DEBUG") != NULL,
+                });
+                if (!bound)         /* the monitor's atapistate: the first CD */
+                    atapi_cdrom_monitor_bind(s->monitor, "atapistate", &s->ide_cd[i]);
+                bound = true;
+            } else {
+                ata_disk_init(&s->ide_hd[i], &(AtaDiskConfig){
+                    .drive = s->ide_drive[i], .now = generic_now, .ctx = s, .latency = 0,
+                    .debug = getenv("ATA_DEBUG") != NULL,
+                });
+            }
+        }
     }
+    /* After the IDE devices exist: -boot hides some from the firmware by
+     * taking them off their channel. */
+    generic_boot_start(s);
+    ide_reset(&s->ide[0]);
+    ide_reset(&s->ide[1]);
+    generic_devices_setup(s, cfg);
 
     if (!generic_core_build(s, cfg)) {
         ia64_generic_destroy(s);
@@ -3226,8 +3319,8 @@ void ia64_generic_destroy(Ia64GenericState *s) {
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     if (s->cpu) ia64_destroy(s->cpu);
     /* The drive table owns the drives; just stop them calling back here. */
-    gemu_drive_set_change_cb(s->cdrom, NULL, NULL);
-    atapi_cdrom_free(&s->cd);
+    for (unsigned i = 0; i < 4; i++)
+        if (generic_ide_is_cd(s, i)) atapi_cdrom_free(&s->ide_cd[i]);
     gemu_efi_destroy(s->efi);
     free(s->vbe_vram);
     free(s->vbe_out);
@@ -3257,7 +3350,14 @@ static void generic_machine_reset(Ia64GenericState *s) {
                           GENERIC_LSI_RAM_BASE, GENERIC_LSI_GSI);
     }
     generic_devices_reset(s);
+    for (unsigned i = 0; i < 4; i++) {
+        if (!s->ide_drive[i]) continue;
+        if (generic_ide_is_cd(s, i)) atapi_cdrom_reset(&s->ide_cd[i]);
+        else ata_disk_reset(&s->ide_hd[i]);
+    }
     generic_boot_start(s);
+    ide_reset(&s->ide[0]);
+    ide_reset(&s->ide[1]);
     s->halted = false;
     printf("generic: processor reset, IP=0x%016" PRIX64 "\n", s->cpu->ip);
 }

@@ -69,6 +69,9 @@
 #define GENERIC_LSI_MMIO_BASE  0xC1030000u
 #define GENERIC_LSI_RAM_BASE   0xC1032000u
 #define GENERIC_LSI_GSI        16u
+/* The CMD646 IDE controller at PCI 0:0.0: INTA# (a channel in native
+ * mode) reaches GSI 16 + 0 % 4 by the same _PRT, shared with the LSI. */
+#define GENERIC_IDE_GSI        16u
 /* The Intel 82559 LAN (-nic, default on a user-mode backend) and the PCI
  * sound card (-soundhw, default CS4281) - the i2000's onboard pair, which
  * XP/2003 64-bit drive with inbox drivers (net557.inf, wdma_cwr.inf).  The

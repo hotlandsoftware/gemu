@@ -875,9 +875,29 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             'devices': ','.join(devices),
             'menu':   menu,
             'status': status,
+            'default': root.get('default', '') == 'yes',
         })
+        if root.get('default', 'no') not in ('yes', 'no'):
+            die(f"{path}: default= is yes or no")
         machine_family[name] = family
     machines.sort(key=lambda m: m['name'])
+
+    # A family's default="yes" machine (at most one) is what its core runs
+    # without -M: the lists mark it [default], as QEMU's -M help does, and
+    # machine_default.inc (a one-family core's) and machine_default_<family>.inc
+    # are its name as a C string, "" for none.  A build of several families has
+    # no default: its binary can't know which one was meant.
+    fam_default = {}
+    for m in machines:
+        if m['default']:
+            if m['family'] in fam_default:
+                die(f"data/machine: {fam_default[m['family']]} and {m['name']} are both "
+                    f"the {m['family']} default")
+            fam_default[m['family']] = m['name']
+    core_default = fam_default.get(next(iter(active))) if len(active) == 1 else None
+    with open(os.path.join(gen_dir, 'machine_default.inc'), 'w', encoding='utf-8') as f:
+        f.write('// Auto-generated from data/machine/*.xml - do not edit\n')
+        f.write(f'"{core_default}"\n' if core_default else '""\n')
 
     # Resolve alias inheritance: aliases inherit cpu/vga/soundhw/chargen from their canonical
     # (but not tv - that is machine-specific) and fill in canonical name.
@@ -900,6 +920,8 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             continue
         setup = FAMILY_SETUP.get(m['family'], m['family'] + '_setup')
         desc = _with_status(m['desc'], m['status'])
+        if m['name'] == core_default:
+            desc += ' [default]'
         lines.append(f'    {{ "{m["name"]}", {setup}, "{desc}" }},\n')
     with open(os.path.join(gen_dir, 'machines.inc'), 'w', encoding='utf-8') as f:
         f.writelines(lines)
@@ -970,11 +992,18 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
     for m in machines:
         if m['family'] not in active:
             continue
-        desc = _with_status(m['desc'], m['status']).replace('"', '\\"')
+        desc = _with_status(m['desc'], m['status'])
+        if m['default']:
+            desc += ' [default]'
+        desc = desc.replace('"', '\\"')
         fam_lines[m['family']].append(f'    {{ "{m["name"]}", "{desc}" }},\n')
     for fam, flines in fam_lines.items():
         with open(os.path.join(gen_dir, f'machines_{fam}.inc'), 'w', encoding='utf-8') as f:
             f.writelines(flines)
+        d = fam_default.get(fam)
+        with open(os.path.join(gen_dir, f'machine_default_{fam}.inc'), 'w', encoding='utf-8') as f:
+            f.write('// Auto-generated from data/machine/*.xml - do not edit\n')
+            f.write(f'"{d}"\n' if d else '""\n')
 
     # machine_defaults.inc - per-machine defaults table used by *_setup.c
     def cstr(s): return f'"{s}"' if s else 'NULL'

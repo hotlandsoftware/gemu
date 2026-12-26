@@ -80,7 +80,7 @@ static const GemuArgsDef def = {
         "  -rom FILE       load firmware flash image (top-aligned, max 4 MiB)\n"
         "  -rom DIR|ZIP    scan for known firmware by SHA-256\n"
         "  -bios FILE      use FILE as firmware\n"
-        "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default 512m)\n"
+        "  -m SIZE         RAM size in MiB, or with K/M/G suffix (default: the machine's)\n"
         "  -nvram FILE     Load and save the firmware's NVRAM in FILE\n"
         "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
         "        [,reboot-timeout=MS][,splash-time=MS]\n"
@@ -102,7 +102,9 @@ static const GemuArgsDef def = {
         "                  byte stream, for a real Windows kernel debugger to connect to)\n"
         "\nExample commands:\n"
         "  ./bin/gemu -M i2000 -rom roms/bios130.BIN -cdrom disc.iso\n"
-        "  ./bin/gemu -M generic-ia64 -m 4G -display sdl -cdrom disc.iso -boot d\n",
+        "  ./bin/gemu -M generic-ia64 -m 4G -display sdl -cdrom disc.iso -boot d\n"
+        "  ./bin/gemu-core-ia64 -m 2G -hda disk.vhd -cdrom disc.iso   (generic-ia64)\n"
+        "  ./bin/gemu-core-ia64 -drive file=xp64.vhd,if=scsi           (a disk on the LSI)\n",
 };
 
 /* ── -cpu NAME,PROP=VALUE,... ─────────────────────────────────────────────── */
@@ -332,17 +334,24 @@ int ia64_setup(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Without -M: the machine data/machine marks default="yes" (listed as
+     * [default] by -M help). */
+    static const char *const default_machine =
+#include "generated/machine_default_ia64.inc"
+        ;
+    const char *machine = args.machine ? args.machine
+                        : default_machine[0] ? default_machine : NULL;
     const char *alias = "i2000";
-    if (args.machine) {
+    if (machine) {
         const MachineDef *md = NULL;
         for (int i = 0; machine_defs[i].name; i++) {
-            if (strcmp(args.machine, machine_defs[i].name) == 0) {
+            if (strcmp(machine, machine_defs[i].name) == 0) {
                 md = &machine_defs[i];
                 break;
             }
         }
         if (!md) {
-            fprintf(stderr, "gemu: unknown ia64 machine '%s'\n", args.machine);
+            fprintf(stderr, "gemu: unknown ia64 machine '%s'\n", machine);
             return 1;
         }
         alias = md->canonical;
@@ -353,10 +362,9 @@ int ia64_setup(int argc, char *argv[]) {
         }
     }
 
-    /* Re-resolved by alias (not the -M lookup above) so the legacy
-     * gemu-ia64 argv[0] entry point, which never sets args.machine and
-     * falls back to the hardcoded "i2000" alias, still picks up i2000's
-     * menu="disabled" default. */
+    /* Re-resolved by alias (not the lookup above), so a build with no
+     * default machine, which falls back to the hardcoded "i2000" alias,
+     * still picks up i2000's menu="disabled" default. */
     for (int i = 0; machine_defs[i].name; i++) {
         if (strcmp(alias, machine_defs[i].canonical) == 0) {
             cfg.menu_disabled = machine_defs[i].menu &&
@@ -590,10 +598,8 @@ int ia64_setup(int argc, char *argv[]) {
             .nic = cfg.nic,
             .sound = cfg.sound,
         };
-        /* Its disks are SCSI (the LSI53C895A): -hda/-cdrom and -drive
-         * without if= go there. */
-        if (!gemu_drive_resolve_default_if(GEMU_DRIVE_IF_SCSI))
-            return 1;
+        /* -hda/-cdrom and -drive without if= are IDE, as on a PC (the
+         * CMD646); if=scsi puts a drive on the LSI53C895A. */
         Ia64GenericState *g = ia64_generic_create(&gcfg);
         if (!g)
             return 1;

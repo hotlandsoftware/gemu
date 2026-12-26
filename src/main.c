@@ -37,6 +37,12 @@ static const MachineEntry MACHINES[] = {
 
 #define N_MACHINES ((int)(sizeof MACHINES / sizeof *MACHINES))
 
+/* What this core runs without -M (its family's default="yes" machine,
+ * [default] in the list), as QEMU does; "": -M is required. */
+static const char *const DEFAULT_MACHINE =
+#include "generated/machine_default.inc"
+    ;
+
 /* ── Global device / soundhw listings ───────────────────────────────────── */
 
 static void list_all_devices(void) {
@@ -235,6 +241,18 @@ int main(int argc, char *argv[]) {
         }
         fprintf(stderr, "gemu: unknown machine '%s' (use -M ? to list)\n", base_machine);
         return 1;
+    }
+
+    /* No -M: the default machine, unless the usage was asked for. */
+    bool usage = false;
+    for (int i = 1; i < argc; i++)
+        usage |= !strcmp(argv[i], "-h") || !strcmp(argv[i], "-help") ||
+                 !strcmp(argv[i], "--help");
+    if (DEFAULT_MACHINE[0] && !usage) {
+        gemu_monitor_set_machine(DEFAULT_MACHINE);
+        for (int i = 0; i < N_MACHINES; i++)
+            if (strcmp(DEFAULT_MACHINE, MACHINES[i].name) == 0)
+                return MACHINES[i].fn(argc, argv);
     }
 
     gemu_print_usage(prog);
