@@ -36,6 +36,19 @@ typedef struct {
     uint32_t size;              /* bytes */
 } Ia64CacheDesc;
 
+/* One translation cache PAL_VM_INFO describes, at (level, type): type 1 is
+ * the instruction TLB, 2 the data one. */
+typedef struct {
+    uint8_t  level, type;
+    uint16_t sets, ways;        /* entries = sets * ways */
+    uint8_t  flags;             /* tc_info bits 32-34 (pf, ut, tr) as bits 0-2 */
+    uint64_t ps;                /* page sizes it holds; 0 = insertable_ps */
+} Ia64TlbDesc;
+
+#define IA64_TLB_PF 1u          /* preferred page size optimised */
+#define IA64_TLB_UT 2u          /* unified */
+#define IA64_TLB_TR 4u          /* translation registers live here */
+
 /* The long-format VHPT hash and tag functions (implementation-specific:
  * the SDM leaves them to the processor). */
 typedef enum {
@@ -62,13 +75,9 @@ typedef struct Ia64Model {
     const Ia64CacheDesc *caches;
     unsigned ncaches;
 
-    /* PAL_VM_INFO: entries of each TLB level (0 = L1, 1 = L2; fully
-     * associative, so ways = entries), its pf/ut/tr flags (tc_info bits
-     * 32-34, here bits 0-2) and the page sizes level 0 holds (level 1 holds
-     * insertable_ps). */
-    uint16_t tlb_itlb[2], tlb_dtlb[2];
-    uint8_t  tlb_flags[2];
-    uint64_t tlb0_ps;
+    /* PAL_VM_INFO: the translation caches, by (level, type). */
+    const Ia64TlbDesc *tlbs;
+    unsigned ntlbs;
     /* PAL_VM_SUMMARY: the other fields.  The TR counts are capped by
      * IA64_N_ITR / IA64_N_DTR, the files the core has. */
     uint8_t  key_size, max_pkr, hash_tag_id, unique_tcs, tc_levels, rid_size;
@@ -79,10 +88,12 @@ typedef struct Ia64Model {
     uint32_t proc_ratio_num, proc_ratio_den;       /* PAL_FREQ_RATIOS, vs 100 MHz */
     uint64_t pal_version;                          /* PAL_VERSION */
 
-    /* PAL_PERF_MON_INFO: GR9 and the masks the buffer holds (implemented
-     * PMCs, PMDs, and the counters that count cycles and retired
-     * instructions), and the bits a write to PMC0..13 keeps. */
-    uint64_t perf_mon_info;
+    /* PAL_PERF_MON_INFO: generic counter pairs, their width in bits (the
+     * counters PMD4-7 wrap and sign-extend there), the cycle and retired-
+     * instruction event codes, and the masks the buffer holds (implemented
+     * PMCs, PMDs, and the counters that count those two events); and the
+     * bits a write to PMC0..13 keeps. */
+    uint8_t  pm_pairs, pm_width, pm_cycles_event, pm_retired_event;
     uint64_t pmc_impl, pmd_impl, pmc_cycles, pmc_retired;
     uint64_t pmc_write_mask[14];
 
@@ -93,8 +104,8 @@ typedef struct Ia64Model {
     Ia64VhptFormula vhpt;
 } Ia64Model;
 
-extern const Ia64Model ia64_model_merced;
-extern const Ia64Model ia64_model_mckinley;
+extern const Ia64Model ia64_model_merced;      /* Itanium */
+extern const Ia64Model ia64_model_mckinley;    /* Itanium 2, up to 3 MB L3 */
 
 /* The model -cpu NAME names, or NULL. */
 const Ia64Model *ia64_model_find(const char *name);

@@ -625,7 +625,7 @@ static uint64_t watch_va_base, watch_va_end;
 static uint64_t phys_read(Ia64Cpu *m, uint64_t pa, unsigned size);
 static void tlb_insert(Ia64Cpu *m, Ia64TlbEntry *e, uint64_t pte,
                        bool instruction);
-static bool translation_insert_fields_valid(uint64_t pte, uint64_t itir);
+static bool translation_insert_fields_valid(const Ia64Cpu *m, uint64_t pte, uint64_t itir);
 static bool firmware_identity_pa(Ia64Cpu *m, uint64_t va, uint64_t *pa);
 static void xlate_flush(Ia64Cpu *m);
 static bool xlate_cacheable(const Ia64Cpu *m, uint64_t va);
@@ -2719,14 +2719,22 @@ static uint64_t pmd_va_sext(uint64_t v) {
     return (v & (UINT64_C(1) << 50)) ? (v | unimpl) : (v & ~unimpl);
 }
 
-static uint64_t pmd_value_for_write(unsigned idx, uint64_t v) {
+/* A generic counter's value: width bits, the rest copies of the top one. */
+static uint64_t pmd_counter(const Ia64Cpu *m, uint64_t v) {
+    unsigned w = m->model->pm_width;
+    uint64_t top = UINT64_C(1) << (w - 1);
+    v &= (top << 1) - 1;
+    return (v ^ top) - top;
+}
+
+static uint64_t pmd_value_for_write(const Ia64Cpu *m, unsigned idx, uint64_t v) {
     switch (idx) {
     case 0:  return pmd_va_sext(v & ~UINT64_C(0x1C));       /* IEAR address, tlb, v */
     case 1:  return v & UINT64_C(0xFFF);                    /* IEAR latency */
     case 2:  return pmd_va_sext(v);                         /* DEAR data address */
     case 3:  return v & UINT64_C(0xC000000000000FFF);       /* DEAR level, latency */
-    case 4: case 5: case 6: case 7:                         /* 32-bit counters, sign-extended */
-        return (uint64_t)(int64_t)(int32_t)(uint32_t)v;
+    case 4: case 5: case 6: case 7:                         /* counters, sign-extended */
+        return pmd_counter(m, v);
     case 16: return v & UINT64_C(0xF);                      /* BTB full, bbi */
     case 17: return pmd_va_sext(v & ~UINT64_C(0x2));        /* DEAR instruction address */
     default: return v;                                      /* 8-15: BTB, full width */
@@ -2769,10 +2777,11 @@ static void pmu_count(Ia64Cpu *m, unsigned es, uint64_t inc) {
             continue;
         if ((pmc >> 24) & 1u)                       /* ism: Itanium disabled */
             continue;
-        uint64_t old = m->pmd[n] & UINT64_C(0xFFFFFFFF);
+        unsigned w = m->model->pm_width;
+        uint64_t old = m->pmd[n] & ((UINT64_C(1) << w) - 1);
         uint64_t sum = old + inc;
-        m->pmd[n] = (uint64_t)(int64_t)(int32_t)(uint32_t)sum;
-        if (sum >> 32) {                            /* carry out of bit 31 */
+        m->pmd[n] = pmd_counter(m, sum);
+        if (sum >> w) {                             /* carry out of the top bit */
             m->pmc[0] |= UINT64_C(1) << n;
             if ((pmc >> 5) & 1u) {                  /* oi: freeze and interrupt */
                 m->pmc[0] |= 1u;
@@ -4056,7 +4065,7 @@ static int vhpt_walk(Ia64Cpu *m, uint64_t va, bool ifetch) {
     /* SDM Vol.2, VHPT Walker: unlike an explicit itc/itr, a reserved entry
      * causes an ordinary TLB miss.  Leave these entries to the software
      * miss handler instead of caching an unusable translation. */
-    if (!translation_insert_fields_valid(pte, itir))
+    if (!translation_insert_fields_valid(m, pte, itir))
         return VHPT_MISS;
     if (!(pte & 1)) {
         dbg_vhpt_np++;
@@ -4552,17 +4561,26 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
         }
         break;
     case 0x07:                                  /* PAL_VM_INFO */
-        if (a1 > 1 || a3 != 0 || a2 < 1 || a2 > 2) {
+    {
+        /* The model's translation cache at (tc_level, tc_type); a level or
+         * type it does not have (Merced's single-level ITLB) is an invalid
+         * argument. */
+        const Ia64TlbDesc *t = NULL;
+        if (a3 == 0 && a1 < mod->tc_levels)
+            for (unsigned i = 0; i < mod->ntlbs; i++)
+                if (mod->tlbs[i].level == a1 && mod->tlbs[i].type == a2)
+                    t = &mod->tlbs[i];
+        if (!t) {
             status = PAL_INVALID_ARG;
         } else {
             status = PAL_OK;
-            /* tc_info: one set, entries ways (fully associative). */
-            uint64_t n = a2 == 1 ? mod->tlb_itlb[a1] : mod->tlb_dtlb[a1];
-            r9 = UINT64_C(1) | (n << 8) | (n << 16) |
-                 ((uint64_t)mod->tlb_flags[a1] << 32);
-            r10 = a1 == 0 ? mod->tlb0_ps : mod->insertable_ps;
+            /* tc_info: num_sets, num_ways, num_entries, pf/ut/tr */
+            r9 = (uint64_t)t->sets | ((uint64_t)t->ways << 8) |
+                 ((uint64_t)t->sets * t->ways << 16) | ((uint64_t)t->flags << 32);
+            r10 = t->ps ? t->ps : mod->insertable_ps;
         }
         break;
+    }
     case 0x08:                                  /* PAL_VM_SUMMARY */
         if (reserved_zero) {
             status = PAL_OK;
@@ -4648,7 +4666,9 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
             !pal_store8(m, a1 + 0x60, mod->pmc_retired))
             return IA64_OK;
         status = PAL_OK;
-        r9 = mod->perf_mon_info;
+        r9 = (uint64_t)mod->pm_pairs | ((uint64_t)mod->pm_width << 8) |
+             ((uint64_t)mod->pm_cycles_event << 16) |
+             ((uint64_t)mod->pm_retired_event << 24);
         break;
     }
     case 0x10: {                                /* PAL_PLATFORM_ADDR */
@@ -4950,11 +4970,9 @@ static Ia64Status pal_dispatch(Ia64Cpu *m) {
  * an ma encoding other than 0 (wb) or 4-7 (the reserved encodings 1-3).
  * A not-present PTE only checks ITIR{1:0}: the rest of the PTE is free-form
  * software bookkeeping once P=0. */
-static bool translation_insert_fields_valid(uint64_t pte, uint64_t itir) {
-    static const uint64_t insertable_ps_mask =
-        (1ull << 12) | (1ull << 13) | (1ull << 14) | (1ull << 16) |
-        (1ull << 18) | (1ull << 20) | (1ull << 22) | (1ull << 24) |
-        (1ull << 26) | (1ull << 28) | (1ull << 30);
+static bool translation_insert_fields_valid(const Ia64Cpu *m, uint64_t pte,
+                                            uint64_t itir) {
+    uint64_t insertable_ps_mask = m->model->insertable_ps;
     unsigned ps = (unsigned)((itir >> 2) & 0x3F);
     uint64_t itir_reserved = 3ull | (0xFFFFFFFFull << 32);
     if (ps >= 64 || !((insertable_ps_mask >> ps) & 1))
@@ -5274,7 +5292,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
     }
     case 0x05: {
         unsigned idx = (unsigned)(gr_read(m, r3, &n3) & 31);
-        m->pmd[idx] = pmd_value_for_write(idx, gr_read(m, r2, &n2));
+        m->pmd[idx] = pmd_value_for_write(m, idx, gr_read(m, r2, &n2));
         return IA64_OK;
     }
     case 0x06: {
@@ -5329,7 +5347,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
         if (slot >= (data ? IA64_N_DTR : IA64_N_ITR))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
         uint64_t pte = gr_read(m, r2, &n2);
-        if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
+        if (!translation_insert_fields_valid(m, pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
         Ia64TlbEntry *tr = data ? &m->dtr[slot] : &m->itr[slot];
         tlb_cache_replaced_tr(m, tr, !data);
@@ -5645,7 +5663,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
         if (n2)
             return deliver_fault(m, VEC_NAT,
                                  UINT64_C(0x8000000010), 0, false);
-        if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
+        if (!translation_insert_fields_valid(m, pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
         tlb_insert(m, &m->dtc[m->dtc_next++ % IA64_N_TC], pte, false);
         return IA64_OK;
@@ -5655,7 +5673,7 @@ static Ia64Status exec_m_sys(Ia64Cpu *m, uint64_t raw, int qp) {
         if (n2)
             return deliver_fault(m, VEC_NAT,
                                  UINT64_C(0x8000000010), 0, false);
-        if (!translation_insert_fields_valid(pte, m->cr[CR_ITIR]))
+        if (!translation_insert_fields_valid(m, pte, m->cr[CR_ITIR]))
             return deliver_fault(m, VEC_GENERAL, 0x30, 0, false);
         tlb_insert(m, &m->itc[m->itc_next++ % IA64_N_TC], pte, true);
         return IA64_OK;
