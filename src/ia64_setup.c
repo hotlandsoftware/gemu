@@ -388,6 +388,7 @@ int ia64_setup(int argc, char *argv[]) {
      * with a mouse attached; -device none (or -nodefaults) leaves it off,
      * and -device mouse puts it back.  (The keyboard is always there.) */
     cfg.mouse_enabled = gemu_drive_defaults();
+    const char *battery_opts = NULL;    /* -device battery[,...] */
     /* Both machines come with the i2000's CS4281 (generic carries it on
      * PCI 0:2.0); -soundhw ac97 / none choose otherwise. */
     cfg.sound = gemu_drive_defaults() ? PCI_AUDIO_CS4281 : PCI_AUDIO_NONE;
@@ -464,6 +465,10 @@ int ia64_setup(int argc, char *argv[]) {
                 cfg.mouse_enabled = false;
             } else if (strcmp(dev, "mouse") == 0) {
                 cfg.mouse_enabled = true;
+            } else if (strncmp(dev, "battery", 7) == 0 && (!dev[7] || dev[7] == ',')) {
+                /* a laptop battery and AC adapter; the device checks the
+                 * options (percent=, state=, drain=, ...) */
+                battery_opts = dev[7] ? dev + 8 : "";
             } else {
                 fprintf(stderr, "gemu: unknown device '%s' (use -device ? to list)\n", dev);
                 return 1;
@@ -576,6 +581,12 @@ int ia64_setup(int argc, char *argv[]) {
                 "Boot Manager for that\n", alias);
         return 1;
     }
+    if (battery_opts && (strcmp(alias, "generic-ia64") != 0 || rom_arg)) {
+        fprintf(stderr, "gemu: -device battery is for generic-ia64 with its built-in "
+                "firmware (its ACPI tables describe the battery), not %s\n",
+                rom_arg ? "-bios" : alias);
+        return 1;
+    }
     if (strcmp(alias, "generic-ia64") == 0) {
         if (rtc_given) {
             fprintf(stderr, "gemu: -rtc is for the i2000; generic-ia64's clock is the host's UTC\n");
@@ -592,6 +603,7 @@ int ia64_setup(int argc, char *argv[]) {
             .serial_spec = serial_spec,
             .menu_disabled = cfg.menu_disabled,
             .mouse_enabled = cfg.mouse_enabled,
+            .battery = battery_opts,
             .nvram = cfg.nvram,
             .boot = boot_spec,
             .builtin_firmware = !rom_arg,

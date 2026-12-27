@@ -274,6 +274,7 @@ Run `help` on any machine for the authoritative list: it shows the commands that
 | `panel`, `mousekick`, `iosapic`, `audio` | i2000 | i2000 debugging: front panel; I/O SAPIC, PIC and CPU interrupt state; sound card and host audio |
 | `irqs` | i2000 | the interrupt lines: each one's 8259 input, GSI, I/O SAPIC entry, current route (sapic, legacy, none), legacy latch and last edge sent, plus the 8259 registers |
 | `regpoke` | generic-ia64 | generic IA-64 debugging |
+| `battery_set <percent>`, `battery_state plugged\|unplugged\|charging\|idle\|removed\|inserted`, `battery_sim off\|<drain-min> [charge-min]`, `battery_info` | generic-ia64 with `-device battery` | the laptop battery and AC adapter (ACPI): set the charge; plug or unplug AC, hold off charging, take the battery out or put it back; drain on battery and charge on AC over these minutes (run flat with no AC, the machine loses power); show the state. Options: `-device battery[,percent=N][,state=unplugged\|plugged\|idle][,present=off][,capacity=mWh][,drain=min][,charge=min]` |
 | `disas [addr] [count]` / `u` | atari2600 | disassemble, with TIA/RIOT register names and symbols |
 | `tia`, `riot` | atari2600 | chip state: registers, object positions, collisions; timer and ports |
 | `frame [n]`, `scanline [n]`, `breakline <n> \| off` | atari2600 | run n frames / scanlines then stop; stop when the beam reaches a scanline |

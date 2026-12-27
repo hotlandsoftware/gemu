@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- A laptop battery and AC adapter, described to the OS through ACPI (the
+     built-in GEMU EFI's tables).  -device battery[,percent=N][,state=unplugged|plugged|idle]
+     [,present=off][,capacity=mWh][,drain=minutes][,charge=minutes]; monitor
+     battery_set, battery_state, battery_sim, battery_info. -->
+<device name="battery" description="Laptop battery and AC adapter (ACPI)" status="working">
+    <machine name="generic-ia64"/>
+    <type symbol="acpi_battery_type" source="hardware/device/power/acpi_battery.c"/>
+</device>

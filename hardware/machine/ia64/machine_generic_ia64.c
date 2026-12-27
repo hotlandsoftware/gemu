@@ -33,6 +33,7 @@
 #include "storage/cmd649.h"
 #include "bus/pci.h"
 #include "storage/ide.h"
+#include "power/acpi_battery.h"
 #include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -152,6 +153,11 @@ struct Ia64GenericState {
     unsigned idle_n_seen;
     /* Asked for through the ACPI PM block; the run loop acts on them. */
     bool     reset_requested, poweroff_requested;
+    /* -device battery: its option string (NULL: none), the device, and
+     * the GPE0 block its events come through (ports 2010h-2013h). */
+    const char  *battery_opts;
+    AcpiBattery *battery;
+    uint16_t     gpe_sts, gpe_en;
 
     /* From a reset until the CPU first runs in virtual mode (PSR.it): the
      * firmware and the boot loaders.  Their time is real time, and -boot
@@ -785,6 +791,82 @@ static void generic_ps2_feed(Ia64GenericState *s) {
     generic_kbc_update(s);
 }
 
+/* GPE0 (with -device battery): bit 0 is the battery's.  The SCI is a
+ * level: raised while a status bit is set and enabled - on the event, and
+ * again when the OS enables one already set, or clears one of several. */
+#define GENERIC_GPE0_PORT     0x2010u
+#define GENERIC_BATTERY_PORT  0x2020u
+
+static void generic_sci_update(Ia64GenericState *s) {
+    if (s->gpe_sts & s->gpe_en)
+        generic_raise_irq(s, 9);
+}
+
+static void generic_battery_notify(void *ud) {
+    Ia64GenericState *s = ud;
+    s->gpe_sts |= 1;
+    generic_sci_update(s);
+}
+
+static void generic_battery_power_lost(void *ud, const char *why) {
+    Ia64GenericState *s = ud;
+    printf("generic: power lost: %s\n", why);
+    fflush(stdout);
+    s->poweroff_requested = true;
+    ia64_request_exit(s->cpu);
+}
+
+static uint64_t generic_ns(const Ia64GenericState *s);
+static uint64_t generic_battery_now(void *ud) { return generic_ns(ud); }
+
+/* The GPE0 block's and the battery's ports; false for any other. */
+static bool generic_battery_io_(Ia64GenericState *s, bool write, unsigned port, unsigned size,
+                                uint64_t *v);
+/* BATTERY_DEBUG=1: each access, as the OS's AML makes it */
+static bool generic_battery_io(Ia64GenericState *s, bool write, unsigned port, unsigned size,
+                               uint64_t *v) {
+    if (!generic_battery_io_(s, write, port, size, v))
+        return false;
+    if (getenv("BATTERY_DEBUG"))
+        fprintf(stderr, "battery: %s port=%#x size=%u val=%#" PRIx64 " gpe sts=%#x en=%#x\n",
+                write ? "write" : "read", port, size, *v, s->gpe_sts, s->gpe_en);
+    return true;
+}
+
+static bool generic_battery_io_(Ia64GenericState *s, bool write, unsigned port, unsigned size,
+                                uint64_t *v) {
+    if (!s->battery)
+        return false;
+    if (port >= GENERIC_GPE0_PORT && port + size <= GENERIC_GPE0_PORT + 4) {
+        for (unsigned i = 0; i < size; i++) {
+            unsigned off = port - GENERIC_GPE0_PORT + i, sh = (off & 1) * 8;
+            uint16_t *reg = off < 2 ? &s->gpe_sts : &s->gpe_en;
+            if (!write) {
+                if (!i) *v = 0;
+                *v |= (uint64_t)((*reg >> sh) & 0xFF) << (8 * i);
+            } else {
+                uint16_t b = (uint16_t)(((*v >> (8 * i)) & 0xFF) << sh);
+                *reg = off < 2 ? (uint16_t)(*reg & ~b)                        /* write 1 to clear */
+                               : (uint16_t)((*reg & ~(0xFFu << sh)) | b);
+            }
+        }
+        if (write) generic_sci_update(s);
+        return true;
+    }
+    if (port >= GENERIC_BATTERY_PORT && port + size <= GENERIC_BATTERY_PORT + ACPI_BATTERY_SIZE) {
+        unsigned off = port - GENERIC_BATTERY_PORT;
+        if (size != 4 || (off & 3)) {           /* the AML's DWordAcc; anything else: nothing */
+            if (!write) *v = size_mask(size);
+        } else if (write) {
+            acpi_battery_write(s->battery, off, (uint32_t)*v);
+        } else {
+            *v = acpi_battery_read(s->battery, off);
+        }
+        return true;
+    }
+    return false;
+}
+
 static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size) {
     static unsigned debug_reads;
     if (getenv("GENERIC_DEBUG") && debug_reads++ < 128)
@@ -800,6 +882,11 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
     if (port == 0xCF8 && size == 4) return s->pci_cfg_addr;
     if (port >= 0x2000 && port + size <= 0x2000 + GENERIC_ACPI_PM_SIZE)
         return generic_acpi_pm_read(s, port - 0x2000);
+    {
+        uint64_t v;
+        if (generic_battery_io(s, false, port, size, &v))
+            return v;
+    }
 
     if (port == 0x60 || port == 0x64) {
         uint8_t v;
@@ -874,6 +961,8 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         generic_acpi_pm_write(s, port - 0x2000, val, size);
         return;
     }
+    if (generic_battery_io(s, true, port, size, &val))
+        return;
 
     if (port == 0x60 || port == 0x64) {
         if (port == 0x60) i8042_write_data(&s->kbc, (uint8_t)val);
@@ -1850,6 +1939,8 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
              * immediately; the old edge-only model silently discarded it. */
             if (reg >= 0x10 && reg < 0x40 && !(reg & 1))
                 generic_ide_rte_written(s, (reg - 0x10) / 2);
+            if (reg == 0x10 + 9 * 2)            /* the SCI */
+                generic_sci_update(s);
         }
         return;
     }
@@ -2285,6 +2376,8 @@ static bool generic_efi_create(Ia64GenericState *s) {
             .local_sapic = 0xFEE00000,
             .io_sapic = GENERIC_IOSAPIC_BASE,
             .acpi_pm_port = 0x2000, .sci_irq = 9, .reset_value = 1,
+            .gpe0_port = s->battery_opts ? GENERIC_GPE0_PORT : 0,
+            .battery_port = s->battery_opts ? GENERIC_BATTERY_PORT : 0,
             .pci_ecam = GENERIC_QEMU_PCI_ECAM_BASE,
             .pci_io_size = 0x1000000,
             .pci_mem_base = 0xC1000000, .pci_mem_size = 0x10000000,
@@ -2825,6 +2918,7 @@ GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
 GENERIC_DEVICE_TYPE(generic_lsi_type, "lsi53c895a", "LSI53C895A SCSI controller");
 GENERIC_DEVICE_TYPE(generic_nic_type, "e100", "Intel 82559 LAN");
 GENERIC_DEVICE_TYPE(generic_audio_type, "pci-audio", "PCI sound card");
+extern const GemuDeviceType acpi_battery_type;    /* power/acpi_battery.c */
 
 /* The sound card's model is fixed by -soundhw: a state from another is
  * refused rather than loaded into the wrong register file. */
@@ -2922,6 +3016,19 @@ static bool generic_state_register(Ia64GenericState *s) {
                                     generic_audio_model_check, generic_audio_model_load,
                                     &s->audio) &&
               pci_audio_state_add(d, "", &s->audio);
+    if (s->battery_opts) {
+        /* its options are checked here: a bad one stops the machine */
+        d = gemu_device_add(c->machine, &acpi_battery_type, "battery", NULL, s->battery_opts);
+        if (d) {
+            AcpiBattery *b = s->battery = acpi_battery_of(d);
+            b->host = s;
+            b->notify = generic_battery_notify;
+            b->power_lost = generic_battery_power_lost;
+            b->now_ns = generic_battery_now;
+        }
+        ok &= d && GEMU_STATE_MEMBER(d, "gpe.", s, gpe_sts) &&
+              GEMU_STATE_MEMBER(d, "gpe.", s, gpe_en);
+    }
     if (s->ide_present) {
         ok &= (c->ide = generic_part(s, &generic_ide_type, "ide")) &&
               ide_channel_state_add(c->ide, "ch0.", &s->ide[0]) &&
@@ -3105,6 +3212,10 @@ static bool generic_core_build(Ia64GenericState *s, const GenericConfig *cfg) {
         !(c->cpu = gemu_device_add(c->machine, &generic_cpu_type, "cpu", NULL, NULL)))
         return false;
     bool registered = generic_state_register(s);
+    if (!registered && gemu_machine_error(c->machine)[0]) {   /* before init replaces it */
+        fprintf(stderr, "generic: core machine: %s\n", gemu_machine_error(c->machine));
+        return false;
+    }
     if (!gemu_machine_init(c->machine) || !registered) {
         fprintf(stderr, "generic: core machine: %s\n", gemu_machine_error(c->machine)[0]
                 ? gemu_machine_error(c->machine) : "a device couldn't be added");
@@ -3208,6 +3319,7 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
     }
     generic_vbe_init(&s->vbe, &s->vga, s->vbe_vram, (uint32_t)GENERIC_QEMU_VGA_FB_BASE);
     s->mouse_enabled = cfg->mouse_enabled;
+    s->battery_opts = cfg->battery;
     generic_ps2_reset(s);
     /* -nvram FILE, or the default in the config directory; "none" keeps
      * the store in memory only. */
@@ -3360,6 +3472,7 @@ void ia64_generic_destroy(Ia64GenericState *s) {
 /* The reset button (monitor system_reset, the window's Reset). */
 static void generic_machine_reset(Ia64GenericState *s) {
     s->reset_requested = s->poweroff_requested = false;
+    s->gpe_sts = s->gpe_en = 0;
     if (s->efi) {
         ia64_reset(s->cpu);               /* idle until it starts a loader */
         generic_vbe_install_rom(s->ram);
@@ -3489,6 +3602,7 @@ void ia64_generic_run(Ia64GenericState *s, const GenericConfig *cfg) {
             generic_boot_poll(s);
             generic_ps2_feed(s);
             if (s->efi) gemu_efi_poll(s->efi);
+            if (s->battery) acpi_battery_poll(s->battery);
             if (generic_cpu_runs(s)) generic_frame(s);
             if (gemu_bench_check(s->core->bench))
                 exit(0);

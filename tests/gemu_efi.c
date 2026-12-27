@@ -1260,6 +1260,44 @@ static void test_acpi_mouse(void) {
     disk = NULL;
 }
 
+/* With a battery: BAT0 and ADP0, GPE 0's method, the FADT's GPE0 block
+ * and a mobile profile; without, none of it.  No _S4 either way. */
+static void test_acpi_battery(void) {
+    for (int with = 0; with < 2; with++) {
+        GemuEfiPlatform p = boot_platform;
+        p.hw = (GemuEfiHardware){ .local_sapic = 0xFEE00000, .io_sapic = 0x80110000,
+                                  .acpi_pm_port = 0x2000, .sci_irq = 9, .ps2 = true,
+                                  .gpe0_port = with ? 0x2010 : 0,
+                                  .battery_port = with ? 0x2020 : 0 };
+        make_disk();
+        memset(ram, 0, RAM_SIZE);
+        gemu_efi_destroy(efi);
+        efi = gemu_efi_create(&p, &(GemuEfiBootOptions){
+            .order = "c", .strict = true, .menu = 0, .reboot_timeout_ms = -1, .splash_time_ms = -1 });
+        CHECK(efi);
+        gemu_efi_reset(efi);
+        gemu_efi_poll(efi);
+        CHECK(gemu_efi_cpu_runs(efi));
+        svc(EFI_ROUTINE_LAUNCH, 0, 0, 0, 0, 0, false);
+        uint64_t image = regs[2];
+        regs[33] = regs[34] = 0;
+        svc(EFI_ROUTINE_START, image, 0, 0, 0, 0, false);
+        uint64_t st = regs[3];
+        CHECK(dsdt_has(st, "BAT0") == with && dsdt_has(st, "ADP0") == with &&
+              dsdt_has(st, "_E00") == with && !dsdt_has(st, "_S4_") &&
+              dsdt_has(st, "ACPI0003") == with && dsdt_has(st, "_S5_"));
+        uint64_t rsdp = config_find(st, 0x8868E871), xsdt = m64(rsdp + 24), fadt = 0;
+        for (uint64_t e = xsdt + 36; e < xsdt + rd_le(ram + xsdt + 4, 4); e += 8)
+            if (!memcmp(ram + m64(e), "FACP", 4)) fadt = m64(e);
+        CHECK(fadt && !sum8(fadt, 244));
+        CHECK(rd_le(ram + fadt + 80, 4) == (with ? 0x2010u : 0) && ram[fadt + 92] == (with ? 4 : 0));
+        CHECK(ram[fadt + 220] == (with ? 1 : 0) && m64(fadt + 224) == (with ? 0x2010u : 0));
+        CHECK(ram[fadt + 45] == (with ? 2 : 4));
+        free(disk);
+        disk = NULL;
+    }
+}
+
 int main(void) {
     test_menu();
     test_countdown();
@@ -1274,6 +1312,7 @@ int main(void) {
     test_os_handover();
     test_menu_options();
     test_acpi_mouse();
+    test_acpi_battery();
     test_handover_console();
     test_gop();
     gemu_efi_destroy(efi);

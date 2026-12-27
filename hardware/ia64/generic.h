@@ -137,6 +137,10 @@ typedef struct {
     const char     *serial_spec;
     bool            menu_disabled; /* machine XML's menu="disabled" */
     bool            mouse_enabled; /* PS/2 mouse on the 8042's aux port (default) */
+    /* -device battery[,OPTIONS]: a laptop battery and AC adapter
+     * (hardware/device/power/acpi_battery.h), in GEMU EFI's ACPI tables.
+     * NULL = none; else the options ("" for the defaults). */
+    const char     *battery;
     /* -nvram FILE: the firmware's NVRAM store (EFI variables, so the boot
      * entries); NULL = ~/.gemu/generic-ia64-efi.nvram (GEMU EFI) or
      * generic-ia64.nvram (-bios), "none" = memory only. */

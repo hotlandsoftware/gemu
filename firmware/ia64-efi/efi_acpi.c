@@ -102,6 +102,61 @@ static void aml_scope(Aml *a, const char *name) {
     aml_name(a, name);
 }
 
+static void aml_string(Aml *a, const char *str) {
+    aml_byte(a, 0x0D);
+    aml_bytes(a, str, (unsigned)strlen(str) + 1);
+}
+static void aml_name_string(Aml *a, const char *name, const char *str) {
+    aml_byte(a, 0x08);
+    aml_name(a, name);
+    aml_string(a, str);
+}
+static void aml_method(Aml *a, const char *name, uint8_t flags) {
+    aml_byte(a, 0x14);
+    aml_open(a);
+    aml_name(a, name);
+    aml_byte(a, flags);
+}
+/* Method (name) { Return (value) }, value a name. */
+static void aml_method_return(Aml *a, const char *name, const char *value) {
+    aml_method(a, name, 0);
+    aml_byte(a, 0xA4);
+    aml_name(a, value);
+    aml_close(a);
+}
+/* Store (src, Index (pkg, i)): src a name. */
+static void aml_store_index(Aml *a, const char *src, const char *pkg, unsigned i) {
+    aml_byte(a, 0x70);
+    aml_name(a, src);
+    aml_byte(a, 0x88);
+    aml_name(a, pkg);
+    aml_int(a, i);
+    aml_byte(a, 0x00);                                  /* no target */
+}
+/* If (And (Local0, mask)) { Notify (dev, value) } */
+static void aml_if_notify(Aml *a, unsigned mask, const char *dev, unsigned value) {
+    aml_byte(a, 0xA0);
+    aml_open(a);
+    aml_byte(a, 0x7B);
+    aml_byte(a, 0x60);
+    aml_int(a, mask);
+    aml_byte(a, 0x00);
+    aml_byte(a, 0x86);
+    aml_name(a, dev);
+    aml_int(a, value);
+    aml_close(a);
+}
+/* Name (_PCL, Package () { \_SB }): what the power source powers. */
+static void aml_pcl(Aml *a) {
+    aml_byte(a, 0x08);
+    aml_name(a, "_PCL");
+    aml_byte(a, 0x12);
+    aml_open(a);
+    aml_byte(a, 1);
+    aml_name(a, "\\_SB_");
+    aml_close(a);
+}
+
 /* Name (_CRS, ResourceTemplate () {...}): the descriptors in `r`, n bytes,
  * then the end tag. */
 static void aml_crs(Aml *a, const uint8_t *r, unsigned n) {
@@ -140,6 +195,86 @@ static unsigned res_irq(uint8_t *r, unsigned irq) {
     r[1] = (uint8_t)(1u << irq);
     r[2] = (uint8_t)((1u << irq) >> 8);
     return 3;
+}
+
+/* A Control Method Battery and an AC adapter, in \_SB, reading the
+ * machine's registers at `port` (hardware/device/power/acpi_battery.h:
+ * eleven dwords, in the order of the Field). */
+static void battery_aml(Aml *a, uint16_t port) {
+    static const char fields[][5] = { "BSTA", "BSTS", "BRAT", "BREM", "BVOL", "BDCP",
+                                      "BFCC", "BWRN", "BLOW", "BPSR", "BEVT" };
+    aml_byte(a, 0x5B); aml_byte(a, 0x80);              /* OperationRegion (BATR, SystemIO, ..) */
+    aml_name(a, "BATR");
+    aml_byte(a, 0x01);
+    aml_int(a, port);
+    aml_int(a, 4 * (sizeof fields / sizeof fields[0]));
+    aml_byte(a, 0x5B); aml_byte(a, 0x81);              /* Field (BATR, DWordAcc, NoLock, Preserve) */
+    aml_open(a);
+    aml_name(a, "BATR");
+    aml_byte(a, 0x03);
+    for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        aml_bytes(a, fields[i], 4);
+        aml_byte(a, 32);
+    }
+    aml_close(a);
+
+    aml_device(a, "BAT0");
+    aml_name_eisa(a, "_HID", "PNP0C0A");
+    aml_name_int(a, "_UID", 1);
+    aml_pcl(a);
+    aml_method_return(a, "_STA", "BSTA");
+    /* _BIF: mWh; capacities from the registers; rechargeable, Li-ion */
+    aml_byte(a, 0x08);
+    aml_name(a, "PBIF");
+    aml_byte(a, 0x12);
+    aml_open(a);
+    aml_byte(a, 13);
+    aml_int(a, 0);                                      /* power unit: mW/mWh */
+    aml_int(a, 0xFFFFFFFF);                             /* design capacity */
+    aml_int(a, 0xFFFFFFFF);                             /* last full charge */
+    aml_int(a, 1);                                      /* rechargeable */
+    aml_int(a, 0xFFFFFFFF);                             /* design voltage */
+    aml_int(a, 0);                                      /* warning */
+    aml_int(a, 0);                                      /* low */
+    aml_int(a, 1);                                      /* granularity, low to warning */
+    aml_int(a, 1);                                      /*   warning to full */
+    aml_string(a, "GEMU Battery");
+    aml_string(a, "1");
+    aml_string(a, "LION");
+    aml_string(a, "GEMU");
+    aml_close(a);
+    aml_method(a, "_BIF", 0);
+    aml_store_index(a, "BDCP", "PBIF", 1);
+    aml_store_index(a, "BFCC", "PBIF", 2);
+    aml_store_index(a, "BVOL", "PBIF", 4);
+    aml_store_index(a, "BWRN", "PBIF", 5);
+    aml_store_index(a, "BLOW", "PBIF", 6);
+    aml_byte(a, 0xA4);
+    aml_name(a, "PBIF");
+    aml_close(a);
+    /* _BST: state, rate, remaining, voltage */
+    aml_byte(a, 0x08);
+    aml_name(a, "PBST");
+    aml_byte(a, 0x12);
+    aml_open(a);
+    aml_byte(a, 4);
+    for (int i = 0; i < 4; i++) aml_int(a, 0);
+    aml_close(a);
+    aml_method(a, "_BST", 0);
+    aml_store_index(a, "BSTS", "PBST", 0);
+    aml_store_index(a, "BRAT", "PBST", 1);
+    aml_store_index(a, "BREM", "PBST", 2);
+    aml_store_index(a, "BVOL", "PBST", 3);
+    aml_byte(a, 0xA4);
+    aml_name(a, "PBST");
+    aml_close(a);
+    aml_close(a);                                       /* BAT0 */
+
+    aml_device(a, "ADP0");
+    aml_name_string(a, "_HID", "ACPI0003");
+    aml_pcl(a);
+    aml_method_return(a, "_PSR", "BPSR");
+    aml_close(a);                                       /* ADP0 */
 }
 
 /* The DSDT's body: the processors, the PCI root bridge with its windows
@@ -242,7 +377,27 @@ static void dsdt_body(GemuEfi *e, Aml *a) {
         aml_close(a);
     }
     aml_close(a);                                       /* PCI0 */
+    if (hw->battery_port && hw->gpe0_port)
+        battery_aml(a, hw->battery_port);
     aml_close(a);                                       /* \_SB */
+
+    /* GPE 0: the battery's events, as the Notify()s they stand for (an
+     * edge: the OS clears the status before it runs _E00). */
+    if (hw->battery_port && hw->gpe0_port) {
+        aml_scope(a, "\\_GPE");
+        aml_method(a, "_E00", 0);
+        aml_byte(a, 0x70);                              /* Store (BEVT, Local0) */
+        aml_name(a, "\\_SB_.BEVT");
+        aml_byte(a, 0x60);
+        aml_byte(a, 0x70);                              /* Store (Local0, BEVT): taken */
+        aml_byte(a, 0x60);
+        aml_name(a, "\\_SB_.BEVT");
+        aml_if_notify(a, 2, "\\_SB_.BAT0", 0x81);      /* inserted or removed */
+        aml_if_notify(a, 1, "\\_SB_.BAT0", 0x80);      /* status */
+        aml_if_notify(a, 4, "\\_SB_.ADP0", 0x80);      /* AC */
+        aml_close(a);
+        aml_close(a);
+    }
 }
 
 /* ── The tables ───────────────────────────────────────────────────────── */
@@ -315,7 +470,7 @@ uint64_t efi_acpi_build(GemuEfi *e) {
     sdt_header(p, "FACP", 244, 3);
     put(p + 36, facs, 4);
     put(p + 40, base + DSDT, 4);
-    p[45] = 4;                                          /* profile: enterprise server */
+    p[45] = hw->battery_port ? 2 : 4;                   /* profile: mobile, or enterprise server */
     put(p + 46, hw->sci_irq, 2);
     if (hw->acpi_pm_port) {
         uint16_t pm = hw->acpi_pm_port;
@@ -328,6 +483,11 @@ uint64_t efi_acpi_build(GemuEfi *e) {
         gas_io(p + 148, 32, pm);
         gas_io(p + 172, 16, pm + 4u);
         gas_io(p + 208, 32, pm + 8u);
+    }
+    if (hw->gpe0_port) {
+        put(p + 80, hw->gpe0_port, 4);                  /* GPE0 block */
+        p[92] = 4;
+        gas_io(p + 220, 32, hw->gpe0_port);
     }
     /* WBINVD, a control-method sleep button, the reset register, and
      * sleeping by SLP_TYP - as the firmware Windows already knows here. */

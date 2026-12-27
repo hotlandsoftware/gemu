@@ -86,6 +86,12 @@ typedef struct {
     uint16_t acpi_pm_port;      /* PM1 event (+4 control, +8 timer, +0xC reset) */
     uint8_t  sci_irq;
     uint8_t  reset_value;       /* written to acpi_pm_port + 0xC to reset */
+    uint16_t gpe0_port;         /* GPE0: 2 status bytes, then 2 enable bytes (raise the SCI) */
+    /* A laptop battery and AC adapter: acpi_battery.h's registers here,
+     * their events on GPE 0 (needs gpe0_port); the machine is a mobile
+     * one.  (No _S4: Windows for Itanium can't hibernate, and with one
+     * offered its powercfg /hibernate crashes.) */
+    uint16_t battery_port;
     uint64_t pci_ecam;          /* bus 0's configuration space; buses 0-255 */
     uint64_t pci_io_size;       /* the root bridge's I/O ports, from 0 */
     uint64_t pci_mem_base, pci_mem_size;
