@@ -2,6 +2,7 @@
 #include "pc_video_dev.h"
 #include "cgafont8x8.h"
 #include "mdafont8x14.h"
+#include "gemu/dev/line.h"
 #include "gemu/dev/option.h"
 #include "gemu/dev/state.h"
 #include <stdio.h>
@@ -215,4 +216,128 @@ static void herc_describe(GemuDevice *d, char *buf, size_t len) {
 const GemuDeviceType gemu_hercules_type = {
     .name = "hercules", .desc = "Hercules Graphics Card", .size = sizeof(Herc),
     .options = mono_opts, .init = herc_init, .reset = herc_reset_dev, .describe = herc_describe,
+};
+
+/* ── EGA ──────────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    GemuScreen *screen;
+    EgaDevice   card;
+    GemuLine   *irq;            /* the vertical interrupt: IRQ 2 */
+} Ega;
+
+EgaDevice *gemu_ega(GemuDevice *d) { return &((Ega *)d->priv)->card; }
+
+/* The screen follows the mode: its size is set as each frame begins. */
+static void ega_fit(Ega *p) {
+    int w, h;
+    ega_screen_size(&p->card, &w, &h);
+    const GemuBitmap *b = gemu_screen_render(p->screen);
+    if (b->width != w || b->height != h)
+        gemu_screen_set_size(p->screen, w, h);
+}
+
+bool gemu_ega_tick(GemuDevice *d, uint32_t clocks, uint32_t cpu_hz) {
+    Ega *p = d->priv;
+    bool frame = ega_tick(&p->card, clocks, cpu_hz);
+    gemu_line_set(p->irq, ega_irq(&p->card));
+    if (!frame)
+        return false;
+    ega_fit(p);
+    gemu_screen_frame_begin(p->screen);
+    return true;
+}
+
+static void ega_update(void *ud, GemuBitmap *bmp, const GemuRect *clip) {
+    Ega *p = ud;
+    int w, h;
+    ega_screen_size(&p->card, &w, &h);
+    if (w != bmp->width || h != bmp->height || clip->y0 || clip->y1 != bmp->height ||
+        bmp->stride != bmp->width) {
+        /* the mode changed since the frame began: next frame's size */
+        for (int y = clip->y0; y < clip->y1; y++)
+            for (int x = clip->x0; x < clip->x1; x++)
+                bmp->pix[(size_t)y * (size_t)bmp->stride + (size_t)x] = 0xFF000000u;
+        return;
+    }
+    ega_render(&p->card, bmp->pix, w, h);
+}
+
+/* ud = the device, offsets from 3B0h: 3B0h-3DFh (the CRTC at 3Bxh or 3Dxh,
+ * as the miscellaneous output selects; the other block reads FFh) */
+static uint8_t ega_r(void *ud, uint64_t o) {
+    uint8_t v;
+    Ega *p = ((GemuDevice *)ud)->priv;
+    bool ok = ega_io_read(&p->card, (uint16_t)(0x3B0 + o), &v);
+    gemu_line_set(p->irq, ega_irq(&p->card));
+    return ok ? v : 0xFF;
+}
+static void ega_w(void *ud, uint64_t o, uint8_t v) {
+    Ega *p = ((GemuDevice *)ud)->priv;
+    ega_io_write(&p->card, (uint16_t)(0x3B0 + o), v);
+    gemu_line_set(p->irq, ega_irq(&p->card));
+}
+const GemuHandlers gemu_ega_io = { .r8 = ega_r, .w8 = ega_w };
+static const char *const ega_monitors[] = { "ecd", "cd", "mono", NULL };   /* EgaMonitor order */
+static const char *const ega_memory[] = { "256K", "128K", "64K", NULL };
+static const GemuOptionDef ega_opts[] = {
+    { "monitor", "ecd: IBM 5154 Enhanced Color Display; cd: 5153 Color Display; mono: 5151",
+      GEMU_OPT_CHOICE, "ecd", 0, 0, ega_monitors },
+    { "memory", "video memory: 64K (the card), 128K or 256K (with the memory expansion)",
+      GEMU_OPT_CHOICE, "256K", 0, 0, ega_memory },
+    { NULL, NULL, 0, NULL, 0, 0, NULL },
+};
+
+static bool ega_init_dev(GemuDevice *d) {
+    Ega *p = d->priv;
+    EgaDevice *c = &p->card;
+    static const uint32_t kb[] = { 256, 128, 64 };
+    ega_init(c, (EgaMonitor)gemu_opt_choice(d, "monitor"), kb[gemu_opt_choice(d, "memory")]);
+    int w, h;
+    ega_screen_size(c, &w, &h);
+    if (!(p->irq = gemu_line_out(d, "irq2")) || !(p->screen = gemu_screen_new(d, "screen")) ||
+        !gemu_screen_set_size(p->screen, w, h))
+        return false;
+    gemu_screen_set_aspect(p->screen, 4, 3);
+    /* the power-on frame (the BIOS sets the real ones) */
+    gemu_screen_set_raw(p->screen, 14318180, 912, 0, 640, 262, 0, 200, false);
+    gemu_screen_set_update(p->screen, ega_update, p);
+    GEMU_STATE_ARRAY(d, "vram", c->vram);
+    GEMU_STATE_VAR(d, "misc", c->misc);
+    GEMU_STATE_VAR(d, "feature", c->feature);
+    GEMU_STATE_VAR(d, "seq_index", c->seq_index);
+    GEMU_STATE_ARRAY(d, "seq", c->seq);
+    GEMU_STATE_VAR(d, "crtc_index", c->crtc_index);
+    GEMU_STATE_ARRAY(d, "crtc", c->crtc);
+    GEMU_STATE_VAR(d, "gc_index", c->gc_index);
+    GEMU_STATE_ARRAY(d, "gc", c->gc);
+    GEMU_STATE_ARRAY(d, "gc_pos", c->gc_pos);
+    GEMU_STATE_VAR(d, "attr_index", c->attr_index);
+    GEMU_STATE_ARRAY(d, "attr", c->attr);
+    GEMU_STATE_VAR(d, "attr_flip", c->attr_flip);
+    GEMU_STATE_ARRAY(d, "latch", c->latch);
+    GEMU_STATE_VAR(d, "dot", c->dot);
+    GEMU_STATE_VAR(d, "dot_frac", c->dot_frac);
+    GEMU_STATE_VAR(d, "frame", c->frame);
+    GEMU_STATE_VAR(d, "vint", c->vint);
+    return true;
+}
+static void ega_reset_dev(GemuDevice *d, GemuResetKind k) {
+    (void)k;
+    Ega *p = d->priv;
+    ega_reset(&p->card);
+    gemu_line_set(p->irq, false);
+}
+static void ega_describe_dev(GemuDevice *d, char *buf, size_t len) {
+    ega_describe(gemu_ega(d), buf, (unsigned)len);
+}
+static void ega_post_load(GemuDevice *d) {
+    Ega *p = d->priv;
+    gemu_line_set(p->irq, ega_irq(&p->card));
+    ega_fit(p);
+}
+const GemuDeviceType gemu_ega_type = {
+    .name = "ega", .desc = "IBM Enhanced Graphics Adapter", .size = sizeof(Ega),
+    .options = ega_opts, .init = ega_init_dev, .reset = ega_reset_dev,
+    .describe = ega_describe_dev, .post_load = ega_post_load,
 };

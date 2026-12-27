@@ -11,6 +11,7 @@
 #include "cga.h"
 #include "mda.h"
 #include "hercules.h"
+#include "ega.h"
 #include "gemu/audio_out.h"
 #include "gemu/monitor.h"
 #include "gemu/gemu_display.h"
@@ -28,6 +29,8 @@
 #define IBM5150_BASIC_SIZE 0x8000u /* 32K Cassette BASIC, 0xF6000-0xFDFFF */
 #define IBM5150_HDC_ROM_BASE 0xC8000u /* fixed disk adapter BIOS */
 #define IBM5150_HDC_ROM_MAX  0x2000u
+#define IBM5150_EGA_ROM_BASE 0xC0000u /* the EGA's BIOS (the 10/27/82 BIOS looks here) */
+#define IBM5150_EGA_ROM_SIZE 0x4000u
 #define IBM5150_CPU_HZ    4772727u /* 14.31818 MHz / 3 */
 
 /* Distinct "first unhandled access to this port" log entries, mirroring
@@ -78,6 +81,10 @@ typedef struct Ibm5150State {
     HerculesDevice *herc;
     GemuDevice *dev_cga, *dev_mda, *dev_herc;
     bool      has_herc;
+    bool      has_ega;    /* -vga ega: its memory, ports and BIOS */
+    EgaDevice *ega;
+    GemuDevice *dev_ega;
+    uint8_t   ega_rom[IBM5150_EGA_ROM_SIZE];
     int       n_heads;    /* monitors: 1, or 2 with both cards */
     X86VgaType head_card[2]; /* card shown on each monitor, primary first */
     const char *head_opts[2]; /* each card's options (-vga ..., -device ...) */

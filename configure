@@ -327,6 +327,7 @@ FAMILY_SRC = {
         'hardware/machine/x86/ibm5150/ibm5150_switches.c', 'hardware/machine/x86/ibm5150/ibm5150_video.c',
         'hardware/machine/x86/ibm5150/ibm5150_hdc.c',
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
+        'vga/x86/ega.c',
         'hardware/romdb.c',
         'src/x86_setup.c',
     ] + COMPAT_86BOX + COMPAT_86BOX_PORTS,
@@ -429,6 +430,8 @@ TESTS = [
                 'core/third_party/lzma/7zCrcOpt.c']),
     dict(name='acpi_battery', family='ia64', kind='device', src='tests/acpi_battery.c',
          links=['hardware/device/power/acpi_battery.c'] + DEV_CORE_LINKS, cflags='-Werror'),
+    dict(name='ega', family='x86', kind='device', src='tests/ega.c',
+         links=['vga/x86/ega.c', 'vga/x86/mda.c'], cflags='-Werror'),
     dict(name='cmd649', family=None, kind='device', src='tests/cmd649.c',
          links=['hardware/device/storage/cmd649.c', 'hardware/device/storage/ide.c'],
          cflags='-Werror'),
@@ -1089,9 +1092,23 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             continue
         if req_ft == 'alsa'  and not have_alsa:    continue
         if req_ft == 'midi'  and not (have_alsa or have_winmidi): continue
-        mlist = [mn for mn in mlist if machine_family.get(mn, '') in active]
+        if mlist:       # for given machines: none of them in this build, so not listed
+            mlist = [mn for mn in mlist if machine_family.get(mn, '') in active]
+            if not mlist:
+                continue
         mstr  = ', '.join(mlist) if mlist else 'all'
         soundhw.append({'name': name, 'desc': desc, 'machines': mstr, 'status': status})
+    # Sound cards that are devices (<device kind="sound">: the 5150's ISA
+    # cards, added with -device NAME or -soundhw NAME) are listed too.
+    for path in _xml_files('data/device/**/*.xml'):
+        root = ET.parse(path).getroot()
+        if root.get('kind') != 'sound':
+            continue
+        mlist = [m.get('name') for m in root.findall('machine')]
+        mlist = [mn for mn in mlist if machine_family.get(mn, '') in active]
+        if mlist:
+            soundhw.append({'name': root.get('name'), 'desc': root.get('description', ''),
+                            'machines': ', '.join(mlist), 'status': _status(path, root)})
     soundhw.sort(key=lambda s: s['name'])
 
     lines = ['// Auto-generated from data/soundhw/*.xml - do not edit\n']

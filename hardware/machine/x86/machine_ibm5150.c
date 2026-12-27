@@ -31,6 +31,8 @@ static uint8_t bus_read8(uint32_t addr, void *ud) {
         return s->bios[addr - IBM5150_BIOS_BASE];
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped)
         return s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
+    if (s->has_ega && addr >= IBM5150_EGA_ROM_BASE && addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
+        return s->ega_rom[addr - IBM5150_EGA_ROM_BASE];
     /* a card's memory, or open bus (FFh) - the space only when a card
      * has mapped some (the boot reads unclaimed memory often); a card is
      * caught up first, as for a port */
@@ -67,6 +69,8 @@ static void map_plain_memory(Ibm5150State *s) {
             r = s->basic + (a - IBM5150_BASIC_BASE);
         else if (a >= IBM5150_BIOS_BASE && end <= IBM5150_BIOS_BASE + IBM5150_BIOS_SIZE)
             r = s->bios + (a - IBM5150_BIOS_BASE);
+        else if (s->has_ega && a >= IBM5150_EGA_ROM_BASE && end <= IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
+            r = s->ega_rom + (a - IBM5150_EGA_ROM_BASE);
         s->cpu.read_page[p] = r;
         s->cpu.write_page[p] = w;
     }
@@ -77,7 +81,7 @@ static void map_plain_memory(Ibm5150State *s) {
 static bool ibm5150_mon_read(void *ud, uint64_t addr, uint8_t *val) {
     const Ibm5150State *s = ud;
     if (addr < s->ram_size) { *val = s->ram[addr]; return true; }
-    if (addr <= 0xFFFFF && video_mem_read(s, (uint32_t)addr, val))
+    if (addr <= 0xFFFFF && video_mem_access(s, (uint32_t)addr, val, true))
         return true;
     if (s->has_basic && addr >= IBM5150_BASIC_BASE &&
         addr < IBM5150_BASIC_BASE + IBM5150_BASIC_SIZE) {
@@ -90,6 +94,10 @@ static bool ibm5150_mon_read(void *ud, uint64_t addr, uint8_t *val) {
     }
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped) {
         *val = s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
+        return true;
+    }
+    if (s->has_ega && addr >= IBM5150_EGA_ROM_BASE && addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE) {
+        *val = s->ega_rom[addr - IBM5150_EGA_ROM_BASE];
         return true;
     }
     return addr <= 0xFFFFF && gemu_space_peek8(s->isa_mem, addr, val);   /* a card's ROM */
@@ -205,6 +213,9 @@ static int ibm5150_io_map(const Ibm5150State *s, IoRange *r) {
     if (s->has_herc) { RANGE(0x3B0, 0x3BB, &gemu_hercules_io,     s->dev_herc, "Hercules");
                        RANGE(0x3BF, 0x3BF, &gemu_hercules_cfg_io, s->dev_herc, "Hercules configuration"); }
     if (s->has_cga)    RANGE(0x3D0, 0x3DF, &gemu_cga_io,          s->dev_cga,  "CGA");
+    /* the EGA: 3C0-3CF, and its CRTC at 3Bx or 3Dx (where another card
+     * isn't: that one's ranges come first) */
+    if (s->has_ega)    RANGE(0x3B0, 0x3DF, &gemu_ega_io,          s->dev_ega,  "EGA");
     if (s->has_fdc)    RANGE(0x3F0, 0x3F7, &gemu_upd765_io,  s->dev_fdc, "diskette adapter (765)");
     if (s->has_hdc)    RANGE(0x320, 0x323, &gemu_ibm_hdc_io, s->dev_hdc, "fixed disk adapter");
     if (s->has_com[0]) RANGE(0x3F8, 0x3FF, &gemu_ins8250_io, s->dev_com[0], "COM1 (8250)");
@@ -428,6 +439,7 @@ static uint32_t quiet_clocks(Ibm5150State *s) {
     if (s->has_cga) AT_MOST(cga_clocks_to_frame(s->cga));
     if (s->has_mda) AT_MOST(mda_clocks_to_frame(s->mda));
     if (s->has_herc) AT_MOST(hercules_clocks_to_frame(s->herc, IBM5150_CPU_HZ));
+    if (s->has_ega) AT_MOST(ega_clocks_to_frame(s->ega, IBM5150_CPU_HZ));
 #undef AT_MOST
     return (uint32_t)q;
 }
@@ -792,10 +804,18 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     s->ram = calloc(1, s->ram_size);
     if (!s->ram) { free(s); return NULL; }
 
-    bool have_bios = false;
+    bool have_bios = false, ega_rom = false;
     const char *hdc_rom = NULL;
     for (int i = 0; i < cfg->n_roms; i++) {
         const X86RomLoad *r = &cfg->roms[i];
+        if (r->region && strcmp(r->region, "ega") == 0) {
+            if (s->has_ega) {
+                FILE *f = fopen(r->path, "rb");
+                ega_rom = f && fread(s->ega_rom, 1, IBM5150_EGA_ROM_SIZE, f) == IBM5150_EGA_ROM_SIZE;
+                if (f) fclose(f);
+            }
+            continue;
+        }
         if (r->region && strncmp(r->region, "fixed-disk-", 11) == 0) {
             /* the first adapter (5000059) wins over its successor */
             if (!hdc_rom || strcmp(r->region, "fixed-disk-5000059") == 0) hdc_rom = r->path;
@@ -812,6 +832,12 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     }
     if (!have_bios) {
         fprintf(stderr, "gemu: ibm5150 needs a BIOS ROM (-rom roms/ibm5150 to scan)\n");
+        free(s->ram); free(s);
+        return NULL;
+    }
+    if (s->has_ega && !ega_rom) {
+        fprintf(stderr, "gemu: -vga ega needs the EGA's BIOS ROM, ibm_6277356_ega_card_u44_27128.bin "
+                        "(16K; -rom DIR finds it by its contents)\n");
         free(s->ram); free(s);
         return NULL;
     }

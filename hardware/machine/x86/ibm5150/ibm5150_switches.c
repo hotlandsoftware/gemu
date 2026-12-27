@@ -9,7 +9,8 @@
  * (motherboard) RAM in 16K steps up to 64K; SW2 counts 32K expansion
  * blocks above that, which the 19OCT81 BIOS reads as a 4-bit count - so
  * 64K + 15 x 32K = 544K is the most it can use.  Bits 4-5 give the
- * display: 80x25 color (CGA) or monochrome (MDA).  Diskette drives (bit 0, count in bits 6-7) are
+ * display: 80x25 color (CGA), monochrome (MDA), or none - the EGA's
+ * setting: its own BIOS sets the display up.  Diskette drives (bit 0, count in bits 6-7) are
  * added by attach_floppies(); without them POST boots Cassette BASIC. */
 uint32_t ibm5150_configure_switches(Ibm5150State *s, uint32_t ram) {
     uint32_t kb = ram >> 10;
@@ -17,7 +18,7 @@ uint32_t ibm5150_configure_switches(Ibm5150State *s, uint32_t ram) {
     uint32_t blocks = kb > 64 ? (kb - 64) / 32 : 0;
     if (blocks > 15) blocks = 15;
     s->sw1 = (uint8_t)(((planar / 16 - 1) << 2) |
-                       (x86_vga_mono(s->vga) ? 0x30 : 0x20));   /* mono / 80x25 color */
+                       (s->vga == X86_VGA_EGA ? 0x00 : x86_vga_mono(s->vga) ? 0x30 : 0x20));
     s->sw2 = (uint8_t)blocks;
     return (planar + blocks * 32) << 10;
 }

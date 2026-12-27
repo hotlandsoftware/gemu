@@ -80,7 +80,10 @@ static const GemuArgsDef def = {
         "                  override the ones set from -m, -vga and the drives.\n"
         "\nVideo: -vga cga (default), -vga mda[,phosphor=green|amber|white]\n"
         "                  (the monochrome monitor: IBM 5151 green, amber or white)\n"
-        "                  or -vga hercules[,phosphor=...] (Hercules Graphics Card).\n"
+        "                  or -vga hercules[,phosphor=...] (Hercules Graphics Card)\n"
+        "                  or -vga ega[,monitor=ecd|cd|mono][,memory=256K|128K|64K]\n"
+        "                  (IBM Enhanced Graphics Adapter: its BIOS from the ROM set,\n"
+        "                  which the 10/27/82 5150 BIOS starts).\n"
         "                  Add a monochrome card beside the CGA, or the CGA beside\n"
         "                  one, with -device mda|hercules[,phosphor=...] or\n"
         "                  -device cga for a second monitor; the View menu (or\n"
@@ -92,6 +95,8 @@ static const GemuArgsDef def = {
         "                  -device sb2.0|sb1.5|sb[,base=0x220,irq=2|3|5|7,...]\n"
         "                  (Sound Blaster: DSP on DMA 1, OPL2; IRQ 5 on the 2.0,\n"
         "                  7 on the others), -device cms (Game Blaster, 220h).\n"
+        "                  -soundhw sb[,adlib,...] adds cards with their defaults\n"
+        "                  (-M ibm5150 -soundhw ? lists them).\n"
         "                  'wavcapture FILE' records the speaker and the cards.\n"
         "\nOption ROMs: -device isarom,bios_fn=FILE,bios_addr=0xD0000[,bios_size=8192]\n"
         "                  (isarom_dual/isarom_quad: bios_fn2=..., 3, 4): a board\n"
@@ -143,6 +148,18 @@ static bool isa_card(const char *name) {
     return false;
 }
 
+/* A sound card -soundhw takes: one of the 5150's ISA cards that the
+ * sound hardware list has (<device kind="sound">). */
+static bool sound_card(const char *name) {
+    static const GemuDevDesc3 hw[] = {
+#include "generated/soundhw.inc"
+    };
+    for (size_t i = 0; i < sizeof hw / sizeof hw[0]; i++)
+        if (!strcmp(hw[i].name, name))
+            return isa_card(name);
+    return false;
+}
+
 int x86_setup(int argc, char *argv[]) {
     X86Config cfg = {
         .machine = X86_MACHINE_IBM5150,
@@ -186,8 +203,10 @@ int x86_setup(int argc, char *argv[]) {
         if (strcmp(args.cpu, "8086") == 0) cfg.cpu = X86_CPU_8086;
         else if (strcmp(args.cpu, "8088") == 0) cfg.cpu = X86_CPU_8088;
     }
-    if (args.vga && (strcmp(args.vga, "mda") == 0 || strcmp(args.vga, "hercules") == 0)) {
-        cfg.vga = strcmp(args.vga, "mda") == 0 ? X86_VGA_MDA : X86_VGA_HERCULES;
+    if (args.vga && (strcmp(args.vga, "mda") == 0 || strcmp(args.vga, "hercules") == 0 ||
+                     strcmp(args.vga, "ega") == 0)) {
+        cfg.vga = strcmp(args.vga, "mda") == 0 ? X86_VGA_MDA
+                : strcmp(args.vga, "ega") == 0 ? X86_VGA_EGA : X86_VGA_HERCULES;
         cfg.vga_opts = args.vga_opts;
     } else if (args.vga_opts) {
         fprintf(stderr, "gemu: -vga %s takes no options\n", args.vga);
@@ -256,6 +275,25 @@ int x86_setup(int argc, char *argv[]) {
             cfg.has_vga2 = true;
             cfg.vga2 = type;
             cfg.vga2_opts = comma ? comma + 1 : NULL;
+        } else if (strcmp(rem[i], "-soundhw") == 0) {
+            /* -soundhw NAME[,NAME...]: the cards, as -device NAME each
+             * (their defaults; -device NAME,key=val for settings) */
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -soundhw requires an argument\n"); return 1; }
+            char *list = strdup(rem[++i]), *save = NULL;   /* kept: isa_cards point into it */
+            for (char *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) {
+                if (!strcmp(name, "none"))
+                    continue;
+                if (!sound_card(name)) {
+                    fprintf(stderr, "gemu: unknown -soundhw '%s' for ibm5150 (use -M ibm5150 "
+                            "-soundhw ? to list)\n", name);
+                    return 1;
+                }
+                if (cfg.n_isa_cards == X86_MAX_ISA_CARDS) {
+                    fprintf(stderr, "gemu: -soundhw %s: the slots are full\n", name);
+                    return 1;
+                }
+                cfg.isa_cards[cfg.n_isa_cards++] = name;
+            }
         } else if (strcmp(rem[i], "-rom") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
             rom_arg = rem[++i];
@@ -282,11 +320,13 @@ int x86_setup(int argc, char *argv[]) {
         return 1;
     }
 
-    if (cfg.has_vga2 && x86_vga_mono(cfg.vga2) == x86_vga_mono(cfg.vga)) {
-        static const char *const names[] = { "cga", "mda", "hercules" };
-        fprintf(stderr, "gemu: -device %s: can't go with -vga %s (one colour card, cga, and "
-                        "one monochrome card, mda or hercules, which share ports)\n",
-                names[cfg.vga2], names[cfg.vga]);
+    if (cfg.has_vga2 && x86_vga_mono(cfg.vga2) == x86_vga_mono_opts(cfg.vga, cfg.vga_opts)) {
+        static const char *const names[] = { "cga", "mda", "hercules", "ega" };
+        fprintf(stderr, "gemu: -device %s: can't go with -vga %s%s (one colour card, cga, and "
+                        "one monochrome card, mda or hercules, which share ports; an ega is "
+                        "the colour one, or the monochrome one with monitor=mono)\n",
+                names[cfg.vga2], names[cfg.vga],
+                cfg.vga == X86_VGA_EGA && x86_vga_mono_opts(cfg.vga, cfg.vga_opts) ? ",monitor=mono" : "");
         return 1;
     }
 

@@ -52,11 +52,26 @@ static void list_all_devices(void) {
     gemu_print_table3("Available devices", devs, (int)(sizeof devs / sizeof *devs));
 }
 
-static void list_all_soundhw(void) {
+/* With -M, only what that machine takes ("all", or its name in the list). */
+static bool lists_machine(const char *machines, const char *m) {
+    if (!strcmp(machines, "all")) return true;
+    size_t n = strlen(m);
+    for (const char *p = machines; (p = strstr(p, m)); p += n)
+        if ((p == machines || p[-1] == ' ') && (p[n] == ',' || p[n] == 0))
+            return true;
+    return false;
+}
+
+static void list_all_soundhw(const char *machine) {
     static const GemuDevDesc3 hw[] = {
 #include "generated/soundhw.inc"
     };
-    gemu_print_table3("Available sound hardware", hw, (int)(sizeof hw / sizeof *hw));
+    GemuDevDesc3 rows[sizeof hw / sizeof *hw];
+    int n = 0;
+    for (size_t i = 0; i < sizeof hw / sizeof *hw; i++)
+        if (!machine || lists_machine(hw[i].machines, machine))
+            rows[n++] = hw[i];
+    gemu_print_table3("Available sound hardware", rows, n);
 }
 
 /* ── Usage / machine listing ─────────────────────────────────────────────── */
@@ -199,7 +214,14 @@ int main(int argc, char *argv[]) {
             return 0;
         }
         if (strcmp(argv[i], "-soundhw") == 0 && gemu_args_is_help(argv[i + 1])) {
-            list_all_soundhw();
+            const char *m = NULL;
+            char base[128];
+            for (int j = 1; j < argc - 1; j++)
+                if (strcmp(argv[j], "-M") == 0 && !gemu_args_is_help(argv[j + 1])) {
+                    machine_spec_name(argv[j + 1], base, sizeof base);
+                    m = base;
+                }
+            list_all_soundhw(m);
             return 0;
         }
     }

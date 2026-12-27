@@ -11,7 +11,7 @@
 
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`) or Hercules (`-vga hercules`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb2.0|cms`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
+| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
 
 ## IBM 5150 hardware
 
@@ -24,6 +24,7 @@
 | CGA | 40/80-column text, 320x200 4-color, 640x200 2-color; retrace timing |
 | MDA | 80x25 monochrome text in 9x14 cells (720x350, 4:3); monitor phosphor `-vga mda,phosphor=green|amber|white` (default green, the IBM 5151); underline/intense/reverse/blink attributes; 50 Hz timing |
 | Hercules | MDA-compatible text plus 720x348 graphics; 64K in two pages (the second at B8000 only when 3BFh enables it), configuration switch, vertical retrace in status bit 7; timing from the CRTC (9 or 16 dots per character), so graphics mode runs at ~50.9 Hz; same phosphors as the MDA |
+| EGA | IBM Enhanced Graphics Adapter running its own BIOS (the 10/27/82 BIOS starts it): text in 8x8 (200-line) or 8x14/9x14 (350-line) cells with loadable fonts, the CGA's graphics modes, 16-colour planar graphics; 64K-256K (`memory=`); write modes 0-2, read modes 0-1, latches, rotate/logic ops, bit mask; panning, line compare, split fonts; the vertical interrupt on IRQ2; the diagnostic feedback bits its self-test reads; timing from the CRTC at 14.318/16.257 MHz. `monitor=ecd` (5154, 64 colours in 350-line modes, the default), `cd` (5153) or `mono` (5151, mode 7) |
 | uPD765 FDC | diskette adapter with up to 4 drives via `-drive if=floppy` / `-fda` (see docs/drive.md); DMA channel 2, IRQ6. Without any, drive A: is there and empty (as QEMU's PC has an empty `floppy0`), so a diskette can be inserted later with `change floppy0 FILE` or Blocks → Change...; `-nodefaults` leaves the adapter out |
 | INS8250 UART | asynchronous communications adapter: COM1 (3F8h, IRQ4) / COM2 (2F8h, IRQ3), all registers, interrupts through OUT2, loopback, character timing from the divisor |
 | Fixed disk adapter | IBM's Xebec card: two drives via `-hda` / `-hdb`, ports 320h-323h, ROM at C8000h, DMA channel 3, IRQ5; the adapter's command set, drive timing (below) |
@@ -69,6 +70,22 @@ program enables graphics through its configuration port; with the second
 page enabled it also decodes B8000, where it collides with a CGA, as on
 real hardware (GEMU sends writes to both cards and returns the CGA's
 reads).  The MDA and the Hercules share ports, so only one fits.
+
+The EGA (`-vga ega`) needs its BIOS ROM, IBM 6277356
+(`ibm_6277356_ega_card_u44_27128.bin`, 16K) in the ROM set or a `-rom`
+directory, and the 10/27/82 motherboard BIOS: that one looks for a video
+ROM at C0000h at POST, which the earlier ones don't. The DIP switches then
+say "no display" and the EGA's BIOS takes over. Its own switches follow
+`monitor=`: an Enhanced Color Display (`ecd`, the default) gives 80x25 text
+in 8x14 cells and 640x350 in 16 of 64 colours; a Color Display (`cd`) the
+CGA's 200-line modes; a monochrome display (`mono`) MDA text on ports 3Bx.
+The window follows the mode, at 4:3. An EGA can be the colour card beside
+an MDA or Hercules, or with `monitor=mono` the monochrome one beside a CGA:
+
+```
+./bin/gemu -M ibm5150 -rom roms/ -vga ega -device mda
+./bin/gemu -M ibm5150 -rom roms/ -vga ega,monitor=mono,memory=64K -device cga
+```
 
 The window shows one monitor at a time: **View → Monitor 1 / Monitor 2**, or
 Ctrl+Alt+1 / Ctrl+Alt+2 as in QEMU.  **View → Detach ... to new window** puts
@@ -143,6 +160,10 @@ The speaker, and sound cards from 86Box (through GEMU's 86Box layer,
   two SAA1099s too (`cms=on` on the 1.5 and 2.0).
 - `-device cms`: the Creative Music System / Game Blaster, two Philips
   SAA1099s at `base=` 220h.
+
+`-soundhw sb,adlib` adds cards by name with their defaults, as QEMU does
+(`-M ibm5150 -soundhw ?` lists them); `-device NAME,key=value` sets their
+options.
 
 `wavcapture FILE` in the monitor records the lot.
 

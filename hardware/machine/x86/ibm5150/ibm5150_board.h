@@ -55,7 +55,14 @@ static inline bool herc_mem(const Ibm5150State *s, uint32_t addr) {
            hercules_mem_decoded(s->herc, addr - IBM5150_MDA_BASE);
 }
 
-static inline bool video_mem_read(const Ibm5150State *s, uint32_t addr, uint8_t *val) {
+/* The EGA: A0000-BFFFF, the part its graphics controller maps, under
+ * the other cards' windows (a monochrome card beside a colour EGA). */
+static inline bool ega_mem(const Ibm5150State *s, uint32_t addr) {
+    return s->has_ega && addr >= 0xA0000u && addr < 0xC0000u && ega_mem_decoded(s->ega, addr);
+}
+
+/* peek: the monitor's look, which leaves the EGA's latches alone */
+static inline bool video_mem_access(const Ibm5150State *s, uint32_t addr, uint8_t *val, bool peek) {
     if (herc_mem(s, addr) && !(s->has_cga && addr >= IBM5150_CGA_BASE && addr < IBM5150_CGA_END)) {
         *val = hercules_mem_read(s->herc, addr - IBM5150_MDA_BASE);
         return true;
@@ -68,7 +75,14 @@ static inline bool video_mem_read(const Ibm5150State *s, uint32_t addr, uint8_t 
         *val = cga_mem_read(s->cga, addr - IBM5150_CGA_BASE);
         return true;
     }
+    if (ega_mem(s, addr)) {     /* a read loads the latches */
+        *val = peek ? ega_mem_peek(s->ega, addr) : ega_mem_read(s->ega, addr);
+        return true;
+    }
     return false;
+}
+static inline bool video_mem_read(const Ibm5150State *s, uint32_t addr, uint8_t *val) {
+    return video_mem_access(s, addr, val, false);
 }
 
 static inline bool video_mem_write(Ibm5150State *s, uint32_t addr, uint8_t val) {
@@ -84,6 +98,10 @@ static inline bool video_mem_write(Ibm5150State *s, uint32_t addr, uint8_t val) 
         cga_mem_write(s->cga, addr - IBM5150_CGA_BASE, val);
         return true;
     }
+    if (ega_mem(s, addr)) {
+        ega_mem_write(s->ega, addr, val);
+        return true;
+    }
     return false;
 }
 
@@ -92,7 +110,9 @@ static inline bool video_tick(Ibm5150State *s, uint32_t clocks) {
     bool mda_frame = s->has_mda && gemu_mda_tick(s->dev_mda, clocks);
     bool herc_frame = s->has_herc && gemu_hercules_tick(s->dev_herc, clocks, IBM5150_CPU_HZ);
     bool cga_frame = s->has_cga && gemu_cga_tick(s->dev_cga, clocks);
-    return s->vga == X86_VGA_MDA ? mda_frame : s->vga == X86_VGA_HERCULES ? herc_frame : cga_frame;
+    bool ega_frame = s->has_ega && gemu_ega_tick(s->dev_ega, clocks, IBM5150_CPU_HZ);
+    return s->vga == X86_VGA_MDA ? mda_frame : s->vga == X86_VGA_HERCULES ? herc_frame
+         : s->vga == X86_VGA_EGA ? ega_frame : cga_frame;
 }
 
 /* ── Keyboard (ibm5150_kbd.c) ── */

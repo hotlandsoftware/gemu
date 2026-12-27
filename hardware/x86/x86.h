@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "gemu/display.h"
 #include "i8086.h"
 
@@ -13,11 +14,25 @@ typedef enum {
     X86_VGA_CGA,
     X86_VGA_MDA,
     X86_VGA_HERCULES,
+    X86_VGA_EGA,        /* its BIOS at C0000h (the ROM set's "ega" region) */
 } X86VgaType;
 
 /* The MDA and Hercules both drive a monochrome monitor from ports
- * 3B0h-3BFh: a PC has one of them, and a CGA beside it. */
+ * 3B0h-3BFh: a PC has one of them, and a CGA beside it.  (An EGA is
+ * either, by its monitor: see x86_vga_mono_opts().) */
 static inline bool x86_vga_mono(X86VgaType t) { return t == X86_VGA_MDA || t == X86_VGA_HERCULES; }
+
+/* The same with the card's options: an EGA set for the monochrome
+ * monitor (monitor=mono) takes 3B0h-3BFh, otherwise 3D0h-3DFh. */
+static inline bool x86_vga_mono_opts(X86VgaType t, const char *opts) {
+    if (t != X86_VGA_EGA) return x86_vga_mono(t);
+    for (const char *p = opts; p && *p; ) {
+        if (strncmp(p, "monitor=mono", 12) == 0 && (p[12] == ',' || !p[12])) return true;
+        p = strchr(p, ',');
+        if (p) p++;
+    }
+    return false;
+}
 
 #define X86_MAX_ROM_LOADS 8
 #define X86_MAX_ISA_CARDS 8   /* -device cards in the slots */
