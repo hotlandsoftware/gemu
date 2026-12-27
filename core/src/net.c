@@ -544,6 +544,10 @@ bool gemu_net_device_model(const char *spec, char *model, size_t cap) {
 }
 
 bool gemu_net_parse_device(const char *spec) {
+    return gemu_net_parse_device_card(spec, NULL);
+}
+
+bool gemu_net_parse_device_card(const char *spec, const char *const *card_keys) {
     Opts o;
     if (!opts_split(spec, &o, "-device")) return false;
     any_requested = true;
@@ -566,6 +570,8 @@ bool gemu_net_parse_device(const char *spec) {
     }
     if ((v = opt_take(&o, "netdev"))) snprintf(n->netdev, sizeof(n->netdev), "%s", v);
     if ((v = opt_take(&o, "id")))     snprintf(n->name, sizeof(n->name), "%s", v);
+    for (const char *const *k = card_keys; k && *k; k++)   /* the card's own */
+        while (opt_take(&o, *k)) {}
     return opts_leftover(&o, 0, what);
 }
 
@@ -659,6 +665,17 @@ static void backend_deliver(Backend *b, const uint8_t *f, size_t len) {
     if (b->hub < 0) return;
     for (int i = 0; i < n_nics; i++)
         if (nic_store[i].hub == b->hub) nic_enqueue(&nic_store[i], f, len);
+}
+
+const char *gemu_nic_name(const GemuNic *n) { return n->name; }
+const char *gemu_nic_model(const GemuNic *n) { return n->model; }
+bool gemu_nic_from_device(const GemuNic *n) { return n->from_device; }
+
+GemuNic *gemu_net_find_nic(const char *name) {
+    for (int i = 0; i < n_nics; i++)
+        if (nic_ptrs[i] && !strcmp(nic_ptrs[i]->name, name))
+            return nic_ptrs[i];
+    return NULL;
 }
 
 void gemu_nic_mac(const GemuNic *n, uint8_t mac[6]) { memcpy(mac, n->mac, 6); }

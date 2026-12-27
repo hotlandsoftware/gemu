@@ -11,7 +11,7 @@
 
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
+| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
 
 ## IBM 5150 hardware
 
@@ -25,6 +25,7 @@
 | MDA | 80x25 monochrome text in 9x14 cells (720x350, 4:3); monitor phosphor `-vga mda,phosphor=green|amber|white` (default green, the IBM 5151); underline/intense/reverse/blink attributes; 50 Hz timing |
 | Hercules | MDA-compatible text plus 720x348 graphics; 64K in two pages (the second at B8000 only when 3BFh enables it), configuration switch, vertical retrace in status bit 7; timing from the CRTC (9 or 16 dots per character), so graphics mode runs at ~50.9 Hz; same phosphors as the MDA |
 | EGA | IBM Enhanced Graphics Adapter running its own BIOS (the 10/27/82 BIOS starts it): text in 8x8 (200-line) or 8x14/9x14 (350-line) cells with loadable fonts, the CGA's graphics modes, 16-colour planar graphics; 64K-256K (`memory=`); write modes 0-2, read modes 0-1, latches, rotate/logic ops, bit mask; panning, line compare, split fonts; the vertical interrupt on IRQ2; the diagnostic feedback bits its self-test reads; timing from the CRTC at 14.318/16.257 MHz. `monitor=ecd` (5154, 64 colours in 350-line modes, the default), `cd` (5153) or `mono` (5151, mode 7) |
+| NE1000 | Novell's 8-bit Ethernet card: a DP8390 (all three register pages, remote DMA, receive ring with header and FCS, physical/broadcast/multicast-hash/promiscuous filtering, tally counters, loopback through the FIFO) with 8K of buffer RAM and the station address PROM; frames at 10 Mbit/s pace; `base=` 300h-360h, `irq=` 2-5 |
 | uPD765 FDC | diskette adapter with up to 4 drives via `-drive if=floppy` / `-fda` (see docs/drive.md); DMA channel 2, IRQ6. Without any, drive A: is there and empty (as QEMU's PC has an empty `floppy0`), so a diskette can be inserted later with `change floppy0 FILE` or Blocks → Change...; `-nodefaults` leaves the adapter out |
 | INS8250 UART | asynchronous communications adapter: COM1 (3F8h, IRQ4) / COM2 (2F8h, IRQ3), all registers, interrupts through OUT2, loopback, character timing from the divisor |
 | Fixed disk adapter | IBM's Xebec card: two drives via `-hda` / `-hdb`, ports 320h-323h, ROM at C8000h, DMA channel 3, IRQ5; the adapter's command set, drive timing (below) |
@@ -166,6 +167,34 @@ The speaker, and sound cards from 86Box (through GEMU's 86Box layer,
 options.
 
 `wavcapture FILE` in the monitor records the lot.
+
+## Network
+
+`-device ne1000` fits a Novell NE1000, the 8-bit Ethernet card, plugged
+into a QEMU-style `-netdev` (`user`: NAT with DHCP and DNS, when built with
+libslirp; `tap`; `wss`: an Ethernet-over-WebSocket relay). It needs no ROM: the PROM on the card only holds its MAC
+address (`mac=`, default 52:54:00:12:34:56), and its boot ROM socket is left
+empty. The 5150 has no network card unless one is asked for.
+
+```
+./bin/gemu -M ibm5150 -rom roms/ -m 640K -fda dos.img -nic user,model=ne1000
+./bin/gemu -M ibm5150 -rom roms/ -netdev user,id=n0 \
+           -device ne1000,netdev=n0,base=0x320,irq=5,mac=02:00:00:00:00:01
+```
+
+`base=` (300h, 320h, 340h or 360h) and `irq=` (3, 2, 4 or 5) are the card's
+jumpers; 320h is free unless the fixed disk adapter is fitted. In DOS, the
+Crynwr packet driver `NE1000 0x60 3 0x300` (software interrupt, IRQ, base)
+finds it, and mTCP's DHCP, PING, HTGET and the rest work through it with
+user-mode networking. A second card needs another base and IRQ; it appears
+as `isa/ne1000-2`. `info isa/ne1000` shows its registers and frame counts,
+`info network` the backend, `set_link ne1000.0 off` pulls the cable.
+
+At 4.77 MHz the 8088 takes about 12 ms to copy a full frame out of the card,
+ten times as long as the frame takes on the wire, and the 8K buffer holds
+four. A burst of more than that loses frames, as it did on a real XT; TCP
+recovers, slowly with some stacks (mTCP behind user-mode networking stalls
+on its retransmit timer after a loss, so big downloads crawl).
 
 ## Option ROMs
 

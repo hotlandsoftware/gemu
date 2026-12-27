@@ -39,6 +39,9 @@ bool gemu_net_parse_netdev(const char *spec);
 bool gemu_net_parse_nic(const char *spec);
 bool gemu_net_parse_net(const char *spec);
 bool gemu_net_parse_device(const char *spec);
+/* The same for a card with options of its own (base=, irq=, ...): the keys
+ * listed (NULL-terminated) are left to the card instead of refused. */
+bool gemu_net_parse_device_card(const char *spec, const char *const *card_keys);
 /* Name before the first comma of a -device spec, for the caller's model check. */
 bool gemu_net_device_model(const char *spec, char *model, size_t cap);
 
@@ -57,6 +60,12 @@ bool gemu_net_resolve(const GemuDevDesc *models, int n_models,
 /* Stop the backend thread and free the backends. */
 void gemu_net_shutdown(void);
 
+/* An adapter by its name (id=, or MODEL.N as "info network" shows), once
+ * resolved: how a network card device finds its backend.  NULL if none. */
+GemuNic    *gemu_net_find_nic(const char *name);
+const char *gemu_nic_name(const GemuNic *nic);
+const char *gemu_nic_model(const GemuNic *nic);
+bool        gemu_nic_from_device(const GemuNic *nic);   /* -device, not -nic/-net */
 void        gemu_nic_mac(const GemuNic *nic, uint8_t mac[6]);
 /* One frame (no FCS) from the guest onto the wire.  Dropped while the link
  * is down or nothing is attached; always "sent" as far as the device knows. */

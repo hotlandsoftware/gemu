@@ -5,6 +5,7 @@
 #include "gemu/args.h"
 #include "gemu/monitor.h"
 #include "gemu/drive.h"
+#include "gemu/net.h"
 #include "gemu/dev/device.h"
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -53,6 +54,7 @@ static const GemuArgsDef def = {
     .n_vgas       = (int)(sizeof vgas / sizeof *vgas),
     .vga_options      = true,
     .block_devices    = true,
+    .net_devices      = true,                /* -nic/-netdev for an ISA network card */
     .block_default_if = GEMU_DRIVE_IF_IDE,   /* QEMU's PC default */
     .display_mask = GEMU_DISP_F(GEMU_DISPLAY_SDL) | GEMU_DISP_F(GEMU_DISPLAY_NONE),
     .extra_help =
@@ -88,6 +90,10 @@ static const GemuArgsDef def = {
         "                  one, with -device mda|hercules[,phosphor=...] or\n"
         "                  -device cga for a second monitor; the View menu (or\n"
         "                  Ctrl+Alt+1/2) switches between them.\n"
+        "\nNetwork: -device ne1000[,base=0x300|0x320|0x340|0x360][,irq=3|2|4|5]\n"
+        "                  [,netdev=ID][,mac=ADDR]  Novell NE1000 (8-bit ISA) on a\n"
+        "                  -netdev (user, tap, wss), or -nic user,model=ne1000.\n"
+        "                  No adapter unless asked for; no ROM needed.\n"
         "\nMouse: -device msmouse[,port=com2]  Microsoft serial mouse on COM1\n"
         "                  (or COM2), with its serial adapter.  Click the window\n"
         "                  to capture the mouse, Ctrl+Alt+G to release it.\n"
@@ -146,6 +152,11 @@ static bool isa_card(const char *name) {
                 return gemu_device_type_find(name) != NULL;
     }
     return false;
+}
+
+/* A network card: one of the 5150's ISA cards the net layer resolves. */
+static bool nic_card(const char *name) {
+    return !strcmp(name, "ne1000") && isa_card(name);
 }
 
 /* A sound card -soundhw takes: one of the 5150's ISA cards that the
@@ -216,6 +227,8 @@ int x86_setup(int argc, char *argv[]) {
         return 1;
     }
 
+    const char *nic_specs[X86_MAX_ISA_CARDS];   /* -device ne1000,...: in order */
+    int n_nic_specs = 0;
     RomScanCtx ctx = { .cfg = &cfg, .loaded = 0 };
     const char *rom_arg = args.rom_path;
     for (int i = 0; i < nrem; i++) {
@@ -251,6 +264,18 @@ int x86_setup(int argc, char *argv[]) {
             }
             char tname[64];
             snprintf(tname, sizeof tname, "%.*s", (int)(len < 63 ? len : 63), dev);
+            if (nic_card(tname)) {
+                /* a network card: the net layer takes netdev=, mac=, id=; it
+                 * becomes a slot card once the adapters are resolved */
+                static const char *const card_keys[] = { "base", "irq", NULL };
+                if (!gemu_net_parse_device_card(dev, card_keys)) return 1;
+                if (n_nic_specs == X86_MAX_ISA_CARDS) {
+                    fprintf(stderr, "gemu: -device %s: the slots are full\n", tname);
+                    return 1;
+                }
+                nic_specs[n_nic_specs++] = dev;
+                continue;
+            }
             if (isa_card(tname)) {
                 if (cfg.n_isa_cards == X86_MAX_ISA_CARDS) {
                     fprintf(stderr, "gemu: -device %s: the slots are full\n", tname);
@@ -330,6 +355,36 @@ int x86_setup(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Networking, QEMU-style: no adapter unless one is asked for (the
+     * 5150 came without); each becomes a card in a slot, named for its
+     * backend (id=) so the card finds it. */
+    {
+        static const GemuDevDesc x86_nics[] = {
+            { "ne1000", "Novell NE1000 (8-bit ISA, DP8390)" },
+        };
+        GemuNic **nics;
+        int n_nics, k = 0;
+        if (!gemu_net_resolve(x86_nics, 1, NULL, &nics, &n_nics))
+            return 1;
+        for (int j = 0; j < n_nics; j++) {
+            const char *spec = gemu_nic_from_device(nics[j]) && k < n_nic_specs
+                             ? nic_specs[k++] : gemu_nic_model(nics[j]);
+            char *card;
+            if (strstr(spec, ",id=")) {
+                card = strdup(spec);
+            } else {
+                size_t n = strlen(spec) + strlen(gemu_nic_name(nics[j])) + 8;
+                if ((card = malloc(n))) snprintf(card, n, "%s,id=%s", spec, gemu_nic_name(nics[j]));
+            }
+            if (!card) { fprintf(stderr, "gemu: out of memory\n"); return 1; }
+            if (cfg.n_isa_cards == X86_MAX_ISA_CARDS) {
+                fprintf(stderr, "gemu: %s: the slots are full\n", gemu_nic_name(nics[j]));
+                return 1;
+            }
+            cfg.isa_cards[cfg.n_isa_cards++] = card;   /* kept for the run */
+        }
+    }
+
     cfg.display_type = args.display_type;
     cfg.display_scale = args.display_scale;
     cfg.no_shutdown = args.no_shutdown;
@@ -343,11 +398,13 @@ int x86_setup(int argc, char *argv[]) {
     Ibm5150State *s = ibm5150_create(&cfg);
     if (!s || !gemu_drive_check_unclaimed(alias)) {
         ibm5150_destroy(s);
+        gemu_net_shutdown();
         if (sdl_up) SDL_Quit();
         return 1;
     }
     ibm5150_run(s, &cfg);
     ibm5150_destroy(s);
+    gemu_net_shutdown();
     if (sdl_up) SDL_Quit();
     return 0;
 }

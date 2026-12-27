@@ -242,8 +242,11 @@ static bool io_build(Ibm5150State *s) {
     IoRange r[IO_MAX_RANGES];
     int n = ibm5150_io_map(s, r);
     for (int i = 0; i < n; i++) {
+        /* the empty slots' ranges under everything: a card that maps
+         * itself there (an NE1000 at 320h) gets its ports */
+        int prio = r[i].h == &empty_io ? -1 : n - i;
         GemuMapping *mp = gemu_space_map(s->io, r[i].lo, (uint64_t)(r[i].hi - r[i].lo + 1),
-                                         r[i].h, r[i].ud, n - i, 0);
+                                         r[i].h, r[i].ud, prio, 0);
         if (!mp) return false;
         gemu_mapping_set_name(mp, r[i].name);
         /* the board's reaction, at the chip's priority, after it */
@@ -706,10 +709,16 @@ static bool build_board(Ibm5150State *s) {
     if (!ibm5150_video_add(s, isa)) return false;   /* each with its monitor */
     /* other cards in the slots (-device adlib, ...) */
     for (int i = 0; i < s->n_isa_cards; i++) {
-        char type[64];
+        char type[64], name[72], path[80];
         const char *opts = NULL;
-        if (!gemu_device_spec_split(s->isa_cards[i], type, sizeof type, &opts) ||
-            !ibm5150_add_dev(s, type, type, isa, opts))
+        if (!gemu_device_spec_split(s->isa_cards[i], type, sizeof type, &opts))
+            return false;
+        /* a second card of a kind (two network cards): ne1000-2, ... */
+        snprintf(name, sizeof name, "%s", type);
+        for (int k = 2; snprintf(path, sizeof path, "isa/%s", name),
+                        gemu_device_find(m, path); k++)
+            snprintf(name, sizeof name, "%s-%d", type, k);
+        if (!ibm5150_add_dev(s, type, name, isa, opts))
             return false;
     }
     if (!gemu_machine_init(m)) {
