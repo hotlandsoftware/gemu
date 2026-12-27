@@ -8,7 +8,7 @@
 typedef enum {
     X86_MACHINE_IBM5150,
     X86_MACHINE_IOPENER, /* data/machine/x86/iopener.xml - not implemented yet */
-    X86_MACHINE_GENERIC8088, /* an IBM-compatible PC on GEMU's ROMless BIOS */
+    X86_MACHINE_GENERIC8086, /* an IBM-compatible PC on GEMU's ROMless BIOS */
 } X86MachineType;
 
 typedef enum {
@@ -16,7 +16,11 @@ typedef enum {
     X86_VGA_MDA,
     X86_VGA_HERCULES,
     X86_VGA_EGA,        /* its BIOS at C0000h (the ROM set's "ega" region) */
+    X86_VGA_STD,        /* -vga std: a VGA; its BIOS GEMU's, at C0000h on the 5150 */
 } X86VgaType;
+
+/* The EGA and the VGA: the same ports, memory and BIOS slot. */
+static inline bool x86_vga_ega_like(X86VgaType t) { return t == X86_VGA_EGA || t == X86_VGA_STD; }
 
 /* The MDA and Hercules both drive a monochrome monitor from ports
  * 3B0h-3BFh: a PC has one of them, and a CGA beside it.  (An EGA is
@@ -61,11 +65,11 @@ typedef struct X86Config {
     X86HdcType      hdc;        /* hard disk controller (-device) */
     const char     *hdc_opts;   /* its options (romfile=, interleave=) */
     int             mouse_com;  /* -device msmouse: on COM1 or COM2 (0 = none) */
-    bool            fpu;        /* -device 8087 (the generic-8088's by default) */
+    bool            fpu;        /* -device 8087 (the generic-8086's by default) */
     const char     *isa_cards[X86_MAX_ISA_CARDS]; /* other -device TYPE[,opts]: ISA cards */
     int             n_isa_cards;
     const char     *machine_opts; /* -M ibm5150,OPTS: DIP switch settings */
-    const char     *boot;       /* generic-8088: -boot (QEMU's syntax) */
+    const char     *boot;       /* generic-8086: -boot (QEMU's syntax) */
     uint32_t        ram_size; /* bytes */
     GemuDisplayType display_type;
     int             display_scale;

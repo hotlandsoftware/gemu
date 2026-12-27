@@ -63,12 +63,12 @@ static const GemuArgsDef def = {
         "                  known ROMs by SHA-256 (e.g. -rom roms/ibm5150)\n"
         "  -m SIZE         RAM size, K/M suffix (default 64K; the 19OCT81 BIOS\n"
         "                  uses up to 544K, and POST takes ~50 s to test that)\n"
-        "\nGeneric PC: -M generic-8088 runs on GEMU's own BIOS (no ROM; 640K by\n"
+        "\nGeneric PC: -M generic-8086 runs on GEMU's own BIOS (no ROM; 640K by\n"
         "                  default, and an 8087) and takes the 5150's cards and\n"
         "                  drives.  -nodefaults leaves its 8087 out.\n"
         "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
         "        [,reboot-timeout=MS][,splash-time=MS]\n"
-        "                  generic-8088's boot order: a, b the diskettes, c the\n"
+        "                  generic-8086's boot order: a, b the diskettes, c the\n"
         "                  first hard disk (default ac).  Without -boot (or with\n"
         "                  menu=on), ESC at \"Press ESC for boot menu.\" picks one.\n"
         "                  Monitor: boot_set DRIVES for the next reset.  -hda..-hdd\n"
@@ -97,7 +97,10 @@ static const GemuArgsDef def = {
         "                  or -vga hercules[,phosphor=...] (Hercules Graphics Card)\n"
         "                  or -vga ega[,monitor=ecd|cd|mono][,memory=256K|128K|64K]\n"
         "                  (IBM Enhanced Graphics Adapter: its BIOS from the ROM set,\n"
-        "                  which the 10/27/82 5150 BIOS starts).\n"
+        "                  which the 10/27/82 5150 BIOS starts)\n"
+        "                  or -vga std (a VGA, as an 8-bit ISA card: 640x480 in 16\n"
+        "                  colours, 320x200 in 256; its BIOS GEMU's own, at C0000h\n"
+        "                  on the 5150, which its 10/27/82 BIOS starts too).\n"
         "                  Add a monochrome card beside the CGA, or the CGA beside\n"
         "                  one, with -device mda|hercules[,phosphor=...] or\n"
         "                  -device cga for a second monitor; the View menu (or\n"
@@ -153,7 +156,7 @@ static bool romdb_add_x86(const char *path, const char *region, uint32_t addr, v
 /* The machine -M picked: its cards are the ones its device XMLs name. */
 static const char *g_alias = "ibm5150";
 
-/* A card for the 5150's slots (the generic-8088's are the same): a device
+/* A card for the 5150's slots (the generic-8086's are the same): a device
  * whose data/device XML names the machine and that has a core device
  * type (the 86Box ports, ...). */
 static bool isa_card(const char *name) {
@@ -222,14 +225,14 @@ int x86_setup(int argc, char *argv[]) {
         }
         alias = md->canonical;
     }
-    bool generic = strcmp(alias, "generic-8088") == 0;
+    bool generic = strcmp(alias, "generic-8086") == 0;
     if (strcmp(alias, "ibm5150") != 0 && !generic) {
-        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150 and generic-8088 are)\n", alias);
+        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150 and generic-8086 are)\n", alias);
         return 1;
     }
     g_alias = alias;
     if (generic) {
-        cfg.machine = X86_MACHINE_GENERIC8088;
+        cfg.machine = X86_MACHINE_GENERIC8086;
         cfg.ram_size = 640u << 10;
         cfg.fpu = gemu_drive_defaults();   /* its 8087: -nodefaults leaves it out */
     }
@@ -239,8 +242,14 @@ int x86_setup(int argc, char *argv[]) {
         if (strcmp(args.cpu, "8086") == 0) cfg.cpu = X86_CPU_8086;
         else if (strcmp(args.cpu, "8088") == 0) cfg.cpu = X86_CPU_8088;
     }
-    if (args.vga && (strcmp(args.vga, "mda") == 0 || strcmp(args.vga, "hercules") == 0 ||
-                     strcmp(args.vga, "ega") == 0)) {
+    if (args.vga && strcmp(args.vga, "std") == 0) {
+        if (args.vga_opts) {
+            fprintf(stderr, "gemu: -vga std takes no options\n");
+            return 1;
+        }
+        cfg.vga = X86_VGA_STD;
+    } else if (args.vga && (strcmp(args.vga, "mda") == 0 || strcmp(args.vga, "hercules") == 0 ||
+                            strcmp(args.vga, "ega") == 0)) {
         cfg.vga = strcmp(args.vga, "mda") == 0 ? X86_VGA_MDA
                 : strcmp(args.vga, "ega") == 0 ? X86_VGA_EGA : X86_VGA_HERCULES;
         cfg.vga_opts = args.vga_opts;
@@ -364,12 +373,12 @@ int x86_setup(int argc, char *argv[]) {
         }
     }
     if (boot_spec && !generic) {
-        fprintf(stderr, "gemu: -boot is for generic-8088; the %s's BIOS boots by its own rules\n", alias);
+        fprintf(stderr, "gemu: -boot is for generic-8086; the %s's BIOS boots by its own rules\n", alias);
         return 1;
     }
     cfg.boot = boot_spec;
     if (generic && rom_arg) {
-        fprintf(stderr, "gemu: generic-8088 has its own BIOS and takes no -rom (an option ROM "
+        fprintf(stderr, "gemu: generic-8086 has its own BIOS and takes no -rom (an option ROM "
                         "goes on a card: -device isarom,bios_fn=FILE,...)\n");
         return 1;
     }
@@ -392,10 +401,11 @@ int x86_setup(int argc, char *argv[]) {
     }
 
     if (cfg.has_vga2 && x86_vga_mono(cfg.vga2) == x86_vga_mono_opts(cfg.vga, cfg.vga_opts)) {
-        static const char *const names[] = { "cga", "mda", "hercules", "ega" };
+        static const char *const names[] = { "cga", "mda", "hercules", "ega", "std" };
         fprintf(stderr, "gemu: -device %s: can't go with -vga %s%s (one colour card, cga, and "
                         "one monochrome card, mda or hercules, which share ports; an ega is "
-                        "the colour one, or the monochrome one with monitor=mono)\n",
+                        "the colour one, or the monochrome one with monitor=mono; std, the "
+                        "VGA, the colour one)\n",
                 names[cfg.vga2], names[cfg.vga],
                 cfg.vga == X86_VGA_EGA && x86_vga_mono_opts(cfg.vga, cfg.vga_opts) ? ",monitor=mono" : "");
         return 1;

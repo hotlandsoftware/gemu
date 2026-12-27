@@ -4,14 +4,15 @@
  *                   INT 08h/11h/12h/14h/15h/17h/18h/19h/1Ah, the unexpected
  *                   interrupt
  *   pcbios_kbd.c    INT 09h and INT 16h: scan codes to characters
- *   pcbios_video.c  INT 10h for the MDA, Hercules, CGA and EGA
+ *   pcbios_video.c  INT 10h for the MDA, Hercules, CGA, EGA and VGA
  *   pcbios_disk.c   INT 13h on diskette and hard disk images */
 #include "pcbios.h"
 #include <stdio.h>
 
 /* ── The ROM (offsets in segment F000) ─────────────────────────────────────
  * IBM's fixed entry points, where software jumps or looks; the rest is
- * GEMU's. */
+ * GEMU's.  The video tables below 4000h are the video option ROM's too
+ * (at the same offsets in C000). */
 #define ROM_POST        0xE05B  /* power-on self test, also the warm boot */
 #define ROM_NMI         0xE2C3
 #define ROM_INT19       0xE6F2
@@ -47,6 +48,14 @@
 #define ROM_HD_TABLES   0x2200  /* INT 41h/46h: 16 bytes a hard disk */
 #define ROM_INT18       0x2300
 #define ROM_BANNER      0x2340
+#define ROM_FONT16      0x2800  /* the VGA's 8x16 font, 4096 bytes */
+#define ROM_VGA_PARMS   0x3800  /* the VGA's 29 64-byte mode entries (IBM's order) */
+#define ROM_VGA_SAVEPTR 0x3F40  /* 40:A8's table for the VGA */
+#define ROM_VGA_FUNC    0x3F60  /* INT 10h AH=1Bh's static functionality table */
+/* The video option ROM's own (pcbios_configure_video_rom()) */
+#define ROM_OPT_INIT    0x0003  /* called by POST */
+#define ROM_OPT_NAME    0x0010
+#define ROM_OPT_INT10   0x0040
 #define ROM_COPYRIGHT   0x0000
 
 /* The traps: FE FF nn. */
@@ -56,6 +65,7 @@ enum {
     T_INT0E = 0x0E, T_INT10 = 0x10, T_INT11 = 0x11, T_INT12 = 0x12, T_INT13 = 0x13,
     T_INT14 = 0x14, T_INT15 = 0x15, T_INT16 = 0x16, T_INT17 = 0x17, T_INT18 = 0x18,
     T_INT19 = 0x19, T_INT1A = 0x1A,
+    T_VINIT = 0x20,         /* the video option ROM's initialisation */
 };
 
 /* The BIOS data area (segment 40h) - the offsets software knows. */
@@ -73,6 +83,7 @@ enum {
     BDA_LPT_TIMEOUT = 0x78, BDA_COM_TIMEOUT = 0x7C,
     BDA_KBSTART = 0x80, BDA_KBEND = 0x82,
     BDA_ROWS = 0x84, BDA_CHAR_HEIGHT = 0x85, BDA_EGA_INFO = 0x87, BDA_EGA_SWITCHES = 0x88,
+    BDA_VGA_FLAGS = 0x89, BDA_DCC = 0x8A,
     BDA_SAVE_PTR = 0xA8,
 };
 
@@ -94,6 +105,8 @@ typedef struct {
 struct PcBios {
     PcBiosConfig cfg;
     X86Cpu      *cpu;
+    uint16_t     seg;           /* the ROM's segment: F000h, or C000h for the video ROM */
+    bool         video_rom;     /* the video option ROM alone */
     uint8_t      rom[PCBIOS_ROM_SIZE];
     /* -boot */
     char         order[17], once[17];
@@ -169,6 +182,7 @@ int  pcbios_key_get(PcBios *b);
 
 /* pcbios_video.c */
 void pcbios_video_rom(PcBios *b);   /* the tables and fonts in the ROM */
+void pcbios_video_rom_init(PcBios *b);  /* the video option ROM's POST: vectors, then init */
 void pcbios_video_init(PcBios *b);  /* POST: the adapters, the start mode */
 void pcbios_int10(PcBios *b);
 void pcbios_putc(PcBios *b, char ch);           /* teletype on the active page */

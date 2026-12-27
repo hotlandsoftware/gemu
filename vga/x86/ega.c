@@ -1,4 +1,4 @@
-/* IBM Enhanced Graphics Adapter: see ega.h. */
+/* IBM Enhanced Graphics Adapter, and the VGA: see ega.h. */
 #include "ega.h"
 #include "mda.h"
 #include <stdio.h>
@@ -6,6 +6,8 @@
 
 #define DOT_14MHZ 14318180u
 #define DOT_16MHZ 16257000u
+#define DOT_25MHZ 25175000u
+#define DOT_28MHZ 28322000u
 
 /* ── Setup ────────────────────────────────────────────────────────────────── */
 
@@ -15,6 +17,14 @@ void ega_init(EgaDevice *e, EgaMonitor monitor, uint32_t memory_kb) {
     e->plane_size = memory_kb >= 256 ? 0x10000u : memory_kb >= 128 ? 0x8000u : 0x4000u;
     /* the configuration switches as IBM documents them for a primary EGA */
     e->switches = monitor == EGA_MONITOR_ECD ? 0x9 : monitor == EGA_MONITOR_CD ? 0x7 : 0xB;
+    ega_reset(e);
+}
+
+void ega_init_vga(EgaDevice *e) {
+    memset(e, 0, sizeof *e);
+    e->vga = true;
+    e->monitor = EGA_MONITOR_ECD;
+    e->plane_size = 0x10000u;
     ega_reset(e);
 }
 
@@ -33,6 +43,11 @@ void ega_reset(EgaDevice *e) {
     e->dot = e->dot_frac = 0;
     e->frame = 0;
     e->vint = 0;
+    e->attr_csel = 0;
+    e->pel_mask = 0xFF;
+    memset(e->dac, 0, sizeof e->dac);
+    e->dac_write = e->dac_read = e->dac_part = e->dac_reading = 0;
+    memset(e->dac_rgb, 0, sizeof e->dac_rgb);
 }
 
 /* ── Timing ───────────────────────────────────────────────────────────────── */
@@ -47,19 +62,29 @@ typedef struct {
     uint32_t vrs, vre;      /* vertical retrace: first line, and the line it ends at */
 } Geometry;
 
+/* A vertical register with its eighth bit from the overflow register,
+ * and on the VGA its ninth from there too (bit9: its bit, 0 none). */
 static uint32_t crtc9(const EgaDevice *e, unsigned lo, unsigned ovf_bit) {
     return e->crtc[lo] | ((uint32_t)(e->crtc[7] >> ovf_bit & 1) << 8);
+}
+static uint32_t crtc10(const EgaDevice *e, unsigned lo, unsigned ovf_bit, unsigned bit9) {
+    uint32_t v = crtc9(e, lo, ovf_bit);
+    if (e->vga) v |= (uint32_t)(e->crtc[7] >> bit9 & 1) << 9;
+    return v;
 }
 
 static Geometry geometry(const EgaDevice *e) {
     Geometry g;
-    g.dot_hz = ((e->misc >> 2) & 3) == 1 ? DOT_16MHZ : DOT_14MHZ;
+    unsigned clock = (e->misc >> 2) & 3;
+    if (e->vga) g.dot_hz = clock == 1 ? DOT_28MHZ : DOT_25MHZ;
+    else        g.dot_hz = clock == 1 ? DOT_16MHZ : DOT_14MHZ;
     g.char_dots = ((e->seq[1] & 1) ? 8u : 9u) * ((e->seq[1] & 8) ? 2u : 1u);
-    g.line_dots = (e->crtc[0] + 2u) * g.char_dots;
-    g.lines = crtc9(e, 6, 0) + 1;
-    g.vde = crtc9(e, 0x12, 1) + 1;
+    /* the VGA's horizontal total counts 5 characters it doesn't show */
+    g.line_dots = (e->crtc[0] + (e->vga ? 5u : 2u)) * g.char_dots;
+    g.lines = crtc10(e, 6, 0, 5) + (e->vga ? 2 : 1);
+    g.vde = crtc10(e, 0x12, 1, 6) + 1;
     g.hde_dots = (e->crtc[1] + 1u) * g.char_dots;
-    g.vrs = crtc9(e, 0x10, 2);
+    g.vrs = crtc10(e, 0x10, 2, 7);
     /* unprogrammed (power-on, before the BIOS runs): a CGA-like frame */
     if (g.lines < 16 || g.line_dots < 160) {
         g.line_dots = 912;
@@ -126,7 +151,41 @@ static bool crtc_port(const EgaDevice *e, uint16_t port) {
 
 static uint8_t beam_colour(const EgaDevice *e, const Geometry *g, uint32_t line, uint32_t hdot);
 
+/* The VGA's 3C0h-3CFh: all of them readable. */
+static uint8_t vga_read_3cx(EgaDevice *e, uint16_t port) {
+    switch (port) {
+    case 0x3C0: return e->attr_index;
+    case 0x3C1: {
+        unsigned i = e->attr_index & 0x1F;
+        return i < sizeof e->attr ? e->attr[i] : i == 0x14 ? e->attr_csel : 0;
+    }
+    case 0x3C2: return e->vint ? 0x80 : 0x00;     /* input status 0 (no monitor sense) */
+    case 0x3C4: return e->seq_index;
+    case 0x3C5: return e->seq_index < sizeof e->seq ? e->seq[e->seq_index] : 0xFF;
+    case 0x3C6: return e->pel_mask;
+    case 0x3C7: return e->dac_reading ? 0x03 : 0x00;
+    case 0x3C8: return e->dac_write;
+    case 0x3C9: {
+        uint8_t v = e->dac[e->dac_read][e->dac_part];
+        if (++e->dac_part == 3) {
+            e->dac_part = 0;
+            e->dac_read++;
+        }
+        return v;
+    }
+    case 0x3CA: return e->feature;
+    case 0x3CC: return e->misc;
+    case 0x3CE: return e->gc_index;
+    case 0x3CF: return e->gc_index < sizeof e->gc ? e->gc[e->gc_index] : 0xFF;
+    default:    return 0xFF;
+    }
+}
+
 bool ega_io_read(EgaDevice *e, uint16_t port, uint8_t *val) {
+    if (e->vga && (port & 0xFFF0) == 0x3C0) {
+        *val = vga_read_3cx(e, port);
+        return true;
+    }
     if ((port & 0xFFF0) == 0x3C0) {
         if (port == 0x3C2) {
             /* input status 0: the switch the clock select bits pick; the
@@ -160,8 +219,14 @@ bool ega_io_read(EgaDevice *e, uint16_t port, uint8_t *val) {
         *val = (uint8_t)((shown ? 0 : 0x01) | (vr ? 0x08 : 0) | diag << 4);
         return true;
     }
+    case 0x4:
+        *val = e->vga ? e->crtc_index : 0xFF;
+        return true;
+    case 0x5:
+        *val = e->vga && e->crtc_index < sizeof e->crtc ? e->crtc[e->crtc_index] : 0xFF;
+        return true;
     default:
-        *val = 0xFF;                           /* the CRTC's registers are write-only too */
+        *val = 0xFF;                           /* the EGA's CRTC registers are write-only too */
         return true;
     }
 }
@@ -174,14 +239,31 @@ void ega_io_write(EgaDevice *e, uint16_t port, uint8_t val) {
             e->attr_index = val & 0x3F;        /* bit 5: the palette back to the display */
         } else if ((e->attr_index & 0x1F) < sizeof e->attr) {
             e->attr[e->attr_index & 0x1F] = val;
+        } else if (e->vga && (e->attr_index & 0x1F) == 0x14) {
+            e->attr_csel = val & 0x0F;
         }
         e->attr_flip ^= 1;
         return;
     case 0x3C2: e->misc = val; return;
     case 0x3C4: e->seq_index = val & 7; return;
     case 0x3C5: if (e->seq_index < sizeof e->seq) e->seq[e->seq_index] = val; return;
-    case 0x3CC: e->gc_pos[0] = val; return;
-    case 0x3CA: e->gc_pos[1] = val; return;
+    case 0x3CC: if (!e->vga) e->gc_pos[0] = val; return;   /* the VGA's read them */
+    case 0x3CA: if (!e->vga) e->gc_pos[1] = val; return;
+    case 0x3C6: if (e->vga) e->pel_mask = val; return;
+    case 0x3C7:
+        if (e->vga) { e->dac_read = val; e->dac_part = 0; e->dac_reading = 1; }
+        return;
+    case 0x3C8:
+        if (e->vga) { e->dac_write = val; e->dac_part = 0; e->dac_reading = 0; }
+        return;
+    case 0x3C9:
+        if (!e->vga) return;
+        e->dac_rgb[e->dac_part] = val & 0x3F;
+        if (++e->dac_part == 3) {             /* the colour goes in whole */
+            memcpy(e->dac[e->dac_write++], e->dac_rgb, 3);
+            e->dac_part = 0;
+        }
+        return;
     case 0x3CE: e->gc_index = val & 0xF; return;
     case 0x3CF: if (e->gc_index < sizeof e->gc) e->gc[e->gc_index] = val; return;
     }
@@ -193,6 +275,12 @@ void ega_io_write(EgaDevice *e, uint16_t port, uint8_t val) {
         return;
     case 0x5: case 0x1: case 0x3: case 0x7:
         if (e->crtc_index < sizeof e->crtc) {
+            /* the VGA's registers 0-7 protected: only the line compare's
+             * eighth bit gets through */
+            if (e->vga && (e->crtc[0x11] & 0x80) && e->crtc_index <= 7) {
+                if (e->crtc_index == 7) e->crtc[7] = (uint8_t)((e->crtc[7] & ~0x10) | (val & 0x10));
+                return;
+            }
             e->crtc[e->crtc_index] = val;
             if (e->crtc_index == 0x11 && !(val & 0x10))
                 e->vint = 0;                   /* "clear vertical interrupt" */
@@ -238,10 +326,14 @@ static uint32_t cpu_offset(const EgaDevice *e, uint32_t addr) {
     return addr - base;
 }
 
+/* The VGA's chain 4 (sequencer memory mode bit 3): the address's low two
+ * bits pick the plane, and each plane keeps its every fourth byte. */
+static bool chain4(const EgaDevice *e) { return e->vga && (e->seq[4] & 0x08); }
+
 uint8_t ega_mem_read(EgaDevice *e, uint32_t addr) {
     uint32_t off = cpu_offset(e, addr);
-    bool odd_even = (e->gc[5] & 0x10) != 0;
-    uint32_t p = plane_offset(e, off, odd_even);
+    bool odd_even = (e->gc[5] & 0x10) != 0 && !chain4(e);
+    uint32_t p = chain4(e) ? off & 0xFFFCu : plane_offset(e, off, odd_even);
     for (int i = 0; i < 4; i++)
         e->latch[i] = e->vram[i][p];
     if (e->gc[5] & 0x08) {                     /* read mode 1: colour compare */
@@ -253,36 +345,47 @@ uint8_t ega_mem_read(EgaDevice *e, uint32_t addr) {
         }
         return r;
     }
-    unsigned plane = odd_even ? (e->gc[4] & 2) | (off & 1) : e->gc[4] & 3;
+    unsigned plane = chain4(e) ? off & 3 : odd_even ? (e->gc[4] & 2) | (off & 1) : e->gc[4] & 3;
     return e->latch[plane];
 }
 
 uint8_t ega_mem_peek(const EgaDevice *e, uint32_t addr) {
     uint32_t off = cpu_offset(e, addr);
+    if (chain4(e))
+        return e->vram[off & 3][off & 0xFFFCu];
     bool odd_even = (e->gc[5] & 0x10) != 0;
     unsigned plane = odd_even ? (e->gc[4] & 2) | (off & 1) : e->gc[4] & 3;
     return e->vram[plane][plane_offset(e, off, odd_even)];
 }
 
-static uint8_t alu(const EgaDevice *e, uint8_t v, int plane) {
+static uint8_t alu_mask(const EgaDevice *e, uint8_t v, int plane, uint8_t mask) {
     uint8_t l = e->latch[plane];
     switch ((e->gc[3] >> 3) & 3) {
     case 1: v &= l; break;
     case 2: v |= l; break;
     case 3: v ^= l; break;
     }
-    uint8_t mask = e->gc[8];
     return (uint8_t)((v & mask) | (l & ~mask));
 }
+static uint8_t alu(const EgaDevice *e, uint8_t v, int plane) { return alu_mask(e, v, plane, e->gc[8]); }
 
 void ega_mem_write(EgaDevice *e, uint32_t addr, uint8_t val) {
     uint32_t off = cpu_offset(e, addr);
-    bool odd_even = !(e->seq[4] & 4);
+    bool odd_even = !(e->seq[4] & 4) && !chain4(e);
     uint8_t planes = e->seq[2] & 0xF;
-    if (odd_even)
-        planes &= (off & 1) ? 0xA : 0x5;
-    uint32_t p = plane_offset(e, off, odd_even);
-    switch (e->gc[5] & 3) {
+    uint32_t p;
+    if (chain4(e)) {
+        planes &= (uint8_t)(1u << (off & 3));
+        p = off & 0xFFFCu;
+    } else {
+        if (odd_even)
+            planes &= (off & 1) ? 0xA : 0x5;
+        p = plane_offset(e, off, odd_even);
+    }
+    unsigned wmode = e->gc[5] & 3;
+    if (wmode == 3 && !e->vga)
+        wmode = 2;                             /* the EGA has no mode 3 (2 is near enough) */
+    switch (wmode) {
     case 0: {
         unsigned rot = e->gc[3] & 7;
         uint8_t v = (uint8_t)((val >> rot) | (val << (8 - rot)));
@@ -297,10 +400,18 @@ void ega_mem_write(EgaDevice *e, uint32_t addr, uint8_t val) {
         for (int i = 0; i < 4; i++)
             if (planes >> i & 1) e->vram[i][p] = e->latch[i];
         break;
-    default:                                   /* 2: the data's low bits, one a plane */
+    case 2:                                    /* the data's low bits, one a plane */
         for (int i = 0; i < 4; i++)
             if (planes >> i & 1) e->vram[i][p] = alu(e, (val >> i & 1) ? 0xFF : 0x00, i);
         break;
+    default: {                                 /* 3 (VGA): set/reset, the rotated data a mask */
+        unsigned rot = e->gc[3] & 7;
+        uint8_t mask = (uint8_t)(((val >> rot) | (val << (8 - rot))) & e->gc[8]);
+        for (int i = 0; i < 4; i++)
+            if (planes >> i & 1)
+                e->vram[i][p] = alu_mask(e, (e->gc[0] >> i & 1) ? 0xFF : 0x00, i, mask);
+        break;
+    }
     }
 }
 
@@ -330,6 +441,22 @@ static uint32_t monitor_colour(const EgaDevice *e, uint8_t c, bool lines350) {
     return 0xFF000000u | r << 16 | g << 8 | b;
 }
 
+/* The VGA's DAC entry as ARGB (6 bits a component to 8). */
+static uint32_t dac_colour(const EgaDevice *e, unsigned i) {
+    const uint8_t *c = e->dac[i & 0xFF];
+    unsigned r = (unsigned)(c[0] << 2 | c[0] >> 4), g = (unsigned)(c[1] << 2 | c[1] >> 4),
+             b = (unsigned)(c[2] << 2 | c[2] >> 4);
+    return 0xFF000000u | r << 16 | g << 8 | b;
+}
+
+/* The VGA's DAC index for attribute palette entry i: palette bits 4-5, or
+ * colour select bits 0-1 (mode control bit 7); colour select 2-3 above. */
+static uint8_t vga_index(const EgaDevice *e, unsigned i) {
+    uint8_t v = e->attr[i & 0xF] & 0x3F;
+    if (e->attr[0x10] & 0x80) v = (uint8_t)((v & 0x0F) | (e->attr_csel & 3) << 4);
+    return (uint8_t)(v | (e->attr_csel & 0x0C) << 4);
+}
+
 void ega_screen_size(const EgaDevice *e, int *w, int *h) {
     Geometry g = geometry(e);
     *w = (int)g.hde_dots;
@@ -337,14 +464,16 @@ void ega_screen_size(const EgaDevice *e, int *w, int *h) {
     if (*w < 320) *w = 320;
     if (*w > 800) *w = 800;
     if (*h < 200) *h = 200;
-    if (*h > 480) *h = 480;
+    if (*h > (e->vga ? 600 : 480)) *h = e->vga ? 600 : 480;
 }
 
 /* The CRTC's memory address for character clock ma on row-scan line rs. */
 static uint32_t crtc_address(const EgaDevice *e, uint32_t ma, uint32_t rs) {
     uint8_t mode = e->crtc[0x17];
     uint32_t a;
-    if (mode & 0x40)
+    if (e->vga && (e->crtc[0x14] & 0x40))
+        a = ma << 2 | (ma >> 14 & 3);          /* doubleword mode (chain 4's every fourth byte) */
+    else if (mode & 0x40)
         a = ma;                                /* byte mode */
     else
         a = (ma << 1) | (((mode & 0x20) ? ma >> 15 : ma >> 13) & 1);
@@ -356,7 +485,7 @@ static uint32_t crtc_address(const EgaDevice *e, uint32_t ma, uint32_t rs) {
 /* What the CRTC and attribute controller fetch: the settings a frame's dots
  * come from. */
 typedef struct {
-    bool graphics, nine, half;
+    bool graphics, nine, half, pel8, dscan, cur_off;
     unsigned cw, max_scan, pan, cs, ce;
     uint32_t chars, offset, lc, start, cursor;
     bool count2, blink_on, char_blink;
@@ -384,6 +513,22 @@ static void fetch_setup(const EgaDevice *e, Fetch *f) {
     f->pan = f->nine ? (pan >= 8 ? 0 : pan + 1) : (pan & 7);
     f->map_a = (uint8_t)((e->seq[3] >> 2) & 3);
     f->map_b = (uint8_t)(e->seq[3] & 3);
+    f->pel8 = f->dscan = f->cur_off = false;
+    if (e->vga) {
+        /* eight maps: bits 5 and 4 the third bits */
+        f->map_a |= (uint8_t)(e->seq[3] >> 3 & 4);
+        f->map_b |= (uint8_t)(e->seq[3] >> 2 & 4);
+        f->pel8 = f->graphics && (e->gc[5] & 0x40);
+        f->dscan = e->crtc[9] & 0x80;
+        f->cur_off = e->crtc[0xA] & 0x20;
+        f->lc |= (uint32_t)(e->crtc[9] >> 6 & 1) << 9;
+    }
+}
+
+/* Where character map m starts in plane 2: the EGA's four 16K apart; the
+ * VGA's 4-7 between them. */
+static uint32_t map_base(const EgaDevice *e, unsigned m) {
+    return (m & 3) * 0x4000u + (e->vga ? (m >> 2) * 0x2000u : 0);
 }
 
 /* The palette indexes of character clock c on a line at (ma_row, rs):
@@ -395,7 +540,7 @@ static void fetch_char(const EgaDevice *e, const Fetch *f, uint32_t ma_row, uint
     if (!f->graphics) {
         uint8_t ch = e->vram[0][a], at = e->vram[1][a];
         uint8_t map = (at & 8) ? f->map_a : f->map_b;
-        uint32_t fa = ((uint32_t)map * 0x4000u + (uint32_t)ch * 32u + rs) & (e->plane_size - 1);
+        uint32_t fa = (map_base(e, map) + (uint32_t)ch * 32u + rs) & (e->plane_size - 1);
         uint8_t bits = e->vram[2][fa];
         uint8_t fg = at & 0xF, bg = at >> 4;
         if (e->attr[0x10] & 0x08) {            /* blink, not bright backgrounds */
@@ -403,7 +548,9 @@ static void fetch_char(const EgaDevice *e, const Fetch *f, uint32_t ma_row, uint
             bg &= 7;
         }
         bool ul = (e->attr[0x10] & 0x02) && (at & 7) == 1 && rs == (e->crtc[0x14] & 0x1Fu);
-        bool cur = ma == f->cursor && f->blink_on && rs >= f->cs && (rs < f->ce || f->ce <= f->cs);
+        bool cur = ma == f->cursor && f->blink_on &&
+                   (e->vga ? !f->cur_off && rs >= f->cs && rs <= f->ce   /* the VGA: start to end */
+                           : rs >= f->cs && (rs < f->ce || f->ce <= f->cs));
         for (unsigned x = 0; x < f->cw; x++) {
             bool on;
             if (x < 8) on = bits >> (7 - x) & 1;
@@ -411,6 +558,9 @@ static void fetch_char(const EgaDevice *e, const Fetch *f, uint32_t ma_row, uint
             if (ul || cur) on = true;
             out[x] = (on ? fg : bg) & f->enable;
         }
+    } else if (f->pel8) {                      /* the VGA's 256 colours: a plane a pixel */
+        for (unsigned x = 0; x < 8; x++)
+            out[x] = e->vram[x >> 1][a];
     } else if (e->gc[5] & 0x20) {              /* the CGA's 2 bits a pixel */
         uint8_t p0 = e->vram[0][a], p1 = e->vram[1][a], p2 = e->vram[2][a], p3 = e->vram[3][a];
         for (unsigned x = 0; x < 8; x++) {
@@ -441,6 +591,7 @@ static void line_start(const EgaDevice *e, const Fetch *f, uint32_t y, uint32_t 
     *rs = e->crtc[8] & 0x1F;
     if (y >= f->lc) { from = f->lc; *ma_row = 0; *rs = 0; }
     uint32_t n = y - from;
+    if (f->dscan) n /= 2;                      /* the VGA's double scan: each line twice */
     if (*rs <= f->max_scan) {                  /* the usual case, at once */
         uint32_t k = *rs + n, scans = f->max_scan + 1;
         *ma_row += k / scans * f->offset;
@@ -462,24 +613,35 @@ static uint8_t beam_colour(const EgaDevice *e, const Geometry *g, uint32_t line,
     uint32_t i = (f.half ? hdot / 2 : hdot) + f.pan;
     uint8_t px[16];
     fetch_char(e, &f, ma_row, rs, i / f.cw, px);
-    return e->attr[px[i % f.cw]] & 0x3F;
+    if (f.pel8) return px[i % f.cw] & 0x3F;
+    return e->attr[px[i % f.cw] & 0xF] & 0x3F;
 }
 
 void ega_render(const EgaDevice *e, uint32_t *argb, int w, int h) {
     Geometry g = geometry(e);
     bool lines350 = g.vde > 240;
     int rep = lines350 ? 1 : 2;
+    if (e->vga && g.vde > 600) g.vde = 600;    /* what ega_screen_size() allows */
     /* the palette being loaded (attribute index bit 5 clear) or the CRTC
      * held in reset: no picture */
-    bool blank = !(e->attr_index & 0x20) || !(e->crtc[0x17] & 0x80);
-    uint32_t pal[16];
-    for (int i = 0; i < 16; i++)
-        pal[i] = monitor_colour(e, e->attr[i] & 0x3F, lines350);
+    bool blank = !(e->attr_index & 0x20) || !(e->crtc[0x17] & 0x80) ||
+                 (e->vga && (e->seq[1] & 0x20));        /* the VGA's screen off */
+    uint32_t pal[256];
+    Fetch f;
+    fetch_setup(e, &f);
+    if (!e->vga) {
+        for (int i = 0; i < 16; i++)
+            pal[i] = monitor_colour(e, e->attr[i] & 0x3F, lines350);
+    } else if (f.pel8) {                       /* the palette passed by, as QEMU does */
+        for (int i = 0; i < 256; i++)
+            pal[i] = dac_colour(e, (unsigned)i & e->pel_mask);
+    } else {
+        for (int i = 0; i < 16; i++)
+            pal[i] = dac_colour(e, vga_index(e, (unsigned)i) & e->pel_mask);
+    }
     for (int i = 0; i < w * h; i++) argb[i] = 0xFF000000u;
     if (blank) return;
 
-    Fetch f;
-    fetch_setup(e, &f);
     uint8_t line_px[1024 + 16];
     uint32_t ma_row, rs;
     line_start(e, &f, 0, &ma_row, &rs);
@@ -499,7 +661,7 @@ void ega_render(const EgaDevice *e, uint32_t *argb, int w, int h) {
                 if (i < n && (uint32_t)x < g.hde_dots) row[x] = pal[line_px[i]];
             }
         }
-        next_line(&f, &ma_row, &rs);
+        if (!f.dscan || (y & 1)) next_line(&f, &ma_row, &rs);
     }
 }
 
@@ -507,13 +669,17 @@ void ega_describe(const EgaDevice *e, char *buf, unsigned len) {
     Geometry g = geometry(e);
     bool graphics = e->attr[0x10] & 1;
     static const char *const mon[] = { "Enhanced Color Display", "Color Display", "Monochrome Display" };
-    snprintf(buf, len, "%s, %ux%u dots%s, %s clock; %uK; %s\n"
+    const char *clock = g.dot_hz == DOT_16MHZ ? "16.257 MHz" : g.dot_hz == DOT_14MHZ ? "14.318 MHz"
+                      : g.dot_hz == DOT_28MHZ ? "28.322 MHz" : "25.175 MHz";
+    snprintf(buf, len, "%s, %ux%u dots%s%s, %s clock; %uK; %s\n"
              "misc %02X, seq %02X %02X %02X %02X %02X, gc mode %02X misc %02X; "
              "start %04X, cursor %04X; frame %u%s",
-             graphics ? ((e->gc[5] & 0x20) ? "CGA graphics" : "planar graphics") : "text",
+             graphics ? (e->vga && (e->gc[5] & 0x40) ? "256-colour graphics"
+                         : (e->gc[5] & 0x20) ? "CGA graphics"
+                         : e->vga && (e->seq[4] & 8) ? "chain-4 graphics" : "planar graphics") : "text",
              g.hde_dots, g.vde, (e->seq[1] & 8) ? " (dots doubled)" : "",
-             g.dot_hz == DOT_16MHZ ? "16.257 MHz" : "14.318 MHz",
-             e->plane_size * 4 / 1024, mon[e->monitor],
+             e->vga && (e->crtc[9] & 0x80) ? " (lines doubled)" : "", clock,
+             e->plane_size * 4 / 1024, e->vga ? "VGA" : mon[e->monitor],
              e->misc, e->seq[0], e->seq[1], e->seq[2], e->seq[3], e->seq[4], e->gc[5], e->gc[6],
              (unsigned)(e->crtc[0xC] << 8 | e->crtc[0xD]), (unsigned)(e->crtc[0xE] << 8 | e->crtc[0xF]),
              e->frame, e->vint ? ", vertical interrupt pending" : "");

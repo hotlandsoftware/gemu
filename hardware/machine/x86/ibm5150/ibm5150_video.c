@@ -1,4 +1,4 @@
-/* The IBM 5150's display adapters: the CGA, MDA, Hercules and EGA cards
+/* The IBM 5150's display adapters: the CGA, MDA, Hercules, EGA and VGA cards
  * (-vga, and -device for a second of the other kind), each on its own monitor,
  * and what the window shows.  The cards' memory as the CPU sees it is in
  * ibm5150_board.h. */
@@ -21,7 +21,7 @@ void ibm5150_video_config(Ibm5150State *s, const X86Config *cfg) {
     }
     for (int i = 0; i < s->n_heads; i++) {
         if (s->head_card[i] == X86_VGA_CGA) { s->has_cga = true; continue; }
-        if (s->head_card[i] == X86_VGA_EGA) {
+        if (x86_vga_ega_like(s->head_card[i])) {
             s->has_ega = true;
             s->head_opts[i] = i == 0 ? cfg->vga_opts : cfg->vga2_opts;
             continue;
@@ -39,9 +39,9 @@ bool ibm5150_video_add(Ibm5150State *s, GemuDevice *isa) {
     for (int i = 0; i < s->n_heads; i++) {
         X86VgaType t = s->head_card[i];
         const char *type = t == X86_VGA_CGA ? "cga" : t == X86_VGA_HERCULES ? "hercules"
-                         : t == X86_VGA_EGA ? "ega" : "mda";
+                         : t == X86_VGA_EGA ? "ega" : t == X86_VGA_STD ? "vga" : "mda";
         GemuDevice **slot = t == X86_VGA_CGA ? &s->dev_cga : t == X86_VGA_HERCULES ? &s->dev_herc
-                          : t == X86_VGA_EGA ? &s->dev_ega : &s->dev_mda;
+                          : x86_vga_ega_like(t) ? &s->dev_ega : &s->dev_mda;
         if (!(*slot = ibm5150_add_dev(s, type, type, isa, t == X86_VGA_CGA ? NULL : s->head_opts[i])))
             return false;
     }
@@ -57,7 +57,7 @@ void ibm5150_video_bind(Ibm5150State *s) {
     for (int i = 0; i < s->n_heads; i++)
         s->head_screen[i] = gemu_pc_video_screen(s->head_card[i] == X86_VGA_CGA ? s->dev_cga
                                                  : s->head_card[i] == X86_VGA_HERCULES ? s->dev_herc
-                                                 : s->head_card[i] == X86_VGA_EGA ? s->dev_ega
+                                                 : x86_vga_ega_like(s->head_card[i]) ? s->dev_ega
                                                                                   : s->dev_mda);
 }
 
@@ -88,7 +88,8 @@ void ibm5150_video_open(Ibm5150State *s, const X86Config *cfg) {
             static char names[2][32];
             snprintf(names[i], sizeof(names[i]), "Monitor %d (%s)", i + 1,
                      s->head_card[i] == X86_VGA_HERCULES ? "Hercules" : mda ? "MDA"
-                     : s->head_card[i] == X86_VGA_EGA ? "EGA" : "CGA");
+                     : s->head_card[i] == X86_VGA_EGA ? "EGA"
+                     : s->head_card[i] == X86_VGA_STD ? "VGA" : "CGA");
             const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
             int aw, ah;
             gemu_screen_get_aspect(s->head_screen[i], &aw, &ah);
@@ -173,7 +174,7 @@ void ibm5150_video_present(Ibm5150State *s) {
             s->shown = false;   /* the window shows something else */
         }
         const GemuBitmap *b = gemu_screen_render(s->head_screen[i]);
-        if (i == main_head && s->head_card[i] == X86_VGA_EGA)
+        if (i == main_head && x86_vga_ega_like(s->head_card[i]))
             gemu_display_set_size(s->display, b->width, b->height, 4, 3);   /* the mode's */
         gemu_display_render_head(s->display, i, b->pix, b->width, b->height);
     }
@@ -187,7 +188,7 @@ bool ibm5150_screendump(void *ud, const char *path) {
 
 static const char *card_name(X86VgaType t) {
     return t == X86_VGA_MDA ? "MDA (monochrome)" : t == X86_VGA_HERCULES ? "Hercules (monochrome)"
-         : t == X86_VGA_EGA ? "EGA" : "CGA";
+         : t == X86_VGA_EGA ? "EGA" : t == X86_VGA_STD ? "VGA" : "CGA";
 }
 
 const char *ibm5150_video_desc(const Ibm5150State *s) {

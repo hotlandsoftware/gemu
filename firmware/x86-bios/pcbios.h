@@ -35,6 +35,7 @@ typedef enum {
     PCBIOS_VIDEO_HERCULES,      /* text as the MDA; its graphics are the program's */
     PCBIOS_VIDEO_CGA,
     PCBIOS_VIDEO_EGA,
+    PCBIOS_VIDEO_VGA,           /* an analog colour monitor; mode 7 too, without an MDA */
 } PcBiosVideo;
 
 typedef enum {
@@ -47,7 +48,7 @@ typedef enum {
 #define PCBIOS_MAX_HARD_DISKS 4
 
 typedef struct {
-    const char *name;           /* the banner: "GEMU Generic 8088 BIOS" */
+    const char *name;           /* the banner: "GEMU Generic 8086 BIOS" */
     uint8_t     model;          /* the byte at F000:FFFE (FEh: XT) */
     uint32_t    ram_kb;         /* conventional memory, up to 640 */
     /* The display adapters: the primary (POST starts on it) and another
@@ -78,9 +79,19 @@ void    pcbios_free(PcBios *b);
 bool    pcbios_boot_set(PcBios *b, const char *list, char *err, size_t errlen);
 const char *pcbios_boot_order(const PcBios *b);
 
-/* The machine as it was built; then the ROM to map at F0000h. */
+/* The machine as it was built; then the ROM to map at F0000h (C0000h: the
+ * video ROM's first PCBIOS_VIDEO_ROM_SIZE bytes). */
 void    pcbios_configure(PcBios *b, const PcBiosConfig *cfg, X86Cpu *cpu);
 const uint8_t *pcbios_rom(const PcBios *b);
+
+/* GEMU's video BIOS on its own: a 16K option ROM for C0000h, for a machine
+ * whose system BIOS has no VGA support (IBM's, which calls it from POST:
+ * it hooks INT 10h and sets the adapters' modes).  Only cfg's video
+ * fields count.  Its traps go through pcbios_trap() too, at C000h. */
+#define PCBIOS_VIDEO_ROM_BASE 0xC0000u
+#define PCBIOS_VIDEO_ROM_SIZE 0x4000u
+PcBios *pcbios_new_video_rom(void);
+void    pcbios_configure_video_rom(PcBios *b, const PcBiosConfig *cfg, X86Cpu *cpu);
 
 /* The CPU met FE /7 (IP past the ModRM byte): a BIOS service when it is
  * one of the ROM's traps, which it runs.  False: not a trap. */

@@ -1,7 +1,10 @@
 /* The EGA core (vga/x86/ega.c): its ports, the memory's read and write
  * modes, odd/even addressing, the frame timing and vertical interrupt, the
  * diagnostic bits the IBM BIOS's self-test reads, and a rendered text
- * dot.  Run: ninja check-ega */
+ * dot.  And the VGA it also is: readable registers, the DAC, the CRTC's
+ * write protect, chain 4 and mode 13h (timing, double scan, 256 colours),
+ * write mode 3, 480 lines through the palette and DAC, eight character
+ * maps.  Run: ninja check-ega */
 #include "ega.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +54,180 @@ static void beam_to(uint32_t y, uint32_t x) {
 }
 
 static uint8_t diag(void) { return (uint8_t)((in(0x3DA) >> 4) & 3); }
+
+
+/* The VGA's mode 13h and 12h registers, as IBM's VGA BIOS loads them. */
+static void vga_load(uint8_t misc, const uint8_t seq[5], const uint8_t crtc[25],
+                     const uint8_t attr[20], const uint8_t gc[9]) {
+    out(0x3C2, misc);
+    for (unsigned i = 0; i < 5; i++) reg(0x3C4, (uint8_t)i, seq[i]);
+    reg(0x3D4, 0x11, 0x00);                    /* unprotected */
+    for (unsigned i = 0; i < 25; i++) reg(0x3D4, (uint8_t)i, crtc[i]);
+    for (unsigned i = 0; i < 9; i++) reg(0x3CE, (uint8_t)i, gc[i]);
+    (void)in(0x3DA);
+    for (unsigned i = 0; i < 20; i++) reg(0x3C0, (uint8_t)i, attr[i]);
+    reg(0x3C0, 0x14, 0x00);
+    out(0x3C0, 0x20);
+}
+static void dac(uint8_t i, uint8_t r, uint8_t g, uint8_t b) {
+    out(0x3C8, i); out(0x3C9, r); out(0x3C9, g); out(0x3C9, b);
+}
+
+static void vga_tests(void) {
+    ega_init_vga(&e);
+    CHECK(e.vga && e.plane_size == 0x10000 && e.pel_mask == 0xFF);
+
+    /* every register reads back */
+    out(0x3C2, 0x63);
+    CHECK(in(0x3CC) == 0x63);
+    out(0x3C4, 0x04); out(0x3C5, 0x0E);
+    CHECK(in(0x3C4) == 0x04 && in(0x3C5) == 0x0E);
+    out(0x3CE, 0x05); out(0x3CF, 0x40);
+    CHECK(in(0x3CE) == 0x05 && in(0x3CF) == 0x40);
+    reg(0x3D4, 0x09, 0x41);
+    out(0x3D4, 0x09);
+    CHECK(in(0x3D5) == 0x41);
+    out(0x3DA, 0x00);                          /* feature control */
+    CHECK(in(0x3CA) == 0x00);
+    (void)in(0x3DA);
+    out(0x3C0, 0x06); out(0x3C0, 0x14);
+    out(0x3C0, 0x06);
+    CHECK(in(0x3C1) == 0x14 && in(0x3C0) == 0x06);
+    (void)in(0x3DA);
+    out(0x3C0, 0x14); out(0x3C0, 0x0D);       /* colour select */
+    out(0x3C0, 0x14);
+    CHECK(in(0x3C1) == 0x0D && e.attr_csel == 0x0D);
+    out(0x3CC, 0x55);                          /* no graphics position registers */
+    CHECK(in(0x3CC) == 0x63);
+
+    /* the DAC: three writes a colour, the index on; reads the same */
+    dac(5, 0x3F, 0x20, 0x01);
+    dac(6, 0x10, 0x11, 0x52);                  /* 6 bits kept */
+    CHECK(e.dac[5][0] == 0x3F && e.dac[5][1] == 0x20 && e.dac[5][2] == 0x01);
+    CHECK(e.dac[6][2] == 0x12 && in(0x3C8) == 7 && in(0x3C7) == 0x00);
+    out(0x3C7, 5);
+    CHECK(in(0x3C7) == 0x03);
+    CHECK(in(0x3C9) == 0x3F && in(0x3C9) == 0x20 && in(0x3C9) == 0x01 && in(0x3C9) == 0x10);
+    out(0x3C8, 9); out(0x3C9, 1); out(0x3C9, 2);   /* not whole yet: not written */
+    CHECK(e.dac[9][0] == 0);
+    out(0x3C9, 3);
+    CHECK(e.dac[9][0] == 1 && e.dac[9][2] == 3);
+    out(0x3C6, 0x0F);
+    CHECK(in(0x3C6) == 0x0F);
+    out(0x3C6, 0xFF);
+
+    /* CRTC 0-7 protected by 11h bit 7, but for the line compare's bit 8 */
+    reg(0x3D4, 0x01, 0x4F);
+    reg(0x3D4, 0x07, 0x00);
+    reg(0x3D4, 0x11, 0x80);
+    reg(0x3D4, 0x01, 0x27);
+    reg(0x3D4, 0x07, 0xFF);
+    CHECK(e.crtc[1] == 0x4F && e.crtc[7] == 0x10);
+    reg(0x3D4, 0x08, 0x05);                    /* 8 on isn't */
+    CHECK(e.crtc[8] == 0x05);
+
+    /* mode 13h: chain 4, 320x200 doubled to 640x400, 70 Hz */
+    static const uint8_t seq13[5] = { 0x03, 0x01, 0x0F, 0x00, 0x0E };
+    static const uint8_t crtc13[25] = { 0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28,
+                                        0x40, 0x96, 0xB9, 0xA3, 0xFF };
+    static const uint8_t attr13[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                        0x41, 0x00, 0x0F, 0x00 };
+    static const uint8_t gc13[9] = { 0, 0, 0, 0, 0, 0x40, 0x05, 0x0F, 0xFF };
+    vga_load(0x63, seq13, crtc13, attr13, gc13);
+    CHECK(e.crtc[0x11] == 0x8E);               /* protected again */
+    int w, h;
+    ega_screen_size(&e, &w, &h);
+    CHECK(w == 640 && h == 400);
+    uint32_t c = ega_clocks_to_frame(&e, CPU_HZ);
+    e.dot = 0; e.dot_frac = 0;
+    c = ega_clocks_to_frame(&e, CPU_HZ);
+    CHECK(c > 67000 && c < 69000);             /* 800 x 449 dots at 25.175 MHz: 70.1 Hz */
+    ega_mem_write(&e, 0xA0005, 0x77);          /* plane 1, every fourth byte */
+    ega_mem_write(&e, 0xA0000 + 320 + 2, 0x78);
+    CHECK(e.vram[1][4] == 0x77 && e.vram[2][320] == 0x78 && e.vram[0][4] == 0);
+    CHECK(ega_mem_read(&e, 0xA0005) == 0x77 && ega_mem_peek(&e, 0xA0005) == 0x77);
+    dac(0x77, 0x3F, 0x00, 0x00);
+    dac(0x78, 0x00, 0x3F, 0x00);
+    static uint32_t px[800 * 600];
+    ega_render(&e, px, w, h);
+    CHECK(px[10] == 0xFFFF0000u && px[11] == 0xFFFF0000u && px[640 + 10] == 0xFFFF0000u);
+    CHECK(px[8] == 0xFF000000u && px[12] == 0xFF000000u);
+    CHECK(px[2 * 640 + 4] == 0xFF00FF00u && px[3 * 640 + 5] == 0xFF00FF00u);   /* line 1, doubled */
+    out(0x3C6, 0x0F);                          /* the pixel mask: 77h shows as 07h (black) */
+    ega_render(&e, px, w, h);
+    CHECK(px[10] == 0xFF000000u);
+    out(0x3C6, 0xFF);
+    char buf[512];
+    ega_describe(&e, buf, sizeof buf);
+    CHECK(strstr(buf, "256-colour graphics, 640x400") && strstr(buf, "VGA") &&
+          !strstr(buf, "(lines doubled)") && strstr(buf, "25.175 MHz"));
+
+    /* write mode 3: set/reset's colour where the rotated data and bit mask allow */
+    reg(0x3C4, 0x04, 0x06);                    /* unchained */
+    reg(0x3CE, 0x05, 0x03);
+    reg(0x3CE, 0x00, 0x0A);
+    reg(0x3CE, 0x08, 0x3C);
+    (void)ega_mem_read(&e, 0xA0100);           /* latches: 0 */
+    ega_mem_write(&e, 0xA0100, 0xF0);
+    CHECK(e.vram[0][0x100] == 0x00 && e.vram[1][0x100] == 0x30 &&
+          e.vram[2][0x100] == 0x00 && e.vram[3][0x100] == 0x30);
+    reg(0x3CE, 0x08, 0xFF);
+
+    /* mode 12h: 640x480, a planar pixel through palette and DAC */
+    static const uint8_t seq12[5] = { 0x03, 0x01, 0x0F, 0x00, 0x06 };
+    static const uint8_t crtc12[25] = { 0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0B, 0x3E, 0x00, 0x40,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x8C, 0xDF, 0x28,
+                                        0x00, 0xE7, 0x04, 0xE3, 0xFF };
+    static const uint8_t attr12[20] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07,
+                                        0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+                                        0x01, 0x00, 0x0F, 0x00 };
+    static const uint8_t gc12[9] = { 0, 0, 0, 0, 0, 0x00, 0x05, 0x0F, 0xFF };
+    vga_load(0xE3, seq12, crtc12, attr12, gc12);
+    ega_screen_size(&e, &w, &h);
+    CHECK(w == 640 && h == 480);
+    memset(e.vram, 0, sizeof e.vram);
+    e.vram[0][479 * 80] = 0x80;                /* (0,479): colour 1 */
+    dac(0x01, 0x00, 0x00, 0x3F);
+    dac(0x51, 0x3F, 0x3F, 0x00);
+    ega_render(&e, px, w, h);
+    CHECK(px[479 * 640] == 0xFF0000FFu && px[479 * 640 + 1] == 0xFF000000u);
+    (void)in(0x3DA);
+    reg(0x3C0, 0x10, 0x81);                    /* palette bits 4-5 from colour select */
+    reg(0x3C0, 0x14, 0x05);                    /* 1 | 10h | 40h = 51h */
+    out(0x3C0, 0x20);
+    ega_render(&e, px, w, h);
+    CHECK(px[479 * 640] == 0xFFFFFF00u);
+
+    /* text: the eight character maps (B = 4: 2000h in plane 2), 9x16 */
+    static const uint8_t seq3[5] = { 0x03, 0x00, 0x03, 0x10, 0x02 };
+    static const uint8_t crtc3[25] = { 0x5F, 0x4F, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x1F, 0x00, 0x4F,
+                                       0x0D, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28,
+                                       0x1F, 0x96, 0xB9, 0xA3, 0xFF };
+    static const uint8_t attr3[20] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07,
+                                       0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+                                       0x0C, 0x00, 0x0F, 0x08 };
+    static const uint8_t gc3[9] = { 0, 0, 0, 0, 0, 0x10, 0x0E, 0x00, 0xFF };
+    vga_load(0x67, seq3, crtc3, attr3, gc3);
+    ega_screen_size(&e, &w, &h);
+    CHECK(w == 720 && h == 400);
+    memset(e.vram, 0, sizeof e.vram);
+    e.vram[0][0] = 'A'; e.vram[1][0] = 0x01;
+    e.vram[2][0x2000 + 'A' * 32 + 0] = 0x80;   /* map 4, row 0, dot 0 */
+    ega_render(&e, px, w, h);
+    CHECK(px[0] == 0xFF0000FFu && px[1] == 0xFF000000u);
+    reg(0x3C4, 0x03, 0x00);                    /* map 0: blank there */
+    ega_render(&e, px, w, h);
+    CHECK(px[0] == 0xFF000000u);
+    /* the cursor: rows 13-14 at 0, off with CRTC 0Ah bit 5 */
+    reg(0x3D4, 0x0E, 0); reg(0x3D4, 0x0F, 0);
+    e.frame = 16;
+    ega_render(&e, px, w, h);
+    CHECK(px[13 * 720] == 0xFF0000FFu && px[15 * 720] == 0xFF000000u);
+    reg(0x3D4, 0x0A, 0x2D);
+    ega_render(&e, px, w, h);
+    CHECK(px[13 * 720] == 0xFF000000u);
+}
 
 int main(void) {
     ega_init(&e, EGA_MONITOR_ECD, 256);
@@ -196,6 +373,12 @@ int main(void) {
     char buf[512];
     ega_describe(&e, buf, sizeof buf);
     CHECK(strstr(buf, "text, 640x350") && strstr(buf, "crtc 5B 4F"));
+
+    /* the EGA's no DAC, its registers write-only */
+    out(0x3C8, 1);
+    CHECK(in(0x3C9) == 0xFF && in(0x3CC) == 0xFF && e.dac[1][0] == 0);
+
+    vga_tests();
 
     printf("ega: %u checks ok\n", checks);
     return 0;

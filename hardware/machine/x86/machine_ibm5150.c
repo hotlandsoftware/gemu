@@ -375,7 +375,7 @@ static GemuMonCmd ibm5150_cmd_mouse_button(GemuMonitor *mon, const char *args, v
     return GEMU_MON_NONE;
 }
 
-/* QEMU's boot_set LIST (generic-8088): the boot order from the next
+/* QEMU's boot_set LIST (generic-8086): the boot order from the next
  * reset. */
 static GemuMonCmd ibm5150_cmd_boot_set(GemuMonitor *mon, const char *args, void *ud) {
     Ibm5150State *s = ud;
@@ -399,8 +399,10 @@ static uint8_t cpu_intr_ack(void *ud) {
 
 static void on_unknown_opcode(X86Cpu *cpu, uint8_t opcode, void *ud) {
     Ibm5150State *s = ud;
-    /* the generic-8088's BIOS: its services are FE FF nn in its ROM */
+    /* the generic-8086's BIOS: its services are FE FF nn in its ROM */
     if (s->pcbios && opcode == 0xFE && pcbios_trap(s->pcbios, cpu)) return;
+    /* -vga std's video BIOS (on IBM's): its services at C000 */
+    if (s->vgabios && opcode == 0xFE && pcbios_trap(s->vgabios, cpu)) return;
     static bool seen[256];
     if (!seen[opcode]) {
         seen[opcode] = true;
@@ -665,7 +667,7 @@ static const GemuDeviceType board_type = {
     .describe = board_describe,
 };
 
-/* The generic-8088's BIOS: what it keeps besides the guest's memory. */
+/* The generic-8086's BIOS: what it keeps besides the guest's memory. */
 static bool bios_init(GemuDevice *d) {
     pcbios_state_register(machine_of(d)->pcbios, d);
     return true;
@@ -675,7 +677,7 @@ static void bios_reset(GemuDevice *d, GemuResetKind kind) {
     pcbios_reset(machine_of(d)->pcbios);
 }
 static const GemuDeviceType bios_type = {
-    .name = "gemu-pc-bios", .desc = "GEMU Generic 8088 BIOS (ROMless)",
+    .name = "gemu-pc-bios", .desc = "GEMU Generic 8086 BIOS (ROMless)",
     .size = sizeof(Ibm5150State *), .init = bios_init, .reset = bios_reset,
 };
 
@@ -741,7 +743,7 @@ static GemuDevice *add_own(Ibm5150State *s, const GemuDeviceType *t, const char 
 /* The devices and spaces for this configuration, up to the point where the
  * adapters can be given their drives (then wire_board()). */
 static bool build_board(Ibm5150State *s) {
-    GemuMachine *m = s->machine = gemu_machine_new(s->pcbios ? "generic-8088" : "ibm5150");
+    GemuMachine *m = s->machine = gemu_machine_new(s->pcbios ? "generic-8086" : "ibm5150");
     if (!m) return false;
     s->io = gemu_space_new(m, "io", 16, 8, GEMU_LITTLE_ENDIAN);
     s->bus = gemu_space_new(m, "program", 20, 8, GEMU_LITTLE_ENDIAN);
@@ -870,11 +872,11 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
 
     uint32_t ram = cfg->ram_size ? cfg->ram_size : IBM5150_RAM_MAX;
     if (ram > IBM5150_RAM_MAX) ram = IBM5150_RAM_MAX;
-    bool generic = cfg->machine == X86_MACHINE_GENERIC8088;
+    bool generic = cfg->machine == X86_MACHINE_GENERIC8086;
     if (generic) {
         /* GEMU's BIOS in place of IBM's ROMs */
         if (cfg->machine_opts) {
-            fprintf(stderr, "gemu: generic-8088 takes no -M options (it has no DIP switches "
+            fprintf(stderr, "gemu: generic-8086 takes no -M options (it has no DIP switches "
                             "to set: its BIOS knows the machine)\n");
             free(s);
             return NULL;
@@ -930,6 +932,21 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         free(s->ram); free(s);
         return NULL;
     }
+    if (cfg->vga == X86_VGA_STD && !generic) {
+        /* no VGA BIOS to load: GEMU's, as an option ROM (IBM's BIOS has
+         * none of the VGA's services; from 10/27/82 on it calls one) */
+        if (!(s->vgabios = pcbios_new_video_rom())) { free(s->ram); free(s); return NULL; }
+        PcBiosConfig vc = {
+            .video = PCBIOS_VIDEO_VGA,
+            .video2 = !cfg->has_vga2 ? PCBIOS_VIDEO_NONE
+                    : cfg->vga2 == X86_VGA_MDA ? PCBIOS_VIDEO_MDA
+                    : cfg->vga2 == X86_VGA_HERCULES ? PCBIOS_VIDEO_HERCULES
+                    : cfg->vga2 == X86_VGA_CGA ? PCBIOS_VIDEO_CGA : PCBIOS_VIDEO_NONE,
+        };
+        pcbios_configure_video_rom(s->vgabios, &vc, &s->cpu);
+        memcpy(s->ega_rom, pcbios_rom(s->vgabios), IBM5150_EGA_ROM_SIZE);
+        ega_rom = true;
+    }
     if (s->has_ega && !ega_rom) {
         fprintf(stderr, "gemu: -vga ega needs the EGA's BIOS ROM, ibm_6277356_ega_card_u44_27128.bin "
                         "(16K; -rom DIR finds it by its contents)\n");
@@ -978,7 +995,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
             GemuDrive *d = gemu_drive_get(GEMU_DRIVE_IF_IDE, u / 2, u % 2);
             if (!d) continue;
             if (gemu_drive_media(d) == GEMU_DRIVE_MEDIA_CDROM) {
-                fprintf(stderr, "gemu: generic-8088: %s: its BIOS has no CD-ROM drive\n",
+                fprintf(stderr, "gemu: generic-8086: %s: its BIOS has no CD-ROM drive\n",
                         gemu_drive_name(d));
                 ibm5150_destroy(s);
                 return NULL;
@@ -986,7 +1003,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
             s->hard_disk[n++] = d;
         }
         if (cfg->hdc != X86_HDC_NONE) {
-            fprintf(stderr, "gemu: generic-8088: -device ibm-fixed-disk isn't needed: its BIOS "
+            fprintf(stderr, "gemu: generic-8086: -device ibm-fixed-disk isn't needed: its BIOS "
                             "serves -hda/-hdb itself\n");
             ibm5150_destroy(s);
             return NULL;
@@ -1016,9 +1033,10 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         static const PcBiosVideo kind[] = {
             [X86_VGA_CGA] = PCBIOS_VIDEO_CGA, [X86_VGA_MDA] = PCBIOS_VIDEO_MDA,
             [X86_VGA_HERCULES] = PCBIOS_VIDEO_HERCULES, [X86_VGA_EGA] = PCBIOS_VIDEO_EGA,
+            [X86_VGA_STD] = PCBIOS_VIDEO_VGA,
         };
         PcBiosConfig pc = {
-            .name = "GEMU Generic 8088 BIOS", .model = 0xFE, .ram_kb = s->ram_size >> 10,
+            .name = "GEMU Generic 8086 BIOS", .model = 0xFE, .ram_kb = s->ram_size >> 10,
             .video = kind[cfg->vga],
             .video2 = cfg->has_vga2 ? kind[cfg->vga2] : PCBIOS_VIDEO_NONE,
         };
@@ -1070,6 +1088,7 @@ void ibm5150_destroy(Ibm5150State *s) {
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
     pcbios_free(s->pcbios);
+    pcbios_free(s->vgabios);
     free(s->shown_px);
     free(s->ram);
     free(s);
@@ -1086,7 +1105,7 @@ static void print_line(void *ud, const char *text) {
 
 void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
     if (s->pcbios)
-        printf("gemu-x86: Generic 8088 PC (GEMU Generic 8088 BIOS)\n"
+        printf("gemu-x86: Generic 8086 PC (GEMU Generic 8086 BIOS)\n"
                "  RAM   : %u KiB\n"
                "  Video : %s\n",
                s->ram_size >> 10, ibm5150_video_desc(s));

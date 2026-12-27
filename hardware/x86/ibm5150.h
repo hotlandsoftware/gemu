@@ -54,7 +54,7 @@ typedef struct Ibm5150State {
     uint8_t  basic[IBM5150_BASIC_SIZE];
     bool     has_basic;
     /* The system ROM as the bus maps it: the IBM BIOS's 8K at FE000h, or
-     * on the generic-8088 GEMU's ROMless BIOS's 64K at F0000h, which also
+     * on the generic-8086 GEMU's ROMless BIOS's 64K at F0000h, which also
      * serves the hard disks (no adapter) */
     const uint8_t *rom;
     uint32_t       rom_base, rom_size;
@@ -90,10 +90,11 @@ typedef struct Ibm5150State {
     HerculesDevice *herc;
     GemuDevice *dev_cga, *dev_mda, *dev_herc;
     bool      has_herc;
-    bool      has_ega;    /* -vga ega: its memory, ports and BIOS */
+    bool      has_ega;    /* -vga ega or std: its memory, ports and BIOS */
     EgaDevice *ega;
     GemuDevice *dev_ega;
-    uint8_t   ega_rom[IBM5150_EGA_ROM_SIZE];
+    uint8_t   ega_rom[IBM5150_EGA_ROM_SIZE];   /* the EGA's, or GEMU's VGA BIOS */
+    struct PcBios *vgabios;   /* -vga std on IBM's BIOS: GEMU's video BIOS at C0000h */
     int       n_heads;    /* monitors: 1, or 2 with both cards */
     X86VgaType head_card[2]; /* card shown on each monitor, primary first */
     const char *head_opts[2]; /* each card's options (-vga ..., -device ...) */

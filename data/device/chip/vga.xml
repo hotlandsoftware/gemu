@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A display adapter as a core device type (chosen with -vga std, not listed
+     as a -device option from here: no <machine>). -->
+<device name="vga" description="VGA (IBM Video Graphics Array, 8-bit ISA)" status="working">
+    <type symbol="gemu_vga_type" source="vga/x86/pc_video_dev.c"/>
+</device>

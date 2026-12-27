@@ -288,11 +288,10 @@ static const GemuOptionDef ega_opts[] = {
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
 
-static bool ega_init_dev(GemuDevice *d) {
+/* The EGA and the VGA: the card set up, the rest the same. */
+static bool ega_vga_init_dev(GemuDevice *d) {
     Ega *p = d->priv;
     EgaDevice *c = &p->card;
-    static const uint32_t kb[] = { 256, 128, 64 };
-    ega_init(c, (EgaMonitor)gemu_opt_choice(d, "monitor"), kb[gemu_opt_choice(d, "memory")]);
     int w, h;
     ega_screen_size(c, &w, &h);
     if (!(p->irq = gemu_line_out(d, "irq2")) || !(p->screen = gemu_screen_new(d, "screen")) ||
@@ -320,7 +319,27 @@ static bool ega_init_dev(GemuDevice *d) {
     GEMU_STATE_VAR(d, "dot_frac", c->dot_frac);
     GEMU_STATE_VAR(d, "frame", c->frame);
     GEMU_STATE_VAR(d, "vint", c->vint);
+    if (c->vga) {
+        GEMU_STATE_VAR(d, "attr_csel", c->attr_csel);
+        GEMU_STATE_VAR(d, "pel_mask", c->pel_mask);
+        GEMU_STATE_ARRAY(d, "dac", c->dac);
+        GEMU_STATE_VAR(d, "dac_write", c->dac_write);
+        GEMU_STATE_VAR(d, "dac_read", c->dac_read);
+        GEMU_STATE_VAR(d, "dac_part", c->dac_part);
+        GEMU_STATE_VAR(d, "dac_reading", c->dac_reading);
+        GEMU_STATE_ARRAY(d, "dac_rgb", c->dac_rgb);
+    }
     return true;
+}
+static bool ega_init_dev(GemuDevice *d) {
+    static const uint32_t kb[] = { 256, 128, 64 };
+    ega_init(&((Ega *)d->priv)->card, (EgaMonitor)gemu_opt_choice(d, "monitor"),
+             kb[gemu_opt_choice(d, "memory")]);
+    return ega_vga_init_dev(d);
+}
+static bool vga_init_dev(GemuDevice *d) {
+    ega_init_vga(&((Ega *)d->priv)->card);
+    return ega_vga_init_dev(d);
 }
 static void ega_reset_dev(GemuDevice *d, GemuResetKind k) {
     (void)k;
@@ -339,5 +358,10 @@ static void ega_post_load(GemuDevice *d) {
 const GemuDeviceType gemu_ega_type = {
     .name = "ega", .desc = "IBM Enhanced Graphics Adapter", .size = sizeof(Ega),
     .options = ega_opts, .init = ega_init_dev, .reset = ega_reset_dev,
+    .describe = ega_describe_dev, .post_load = ega_post_load,
+};
+const GemuDeviceType gemu_vga_type = {
+    .name = "vga", .desc = "VGA (IBM Video Graphics Array, 8-bit ISA)", .size = sizeof(Ega),
+    .init = vga_init_dev, .reset = ega_reset_dev,
     .describe = ega_describe_dev, .post_load = ega_post_load,
 };

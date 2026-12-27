@@ -3,6 +3,6 @@
      -nic user,model=ne1000.  Needs no ROM (the MAC PROM is made up). -->
 <device kind="network" name="ne1000" description="Novell NE1000 Ethernet (8-bit ISA, DP8390)" status="working">
     <machine name="ibm5150"/>
-    <machine name="generic-8088"/>
+    <machine name="generic-8086"/>
     <type symbol="gemu_ne1000_type" source="hardware/device/network/ne1000.c"/>
 </device>

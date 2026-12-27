@@ -112,7 +112,7 @@ static inline bool video_tick(Ibm5150State *s, uint32_t clocks) {
     bool cga_frame = s->has_cga && gemu_cga_tick(s->dev_cga, clocks);
     bool ega_frame = s->has_ega && gemu_ega_tick(s->dev_ega, clocks, IBM5150_CPU_HZ);
     return s->vga == X86_VGA_MDA ? mda_frame : s->vga == X86_VGA_HERCULES ? herc_frame
-         : s->vga == X86_VGA_EGA ? ega_frame : cga_frame;
+         : x86_vga_ega_like(s->vga) ? ega_frame : cga_frame;
 }
 
 /* ── Keyboard (ibm5150_kbd.c) ── */

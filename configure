@@ -329,7 +329,7 @@ FAMILY_SRC = {
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
         'vga/x86/ega.c',
         'hardware/device/network/dp8390.c', 'hardware/device/network/ne1000.c',
-        # the generic-8088's ROMless BIOS
+        # the generic-8086's ROMless BIOS
         'firmware/x86-bios/pcbios.c', 'firmware/x86-bios/pcbios_kbd.c',
         'firmware/x86-bios/pcbios_video.c', 'firmware/x86-bios/pcbios_disk.c',
         'hardware/romdb.c',
@@ -533,6 +533,7 @@ TESTS = [
              'core/src/drive.c', 'core/src/vhd.c', 'cpu/x86/i8086.c', 'cpu/x86/i8087.c',
              'firmware/x86-bios/pcbios.c', 'firmware/x86-bios/pcbios_kbd.c',
              'firmware/x86-bios/pcbios_video.c', 'firmware/x86-bios/pcbios_disk.c',
+             'vga/multi/vgafont16.c',
              'vga/x86/cgafont8x8.c', 'vga/x86/mdafont8x14.c'],
          cflags='-Werror'),
     dict(name='i8087', family='x86', kind='device', src='tests/i8087.c',
@@ -1161,10 +1162,10 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
         name  = root.get('name')
         status = _status(path, root)
         desc  = _with_status(root.get('description', ''), status).replace('"', '\\"')
-        req   = root.get('requires', '')
-        if req not in active:
-            continue
-        vga_lines[req].append(f'    {{ "{name}", "{desc}" }},\n')
+        # requires: the family, or several (space-separated) a card serves
+        for req in root.get('requires', '').split():
+            if req in active:
+                vga_lines[req].append(f'    {{ "{name}", "{desc}" }},\n')
     for fam, flines in vga_lines.items():
         with open(os.path.join(gen_dir, f'vgas_{fam}.inc'), 'w', encoding='utf-8') as f:
             f.writelines(flines)

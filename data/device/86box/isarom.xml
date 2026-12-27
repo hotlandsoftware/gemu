@@ -2,6 +2,6 @@
 <!-- An 86Box v6.0 driver through GEMU's 86Box layer (compat/86box). -->
 <device name="isarom" description="Generic ISA ROM board: one ROM socket (86Box)" status="working">
     <machine name="ibm5150"/>
-    <machine name="generic-8088"/>
+    <machine name="generic-8086"/>
     <type symbol="gemu_86box_isarom_type" source="compat/86box/ports/isarom.c"/>
 </device>

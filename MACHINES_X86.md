@@ -10,7 +10,7 @@
 ## Math coprocessor
 
 `-device 8087` fits an Intel 8087 in the socket beside the 8088 (on the
-ibm5150 SW1-2 then says so; the generic-8088 has one unless `-nodefaults`).
+ibm5150 SW1-2 then says so; the generic-8086 has one unless `-nodefaults`).
 It takes the ESC instructions (D8h-DFh) from the CPU's stream, runs them
 while the CPU carries on, and the CPU's `WAIT` waits for it: each
 instruction takes its typical time from the 8087 data sheet, so a `WAIT`
@@ -47,8 +47,8 @@ after `FDIV` costs about 200 clocks.
 
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the 8087 (`-device 8087`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
-| `generic-8088` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8088 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; an 8087; CGA, MDA, Hercules or EGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
+| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`), EGA (`-vga ega`) or VGA (`-vga std`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the 8087 (`-device 8087`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
+| `generic-8086` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8086 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; an 8087; CGA, MDA, Hercules, EGA or VGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
 
 ## IBM 5150 hardware
 
@@ -62,6 +62,7 @@ after `FDIV` costs about 200 clocks.
 | MDA | 80x25 monochrome text in 9x14 cells (720x350, 4:3); monitor phosphor `-vga mda,phosphor=green|amber|white` (default green, the IBM 5151); underline/intense/reverse/blink attributes; 50 Hz timing |
 | Hercules | MDA-compatible text plus 720x348 graphics; 64K in two pages (the second at B8000 only when 3BFh enables it), configuration switch, vertical retrace in status bit 7; timing from the CRTC (9 or 16 dots per character), so graphics mode runs at ~50.9 Hz; same phosphors as the MDA |
 | EGA | IBM Enhanced Graphics Adapter running its own BIOS (the 10/27/82 BIOS starts it): text in 8x8 (200-line) or 8x14/9x14 (350-line) cells with loadable fonts, the CGA's graphics modes, 16-colour planar graphics; 64K-256K (`memory=`); write modes 0-2, read modes 0-1, latches, rotate/logic ops, bit mask; panning, line compare, split fonts; the vertical interrupt on IRQ2; the diagnostic feedback bits its self-test reads; timing from the CRTC at 14.318/16.257 MHz. `monitor=ecd` (5154, 64 colours in 350-line modes, the default), `cd` (5153) or `mono` (5151, mode 7) |
+| VGA | `-vga std`: the EGA grown into a VGA, as an 8-bit ISA card (like IBM's PS/2 Display Adapter) with GEMU's own video BIOS: 256K; every register readable; the DAC (256 of 262144 colours, pixel mask); 9x16 text in 720x400, 640x480 in 16 colours, 320x200 in 256 (chain 4, doubleword addressing); write mode 3, the colour select register, eight font maps, the CRTC's tenth bits and write protect, double scan, the cursor's off bit; timing at 25.175/28.322 MHz (70 Hz in 400 lines, 60 in 480) |
 | NE1000 | Novell's 8-bit Ethernet card: a DP8390 (all three register pages, remote DMA, receive ring with header and FCS, physical/broadcast/multicast-hash/promiscuous filtering, tally counters, loopback through the FIFO) with 8K of buffer RAM and the station address PROM; frames at 10 Mbit/s pace; `base=` 300h-360h, `irq=` 2-5 |
 | uPD765 FDC | diskette adapter with up to 4 drives via `-drive if=floppy` / `-fda` (see docs/drive.md); DMA channel 2, IRQ6. Without any, drive A: is there and empty (as QEMU's PC has an empty `floppy0`), so a diskette can be inserted later with `change floppy0 FILE` or Blocks → Change...; `-nodefaults` leaves the adapter out |
 | INS8250 UART | asynchronous communications adapter: COM1 (3F8h, IRQ4) / COM2 (2F8h, IRQ3), all registers, interrupts through OUT2, loopback, character timing from the divisor |
@@ -122,6 +123,17 @@ an MDA or Hercules, or with `monitor=mono` the monochrome one beside a CGA:
 ```
 ./bin/gemu -M ibm5150 -rom roms/ -vga ega -device mda
 ./bin/gemu -M ibm5150 -rom roms/ -vga ega,monitor=mono,memory=64K -device cga
+```
+
+The VGA (`-vga std`) needs no ROM: GEMU's video BIOS is its option ROM at
+C0000h (16K, ROMless like the generic-8086's BIOS), which the 10/27/82
+BIOS starts as it starts the EGA's; the earlier BIOSes don't, and leave
+the screen dark. The switches say "no display", as for the EGA. Its BIOS
+is the generic-8086's INT 10h with the VGA's modes and services (below),
+and it serves an MDA or Hercules card beside it:
+
+```
+./bin/gemu -M ibm5150 -rom roms/ -vga std -device mda
 ```
 
 The window shows one monitor at a time: **View → Monitor 1 / Monitor 2**, or
@@ -234,16 +246,16 @@ on its retransmit timer after a loss, so big downloads crawl).
 
 ## Generic PC
 
-`-M generic-8088` is an IBM-compatible PC of about 1982 that isn't any one
+`-M generic-8086` is an IBM-compatible PC of about 1982 that isn't any one
 model: the 5150's board (8088, PIT, PIC, DMA, PPI, keyboard, speaker,
-diskette adapter and slots) running GEMU's own BIOS, "GEMU Generic 8088
+diskette adapter and slots) running GEMU's own BIOS, "GEMU Generic 8086
 BIOS" (firmware/x86-bios), so it needs no ROM at all.  640K by default
 (`-m` 32K-640K), an 8087 (`-nodefaults` leaves it out, along with the
 empty diskette drive), the XT's model byte (FEh).
 
 ```
-./bin/gemu -M generic-8088 -fda dos.img
-./bin/gemu -M generic-8088 -vga ega -hda dos.vhd -boot c
+./bin/gemu -M generic-8086 -fda dos.img
+./bin/gemu -M generic-8086 -vga ega -hda dos.vhd -boot c
 ```
 
 The BIOS's services run in GEMU (in the ROM, each is a 3-byte trap the
@@ -257,7 +269,7 @@ the BIOS data area, as IBM's does:
 | POST | the chips, vectors and data area; option ROMs at C0000h-EFFFFh (55 AAh, length, checksum: an `isarom` card's); the banner and memory; Ctrl+Alt+Del's warm boot |
 | INT 08h/1Ah | the tick count and midnight flag, INT 1Ch; no real-time clock (functions 2-7 return CF) |
 | INT 09h/16h | the 83-key keyboard's characters, shift and lock states, Alt+keypad codes, Pause, Ctrl+Break, Shift+PrtSc; functions 00h-02h and 05h |
-| INT 10h | modes 0-7 on the CGA, MDA and Hercules (its text mode; its graphics are the program's), 0-7 and 0Dh-10h on the EGA from the IBM EGA's register values; cursor, pages, scrolling, characters and pixels in every mode, teletype, palettes; the EGA's functions 10h (palette), 11h (fonts, 43 lines with the 8x8 font), 12h BL=10h (its configuration) and 13h |
+| INT 10h | modes 0-7 on the CGA, MDA and Hercules (its text mode; its graphics are the program's), 0-7 and 0Dh-10h on the EGA from the IBM EGA's register values, 0-7 (in 400 lines) and 0Dh-13h on the VGA from the IBM VGA's, with its default DAC colours; cursor, pages, scrolling, characters and pixels in every mode, teletype, palettes; the EGA's functions 10h (palette), 11h (fonts, 43 lines with the 8x8 font), 12h BL=10h (its configuration) and 13h; the VGA's 10h DAC functions (07h-09h, 10h, 12h, 13h, 15h, 17h-1Bh), 11h's 8x16 font (04h, 14h, 24h, 30h), 12h BL=10h and 30h-36h, 1Ah and 1Bh |
 | INT 13h | the images themselves, no controller: diskettes (geometry from the image's size, 160K-2.88M; read, write, verify, format, parameters, drive type - no change line, as an XT) and hard disks 80h-83h (geometry from the partition table, else 16 heads x 63 sectors as SeaBIOS translates; the extensions' LBA calls 41h-48h) |
 | INT 11h/12h/14h/15h | equipment, memory, the serial ports (8250s on `-device msmouse`'s adapter), no AT services (86h) |
 | INT 17h/05h | no printer: nothing printed |
@@ -280,7 +292,12 @@ signature (DOS 1.x's have none); a hard disk's must have 55 AAh.
 The display goes by the mode, as DOS's `MODE MONO` / `MODE CO80` expect:
 mode 7 (and the EGA's 0Fh) on the monochrome card, the others on the colour
 one; POST starts on the `-vga` card.  The EGA has no BIOS of its own here,
-so no EGA ROM is needed.
+so no EGA ROM is needed.  The VGA does mode 7 itself when there's no
+monochrome card.  What the VGA's BIOS doesn't do: 200- and 350-line text
+(AH=12h BL=30h is kept, but text is always 400 lines), video state save
+(AH=1Ch), the VESA modes; the hardware has no monitor sense bit
+(input status 0 bit 4 reads 0) and shows 256 colours past the attribute
+palette, as QEMU does.
 
 Not here: ROM BASIC, a real-time clock, the printer, a CD-ROM (`-cdrom` is
 refused), the IBM Fixed Disk Adapter (the BIOS serves the hard disks

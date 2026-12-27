@@ -561,10 +561,12 @@ static void unexpected(PcBios *b) {
 }
 
 bool pcbios_trap(PcBios *b, X86Cpu *c) {
-    if (c->cs != 0xF000 || rd8(b, lin(c->cs, (uint16_t)(c->ip - 1))) != 0xFF) return false;
+    if (c->cs != b->seg || rd8(b, lin(c->cs, (uint16_t)(c->ip - 1))) != 0xFF) return false;
     uint8_t fn = rd8(b, lin(c->cs, c->ip));
+    if (b->video_rom && fn != T_VINIT && fn != T_INT10) return false;
     c->ip++;
     switch (fn) {
+    case T_VINIT:  pcbios_video_rom_init(b); break;
     case T_POST:   post(b); break;
     case T_OPTROM: option_roms(b); break;
     case T_MENU:   boot_menu(b); break;
@@ -663,6 +665,23 @@ static void build_rom(PcBios *b) {
     b->rom[PCBIOS_ROM_SIZE - 1] = (uint8_t)-sum;
 }
 
+/* The video option ROM: 55 AA, its 16K, the entry POST calls (far) at 3;
+ * INT 10h's stub; the video tables at their offsets in F000's ROM. */
+static void build_video_rom(PcBios *b) {
+    memset(b->rom, 0xFF, sizeof b->rom);
+    b->rom[0] = 0x55;
+    b->rom[1] = 0xAA;
+    b->rom[2] = PCBIOS_VIDEO_ROM_SIZE / 512;
+    PUT(ROM_OPT_INIT, TRAP(T_VINIT), 0xCB);                 /* retf */
+    static const char name[] = "GEMU VGA BIOS";
+    memcpy(b->rom + ROM_OPT_NAME, name, sizeof name);
+    PUT(ROM_OPT_INT10, 0xFB, TRAP(T_INT10), IRET);
+    pcbios_video_rom(b);
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < PCBIOS_VIDEO_ROM_SIZE - 1; i++) sum = (uint8_t)(sum + b->rom[i]);
+    b->rom[PCBIOS_VIDEO_ROM_SIZE - 1] = (uint8_t)-sum;
+}
+
 /* ── Lifecycle ──────────────────────────────────────────────────────────── */
 
 PcBios *pcbios_new(const char *boot_spec) {
@@ -673,7 +692,22 @@ PcBios *pcbios_new(const char *boot_spec) {
         return NULL;
     }
     b->st.choice = -1;
+    b->seg = 0xF000;
     return b;
+}
+
+PcBios *pcbios_new_video_rom(void) {
+    PcBios *b = pcbios_new(NULL);
+    if (!b) return NULL;
+    b->seg = (uint16_t)(PCBIOS_VIDEO_ROM_BASE >> 4);
+    b->video_rom = true;
+    return b;
+}
+
+void pcbios_configure_video_rom(PcBios *b, const PcBiosConfig *cfg, X86Cpu *cpu) {
+    b->cfg = *cfg;
+    b->cpu = cpu;
+    build_video_rom(b);
 }
 
 void pcbios_free(PcBios *b) { free(b); }
