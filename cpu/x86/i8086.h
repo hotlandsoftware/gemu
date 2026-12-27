@@ -90,6 +90,14 @@ typedef struct X86Cpu {
      * mem_read8/mem_write8.  NULL: through them. */
     const uint8_t *read_page[256];
     uint8_t       *write_page[256];
+
+    /* The 8087 in the coprocessor socket, or NULL: ESC instructions go to
+     * it and WAIT waits for it to finish. */
+    struct I8087 *fpu;
+
+    /* NMI: set on the line's rising edge (the machine's to detect); taken
+     * at the next instruction boundary, IF or not, and cleared. */
+    bool    nmi_pending;
 } X86Cpu;
 
 void x86_reset(X86Cpu *cpu);
@@ -103,6 +111,11 @@ unsigned x86_step(X86Cpu *cpu);
 /* Physical address helper, exposed so devices/monitor code can resolve a
  * segment:offset pair without duplicating the wraparound rule. */
 uint32_t x86_linear(uint16_t seg, uint16_t off);
+
+/* The memory bus at a 20-bit address, as the CPU sees it (for the 8087,
+ * which shares it). */
+uint8_t x86_bus_read8(X86Cpu *cpu, uint32_t addr);
+void    x86_bus_write8(X86Cpu *cpu, uint32_t addr, uint8_t v);
 
 /* Register dump for the monitor's "info cpu". */
 void x86_format_state(const X86Cpu *cpu, char *buf, size_t len);

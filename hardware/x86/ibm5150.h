@@ -1,5 +1,6 @@
 #pragma once
 #include "x86.h"
+#include "i8087.h"
 #include "controller/i8237.h"
 #include "controller/i8259.h"
 #include "timer/i8253.h"
@@ -121,6 +122,10 @@ typedef struct Ibm5150State {
     bool      has_mouse;
     uint8_t   mouse_buttons; /* set by the monitor's mouse_button */
     uint8_t   nmi_mask;  /* port 0xA0 */
+    I8087     fpu;       /* the 8087 in the socket (-device 8087) */
+    bool      has_fpu;
+    GemuDevice *dev_fpu;
+    bool      nmi_line;  /* the 8087's INT through the NMI mask, last seen */
     const char *isa_cards[X86_MAX_ISA_CARDS]; /* -device TYPE[,opts]: other cards */
     int       n_isa_cards;
 

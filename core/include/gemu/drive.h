@@ -87,8 +87,9 @@ void        gemu_drive_snapshot_all(void);
  * machine loads gemu_drive_filename() itself.  Call before parsing. */
 void        gemu_drive_set_own_images(void);
 
-/* -nodefaults: machines add no default drives (QEMU's PC adds an empty
- * floppy0 unless told not to).  gemu_drive_defaults() says whether they may. */
+/* -nodefaults: machines add no default devices - drives (QEMU's PC adds an
+ * empty floppy0 unless told not to), network adapters, the generic-8088's
+ * 8087.  gemu_drive_defaults() says whether they may. */
 void        gemu_drive_set_nodefaults(void);
 bool        gemu_drive_defaults(void);
 

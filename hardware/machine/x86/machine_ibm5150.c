@@ -157,7 +157,15 @@ static void audio_sink(void *ud, const float *samples, size_t frames) {
  * read $FF (the bus floats high) and are logged once (iolog). */
 
 #define MS(ud) ((Ibm5150State *)(ud))
-static void    nmi_w(void *ud, uint64_t o, uint8_t v)  { (void)o; MS(ud)->nmi_mask = v; }
+/* NMI: the 8087's INT while the mask (port A0h bit 7) lets it through; the
+ * 8088 takes it on the rising edge. */
+static void nmi_update(Ibm5150State *s) {
+    bool line = s->has_fpu && s->fpu.int_out && (s->nmi_mask & 0x80);
+    if (line && !s->nmi_line) s->cpu.nmi_pending = true;
+    s->nmi_line = line;
+}
+static void fpu_int_changed(void *ud, bool level) { (void)level; nmi_update(ud); }
+static void    nmi_w(void *ud, uint64_t o, uint8_t v)  { (void)o; MS(ud)->nmi_mask = v; nmi_update(ud); }
 /* Standard adapters this machine doesn't have: POST probes them all, so
  * the accesses are expected and not worth logging; the bus floats high. */
 static uint8_t empty_r(void *ud, uint64_t o)           { (void)ud; (void)o; return 0xFF; }
@@ -671,6 +679,40 @@ static const GemuDeviceType bios_type = {
     .size = sizeof(Ibm5150State *), .init = bios_init, .reset = bios_reset,
 };
 
+/* The 8087 in the socket beside the 8088. */
+static bool fpu_init(GemuDevice *d) {
+    Ibm5150State *s = machine_of(d);
+    I8087 *f = &s->fpu;
+    GEMU_STATE_VAR(d, "cw", f->cw);
+    GEMU_STATE_VAR(d, "sw", f->sw);
+    GEMU_STATE_VAR(d, "tw", f->tw);
+    GEMU_STATE_ARRAY(d, "sig", f->sig);
+    GEMU_STATE_ARRAY(d, "se", f->se);
+    GEMU_STATE_VAR(d, "ip", f->ip);
+    GEMU_STATE_VAR(d, "dp", f->dp);
+    GEMU_STATE_VAR(d, "opcode", f->opcode);
+    GEMU_STATE_VAR(d, "busy", f->busy);
+    GEMU_STATE_VAR(d, "int", f->int_out);
+    /* the NMI it raises: the line, and the CPU's latch */
+    GEMU_STATE_VAR(d, "nmi_line", s->nmi_line);
+    GEMU_STATE_VAR(d, "nmi_pending", s->cpu.nmi_pending);
+    return true;
+}
+static void fpu_reset(GemuDevice *d, GemuResetKind kind) {
+    (void)kind;
+    Ibm5150State *s = machine_of(d);
+    i8087_reset(&s->fpu);
+    s->cpu.nmi_pending = false;
+    nmi_update(s);
+}
+static void fpu_describe(GemuDevice *d, char *buf, size_t len) {
+    i8087_format_state(&machine_of(d)->fpu, buf, len);
+}
+static const GemuDeviceType fpu_type = {
+    .name = "8087", .desc = "Intel 8087 numeric data processor", .size = sizeof(Ibm5150State *),
+    .init = fpu_init, .reset = fpu_reset, .describe = fpu_describe,
+};
+
 static const GemuDeviceType isa_type = {
     .name = "isa", .desc = "ISA expansion slots", .stateless = true,
 };
@@ -724,6 +766,7 @@ static bool build_board(Ibm5150State *s) {
         !(s->dev_speaker = ibm5150_add_dev(s, "pc-speaker", "speaker", board, NULL)))
         return false;
     if (s->pcbios && !(s->dev_bios = add_own(s, &bios_type, "bios", board))) return false;
+    if (s->has_fpu && !(s->dev_fpu = add_own(s, &fpu_type, "fpu", board))) return false;
     gemu_device_set_clock(board, IBM5150_CPU_HZ);
     gemu_device_set_clock(s->dev_pit, IBM5150_PIT_HZ);
     GemuDevice *isa = add_own(s, &isa_type, "isa", NULL);
@@ -903,6 +946,12 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     s->cpu.intr_ack = cpu_intr_ack;
     s->cpu.bus_ud = s;
     s->cpu.on_unknown_opcode = on_unknown_opcode;
+    if ((s->has_fpu = cfg->fpu)) {
+        s->cpu.fpu = &s->fpu;
+        s->fpu.int_changed = fpu_int_changed;
+        s->fpu.int_ud = s;
+        i8087_reset(&s->fpu);
+    }
 
 
     s->monitor = gemu_monitor_create();
@@ -986,6 +1035,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         }
         if (s->has_com[0]) pc.com[0] = 0x3F8;
         if (s->has_com[1]) pc.com[1] = 0x2F8;
+        pc.fpu = s->has_fpu;
         pcbios_configure(s->pcbios, &pc, &s->cpu);
         s->rom = pcbios_rom(s->pcbios);
         s->rom_base = PCBIOS_ROM_BASE;

@@ -27,6 +27,8 @@ static const char *const switch_onoff[] = { "auto", "on", "off", NULL };
 static const char *const switch_display[] = { "auto", "none", "cga40", "cga80", "mono", NULL };
 static const GemuOptionDef switch_opts[] = {
     { "floppy", "Diskette drives installed (SW1-1)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_onoff },
+    { "fpu", "8087 coprocessor fitted, auto = as -device 8087 (SW1-2)",
+      GEMU_OPT_CHOICE, "auto", 0, 0, switch_onoff },
     { "floppies", "Number of diskette drives, 0 = as the drives given (SW1-7/8)",
       GEMU_OPT_INT, "0", 0, 4, NULL },
     { "display", "Display type (SW1-5/6)", GEMU_OPT_CHOICE, "auto", 0, 0, switch_display },
@@ -42,9 +44,11 @@ const GemuDeviceType ibm5150_switches_type = {
 };
 
 static bool switches_from(GemuDevice *d, Ibm5150Switches *sw) {
-    *sw = (Ibm5150Switches){ -1, -1, -1, -1 };
+    *sw = (Ibm5150Switches){ -1, -1, -1, -1, -1 };
     int f = gemu_opt_choice(d, "floppy");
     if (f) sw->floppy = f == 1;
+    int fpu = gemu_opt_choice(d, "fpu");
+    if (fpu) sw->fpu = fpu == 1;
     if (gemu_opt_int(d, "floppies")) sw->floppies = (int)gemu_opt_int(d, "floppies");
     int disp = gemu_opt_choice(d, "display");
     if (disp) sw->display = disp - 1;
@@ -64,15 +68,6 @@ static bool switches_from(GemuDevice *d, Ibm5150Switches *sw) {
 bool ibm5150_parse_switches(const char *opts, Ibm5150Switches *sw) {
     static const GemuDeviceType *const types[] = { &ibm5150_switches_type };
     char set[1][GEMU_OPTS_ROUTE_LEN], why[512];
-    /* SW1-2, the 8087's socket: not a setting while there's no 8087 */
-    for (const char *o = opts; o && *o; o += strcspn(o, ","), o += *o == ',') {
-        const char *n = *o == '-' || *o == '+' ? o + 1 : o;
-        if (!strncmp(n, "fpu", 3) && (n[3] == '=' || n[3] == ',' || !n[3])) {
-            fprintf(stderr, "gemu: -M ibm5150: fpu= isn't available yet: GEMU doesn't emulate "
-                            "the 8087, and software trusting the switch would crash\n");
-            return false;
-        }
-    }
     if (!gemu_opts_route(opts, types, 1, set, why, sizeof why)) {
         fprintf(stderr, "gemu: -M ibm5150: %s\n", why);
         return false;
@@ -88,13 +83,18 @@ bool ibm5150_parse_switches(const char *opts, Ibm5150Switches *sw) {
 
 /* The switches -M set, over the ones worked out (report: say what they are). */
 void ibm5150_apply_switches(Ibm5150State *s, const Ibm5150Switches *sw, bool report) {
+    /* SW1-2: as the socket is, unless fpu= says otherwise (on with none
+     * fitted: software trusting the switch runs ESC instructions nothing
+     * executes) */
+    bool fpu = sw->fpu >= 0 ? sw->fpu : s->has_fpu;
+    s->sw1 = (uint8_t)((s->sw1 & ~0x02) | (fpu ? 0x02 : 0));
     if (sw->floppy >= 0)   s->sw1 = (uint8_t)((s->sw1 & ~0x01) | sw->floppy);
     if (sw->floppies > 0)  s->sw1 = (uint8_t)((s->sw1 & ~0xC0) | (sw->floppies - 1) << 6);
     if (sw->display >= 0)  s->sw1 = (uint8_t)((s->sw1 & ~0x30) | sw->display << 4);
     if (report) {
         static const char *const disp[] = { "none", "CGA 40x25", "CGA 80x25", "monochrome" };
-        printf("gemu: DIP switches: diskettes %s, %d drive(s), display %s, %u K\n",
-               s->sw1 & 1 ? "on" : "off", ((s->sw1 >> 6) & 3) + 1,
+        printf("gemu: DIP switches: diskettes %s, %d drive(s), 8087 %s, display %s, %u K\n",
+               s->sw1 & 1 ? "on" : "off", ((s->sw1 >> 6) & 3) + 1, s->sw1 & 2 ? "on" : "off",
                disp[(s->sw1 >> 4) & 3],
                (((s->sw1 >> 2) & 3) + 1) * 16 + (s->sw2 & 0x1F) * 32);
     }

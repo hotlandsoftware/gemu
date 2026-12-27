@@ -7,12 +7,48 @@
 | `8086` | Intel 8086 | imperfect | full instruction set incl. undocumented aliases; instruction-table timing, no prefetch queue |
 | `8088` | Intel 8088 | imperfect | as 8086, plus the 8-bit bus's extra cycles per word access |
 
+## Math coprocessor
+
+`-device 8087` fits an Intel 8087 in the socket beside the 8088 (on the
+ibm5150 SW1-2 then says so; the generic-8088 has one unless `-nodefaults`).
+It takes the ESC instructions (D8h-DFh) from the CPU's stream, runs them
+while the CPU carries on, and the CPU's `WAIT` waits for it: each
+instruction takes its typical time from the 8087 data sheet, so a `WAIT`
+after `FDIV` costs about 200 clocks.
+
+- Exact arithmetic: add, subtract, multiply, divide, square root,
+  remainder, scale, round, and the loads and stores of every memory format
+  (16/32/64-bit integers, short/long/temporary real, 18-digit packed
+  decimal) are computed without loss and rounded once, to the precision
+  (24/53/64 bits) and rounding the control word asks for; denormals,
+  overflow and underflow (with the exponent wrapped by 24576 when unmasked)
+  as the chip.
+- What makes it an 8087: projective infinity by default (+inf and -inf
+  are one, compare equal, and a comparison with a finite number is
+  invalid; `IC=1` for affine), one kind of NaN (any NaN operand is an
+  invalid operation), the interrupt-enable mask with `FENI`/`FDISI`, 20-bit
+  physical instruction and operand pointers in `FSTENV`/`FSAVE`, and the
+  8087's instruction set (none of the 80287's `FSTSW AX` and `FSETPM`, nor
+  the 80387's additions).
+- Unmasked exceptions raise its INT pin, wired as on the PC to the 8088's
+  NMI through the mask at port A0h (both BIOSes leave NMI on), so a
+  program's INT 2 handler sees them.
+- Not exact: the transcendentals (`FPTAN`, `FPATAN`, `F2XM1`, `FYL2X`,
+  `FYL2XP1`) are computed with the host's `long double` (the 8087's own
+  format on x86 hosts) and can differ from the chip's microcode in the last
+  bit; outside the 8087's stated operand ranges they give the mathematical
+  result where the chip's is undefined.  Denormal and unnormal operands are
+  used at their value, as the 80387 does, where the 8087 can carry
+  unnormal results through; the status word's busy bit always reads 0.
+
+`info board/fpu` in the monitor shows its registers.
+
 ## Machines
 
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
-| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
-| `generic-8088` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8088 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; CGA, MDA, Hercules or EGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
+| `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the 8087 (`-device 8087`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
+| `generic-8088` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8088 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; an 8087; CGA, MDA, Hercules or EGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
 
 ## IBM 5150 hardware
 
@@ -50,12 +86,11 @@ board. The BIOS reads them at power-on.
 | `floppies=1-4` | SW1-7/8 | number of diskette drives; drives you haven't given are added empty |
 | `display=none\|cga40\|cga80\|mono` | SW1-5/6 | the display POST starts on: `cga40` boots in 40 columns |
 | `ram-switch=SIZE` | SW1-3/4, SW2 | memory the switches claim, 16K-544K, while `-m` stays what's fitted. Less makes POST faster; more fails POST's memory test |
+| `fpu=on\|off` | SW1-2 | an 8087 fitted; by default as `-device 8087` is given. On without one, software that trusts the switch gets nonsense: nothing runs its ESC instructions |
 
 ```
 ./bin/gemu -M ibm5150,display=cga40,floppies=2 -rom roms/ -fda dos.img
 ```
-
-The 8087 switch (SW1-2) isn't offered: GEMU doesn't emulate the 8087 yet.
 
 Two monitors: like the real machine, the 5150 can have a CGA and an MDA at
 once - they use different memory (B8000 vs B0000) and ports (3Dx vs 3Bx).
@@ -203,7 +238,8 @@ on its retransmit timer after a loss, so big downloads crawl).
 model: the 5150's board (8088, PIT, PIC, DMA, PPI, keyboard, speaker,
 diskette adapter and slots) running GEMU's own BIOS, "GEMU Generic 8088
 BIOS" (firmware/x86-bios), so it needs no ROM at all.  640K by default
-(`-m` 32K-640K), the XT's model byte (FEh).
+(`-m` 32K-640K), an 8087 (`-nodefaults` leaves it out, along with the
+empty diskette drive), the XT's model byte (FEh).
 
 ```
 ./bin/gemu -M generic-8088 -fda dos.img

@@ -1,4 +1,5 @@
 #include "i8086.h"
+#include "i8087.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -46,6 +47,15 @@ static uint8_t mrd8(X86Cpu *c, uint16_t seg, uint16_t off) {
 }
 static void mwr8(X86Cpu *c, uint16_t seg, uint16_t off, uint8_t v) {
     uint32_t a = x86_linear(seg, off);
+    uint8_t *p = c->write_page[a >> 12];
+    if (p) p[a & 0xFFFu] = v;
+    else c->mem_write8(a, v, c->bus_ud);
+}
+uint8_t x86_bus_read8(X86Cpu *c, uint32_t a) {
+    const uint8_t *p = c->read_page[a >> 12];
+    return p ? p[a & 0xFFFu] : c->mem_read8(a, c->bus_ud);
+}
+void x86_bus_write8(X86Cpu *c, uint32_t a, uint8_t v) {
     uint8_t *p = c->write_page[a >> 12];
     if (p) p[a & 0xFFFu] = v;
     else c->mem_write8(a, v, c->bus_ud);
@@ -468,13 +478,22 @@ void x86_reset(X86Cpu *c) {
     c->insn_count = 0;
 }
 
-unsigned x86_step(X86Cpu *c) {
+static uint16_t g_start_cs, g_start_ip;   /* the instruction's first byte */
+
+static inline unsigned step(X86Cpu *c) {
     g_bus8 = (c->type == X86_CPU_8088);
 
     /* Interrupts are recognized between instructions, unless the previous
-     * one was STI/MOV SS/POP SS. */
+     * one was STI/MOV SS/POP SS; NMI before INTR. */
     bool inhibit = c->int_inhibit;
     c->int_inhibit = false;
+    if (!inhibit && c->nmi_pending) {
+        c->nmi_pending = false;
+        c->halted = false;
+        g_cyc = 0;
+        deliver_interrupt(c, 2);
+        return 50 + g_cyc;
+    }
     if (!inhibit && (c->flags & X86_FLAG_IF)) {
         if (c->irq_pending) {
             c->irq_pending = false;
@@ -496,6 +515,8 @@ unsigned x86_step(X86Cpu *c) {
     bool trap = (c->flags & X86_FLAG_TF) != 0;
     g_seg_override = false; g_override_seg = 0; g_rep = false; g_repne = false;
     g_cyc = 0;
+    g_start_cs = c->cs;
+    g_start_ip = c->ip;
     uint8_t op;
     for (;;) {
         op = fetch8(c);
@@ -677,7 +698,13 @@ unsigned x86_step(X86Cpu *c) {
     case 0x99: c->dx.x = (c->ax.x & 0x8000) ? 0xFFFF : 0x0000; g_cyc += 5; break; /* CWD */
     case 0x9A: { uint16_t new_ip = fetch16(c); uint16_t new_cs = fetch16(c);
         push16(c, c->cs); push16(c, c->ip); c->cs = new_cs; c->ip = new_ip; g_cyc += 28; break; } /* CALL far */
-    case 0x9B: g_cyc += 3; break; /* WAIT: no coprocessor to synchronize with */
+    case 0x9B:  /* WAIT: TEST (the 8087's BUSY) is sampled every 5 clocks */
+        g_cyc += 3;
+        if (c->fpu && c->fpu->busy) {
+            g_cyc += 5 * ((c->fpu->busy + 4) / 5);
+            c->fpu->busy = 0;
+        }
+        break;
     case 0x9C: push16(c, c->flags); g_cyc += 10; break;
     case 0x9D: c->flags = fix_flags(pop16(c)); g_cyc += 8; break;
     case 0x9E: c->flags = fix_flags((uint16_t)((c->flags & 0xFF00) | c->ax.b.hi)); g_cyc += 4; break; /* SAHF */
@@ -750,8 +777,14 @@ unsigned x86_step(X86Cpu *c) {
     case 0xD7: c->ax.b.lo = mrd8(c, g_seg_override ? g_override_seg : c->ds, (uint16_t)(c->bx.x + c->ax.b.lo)); g_cyc += 11; break; /* XLAT */
     case 0xD8: case 0xD9: case 0xDA: case 0xDB:
     case 0xDC: case 0xDD: case 0xDE: case 0xDF: {
-        ModRM m = decode_modrm(c); /* ESC: no 8087 present; consume the ModRM/disp bytes like real unpopulated hardware */
+        /* ESC: the 8087's, if there's one; the 8088 itself only works out
+         * the operand's address (and reads it, for the 8087 to see) */
+        uint8_t modrm = c->fpu ? mrd8(c, c->cs, c->ip) : 0;
+        ModRM m = decode_modrm(c);
         cyc_rm(&m, 2, 8);
+        if (c->fpu)
+            i8087_execute(c->fpu, c, op, modrm, m.mem, x86_linear(m.seg, m.off),
+                          x86_linear(g_start_cs, g_start_ip));
         break; }
 
     case 0xE0: { int8_t rel = (int8_t)fetch8(c); c->cx.x--; jump_short(c, rel, c->cx.x != 0 && !get_flag(c, X86_FLAG_ZF), 19, 5); break; }
@@ -854,6 +887,13 @@ unsigned x86_step(X86Cpu *c) {
         g_cyc += 50;
     }
     return g_cyc ? g_cyc : 2;
+}
+
+unsigned x86_step(X86Cpu *c) {
+    unsigned cyc = step(c);
+    /* the 8087 runs on beside the CPU */
+    if (c->fpu && c->fpu->busy) c->fpu->busy = c->fpu->busy > cyc ? c->fpu->busy - cyc : 0;
+    return cyc;
 }
 
 void x86_format_state(const X86Cpu *cpu, char *buf, size_t len) {

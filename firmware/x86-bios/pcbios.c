@@ -394,6 +394,7 @@ static void post(PcBios *b) {
     uint16_t equip = 0x000C;        /* the board's RAM banks all fitted */
     if (nfd) equip |= (uint16_t)(0x0001 | (nfd - 1) << 6);
     equip |= (uint16_t)(ncom << 9);
+    if (b->cfg.fpu) equip |= 0x0002;
     bda_w16(b, BDA_EQUIP, equip);   /* the video bits: pcbios_video_init() */
     bda_w16(b, BDA_MEM, (uint16_t)b->cfg.ram_kb);
     bda_w16(b, BDA_KBHEAD, BDA_KBBUF);
@@ -412,8 +413,11 @@ static void post(PcBios *b) {
 
     pcbios_video_init(b);
     pcbios_disk_init(b);
-    pcbios_printf(b, "%s\r\n%uK RAM, %s CPU\r\n", b->cfg.name, b->cfg.ram_kb,
-                  c->type == X86_CPU_8086 ? "8086" : "8088");
+    pcbios_printf(b, "%s\r\n%uK RAM, %s CPU%s\r\n", b->cfg.name, b->cfg.ram_kb,
+                  c->type == X86_CPU_8086 ? "8086" : "8088", b->cfg.fpu ? ", 8087 FPU" : "");
+    /* NMI on, as IBM's POST leaves it: the 8087's INT (and a parity check)
+     * gets through */
+    outb(b, 0xA0, 0x80);
 }
 
 /* After POST: the option ROMs (2K steps from C0000h to EFFFFh, each with

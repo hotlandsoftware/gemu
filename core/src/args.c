@@ -86,7 +86,8 @@ static void print_usage(const GemuArgsDef *def) {
         printf("  %-14s CD-ROM (= -drive file=FILE,index=2,media=cdrom)\n", "-cdrom FILE");
         printf("  %-14s Floppies (= -drive file=FILE,index=0..1,if=floppy)\n", "-fda/-fdb FILE");
         printf("  %-14s Discard all disk writes on exit (snapshot=on everywhere)\n", "-snapshot");
-        printf("  %-14s Leave out the machine's default drives (QEMU syntax)\n", "-nodefaults");
+        printf("  %-14s Leave out the machine's default devices: drives, network\n"
+               "  %-14s adapter, coprocessor... (QEMU syntax)\n", "-nodefaults", "");
     }
     if (def->net_devices) {
         printf("  %-14s Network adapter + backend, QEMU syntax: TYPE[,model=M][,mac=ADDR|random]\n"

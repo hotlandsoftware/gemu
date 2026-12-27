@@ -349,8 +349,22 @@ static void switches(void) {
     ibm5150_destroy(s);
 
     CHECK(!ibm5150_create(&(X86Config){ .machine = X86_MACHINE_IBM5150 }));   /* no BIOS */
-    X86Config bad = cfg_for(X86_VGA_CGA, "fpu=on");
-    CHECK(!ibm5150_create(&bad));                                             /* no 8087 */
+    /* SW1-2 follows -device 8087, unless fpu= says otherwise */
+    X86Config fc = cfg_for(X86_VGA_CGA, NULL);
+    fc.fpu = true;
+    s = create(fc);
+    CHECK(s->has_fpu && s->cpu.fpu == &s->fpu && (s->sw1 & 0x02) && s->dev_fpu);
+    ibm5150_destroy(s);
+    fc = cfg_for(X86_VGA_CGA, "fpu=off");
+    fc.fpu = true;
+    s = create(fc);
+    CHECK(s->has_fpu && !(s->sw1 & 0x02));
+    ibm5150_destroy(s);
+    s = create(cfg_for(X86_VGA_CGA, NULL));
+    CHECK(!s->has_fpu && !s->cpu.fpu && !(s->sw1 & 0x02) && !s->dev_fpu);
+    ibm5150_destroy(s);
+    X86Config bad = cfg_for(X86_VGA_CGA, "fpu=maybe");
+    CHECK(!ibm5150_create(&bad));
     bad = cfg_for(X86_VGA_CGA, "ram-switch=8K");
     CHECK(!ibm5150_create(&bad));
     bad = cfg_for(X86_VGA_CGA, "nosuch=1");

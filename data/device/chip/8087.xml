@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<!-- The coprocessor socket beside the 8088: a part of the board (board/fpu,
+     cpu/x86/i8087.c), fitted with -device 8087; the generic-8088 has one
+     unless -nodefaults. -->
+<device name="8087" description="Intel 8087 math coprocessor (in the socket beside the 8088)" status="working">
+    <machine name="ibm5150"/>
+    <machine name="generic-8088"/>
+</device>

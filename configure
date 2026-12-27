@@ -311,7 +311,7 @@ FAMILY_SRC = {
         'src/rca_setup.c',
     ],
     'x86': [
-        'cpu/x86/i8086.c',
+        'cpu/x86/i8086.c', 'cpu/x86/i8087.c',
         'hardware/device/controller/i8237.c', 'hardware/device/controller/i8259.c', 'hardware/device/storage/upd765.c',
         'hardware/device/timer/i8253.c', 'hardware/device/controller/ppi8255.c', 'hardware/device/storage/ibm_hdc.c',
         'hardware/device/serial/ins8250.c', 'hardware/device/input/msmouse.c',
@@ -530,11 +530,13 @@ TESTS = [
          cflags='-Werror'),
     dict(name='pcbios', family='x86', kind='device', src='tests/pcbios.c',
          links=DEV_CORE_LINKS + [
-             'core/src/drive.c', 'core/src/vhd.c', 'cpu/x86/i8086.c',
+             'core/src/drive.c', 'core/src/vhd.c', 'cpu/x86/i8086.c', 'cpu/x86/i8087.c',
              'firmware/x86-bios/pcbios.c', 'firmware/x86-bios/pcbios_kbd.c',
              'firmware/x86-bios/pcbios_video.c', 'firmware/x86-bios/pcbios_disk.c',
              'vga/x86/cgafont8x8.c', 'vga/x86/mdafont8x14.c'],
          cflags='-Werror'),
+    dict(name='i8087', family='x86', kind='device', src='tests/i8087.c',
+         links=['cpu/x86/i8086.c', 'cpu/x86/i8087.c'], cflags='-Werror -Icpu/x86'),
     dict(name='i8259', family=None, kind='device', src='tests/i8259.c',
          links=['hardware/device/controller/i8259.c'], cflags='-Werror'),
     dict(name='ins8250', family=None, kind='device', src='tests/ins8250.c',
@@ -2109,8 +2111,9 @@ def main():
         lines.append(f'build {sst_obj}: cc tests/x86_sst.c')
         lines.append(f'  CFLAGS = {unified_cflags} -Icpu/x86 -Icore/third_party/cjson')
         lines.append(f'build {bin_dir}/x86-sst: link {sst_obj} '
-                     f'{build_dir}/cpu/x86/i8086.o {build_dir}/core/third_party/cjson/cJSON.o')
-        lines.append(f'  LDFLAGS = -lz')
+                     f'{build_dir}/cpu/x86/i8086.o {build_dir}/cpu/x86/i8087.o '
+                     f'{build_dir}/core/third_party/cjson/cJSON.o')
+        lines.append(f'  LDFLAGS = -lz -lm')
         lines.append(f'build x86-sst: phony {bin_dir}/x86-sst')
     # SingleStepTests Z80 harness (not built by default): ninja z80-sst
     if 'cpu/z80/z80.c' in srcs:

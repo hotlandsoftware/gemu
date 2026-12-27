@@ -61,6 +61,7 @@ typedef struct X86Config {
     X86HdcType      hdc;        /* hard disk controller (-device) */
     const char     *hdc_opts;   /* its options (romfile=, interleave=) */
     int             mouse_com;  /* -device msmouse: on COM1 or COM2 (0 = none) */
+    bool            fpu;        /* -device 8087 (the generic-8088's by default) */
     const char     *isa_cards[X86_MAX_ISA_CARDS]; /* other -device TYPE[,opts]: ISA cards */
     int             n_isa_cards;
     const char     *machine_opts; /* -M ibm5150,OPTS: DIP switch settings */

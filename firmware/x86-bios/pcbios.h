@@ -59,6 +59,7 @@ typedef struct {
     GemuDrive  *floppy[PCBIOS_MAX_FLOPPIES];   /* drives A:-D: (NULL: not fitted) */
     GemuDrive  *hard_disk[PCBIOS_MAX_HARD_DISKS];   /* 80h-83h */
     uint16_t    com[2];         /* serial ports' bases (0: none) */
+    bool        fpu;            /* an 8087 in the socket */
 } PcBiosConfig;
 
 typedef struct PcBios PcBios;

@@ -64,7 +64,8 @@ static const GemuArgsDef def = {
         "  -m SIZE         RAM size, K/M suffix (default 64K; the 19OCT81 BIOS\n"
         "                  uses up to 544K, and POST takes ~50 s to test that)\n"
         "\nGeneric PC: -M generic-8088 runs on GEMU's own BIOS (no ROM; 640K by\n"
-        "                  default) and takes the 5150's cards and drives.\n"
+        "                  default, and an 8087) and takes the 5150's cards and\n"
+        "                  drives.  -nodefaults leaves its 8087 out.\n"
         "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
         "        [,reboot-timeout=MS][,splash-time=MS]\n"
         "                  generic-8088's boot order: a, b the diskettes, c the\n"
@@ -86,7 +87,9 @@ static const GemuArgsDef def = {
         "                  one, romfile=FILE another ROM, interleave=N (default 6)\n"
         "                  how unformatted images are laid out; irq=5|2 and\n"
         "                  rom=off are the card's other jumpers.\n"
-        "\nDIP switches: -M ibm5150,floppy=on|off,floppies=1-4,\n"
+        "\nMath coprocessor: -device 8087  Intel 8087 in the socket beside the\n"
+        "                  8088 (SW1-2 follows); its exceptions raise NMI.\n"
+        "\nDIP switches: -M ibm5150,floppy=on|off,floppies=1-4,fpu=on|off,\n"
         "                  display=none|cga40|cga80|mono,ram-switch=SIZE\n"
         "                  override the ones set from -m, -vga and the drives.\n"
         "\nVideo: -vga cga (default), -vga mda[,phosphor=green|amber|white]\n"
@@ -228,6 +231,7 @@ int x86_setup(int argc, char *argv[]) {
     if (generic) {
         cfg.machine = X86_MACHINE_GENERIC8088;
         cfg.ram_size = 640u << 10;
+        cfg.fpu = gemu_drive_defaults();   /* its 8087: -nodefaults leaves it out */
     }
     const char *boot_spec = NULL;
 
@@ -272,6 +276,14 @@ int x86_setup(int argc, char *argv[]) {
                 }
                 cfg.hdc = X86_HDC_IBM;
                 cfg.hdc_opts = comma ? comma + 1 : NULL;
+                continue;
+            }
+            if (len == 4 && strncmp(dev, "8087", 4) == 0) {
+                if (comma) {
+                    fprintf(stderr, "gemu: -device 8087 takes no options\n");
+                    return 1;
+                }
+                cfg.fpu = true;   /* the socket beside the CPU: one, given once or twice */
                 continue;
             }
             if (len == 7 && strncmp(dev, "msmouse", 7) == 0) {

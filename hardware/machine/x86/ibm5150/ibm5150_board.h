@@ -139,6 +139,7 @@ typedef struct {
     int floppies;    /* SW1-7/8: how many (1-4) */
     int display;     /* SW1-5/6: 0 none, 1 CGA 40x25, 2 CGA 80x25, 3 monochrome */
     long ram_kb;     /* SW1-3/4 + SW2: memory the switches claim */
+    int fpu;         /* SW1-2: an 8087 fitted (0/1; -1 as there is one) */
 } Ibm5150Switches;
 
 extern const GemuDeviceType ibm5150_switches_type;
