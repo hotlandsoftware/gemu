@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "romdb.h"
+#include "gemu/args.h"
 #include "gemu/crc32.h"
 #include "gemu/sha256.h"
 #include <dirent.h>
@@ -16,7 +17,7 @@
 
 static const RomDbEntry rom_db[] = {
 #include "generated/romdb.inc"
-    { NULL, 0, NULL, NULL, NULL, 0, 0 }
+    { NULL, 0, NULL, NULL, NULL, 0, 0, NULL, false }
 };
 
 /* CRC-32 (IEEE 802.3, the zip one) of a small file. */
@@ -43,8 +44,15 @@ void romdb_print_needed(const char *machine_alias) {
     fprintf(stderr, "gemu: no ROMs provided for '%s'\n", machine_alias);
     fprintf(stderr, "  Known ROMs (identified by SHA-256, or CRC-32 and size; order doesn't matter):\n");
     bool found = false;
+    const char *set = NULL;
     for (int i = 0; rom_db[i].sha256; i++) {
         if (strcmp(rom_db[i].machine, machine_alias) != 0) continue;
+        if (rom_db[i].bios && (!set || strcmp(set, rom_db[i].bios) != 0))
+            fprintf(stderr, "   -M %s,bios=%s%s:\n", machine_alias, rom_db[i].bios,
+                    rom_db[i].is_default ? " (the default)" : "");
+        else if (!rom_db[i].bios && set)
+            fprintf(stderr, "   with any of them:\n");
+        set = rom_db[i].bios;
         if (rom_db[i].sha256[0])
             fprintf(stderr, "    %-32s  %-8s  0x%04X  sha256=%s\n",
                     rom_db[i].label, rom_db[i].region ? rom_db[i].region : "",
@@ -146,6 +154,7 @@ bool romdb_is_zip(const char *path) {
 #define ROMDB_MAX_ROM_SIZE (64u << 20)
 
 int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud) {
+    const char *given = dir;   /* for messages: the zip, not its temporary folder */
 #ifdef HAVE_LIBZIP
     if (romdb_is_zip(dir)) {
         const char *folder = extract_archive(dir);
@@ -159,7 +168,9 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
         return -1;
     }
 
-    int loaded = 0;
+    int loaded = 0, n_found = 0, cap = 0;
+    typedef struct { char *path; const char *file; int entry; } Found;
+    Found *found = NULL;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.')
@@ -182,38 +193,126 @@ int romdb_load_dir(const char *dir, const char *machine, RomDbAddFn fn, void *ud
         char hex[65];
         gemu_sha256_hex(digest, hex);
 
-        const RomDbEntry *e = NULL;
+        int e = -1;
         for (int j = 0; rom_db[j].sha256; j++) {
             if (strcmp(rom_db[j].sha256, hex) == 0 &&
                 strcmp(rom_db[j].machine, machine) == 0) {
-                e = &rom_db[j];
+                e = j;
                 break;
             }
         }
         uint32_t crc;
         bool have_crc = false;   /* read once, for the first entry it could match */
-        for (int j = 0; !e && rom_db[j].sha256; j++) {
+        for (int j = 0; e < 0 && rom_db[j].sha256; j++) {
             if (rom_db[j].sha256[0] || rom_db[j].size != (uint64_t)st.st_size ||
                 strcmp(rom_db[j].machine, machine) != 0)
                 continue;
             if (!have_crc && !(have_crc = file_crc32(path, &crc)))
                 break;
             if (crc == rom_db[j].crc32)
-                e = &rom_db[j];
+                e = j;
         }
-        if (!e) {
+        if (e < 0) {
             if (!romdb_lookup(hex))
                 fprintf(stderr, "gemu: unknown ROM '%s' (sha256=%s)\n", ent->d_name, hex);
             continue;
         }
+        if (n_found == cap) {
+            cap = cap ? cap * 2 : 16;
+            void *grown = realloc(found, (size_t)cap * sizeof *found);
+            if (!grown) { loaded = -1; goto done; }
+            found = grown;
+        }
+        if (!(found[n_found].path = strdup(path))) { loaded = -1; goto done; }
+        found[n_found].file = found[n_found].path + strlen(dir) + 1;
+        found[n_found++].entry = e;
+    }
 
+    /* In the XML's order (then by name): the same every time, whatever
+     * order the folder lists its files in. */
+    for (int i = 1; i < n_found; i++)
+        for (int j = i; j > 0 && (found[j - 1].entry > found[j].entry ||
+                                  (found[j - 1].entry == found[j].entry &&
+                                   strcmp(found[j - 1].file, found[j].file) > 0)); j--) {
+            Found t = found[j];
+            found[j] = found[j - 1];
+            found[j - 1] = t;
+        }
+
+    /* The alternative set: the one asked for, else the default if the
+     * folder has it, else the last one listed in the XML that it has. */
+    const char *want = gemu_args_bios(), *chosen = NULL;
+    bool has_sets = false, asked_known = false;
+    for (int j = 0; rom_db[j].sha256; j++)
+        if (rom_db[j].bios && strcmp(rom_db[j].machine, machine) == 0) {
+            has_sets = true;
+            if (want && strcmp(rom_db[j].bios, want) == 0) asked_known = true;
+        }
+    if (want && (gemu_args_is_help(want) || !asked_known)) {
+        if (!gemu_args_is_help(want))
+            fprintf(stderr, has_sets ? "gemu: %s has no ROM set bios=%s\n"
+                                     : "gemu: %s has no alternative ROM sets (bios=%s)\n",
+                    machine, want);
+        if (has_sets) {
+            fprintf(stderr, "gemu: %s's ROM sets (-M %s,bios=NAME):", machine, machine);
+            for (int j = 0; rom_db[j].sha256; j++) {
+                if (!rom_db[j].bios || strcmp(rom_db[j].machine, machine) != 0) continue;
+                bool seen = false;
+                for (int k = 0; k < j && !seen; k++)
+                    seen = rom_db[k].bios && strcmp(rom_db[k].machine, machine) == 0 &&
+                           strcmp(rom_db[k].bios, rom_db[j].bios) == 0;
+                if (!seen)
+                    fprintf(stderr, " %s%s", rom_db[j].bios,
+                            rom_db[j].is_default ? " (default)" : "");
+            }
+            fprintf(stderr, "\n");
+        }
+        if (gemu_args_is_help(want)) exit(0);
+        loaded = -1;
+        goto done;
+    }
+    /* found[] is in XML order, so the last tagged file is of the last set
+     * listed. */
+    int n_sets = 0;
+    const char *dflt = NULL, *last = NULL;
+    for (int i = 0; i < n_found; i++) {
+        const RomDbEntry *r = &rom_db[found[i].entry];
+        if (!r->bios) continue;
+        bool first = true;
+        for (int k = 0; k < i && first; k++)
+            first = !rom_db[found[k].entry].bios ||
+                    strcmp(rom_db[found[k].entry].bios, r->bios) != 0;
+        n_sets += first;
+        if (want && strcmp(r->bios, want) == 0) chosen = r->bios;
+        if (r->is_default) dflt = r->bios;
+        last = r->bios;
+    }
+    if (!want) chosen = dflt ? dflt : last;
+    if (want && !chosen) {
+        fprintf(stderr, "gemu: '%s' has none of %s's bios=%s ROMs\n", given, machine, want);
+        loaded = -1;
+        goto done;
+    }
+    if (n_sets > 1 || want)
+        printf("gemu: romdb: using ROM set bios=%s%s\n", chosen,
+               n_sets > 1 && !want ? " (the folder has others; -M MACHINE,bios=NAME picks one)" : "");
+
+    for (int i = 0; i < n_found; i++) {
+        const RomDbEntry *e = &rom_db[found[i].entry];
+        if (e->bios && strcmp(e->bios, chosen) != 0) {
+            printf("gemu: romdb: not using %s (bios=%s)\n", found[i].file, e->bios);
+            continue;
+        }
         printf("gemu: romdb matched %s (%s) -> %s:0x%04X\n",
-               ent->d_name, e->label, e->region ? e->region : "",
-               (unsigned)e->addr);
-        if (!fn(path, e->region, e->addr, ud))
+               found[i].file, e->label, e->region ? e->region : "", (unsigned)e->addr);
+        if (!fn(found[i].path, e->region, e->addr, ud))
             break;
         loaded++;
     }
+done:
+    for (int i = 0; i < n_found; i++)
+        free(found[i].path);
+    free(found);
     closedir(d);
     return loaded;
 }

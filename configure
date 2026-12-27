@@ -879,8 +879,28 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
                    'addr': int(r.get('addr', '0'), 16),
                    'sha256': r.get('sha256', ''),
                    'crc32': int(r.get('crc32', '0'), 16),
-                   'size': int(r.get('size', '0'), 0)}
+                   'size': int(r.get('size', '0'), 0),
+                   'bios': r.get('bios', ''),
+                   'default': r.get('default', '')}
                   for r in root.findall('rom')]
+        # bios="NAME": the ROM belongs to one of the machine's alternative
+        # sets (-M MACHINE,bios=NAME); default="yes" on the set used when
+        # the -rom folder has several (hardware/romdb.c).
+        defaults = set()
+        for r in roms:
+            if r['default'] not in ('', 'yes'):
+                die(f"{path}: rom {r['name']}: default must be \"yes\"")
+            if r['bios'] and not re.fullmatch(r'[a-z0-9_-]+', r['bios']):
+                die(f"{path}: rom {r['name']}: bios name must be lowercase a-z, 0-9, _ or -")
+            if r['default'] and not r['bios']:
+                die(f"{path}: rom {r['name']}: default=\"yes\" needs a bios name")
+            if r['default']:
+                defaults.add(r['bios'])
+        if len(defaults) > 1:
+            die(f"{path}: more than one default bios set: {', '.join(sorted(defaults))}")
+        for r in roms:
+            if r['bios'] in defaults:
+                r['default'] = 'yes'      # every ROM of the default set
         devices = [d.get('name') for d in root.findall('device') if d.get('name')]
         status = _status(path, root)
         machines.append({
@@ -1054,7 +1074,8 @@ def generate_data(build_dir, targets, have_alsa, have_winmidi=False):
             romdb_lines.append(
                 f'    {{ "{r["sha256"]}", 0x{r["addr"]:04X}u, '
                 f'{cstr(r["region"])}, "{m["name"]}", "{r["name"]}", '
-                f'0x{r["crc32"]:08X}u, {r["size"]}u }},\n'
+                f'0x{r["crc32"]:08X}u, {r["size"]}u, {cstr(r["bios"])}, '
+                f'{"true" if r["default"] else "false"} }},\n'
             )
     with open(os.path.join(gen_dir, 'romdb.inc'), 'w', encoding='utf-8') as f:
         f.writelines(romdb_lines)

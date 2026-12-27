@@ -92,6 +92,9 @@ static const GemuArgsDef def = {
         "\nDIP switches: -M ibm5150,floppy=on|off,floppies=1-4,fpu=on|off,\n"
         "                  display=none|cga40|cga80|mono,ram-switch=SIZE\n"
         "                  override the ones set from -m, -vga and the drives.\n"
+        "\nBIOS version: -M ibm5150,bios=24apr81|19oct81|16aug82|27oct82 picks one\n"
+        "                  when the -rom folder has several (default 27oct82,\n"
+        "                  else the newest there; bios=help lists them).\n"
         "\nVideo: -vga cga (default), -vga mda[,phosphor=green|amber|white]\n"
         "                  (the monochrome monitor: IBM 5151 green, amber or white)\n"
         "                  or -vga hercules[,phosphor=...] (Hercules Graphics Card)\n"
@@ -382,11 +385,22 @@ int x86_setup(int argc, char *argv[]) {
                         "goes on a card: -device isarom,bios_fn=FILE,...)\n");
         return 1;
     }
+    if (gemu_args_bios() && !generic && !gemu_args_is_help(gemu_args_bios())) {
+        struct stat st;
+        if (!rom_arg || !((stat(rom_arg, &st) == 0 && S_ISDIR(st.st_mode)) || romdb_is_zip(rom_arg))) {
+            fprintf(stderr, "gemu: bios=%s picks a BIOS from a -rom folder or zip\n", gemu_args_bios());
+            return 1;
+        }
+    }
+    if (gemu_args_bios() && generic) {
+        fprintf(stderr, "gemu: generic-8086 has its own BIOS (no bios= choice)\n");
+        return 1;
+    }
     if (rom_arg) {
         struct stat st;
         if ((stat(rom_arg, &st) == 0 && S_ISDIR(st.st_mode)) || romdb_is_zip(rom_arg)) {
             int n = romdb_load_dir(rom_arg, alias, romdb_add_x86, &ctx);
-            if (n < 0) { fprintf(stderr, "gemu: cannot scan '%s'\n", rom_arg); return 1; }
+            if (n < 0) return 1;   /* romdb said why */
         } else if (cfg.n_roms < X86_MAX_ROM_LOADS) {
             X86RomLoad *r = &cfg.roms[cfg.n_roms++];
             r->path = rom_arg;

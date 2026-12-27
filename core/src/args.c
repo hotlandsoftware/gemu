@@ -448,6 +448,43 @@ static void split_machine_spec(const char *spec, char *machine, size_t machine_s
     if (opts) *opts = comma ? comma + 1 : NULL;
 }
 
+/* -M MACHINE,...,bios=NAME,...: NAME goes to bios_set (romdb.c picks the
+ * ROM set by it); the other options stay the machine's, NULL if none are
+ * left.  False for an empty bios=. */
+static const char *bios_set;
+const char *gemu_args_bios(void) { return bios_set; }
+
+static bool take_bios_opt(const char *prog, const char *opts, const char **rest_out) {
+    static char rest[512], name[64];
+    *rest_out = opts;
+    if (!opts || !strstr(opts, "bios="))
+        return true;
+    size_t n = 0;
+    rest[0] = 0;
+    for (const char *p = opts; *p;) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len >= 5 && strncmp(p, "bios=", 5) == 0) {
+            size_t l = len - 5;
+            if (l == 0) {
+                fprintf(stderr, "%s: -M ...,bios= needs a name (bios=help lists them)\n", prog);
+                return false;
+            }
+            if (l > sizeof name - 1) l = sizeof name - 1;
+            memcpy(name, p + 5, l);
+            name[l] = 0;
+            bios_set = name;
+        } else if (len && n + len + 2 < sizeof rest) {
+            if (n) rest[n++] = ',';
+            memcpy(rest + n, p, len);
+            rest[n += len] = 0;
+        }
+        p += len + (end != NULL);
+    }
+    *rest_out = n ? rest : NULL;
+    return true;
+}
+
 static void print_monitor_help(void) {
     printf("Monitor backends:\n"
            "  stdio                                      console monitor on stdin/stdout (default)\n"
@@ -638,7 +675,8 @@ bool gemu_args_parse(int argc, char **argv,
             if (!dev_validate(def->prog, "-M", def->machines, def->n_machines, machine_name))
                 return false;
             out->machine = machine_name;
-            out->machine_opts = machine_opts;
+            if (!take_bios_opt(def->prog, machine_opts, &out->machine_opts))
+                return false;
             continue;
         }
 

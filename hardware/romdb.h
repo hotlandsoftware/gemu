@@ -13,6 +13,10 @@ typedef struct {
      * file is matched by those two. 0 = not given. */
     uint32_t    crc32;
     uint32_t    size;
+    /* One of the machine's alternative sets (bios="NAME" in the XML), NULL
+     * if the ROM is in every set; is_default marks the default set's ROMs. */
+    const char *bios;
+    bool        is_default;
 } RomDbEntry;
 
 /* Returns the first entry matching sha256_hex, or NULL if unknown. */
@@ -22,7 +26,11 @@ const RomDbEntry *romdb_lookup(const char *sha256_hex);
 void romdb_print_needed(const char *machine_alias);
 
 /* Scan dir for files whose SHA256 matches machine_alias in the database.
- * Calls fn(path, region, addr, ud) for each match; fn returns false to stop early.
+ * Calls fn(path, region, addr, ud) for each match, in the XML's order; fn
+ * returns false to stop early.  When the machine has alternative sets
+ * (bios="NAME") and the folder holds more than one, only one set's files are
+ * passed: -M MACHINE,bios=NAME's (gemu_args_bios()), else the default set's,
+ * else the one listed last in the XML; the choice is printed.
  * Returns number of successful fn calls, or -1 on directory/zip open error.
  * dir may also be a .zip file (see romdb_is_zip) when built with libzip -
  * its contents are extracted to a temp directory first, transparently. */

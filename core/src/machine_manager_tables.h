@@ -204,6 +204,8 @@ typedef struct {
     uint32_t addr;
     const char *region, *machine, *label;
     uint32_t crc32, size;
+    const char *bios;                            /* alternative set, or NULL */
+    bool is_default;
 } KnownRom;
 static const KnownRom roms[] = {
 #include "generated/romdb.inc"

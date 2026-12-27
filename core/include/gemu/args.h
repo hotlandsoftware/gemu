@@ -104,6 +104,11 @@ bool gemu_args_parse(int argc, char **argv,
                      const GemuArgsDef *def, GemuArgs *out,
                      int *rem_argc, char **rem_argv);
 
+/* -M MACHINE,bios=NAME: which of the machine's alternative ROM sets to use
+ * (the bios="NAME" ones in its XML; see hardware/romdb.h).  The parser takes
+ * it out of machine_opts, so it works on every machine; NULL if not given. */
+const char *gemu_args_bios(void);
+
 /* The platform's own window: the native Win32 one on Windows (SDL's only
  * with -display sdl), macOS's on macOS, SDL's elsewhere.  It's the default
  * display - but GTK is, in a GTK build, where the family takes it - and
