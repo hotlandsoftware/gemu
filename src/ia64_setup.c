@@ -486,14 +486,10 @@ int ia64_setup(int argc, char *argv[]) {
      * -vga std QEMU's standard VGA and SeaVGABIOS; "std" is the generic
      * machine's plain VGA. */
     cfg.vga = args.vga ? args.vga : (is_i2000 ? "rage128" : "std");
-    if (is_i2000 && strcmp(cfg.vga, "rage128") != 0 && strcmp(cfg.vga, "std") != 0 &&
+    if (strcmp(cfg.vga, "rage128") != 0 && strcmp(cfg.vga, "std") != 0 &&
         strcmp(cfg.vga, "none") != 0) {
         fprintf(stderr, "gemu: %s has a Rage 128 display (-vga rage128), the standard "
                 "VGA (-vga std) or none (-vga none)\n", alias);
-        return 1;
-    }
-    if (!is_i2000 && strcmp(cfg.vga, "std") != 0) {
-        fprintf(stderr, "gemu: %s has the standard VGA only (-vga std)\n", alias);
         return 1;
     }
     cfg.no_shutdown = args.no_shutdown;
@@ -609,6 +605,9 @@ int ia64_setup(int argc, char *argv[]) {
             .builtin_firmware = !rom_arg,
             .nic = cfg.nic,
             .sound = cfg.sound,
+            .video = strcmp(cfg.vga, "rage128") == 0 ? GENERIC_VIDEO_RAGE128
+                   : strcmp(cfg.vga, "none") == 0    ? GENERIC_VIDEO_NONE
+                                                     : GENERIC_VIDEO_STD,
         };
         /* -hda/-cdrom and -drive without if= are IDE, as on a PC (the
          * CMD646); if=scsi puts a drive on the LSI53C895A. */

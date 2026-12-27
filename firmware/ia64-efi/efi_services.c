@@ -1479,6 +1479,7 @@ bool efi_run_init(GemuEfi *e) {
     efi_install(e, r->conin_handle, efi_guid_text_in, r->conin);
     efi_install(e, r->conout_handle, efi_guid_text_out, r->conout);
     if (!gop_install(e)) return false;
+    if (!efi_pci_init(e)) return false;
     if (fpswa) {
         /* FPSWA: { revision 1.0, reserved, the entry's descriptor }, in
          * runtime data with the descriptor after it (the OS keeps both),

@@ -350,7 +350,17 @@ enum {
     X(ImageUnload, bs_unsupported) \
     /* the screen: Graphics Output, UGA Draw */ \
     X(GopQueryMode, gop_query_mode) X(GopSetMode, gop_set_mode) X(GopBlt, gop_blt) \
-    X(UgaGetMode, uga_get_mode) X(UgaSetMode, uga_set_mode) X(UgaBlt, gop_blt)
+    X(UgaGetMode, uga_get_mode) X(UgaSetMode, uga_set_mode) X(UgaBlt, gop_blt) \
+    /* PCI I/O (efi_pci.c), in its table's order */ \
+    X(PciIoPollMem, pci_poll_mem) X(PciIoPollIo, pci_poll_io) \
+    X(PciIoMemRead, pci_mem_read) X(PciIoMemWrite, pci_mem_write) \
+    X(PciIoIoRead, pci_io_read) X(PciIoIoWrite, pci_io_write) \
+    X(PciIoPciRead, pci_cfg_read) X(PciIoPciWrite, pci_cfg_write) \
+    X(PciIoCopyMem, pci_copy_mem) X(PciIoMap, pci_map) X(PciIoUnmap, bs_success) \
+    X(PciIoAllocateBuffer, pci_allocate_buffer) X(PciIoFreeBuffer, pci_free_buffer) \
+    X(PciIoFlush, bs_success) X(PciIoGetLocation, pci_get_location) \
+    X(PciIoAttributes, pci_attributes) X(PciIoGetBarAttributes, pci_get_bar_attributes) \
+    X(PciIoSetBarAttributes, bs_unsupported)
 
 typedef struct {
     uint64_t a[8];              /* in0-in7 */
@@ -460,6 +470,10 @@ int      efi_blk_from_path(GemuEfi *e, const uint8_t *dp, size_t len, size_t *re
 void     efi_fat_list(GemuEfi *e, int blk, const char *dir,
                       void (*fn)(GemuEfi *e, int blk, const char *path, bool is_dir,
                                  uint64_t size, void *ctx), void *ctx);
+
+/* efi_pci.c: a handle with the PCI I/O protocol and a device path for each
+ * function on bus 0 (none without the platform's bus callbacks). */
+bool     efi_pci_init(GemuEfi *e);
 
 /* efi_image.c */
 /* Load a PE image into guest memory: its handle, or 0 (status in *st). */

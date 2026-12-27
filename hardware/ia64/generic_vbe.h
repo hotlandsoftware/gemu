@@ -29,7 +29,14 @@
  *
  * The DISPI registers are at ports 1CEh (index) and 1CFh/1D0h (data, the
  * firmware uses 1D0h) and at 500h in the card's register BAR; QEMU's
- * firmware draws its own console through them. */
+ * firmware draws its own console through them.
+ *
+ * The VGA behind it is reached through GenericVgaOps, so the same BIOS
+ * serves the standard VGA (vga_ibm.h, generic_vbe_ibm_ops) and the Rage 128
+ * (vga.h).  On the Rage 128 the DISPI registers are a front for its CRTC,
+ * as qemu-system-ia64's ATI card keeps the Bochs ones: mode_changed
+ * programs the card from them; and the ROM carries the ATI BIOS tables
+ * (PLL, memory, CRT) the card's drivers read, as that emulator's does. */
 
 #include "vga_ibm.h"
 
@@ -57,8 +64,34 @@ enum {
 
 #define GENERIC_VBE_BUF_WORDS 512u
 
+/* The VGA the BIOS drives.  Memory offsets are from A0000h (0-1FFFFh);
+ * the DAC's entries are 6 bits a component.  dac_get, dac_set and
+ * attr_get don't touch the ports' index state. */
+typedef struct {
+    void    *opaque;
+    uint8_t (*io_read)(void *opaque, uint16_t port);
+    void    (*io_write)(void *opaque, uint16_t port, uint8_t val);
+    uint8_t (*mem_read)(void *opaque, uint32_t off);
+    void    (*mem_write)(void *opaque, uint32_t off, uint8_t val);
+    bool    (*text_mode)(void *opaque);
+    void    (*dac_get)(void *opaque, unsigned i, uint8_t rgb[3]);
+    void    (*dac_set)(void *opaque, unsigned i, const uint8_t rgb[3]);
+    uint8_t (*attr_get)(void *opaque, unsigned i);
+    /* The DISPI mode changed (enable, size, depth, pitch or start): a card
+     * whose own CRTC shows it follows.  NULL: DISPI is the scan-out. */
+    void    (*mode_changed)(void *opaque);
+} GenericVgaOps;
+
+/* The card the ROM describes: 0 vendor for the standard VGA (1234:1111);
+ * 1002h, an ATI card, adds the ATI BIOS tables for a Rage 128. */
+typedef struct {
+    uint16_t vendor, device, subsys_vendor, subsys_id;
+    const char *product;
+} GenericVbeCard;
+
 typedef struct GenericVbe {
-    VgaIbm  *vga;                     /* HOST POINTER, borrowed */
+    GenericVgaOps ops;                /* HOST POINTERS */
+    GenericVbeCard card;
     uint8_t *vram;                    /* HOST POINTER: GENERIC_VBE_VRAM_SIZE */
     uint32_t lfb_base;                /* the frame buffer's bus address */
     uint16_t index;
@@ -74,12 +107,16 @@ typedef struct GenericVbe {
     uint8_t  cursor_row, cursor_col, cursor_start, cursor_end;
 } GenericVbe;
 
-/* Power-on; `vga` and `vram` are borrowed (vram is the FB BAR's memory). */
-void generic_vbe_init(GenericVbe *v, VgaIbm *vga, uint8_t *vram, uint32_t lfb_base);
+/* Power-on; `ops` is copied, `vram` borrowed (the FB BAR's memory,
+ * GENERIC_VBE_VRAM_SIZE bytes); `card` NULL: the standard VGA. */
+void generic_vbe_init(GenericVbe *v, const GenericVgaOps *ops, uint8_t *vram,
+                      uint32_t lfb_base, const GenericVbeCard *card);
+/* The ops for the standard VGA's core. */
+void generic_vbe_ibm_ops(GenericVgaOps *ops, VgaIbm *vga);
 /* Reset: DISPI off, no call in progress, legacy mode 3.  VRAM is kept. */
 void generic_vbe_reset(GenericVbe *v);
-/* The video BIOS ROM at C0000 (ram holds at least 1 MiB). */
-void generic_vbe_install_rom(uint8_t *ram);
+/* The video BIOS ROM at C0000 (ram holds at least 1 MiB), for v's card. */
+void generic_vbe_install_rom(const GenericVbe *v, uint8_t *ram);
 /* The INT 10h vector, pointing into it. */
 void generic_vbe_install_vector(uint8_t *ram);
 

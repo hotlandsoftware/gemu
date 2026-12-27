@@ -56,6 +56,15 @@
 #define GENERIC_QEMU_VGA_FB_SIZE 0x01000000u
 #define GENERIC_QEMU_VGA_MMIO_BASE 0x00000000C8000000ull
 #define GENERIC_QEMU_VGA_MMIO_SIZE 0x10000u
+/* The display card's slot and INTA# (GSI 16 + 5 % 4, by the _PRT). */
+#define GENERIC_VIDEO_PCI_DEV 5u
+#define GENERIC_VIDEO_GSI     17u
+/* -vga rage128: ATI's card where qemu-system-ia64's ia64-vpc puts its ATI -
+ * slot 5, the frame buffer (a 64 MiB window on 16 MiB of VRAM) at
+ * GENERIC_QEMU_VGA_FB_BASE, the registers at GENERIC_QEMU_VGA_MMIO_BASE -
+ * and its block I/O here. */
+#define GENERIC_RAGE128_IO_BASE 0xC600u
+#define GENERIC_RAGE128_DEVICE_ID 0x5046u  /* Rage 128 PF, as QEMU ia64-vpc */
 #define GENERIC_QEMU_PCI_ECAM_BASE 0x0000007FF0000000ull
 #define GENERIC_QEMU_PCI_ECAM_SIZE 0x10000000ull
 #define GENERIC_QEMU_NVRAM_BASE 0x00000000FFF00000ull
@@ -114,6 +123,13 @@
  * matching reference/qemu-system-ia64's IA64_PCI_IO_SIZE convention. */
 #define GENERIC_LEGACY_IO_SPARSE_SIZE 0x4000000ull   /* all 64K ports */
 
+/* -vga: the display card in PCI slot 5. */
+typedef enum {
+    GENERIC_VIDEO_STD,          /* the standard VGA (1234:1111), the default */
+    GENERIC_VIDEO_RAGE128,      /* ATI Rage 128 */
+    GENERIC_VIDEO_NONE,         /* none: no VGA, no INT 10h ROM, no EFI screen */
+} GenericVideo;
+
 typedef struct {
     uint64_t        ram_size;
     GemuDisplayType display_type;
@@ -157,6 +173,7 @@ typedef struct {
     const char     *boot;
     /* No -bios: run GEMU EFI (firmware/ia64-efi), not a loaded image. */
     bool            builtin_firmware;
+    GenericVideo    video;         /* -vga std (default), rage128 or none */
 } GenericConfig;
 
 typedef struct Ia64GenericState Ia64GenericState;

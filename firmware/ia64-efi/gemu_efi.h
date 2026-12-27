@@ -182,6 +182,14 @@ typedef struct {
      * finish), called with br.ret; 0: no FPSWA protocol. */
     uint64_t  fpswa_break;
     GemuEfiHardware hw;
+    /* The devices, for the PCI I/O protocol (one on each function of bus
+     * 0, configured through hw.pci_ecam): physical addresses past RAM -
+     * configuration space and the memory BARs - and the I/O ports.  Sizes
+     * 1, 2, 4 or 8 (8 for memory only).  NULL: no PCI I/O protocol. */
+    uint64_t  (*bus_read)(void *ud, uint64_t addr, unsigned size);
+    void      (*bus_write)(void *ud, uint64_t addr, uint64_t val, unsigned size);
+    uint64_t  (*io_read)(void *ud, uint16_t port, unsigned size);
+    void      (*io_write)(void *ud, uint16_t port, uint64_t val, unsigned size);
 } GemuEfiPlatform;
 
 /* QEMU's -boot, parsed by the machine. */

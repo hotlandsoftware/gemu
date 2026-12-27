@@ -11,6 +11,9 @@
 #include "gemu/dev/scheduler.h"
 #include "gemu/dev/state.h"
 #include "vga_ibm.h"
+#include "rage128.h"
+#include "rage128_state.h"
+#include "vga.h"
 #include "storage/lsi53c895a.h"
 #include "network/e100.h"
 #include "network/e100_state.h"
@@ -132,6 +135,13 @@ struct Ia64GenericState {
      * space, the channels at its BARs and its interrupt status. */
     Cmd649   ide_ctl;
     uint8_t  qemu_vga_cfg[256];
+    /* -vga (generic.h): the card in slot 5.  The Rage 128 has its own VGA
+     * core (rvga) and shares vbe_vram, which its BAR0 shows; the standard
+     * VGA's core and the INT 10h/DISPI side (vbe) are there either way -
+     * on the Rage 128 the DISPI registers drive its CRTC. */
+    GenericVideo video;
+    Vga          rvga;
+    Rage128      rage128;
     /* LSI53C895A on PCI 0:4.0 (the slot QEMU's ia64-vpc and its firmware
      * use), with -drive if=scsi disks and CD-ROMs on IDs 0-6. */
     bool        lsi_enabled;
@@ -496,8 +506,8 @@ static uint8_t *qemu_pci_cfg_space(Ia64GenericState *s, unsigned bus,
         return NULL;
     if (dev == 0 && s->ide_present)
         return s->ide_ctl.cfg;
-    if (dev == 5)
-        return s->qemu_vga_cfg;
+    if (dev == GENERIC_VIDEO_PCI_DEV)
+        return s->video == GENERIC_VIDEO_STD ? s->qemu_vga_cfg : NULL;
     return NULL;
 }
 
@@ -522,6 +532,8 @@ static uint64_t qemu_pci_cfg_read(Ia64GenericState *s, uint64_t addr,
             fprintf(stderr, "IDE: cmd646 cfg read reg=%#x size=%u -> %#x\n", reg, size, v);
         return v;
     }
+    if (s->video == GENERIC_VIDEO_RAGE128 && bus == 0 && dev == GENERIC_VIDEO_PCI_DEV && fun == 0)
+        return reg + size <= 256 ? rage128_cfg_read(&s->rage128, reg, size) : size_mask(size);
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
     if (getenv("IDE_DEBUG")) {
         static unsigned n;
@@ -581,6 +593,10 @@ static void qemu_pci_cfg_write(Ia64GenericState *s, uint64_t addr,
             fprintf(stderr, "IDE: cmd646 cfg write reg=%#x size=%u val=%#x\n", reg, size,
                     (unsigned)val);
         if (reg + size <= 256) cmd649_cfg_write(&s->ide_ctl, reg, size, (uint32_t)val);
+        return;
+    }
+    if (s->video == GENERIC_VIDEO_RAGE128 && bus == 0 && dev == GENERIC_VIDEO_PCI_DEV && fun == 0) {
+        if (reg + size <= 256) rage128_cfg_write(&s->rage128, reg, size, (uint32_t)val);
         return;
     }
     uint8_t *cfg = qemu_pci_cfg_space(s, bus, dev, fun);
@@ -911,12 +927,17 @@ static uint64_t legacy_io_read(Ia64GenericState *s, unsigned port, unsigned size
         if (pci_audio_io_access(&s->audio, false, (uint16_t)port, size, &v))
             return v;
     }
-    if (s->qemu_firmware) {
+    if (s->qemu_firmware && s->video != GENERIC_VIDEO_NONE) {
         uint64_t v;
         if (generic_vbe_io(&s->vbe, false, (uint16_t)port, size, &v))
             return v;
     }
-    if (port >= 0x3B0 && port + size <= 0x3E0) {
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        uint64_t v;
+        if (rage128_io_access(&s->rage128, false, (uint16_t)port, size, &v))
+            return v;
+    }
+    if (s->video == GENERIC_VIDEO_STD && port >= 0x3B0 && port + size <= 0x3E0) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
             v |= (uint64_t)vga_ibm_io_read(&s->vga, (uint16_t)(port + i)) << (i * 8);
@@ -976,9 +997,13 @@ static void legacy_io_write(Ia64GenericState *s, unsigned port, uint64_t val, un
         return;
     if (pci_audio_io_access(&s->audio, true, (uint16_t)port, size, &val))
         return;
-    if (s->qemu_firmware && generic_vbe_io(&s->vbe, true, (uint16_t)port, size, &val))
+    if (s->qemu_firmware && s->video != GENERIC_VIDEO_NONE &&
+        generic_vbe_io(&s->vbe, true, (uint16_t)port, size, &val))
         return;
-    if (port >= 0x3B0 && port + size <= 0x3E0) {
+    if (s->video == GENERIC_VIDEO_RAGE128 &&
+        rage128_io_access(&s->rage128, true, (uint16_t)port, size, &val))
+        return;
+    if (s->video == GENERIC_VIDEO_STD && port >= 0x3B0 && port + size <= 0x3E0) {
         for (unsigned i = 0; i < size; i++)
             vga_ibm_io_write(&s->vga, (uint16_t)(port + i),
                              (uint8_t)(val >> (i * 8)));
@@ -1357,7 +1382,7 @@ static void generic_boot_poll(Ia64GenericState *s) {
         s->in_firmware = false;
         /* Windows' x86 BIOS emulator takes its copy of the interrupt table
          * later; the firmware clears the start of memory as it begins. */
-        if (s->qemu_firmware)
+        if (s->qemu_firmware && s->video != GENERIC_VIDEO_NONE)
             generic_vbe_install_vector(s->ram);
         if (s->boot_once[0]) s->boot_once_used = true;
         generic_boot_apply(s);
@@ -1513,6 +1538,148 @@ static void generic_audio_assign(Ia64GenericState *s) {
     pci_audio_cfg_write(&s->audio, 0x04, 1, 0x07);
 }
 
+
+/* ── -vga rage128 ───────────────────────────────────────────────────────────
+ * The Rage 128 (vga/multi/rage128.c, the i2000's card) in slot 5, its BARs
+ * where ia64-vpc puts its ATI (generic.h), its VRAM vbe_vram.  No ATI video
+ * BIOS runs: GEMU EFI and the INT 10h stub (generic_vbe.c) set its modes
+ * through the DISPI registers, which program its CRTC here, as
+ * qemu-system-ia64's ATI keeps Bochs' registers; the stub's ROM carries the
+ * ATI tables its drivers read. */
+static void generic_rage_irq(void *opaque, bool level) {
+    if (level)
+        generic_raise_irq(opaque, GENERIC_VIDEO_GSI);
+}
+
+static void generic_rage_assign(Ia64GenericState *s) {
+    rage128_cfg_write(&s->rage128, 0x10, 4, (uint32_t)GENERIC_QEMU_VGA_FB_BASE);
+    rage128_cfg_write(&s->rage128, 0x14, 4, GENERIC_RAGE128_IO_BASE);
+    rage128_cfg_write(&s->rage128, 0x18, 4, (uint32_t)GENERIC_QEMU_VGA_MMIO_BASE);
+    rage128_cfg_write(&s->rage128, 0x3C, 1, GENERIC_VIDEO_GSI);
+    rage128_cfg_write(&s->rage128, 0x04, 2, 0x0007);  /* I/O, memory, bus master */
+}
+
+/* A card register, through its register BAR as the machine placed it. */
+static uint32_t rage_reg(Ia64GenericState *s, uint32_t off) {
+    uint64_t v = 0;
+    rage128_mem_access(&s->rage128, false, GENERIC_QEMU_VGA_MMIO_BASE + off, 4, &v);
+    return (uint32_t)v;
+}
+static void rage_reg_set(Ia64GenericState *s, uint32_t off, uint32_t v) {
+    uint64_t x = v;
+    rage128_mem_access(&s->rage128, true, GENERIC_QEMU_VGA_MMIO_BASE + off, 4, &x);
+}
+
+enum {
+    R128_CRTC_GEN_CNTL = 0x050, R128_CRTC_EXT_CNTL = 0x054, R128_PALETTE_INDEX = 0x0B0,
+    R128_PALETTE_DATA = 0x0B4, R128_CRTC_H_TOTAL_DISP = 0x200, R128_CRTC_V_TOTAL_DISP = 0x208,
+    R128_CRTC_OFFSET = 0x224, R128_CRTC_PITCH = 0x22C,
+};
+
+/* The DISPI mode onto the CRTC: on, the extended display at that size,
+ * depth, pitch and start; off, the VGA core's picture again. */
+static void generic_rage_mode(void *opaque) {
+    Ia64GenericState *s = opaque;
+    const uint16_t *d = s->vbe.dispi;
+    static const uint8_t pix[33] = { [8] = 2, [15] = 3, [16] = 4, [24] = 5, [32] = 6 };
+    unsigned bpp = d[GENERIC_DISPI_BPP], pw = bpp <= 32 ? pix[bpp] : 0;
+    uint32_t gen = rage_reg(s, R128_CRTC_GEN_CNTL);
+    if (!(d[GENERIC_DISPI_ENABLE] & GENERIC_DISPI_ENABLED) || !pw ||
+        !d[GENERIC_DISPI_XRES] || !d[GENERIC_DISPI_YRES]) {
+        rage_reg_set(s, R128_CRTC_GEN_CNTL, gen & ~(UINT32_C(1) << 24));
+        return;
+    }
+    unsigned w = d[GENERIC_DISPI_XRES], h = d[GENERIC_DISPI_YRES];
+    unsigned bypp = bpp == 15 ? 2 : bpp / 8, vw = d[GENERIC_DISPI_VIRT_WIDTH];
+    uint32_t htot = w / 8 + 40, vtot = h + 45;           /* blanking: not shown */
+    rage_reg_set(s, R128_CRTC_H_TOTAL_DISP, (uint32_t)(w / 8 - 1) << 16 | htot);
+    rage_reg_set(s, R128_CRTC_V_TOTAL_DISP, (uint32_t)(h - 1) << 16 | vtot);
+    rage_reg_set(s, R128_CRTC_PITCH, (vw + 7) / 8);
+    rage_reg_set(s, R128_CRTC_OFFSET, (uint32_t)d[GENERIC_DISPI_Y_OFFSET] * vw * bypp +
+                                      (uint32_t)d[GENERIC_DISPI_X_OFFSET] * bypp);
+    rage_reg_set(s, R128_CRTC_EXT_CNTL, rage_reg(s, R128_CRTC_EXT_CNTL) & ~(UINT32_C(1) << 10));
+    gen = (gen & ~UINT32_C(0x700)) | (uint32_t)pw << 8 | UINT32_C(3) << 24;
+    rage_reg_set(s, R128_CRTC_GEN_CNTL, gen);
+}
+
+/* The stub's view of the card's VGA (generic_vbe.h's GenericVgaOps). */
+static uint8_t rage_io_read(void *o, uint16_t port) {
+    uint64_t v = 0xFF;
+    rage128_io_access(&((Ia64GenericState *)o)->rage128, false, port, 1, &v);
+    return (uint8_t)v;
+}
+static void rage_io_write(void *o, uint16_t port, uint8_t val) {
+    uint64_t v = val;
+    rage128_io_access(&((Ia64GenericState *)o)->rage128, true, port, 1, &v);
+}
+static uint8_t rage_mem_read(void *o, uint32_t off) {
+    uint64_t v = 0xFF;
+    rage128_mem_access(&((Ia64GenericState *)o)->rage128, false, 0xA0000 + off, 1, &v);
+    return (uint8_t)v;
+}
+static void rage_mem_write(void *o, uint32_t off, uint8_t val) {
+    uint64_t v = val;
+    rage128_mem_access(&((Ia64GenericState *)o)->rage128, true, 0xA0000 + off, 1, &v);
+}
+static bool rage_text_mode(void *o) { return vga_text_mode(&((Ia64GenericState *)o)->rvga); }
+static void rage_dac_get(void *o, unsigned i, uint8_t rgb[3]) {
+    memcpy(rgb, &((Ia64GenericState *)o)->rvga.dac[(i & 0xFF) * 3], 3);
+}
+/* The VGA DAC and the extended modes' palette are one on the card. */
+static void rage_dac_set(void *o, unsigned i, const uint8_t rgb[3]) {
+    Ia64GenericState *s = o;
+    i &= 0xFF;
+    memcpy(&s->rvga.dac[i * 3], rgb, 3);
+    rage_reg_set(s, R128_PALETTE_INDEX, i);
+    rage_reg_set(s, R128_PALETTE_DATA, (uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2]);
+}
+static uint8_t rage_attr_get(void *o, unsigned i) {
+    return ((Ia64GenericState *)o)->rvga.attr[i & 0x1F];
+}
+
+static void generic_rage_setup(Ia64GenericState *s) {
+    vga_init(&s->rvga, s->vbe_vram, GENERIC_VBE_VRAM_SIZE);
+    Rage128Wiring w = { .clock = generic_dev_clock, .clock_hz = GENERIC_ITC_HZ,
+                        .irq = generic_rage_irq, .opaque = s };
+    rage128_init(&s->rage128, &s->rvga, &w);
+    /* The Rage 128 PF (AGP 4x) that QEMU's ia64-vpc machine has, not the
+     * i2000's PCI Rage 128 GL: software for that machine checks the ID. */
+    s->rage128.device_id = GENERIC_RAGE128_DEVICE_ID;
+    rage128_reset(&s->rage128);
+    generic_rage_assign(s);
+    GenericVgaOps ops = {
+        .opaque = s, .io_read = rage_io_read, .io_write = rage_io_write,
+        .mem_read = rage_mem_read, .mem_write = rage_mem_write, .text_mode = rage_text_mode,
+        .dac_get = rage_dac_get, .dac_set = rage_dac_set, .attr_get = rage_attr_get,
+        .mode_changed = generic_rage_mode,
+    };
+    GenericVbeCard card = {
+        .vendor = RAGE128_VENDOR_ID, .device = s->rage128.device_id,
+        .subsys_vendor = (uint16_t)rage128_cfg_read(&s->rage128, 0x2C, 2),
+        .subsys_id = (uint16_t)rage128_cfg_read(&s->rage128, 0x2E, 2),
+        .product = "Rage 128 PF",
+    };
+    generic_vbe_init(&s->vbe, &ops, s->vbe_vram, (uint32_t)GENERIC_QEMU_VGA_FB_BASE, &card);
+}
+
+/* Its bus master (the CCE's command fetch) reads and writes RAM only. */
+static bool generic_rage_dma_read(void *opaque, uint64_t addr, void *buf, unsigned len) {
+    Ia64GenericState *s = opaque;
+    if (addr >= s->ram_size || len > s->ram_size - addr) return false;
+    return generic_dev_dma_read(s, addr, buf, len);
+}
+static bool generic_rage_dma_write(void *opaque, uint64_t addr, const void *buf, unsigned len) {
+    Ia64GenericState *s = opaque;
+    if (addr >= s->ram_size || len > s->ram_size - addr) return false;
+    return generic_dev_dma_write(s, addr, buf, len);
+}
+
+/* The video BIOS ROM at C0000 for the card (none for -vga none). */
+static void generic_video_rom(Ia64GenericState *s) {
+    if (s->video != GENERIC_VIDEO_NONE)
+        generic_vbe_install_rom(&s->vbe, s->ram);
+}
+
 static void generic_devices_setup(Ia64GenericState *s, const GenericConfig *cfg) {
     if (cfg->nic) {
         s->nic_enabled = true;
@@ -1544,6 +1711,13 @@ static void generic_devices_setup(Ia64GenericState *s, const GenericConfig *cfg)
  * acknowledge) is raised again; PCI drivers expect shared lines and ignore
  * an interrupt that isn't theirs. */
 static void generic_devices_poll(Ia64GenericState *s) {
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        const Rage128Dma dma = { generic_rage_dma_read, generic_rage_dma_write, s };
+        rage128_cce_tick(&s->rage128, &dma);
+        rage128_tick(&s->rage128);
+        if (s->rage128.irq_out)
+            generic_raise_irq(s, GENERIC_VIDEO_GSI);
+    }
     if (s->nic_enabled) {
         e100_poll(&s->nic);
         if (e100_irq(&s->nic))
@@ -1577,11 +1751,23 @@ static inline bool generic_in_vga_hole(uint64_t addr, unsigned size) {
     return addr < 0xC0000 && addr + size > 0xA0000;
 }
 
+/* The display card's frame buffer is at GENERIC_QEMU_VGA_FB_BASE, its 16
+ * MiB plain memory (vbe_vram): the standard VGA's always is; the Rage 128's
+ * while its BAR0 stays where the machine put it, with memory decode on. */
+static bool generic_fb_at_home(const Ia64GenericState *s) {
+    if (s->video == GENERIC_VIDEO_STD) return true;
+    uint64_t fb, fbs, rb, rs;
+    return s->video == GENERIC_VIDEO_RAGE128 &&
+           rage128_mem_ranges(&s->rage128, &fb, &fbs, &rb, &rs) &&
+           fb == GENERIC_QEMU_VGA_FB_BASE;
+}
+
 /* The JIT's direct-RAM pages: all of RAM below the MMIO windows except the
  * VGA hole, unless memory watches want every access through bus_write(). */
 static uint8_t *generic_direct_page(void *ud, uint64_t pa_page, uint16_t *slow_off) {
     Ia64GenericState *s = ud;
-    if (!s->direct_ram_off && s->qemu_firmware && pa_page >= GENERIC_QEMU_VGA_FB_BASE &&
+    if (!s->direct_ram_off && s->qemu_firmware && generic_fb_at_home(s) &&
+        pa_page >= GENERIC_QEMU_VGA_FB_BASE &&
         pa_page + 0x1000 <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE) {
         *slow_off = 0xFFFF;             /* the frame buffer: plain memory */
         return s->vbe_vram + (pa_page - GENERIC_QEMU_VGA_FB_BASE);
@@ -1760,10 +1946,16 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
             return generic_rtc_seconds(s);
         return 0;
     }
-    if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
+    if (s->video == GENERIC_VIDEO_RAGE128 && addr >= 0x100000 &&
+        rage128_mem_claims(&s->rage128, addr)) {
+        uint64_t v;
+        if (rage128_mem_access(&s->rage128, false, addr, size, &v))
+            return v;
+    }
+    if (s->video == GENERIC_VIDEO_STD && s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
         addr + size <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE)
         return ram_load(s->vbe_vram + (addr - GENERIC_QEMU_VGA_FB_BASE), size);
-    if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
+    if (s->video == GENERIC_VIDEO_STD && s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE)
         return generic_vga_mmio_read(s, (uint32_t)(addr - GENERIC_QEMU_VGA_MMIO_BASE), size);
     if (s->lsi_enabled) {
@@ -1803,21 +1995,36 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
         }
         return 0;
     }
-    uint8_t *bank = generic_vbe_bank(s, addr, size);
+    uint8_t *bank = s->video != GENERIC_VIDEO_NONE ? generic_vbe_bank(s, addr, size) : NULL;
     if (bank)
         return ram_load(bank, size);
-    if (vga_mem_window(s, addr, size, &voff)) {
+    if (s->video == GENERIC_VIDEO_RAGE128 && generic_in_vga_hole(addr, size)) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < size; i++) {
+            uint64_t b = 0xFF;
+            rage128_mem_access(&s->rage128, false, addr + i, 1, &b);
+            v |= (b & 0xFF) << (i * 8);
+        }
+        return v;
+    }
+    if (s->video == GENERIC_VIDEO_STD && vga_mem_window(s, addr, size, &voff)) {
         uint64_t v = 0;
         for (unsigned i = 0; i < size; i++)
             v |= (uint64_t)vga_ibm_mem_read(&s->vga, voff + i) << (i * 8);
         return v;
     }
-    if (addr >= GENERIC_VGA_IO_BASE &&
+    if (s->video != GENERIC_VIDEO_NONE && addr >= GENERIC_VGA_IO_BASE &&
         addr + size <= GENERIC_VGA_IO_BASE + GENERIC_VGA_IO_SIZE) {
         uint64_t v = 0;
-        for (unsigned i = 0; i < size; i++)
-            v |= (uint64_t)vga_ibm_io_read(&s->vga,
-                    (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i)) << (i * 8);
+        for (unsigned i = 0; i < size; i++) {
+            uint16_t port = (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i);
+            uint64_t b = 0xFF;
+            if (s->video == GENERIC_VIDEO_RAGE128)
+                rage128_io_access(&s->rage128, false, port, 1, &b);
+            else
+                b = vga_ibm_io_read(&s->vga, port);
+            v |= (b & 0xFF) << (i * 8);
+        }
         return v;
     }
     if (addr + size <= s->ram_size) {
@@ -1842,8 +2049,16 @@ static uint64_t bus_read(void *ud, uint64_t addr, unsigned size) {
  * wire up for future text output paths. */
 static void generic_boot_text(Ia64GenericState *s, uint8_t c);
 
+static bool generic_text_mode(Ia64GenericState *s) {
+    switch (s->video) {
+    case GENERIC_VIDEO_STD:     return vga_ibm_is_text_mode(&s->vga);
+    case GENERIC_VIDEO_RAGE128: return vga_text_mode(&s->rvga);
+    default:                    return false;
+    }
+}
+
 static void vga_mirror_to_stdout(Ia64GenericState *s, uint32_t voff, uint8_t val) {
-    if (!vga_ibm_is_text_mode(&s->vga) || (voff & 1) != 0)
+    if (!generic_text_mode(s) || (voff & 1) != 0)
         return;   /* only even offsets are the character plane (odd = attribute) */
     if (s->in_firmware && val >= 0x20 && val < 0x7F)
         generic_boot_text(s, val);
@@ -1895,12 +2110,16 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         /* Platform RTC is read-only, as on the reference ia64-vpc. */
         return;
     }
-    if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
+    if (s->video == GENERIC_VIDEO_RAGE128 && addr >= 0x100000 &&
+        rage128_mem_claims(&s->rage128, addr) &&
+        rage128_mem_access(&s->rage128, true, addr, size, &val))
+        return;
+    if (s->video == GENERIC_VIDEO_STD && s->qemu_firmware && addr >= GENERIC_QEMU_VGA_FB_BASE &&
         addr + size <= GENERIC_QEMU_VGA_FB_BASE + GENERIC_QEMU_VGA_FB_SIZE) {
         ram_store(s->vbe_vram + (addr - GENERIC_QEMU_VGA_FB_BASE), val, size);
         return;
     }
-    if (s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
+    if (s->video == GENERIC_VIDEO_STD && s->qemu_firmware && addr >= GENERIC_QEMU_VGA_MMIO_BASE &&
         addr + size <= GENERIC_QEMU_VGA_MMIO_BASE + GENERIC_QEMU_VGA_MMIO_SIZE) {
         generic_vga_mmio_write(s, (uint32_t)(addr - GENERIC_QEMU_VGA_MMIO_BASE), val, size);
         return;
@@ -1949,7 +2168,17 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         ram_store(bank, val, size);
         return;
     }
-    if (vga_mem_window(s, addr, size, &voff)) {
+    if (s->video == GENERIC_VIDEO_RAGE128 && generic_in_vga_hole(addr, size)) {
+        for (unsigned i = 0; i < size; i++) {
+            uint64_t b = (uint8_t)(val >> (i * 8));
+            rage128_mem_access(&s->rage128, true, addr + i, 1, &b);
+            if (addr + i >= 0xB8000)
+                vga_mirror_to_stdout(s, (uint32_t)(addr + i - 0xB8000), (uint8_t)b);
+        }
+        fflush(stdout);
+        return;
+    }
+    if (s->video == GENERIC_VIDEO_STD && vga_mem_window(s, addr, size, &voff)) {
         for (unsigned i = 0; i < size; i++) {
             uint8_t b = (uint8_t)(val >> (i * 8));
             vga_ibm_mem_write(&s->vga, voff + i, b);
@@ -1958,12 +2187,16 @@ static void bus_write(void *ud, uint64_t addr, uint64_t val, unsigned size) {
         fflush(stdout);
         return;
     }
-    if (addr >= GENERIC_VGA_IO_BASE &&
+    if (s->video != GENERIC_VIDEO_NONE && addr >= GENERIC_VGA_IO_BASE &&
         addr + size <= GENERIC_VGA_IO_BASE + GENERIC_VGA_IO_SIZE) {
-        for (unsigned i = 0; i < size; i++)
-            vga_ibm_io_write(&s->vga,
-                    (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i),
-                    (uint8_t)(val >> (i * 8)));
+        for (unsigned i = 0; i < size; i++) {
+            uint16_t port = (uint16_t)(0x3B0 + (addr - GENERIC_VGA_IO_BASE) + i);
+            uint64_t b = (uint8_t)(val >> (i * 8));
+            if (s->video == GENERIC_VIDEO_RAGE128)
+                rage128_io_access(&s->rage128, true, port, 1, &b);
+            else
+                vga_ibm_io_write(&s->vga, port, (uint8_t)b);
+        }
         return;
     }
     if (addr + size <= s->ram_size) {
@@ -2207,9 +2440,20 @@ static bool generic_efi_device_read(void *ud, unsigned i, uint64_t lba, uint32_t
     return gemu_drive_read(d, lba * bs, buf, (size_t)(count * bs));
 }
 
+/* The card's VGA, through the INT 10h side's ops (either core). */
+static void gv_out(Ia64GenericState *s, uint16_t port, uint8_t v) {
+    s->vbe.ops.io_write(s->vbe.ops.opaque, port, v);
+}
+static uint8_t gv_in(Ia64GenericState *s, uint16_t port) {
+    return s->vbe.ops.io_read(s->vbe.ops.opaque, port);
+}
+static void gv_mem(Ia64GenericState *s, uint32_t off, uint8_t v) {   /* off from A0000h */
+    s->vbe.ops.mem_write(s->vbe.ops.opaque, off, v);
+}
+
 static void vga_ix(Ia64GenericState *s, uint16_t port, uint8_t i, uint8_t v) {
-    vga_ibm_io_write(&s->vga, port, i);
-    vga_ibm_io_write(&s->vga, (uint16_t)(port + 1), v);
+    gv_out(s, port, i);
+    gv_out(s, (uint16_t)(port + 1), v);
 }
 
 /* 80x25 colour text (mode 3, 8x16 cells), as a PC's VGA BIOS leaves it -
@@ -2244,9 +2488,9 @@ static void generic_vga_text_mode(Ia64GenericState *s, unsigned cols, unsigned r
     for (uint8_t i = 0; i < 9; i++) if (i != 2) vga_ix(s, 0x3CE, i, font_gfx[i]);
     for (unsigned ch = 0; ch < 256; ch++)
         for (unsigned row = 0; row < 32; row++)
-            vga_ibm_mem_write(&s->vga, ch * 32 + row, row < 16 ? vgafont16[ch * 16 + row] : 0);
+            gv_mem(s, ch * 32 + row, row < 16 ? vgafont16[ch * 16 + row] : 0);
 
-    vga_ibm_io_write(&s->vga, 0x3C2, 0x67);
+    gv_out(s, 0x3C2, 0x67);
     for (uint8_t i = 0; i < sizeof seq; i++) vga_ix(s, 0x3C4, i, seq[i]);
     vga_ix(s, 0x3D4, 0x11, crtc[0x11] & 0x7F);
     for (uint8_t i = 0; i < sizeof crtc; i++) vga_ix(s, 0x3D4, i, crtc[i]);
@@ -2260,20 +2504,20 @@ static void generic_vga_text_mode(Ia64GenericState *s, unsigned cols, unsigned r
     }
     for (uint8_t i = 0; i < sizeof gfx; i++) vga_ix(s, 0x3CE, i, gfx[i]);
     for (uint8_t i = 0; i < sizeof attr; i++) {
-        vga_ibm_io_read(&s->vga, 0x3DA);
-        vga_ibm_io_write(&s->vga, 0x3C0, i);
-        vga_ibm_io_write(&s->vga, 0x3C0, attr[i]);
+        (void)gv_in(s, 0x3DA);
+        gv_out(s, 0x3C0, i);
+        gv_out(s, 0x3C0, attr[i]);
     }
-    vga_ibm_io_write(&s->vga, 0x3C6, 0xFF);
+    gv_out(s, 0x3C6, 0xFF);
     for (uint8_t i = 0; i < 16; i++) {
-        vga_ibm_io_write(&s->vga, 0x3C8, i);
-        for (unsigned k = 0; k < 3; k++) vga_ibm_io_write(&s->vga, 0x3C9, dac[i][k]);
+        gv_out(s, 0x3C8, i);
+        for (unsigned k = 0; k < 3; k++) gv_out(s, 0x3C9, dac[i][k]);
     }
-    vga_ibm_io_read(&s->vga, 0x3DA);
-    vga_ibm_io_write(&s->vga, 0x3C0, 0x20);                 /* the palette on: display */
+    (void)gv_in(s, 0x3DA);
+    gv_out(s, 0x3C0, 0x20);                                 /* the palette on: display */
     for (uint32_t cell = 0; cell < cols * rows; cell++) {   /* B8000: blank, light grey */
-        vga_ibm_mem_write(&s->vga, cell * 2, ' ');
-        vga_ibm_mem_write(&s->vga, cell * 2 + 1, 0x07);
+        gv_mem(s, 0x18000 + cell * 2, ' ');
+        gv_mem(s, 0x18000 + cell * 2 + 1, 0x07);
     }
 }
 
@@ -2282,6 +2526,7 @@ static void generic_vga_text_mode(Ia64GenericState *s, unsigned cols, unsigned r
  * find it; the OS's boot video reprograms it as it likes. */
 static void generic_efi_exit_boot(void *ud, unsigned cols, unsigned rows) {
     Ia64GenericState *s = ud;
+    if (s->video == GENERIC_VIDEO_NONE) return;
     generic_vbe_dispi_write(&s->vbe, GENERIC_DISPI_ENABLE, 0);
     generic_vga_text_mode(s, cols, rows);
 }
@@ -2334,13 +2579,24 @@ static void generic_efi_nvram_load(Ia64GenericState *s) {
     }
 }
 
+/* GEMU EFI's PCI I/O protocol reaches the I/O BARs through these. */
+static uint64_t generic_efi_io_read(void *ud, uint16_t port, unsigned size) {
+    return legacy_io_read(ud, port, size);
+}
+
+static void generic_efi_io_write(void *ud, uint16_t port, uint64_t val, unsigned size) {
+    legacy_io_write(ud, port, val, size);
+}
+
 static bool generic_efi_create(Ia64GenericState *s) {
     GemuEfiPlatform p = {
         .ud = s, .machine = "generic-ia64",
         .processor = s->cpu->model->processor,
         .ram_size = s->ram_size,
-        .screen = generic_efi_screen, .clock_ns = generic_efi_clock,
-        .screen_base = GENERIC_QEMU_VGA_FB_BASE,    /* the standard VGA's FB BAR */
+        .screen = s->video == GENERIC_VIDEO_NONE ? NULL : generic_efi_screen,
+        .clock_ns = generic_efi_clock,
+        /* the card's FB BAR (the standard VGA's or the Rage 128's) */
+        .screen_base = s->video == GENERIC_VIDEO_NONE ? 0 : GENERIC_QEMU_VGA_FB_BASE,
         .unix_time = generic_efi_time,
         .device_count = generic_efi_device_count, .device_info = generic_efi_device_info,
         .device_read = generic_efi_device_read,
@@ -2354,6 +2610,8 @@ static bool generic_efi_create(Ia64GenericState *s) {
         .pal_break = UINT64_C(0x100000),        /* Merced's own PAL (pal_dispatch) */
         .sal_break = UINT64_C(0x100005),        /* generic_firmware_call */
         .fpswa_break = UINT64_C(0x100001),      /* the core's FPSWA (ia64.c) */
+        .bus_read = bus_read, .bus_write = bus_write,
+        .io_read = generic_efi_io_read, .io_write = generic_efi_io_write,
         /* The ia64-vpc layout, as qemu-system-ia64's firmware describes it
          * to Windows: low memory kept (the x86 emulator's vectors, the VBE
          * stub at C0000), the device windows, the 8042, COM1's MMIO alias. */
@@ -2402,7 +2660,7 @@ static bool generic_efi_create(Ia64GenericState *s) {
     generic_vpc_setup(s);
     s->rom_loaded = true;
     snprintf(s->rom_file, sizeof s->rom_file, "(built-in GEMU EFI)");
-    generic_vbe_install_rom(s->ram);
+    generic_video_rom(s);
     return true;
 }
 
@@ -2456,7 +2714,7 @@ bool ia64_generic_load_firmware(Ia64GenericState *s, const char *path) {
         snprintf(s->rom_file, sizeof(s->rom_file), "%s", path);
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
-        generic_vbe_install_rom(s->ram);
+        generic_video_rom(s);
         gemu_monitor_register_rom(s->monitor, (uint32_t)QEMU_IA64_FW_BASE,
                                   (uint32_t)len, path);
         return true;
@@ -2488,6 +2746,33 @@ static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
     ia64_dump_state(s->cpu, buf, buf_len);
 }
 
+/* The Rage 128's picture: its own CRTC's scan-out when that is on, else its
+ * VGA core's mode. */
+static const uint32_t *generic_rage_render(Ia64GenericState *s) {
+    uint32_t w = 0, h = 0, y0, y1;
+    rage128_tick(&s->rage128);
+    if (rage128_scanout(&s->rage128, s->vbe_out, GENERIC_VBE_MAX_W, GENERIC_VBE_MAX_H,
+                        &w, &h, true, &y0, &y1) && w && h) {
+        for (uint32_t y = 1; y < h; y++)        /* rows were GENERIC_VBE_MAX_W apart */
+            memmove(&s->vbe_out[y * w], &s->vbe_out[y * GENERIC_VBE_MAX_W], w * sizeof *s->vbe_out);
+        s->pic_w = (int)w;
+        s->pic_h = (int)h;
+        return s->vbe_out;
+    }
+    if (vga_blit_ex(&s->rvga, s->vga_out, GENERIC_VGA_MAX_W, GENERIC_VGA_MAX_H, 640, 480, 1,
+                    &w, &h, true, &y0, &y1) && w && h) {
+        if (w > GENERIC_VGA_MAX_W) w = GENERIC_VGA_MAX_W;
+        if (h > GENERIC_VGA_MAX_H) h = GENERIC_VGA_MAX_H;
+        for (uint32_t y = 1; y < h; y++)
+            memmove(&s->vga_out[y * w], &s->vga_out[y * GENERIC_VGA_MAX_W], w * sizeof *s->vga_out);
+        s->pic_w = (int)w;
+        s->pic_h = (int)h;
+        return s->vga_out;
+    }
+    memset(s->fb, 0, sizeof s->fb);
+    return s->fb;
+}
+
 /* The picture to show: our firmware draws through the legacy VGA; the
  * QEMU firmware draws in a DISPI mode (its GOP), and so does Windows in a
  * VESA mode; otherwise the legacy VGA's mode - Windows' HAL and Setup set
@@ -2495,6 +2780,12 @@ static void generic_cpu_state(void *ud, char *buf, size_t buf_len) {
 static const uint32_t *generic_render_frame(Ia64GenericState *s) {
     s->pic_w = FB_W;
     s->pic_h = FB_H;
+    if (s->video == GENERIC_VIDEO_NONE) {                 /* no signal */
+        memset(s->fb, 0, sizeof s->fb);
+        return s->fb;
+    }
+    if (s->video == GENERIC_VIDEO_RAGE128)
+        return generic_rage_render(s);
     if (!s->qemu_firmware) {
         vga_ibm_render(&s->vga, s->fb, FB_W, FB_H, vgafont16);
         return s->fb;
@@ -2773,6 +3064,23 @@ static GemuMonCmd generic_cmd_faultstats(GemuMonitor *mon, const char *args,
 static GemuMonCmd generic_cmd_vgareg(GemuMonitor *mon, const char *args, void *ud) {
     Ia64GenericState *s = ud;
     (void)args;
+    if (s->video == GENERIC_VIDEO_NONE) {
+        gemu_monitor_printf(mon, "vga: none (-vga none)\n");
+        return GEMU_MON_NONE;
+    }
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        const Vga *g = &s->rvga;
+        gemu_monitor_printf(mon, "vga: Rage 128's core, misc_output=%02x text_mode=%d\n",
+                            g->misc, vga_text_mode(g));
+        gemu_monitor_printf(mon, "seq[0-7]:");
+        for (int i = 0; i < 8; i++) gemu_monitor_printf(mon, " %02x", g->seq[i]);
+        gemu_monitor_printf(mon, "\ngc[0-15]:");
+        for (int i = 0; i < 16; i++) gemu_monitor_printf(mon, " %02x", g->gc[i]);
+        gemu_monitor_printf(mon, "\ncrtc[0-31]:");
+        for (int i = 0; i < 32; i++) gemu_monitor_printf(mon, " %02x", g->crtc[i]);
+        gemu_monitor_printf(mon, "\n");
+        return GEMU_MON_NONE;
+    }
     gemu_monitor_printf(mon, "vga: misc_output=%02x text_mode=%d mode_set=%d\n",
                         s->vga.misc_output, vga_ibm_is_text_mode(&s->vga),
                         vga_ibm_mode_set(&s->vga));
@@ -2912,6 +3220,7 @@ GENERIC_DEVICE_TYPE(generic_ram_type, "generic-ram", "main memory");
 GENERIC_DEVICE_TYPE(generic_cpu_type, "generic-merced", "Itanium (Merced) processor");
 GENERIC_DEVICE_TYPE(generic_vga_type, "generic-vga", "IBM-compatible VGA");
 GENERIC_DEVICE_TYPE(generic_vbe_type, "generic-vbe", "standard VGA's VESA modes");
+GENERIC_DEVICE_TYPE(generic_rage_type, "generic-rage128", "ATI Rage 128 (VGA)");
 GENERIC_DEVICE_TYPE(generic_efi_type, "gemu-efi", "built-in GEMU EFI firmware");
 GENERIC_DEVICE_TYPE(generic_ide_type, "generic-ide", "IDE channel and ATAPI CD-ROM");
 GENERIC_DEVICE_TYPE(generic_com1_type, "generic-com1", "COM1 16450");
@@ -2981,6 +3290,11 @@ static bool generic_state_register(Ia64GenericState *s) {
           vga_ibm_state_add(c->vga, "", &s->vga);
     GemuDevice *vbe;
     ok &= (vbe = generic_part(s, &generic_vbe_type, "vbe")) && generic_vbe_state_add(vbe, &s->vbe);
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        GemuDevice *r;
+        ok &= (r = generic_part(s, &generic_rage_type, "rage128")) &&
+              vga_state_add(r, "vga.", &s->rvga) && rage128_state_add(r, "", &s->rage128);
+    }
     ok &= (c->com1 = generic_part(s, &generic_com1_type, "com1")) &&
           ins8250_state_add(c->com1, "", &s->uart);
     GemuDevice *d;
@@ -3317,7 +3631,14 @@ Ia64GenericState *ia64_generic_create(const GenericConfig *cfg) {
         ia64_generic_destroy(s);
         return NULL;
     }
-    generic_vbe_init(&s->vbe, &s->vga, s->vbe_vram, (uint32_t)GENERIC_QEMU_VGA_FB_BASE);
+    s->video = cfg->video;
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        generic_rage_setup(s);
+    } else {
+        GenericVgaOps ops;
+        generic_vbe_ibm_ops(&ops, &s->vga);
+        generic_vbe_init(&s->vbe, &ops, s->vbe_vram, (uint32_t)GENERIC_QEMU_VGA_FB_BASE, NULL);
+    }
     s->mouse_enabled = cfg->mouse_enabled;
     s->battery_opts = cfg->battery;
     generic_ps2_reset(s);
@@ -3475,16 +3796,20 @@ static void generic_machine_reset(Ia64GenericState *s) {
     s->gpe_sts = s->gpe_en = 0;
     if (s->efi) {
         ia64_reset(s->cpu);               /* idle until it starts a loader */
-        generic_vbe_install_rom(s->ram);
+        generic_video_rom(s);
     } else if (s->qemu_firmware) {
         generic_write_qemu_handoff(s);
         generic_qemu_firmware_reset(s);
-        generic_vbe_install_rom(s->ram);
+        generic_video_rom(s);
     } else {
         ia64_reset(s->cpu);
     }
     vga_ibm_reset(&s->vga);
     generic_vbe_reset(&s->vbe);
+    if (s->video == GENERIC_VIDEO_RAGE128) {
+        rage128_reset(&s->rage128);
+        generic_rage_assign(s);
+    }
     generic_ps2_reset(s);
     if (s->lsi_enabled) {
         lsi53c895a_reset(&s->lsi);

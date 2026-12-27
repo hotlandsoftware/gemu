@@ -7,14 +7,24 @@
 
 /* ── The ROM ─────────────────────────────────────────────────────────────── */
 
-/* Where things are in the 2 KiB ROM at C000:0000. */
+/* Where things are in the 2 KiB ROM at C000:0000: qemu-system-ia64's
+ * layout, which leaves 48h-FFh and 2E0h-3E8h to the ATI BIOS tables. */
 #define ROM_PCIR     0x020u
-#define ROM_OEM      0x040u
-#define ROM_VENDOR   0x060u
-#define ROM_PRODUCT  0x070u
-#define ROM_REV      0x090u
-#define ROM_MODES    0x0A0u
 #define ROM_HANDLER  0x100u
+#define ROM_OEM      0x180u
+#define ROM_VENDOR   0x190u
+#define ROM_PRODUCT  0x1A0u
+#define ROM_REV      0x1C0u
+#define ROM_MODES    0x1D0u
+/* The ATI tables (the Rage 128's): the BIOS signature, the header that the
+ * word at 48h points to, and what it points to in turn. */
+#define ATI_SIGNATURE 0x074u
+#define ATI_HEADER    0x080u
+#define ATI_INIT      0x0E0u
+#define ATI_MISC      0x0F0u
+#define ATI_CRT       0x2E0u
+#define ATI_PLL       0x300u
+#define ATI_MEM       0x383u
 #define ROM_SEG      (GENERIC_VBE_ROM_BASE >> 4)
 
 #define BRIDGE_PORT  0x1E0u
@@ -66,7 +76,54 @@ static const struct { uint16_t num, w, h; uint8_t bpp; } vbe_modes[] = {
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) { put16(p, (uint16_t)v); put16(p + 2, (uint16_t)(v >> 16)); }
 
-void generic_vbe_install_rom(uint8_t *ram) {
+static void ati_clock_range(uint8_t *pll, unsigned off, uint16_t ref, uint16_t div,
+                            uint32_t min, uint32_t max) {
+    put16(pll + off, ref); put16(pll + off + 2, div);
+    put32(pll + off + 4, min); put32(pll + off + 8, max);
+}
+
+/* The Rage 128 BIOS tables qemu-system-ia64's ROM has (its
+ * ia64_int10_install_ati_bios_info), for the card's 16 MiB. */
+static void ati_tables(const GenericVbeCard *c, uint8_t *r) {
+    static const uint8_t header[8] = { 0x02, 0xA0, 0x01, 0x01, 0x03, 0x01, 0x4A, 0x00 };
+    static const uint8_t crt[30] = {
+        0x12, 0x00, 0x80, 0x00, 0x00, 0x00, 0x63, 0x4f, 0x51, 0x8c,
+        0x0c, 0x02, 0xdf, 0x01, 0xe9, 0x01, 0x82, 0x00, 0xd6, 0x09,
+    };
+    uint8_t *h = r + ATI_HEADER, *pll = r + ATI_PLL;
+    memcpy(r + ATI_SIGNATURE, "761295520", 10);
+    put16(r + 0x48, ATI_HEADER);
+    memcpy(h, header, sizeof header);
+    put16(h + 0x0C, ATI_INIT);
+    put16(h + 0x14, ATI_MISC);
+    put16(h + 0x1C, c->subsys_vendor);
+    put16(h + 0x1E, c->subsys_id);
+    put16(h + 0x2E, ATI_CRT);
+    put16(h + 0x30, ATI_PLL);
+    memcpy(r + ATI_MISC, "R128AGP SGS1UN", 15);
+    memcpy(r + ATI_CRT, crt, sizeof crt);
+    const unsigned mb = GENERIC_VBE_VRAM_SIZE >> 20;
+    r[ATI_MEM - 3] = 3;                         /* the memory reset table's offset */
+    r[ATI_MEM - 2] = 0;
+    r[ATI_MEM - 1] = 0;
+    r[ATI_MEM] = (uint8_t)mb;
+    r[ATI_MEM + 1] = 0x25;
+    r[ATI_MEM + 2] = 0;
+    r[ATI_MEM + 3] = 1;
+    r[ATI_MEM + 4] = 0;
+    r[ATI_MEM + 5] = 0xFF;
+    pll[0] = 6; pll[1] = 0x32; pll[2] = 3; pll[3] = 2;
+    put16(pll + 0x04, 0x0600); put16(pll + 0x06, 0x05F8);
+    put16(pll + 0x08, 12000); put16(pll + 0x0A, 12000);
+    pll[0x0C] = 3; pll[0x0D] = 12;
+    ati_clock_range(pll, 0x0E, 2950, 65, 12500, 40000);
+    ati_clock_range(pll, 0x1A, 2950, 29, 12500, 26041);
+    ati_clock_range(pll, 0x26, 2950, 29, 12500, 26041);
+}
+
+void generic_vbe_install_rom(const GenericVbe *v, uint8_t *ram) {
+    const GenericVbeCard *c = &v->card;
+    bool ati = c->vendor == 0x1002;
     uint8_t *r = ram + GENERIC_VBE_ROM_BASE;
     memset(r, 0, GENERIC_VBE_ROM_SIZE);
     r[0] = 0x55; r[1] = 0xAA;
@@ -75,7 +132,8 @@ void generic_vbe_install_rom(uint8_t *ram) {
     put16(r + 0x18, ROM_PCIR);
     uint8_t *p = r + ROM_PCIR;                  /* PCI data structure */
     memcpy(p, "PCIR", 4);
-    put16(p + 4, 0x1234); put16(p + 6, 0x1111);
+    put16(p + 4, c->vendor ? c->vendor : 0x1234);
+    put16(p + 6, c->vendor ? c->device : 0x1111);
     put16(p + 10, 0x18);                        /* its length */
     p[15] = 0x03;                               /* class: VGA display */
     put16(p + 16, GENERIC_VBE_ROM_SIZE / 512);
@@ -83,12 +141,14 @@ void generic_vbe_install_rom(uint8_t *ram) {
     p[21] = 0x80;                               /* last image, x86 code */
     memcpy(r + ROM_OEM, "GEMU generic-ia64 VBE", 22);
     memcpy(r + ROM_VENDOR, "GEMU", 5);
-    memcpy(r + ROM_PRODUCT, "Standard VGA", 13);
+    snprintf((char *)r + ROM_PRODUCT, ROM_REV - ROM_PRODUCT, "%s",
+             c->product ? c->product : "Standard VGA");
     memcpy(r + ROM_REV, "1.0", 4);
     for (unsigned i = 0; i < N_VBE_MODES; i++)
         put16(r + ROM_MODES + i * 2, vbe_modes[i].num);
     put16(r + ROM_MODES + N_VBE_MODES * 2, 0xFFFF);
     memcpy(r + ROM_HANDLER, generic_vbe_stub, sizeof generic_vbe_stub);
+    if (ati) ati_tables(c, r);
     uint8_t sum = 0;
     for (unsigned i = 0; i < GENERIC_VBE_ROM_SIZE - 1; i++)
         sum += r[i];
@@ -173,8 +233,10 @@ void generic_vbe_dispi_write(GenericVbe *v, unsigned index, uint16_t val) {
         d[index] = val;
         break;
     default:
-        break;
+        return;
     }
+    if (index != GENERIC_DISPI_ID && index != GENERIC_DISPI_BANK && v->ops.mode_changed)
+        v->ops.mode_changed(v->ops.opaque);
 }
 
 bool generic_vbe_enabled(const GenericVbe *v) {
@@ -190,7 +252,16 @@ uint8_t *generic_vbe_window(GenericVbe *v, uint64_t addr) {
 
 /* ── The legacy BIOS ─────────────────────────────────────────────────────── */
 
-static void vga_out8(GenericVbe *v, uint16_t port, uint8_t val) { vga_ibm_io_write(v->vga, port, val); }
+static void vga_out8(GenericVbe *v, uint16_t port, uint8_t val) {
+    v->ops.io_write(v->ops.opaque, port, val);
+}
+
+static uint8_t vga_in8(GenericVbe *v, uint16_t port) {
+    return v->ops.io_read(v->ops.opaque, port);
+}
+
+/* Text mode's memory at B8000h. */
+#define TEXT_OFF 0x18000u
 
 /* The standard VGA BIOS's register sets for modes 03h and 12h. */
 static void vga_program(GenericVbe *v, uint8_t misc, const uint8_t seq[5], const uint8_t crtc[25],
@@ -205,29 +276,31 @@ static void vga_program(GenericVbe *v, uint8_t misc, const uint8_t seq[5], const
     for (unsigned i = 0; i < 25; i++) { vga_out8(v, 0x3D4, (uint8_t)i); vga_out8(v, 0x3D5, crtc[i]); }
     for (unsigned i = 0; i < 9; i++) { vga_out8(v, 0x3CE, (uint8_t)i); vga_out8(v, 0x3CF, gc[i]); }
     for (unsigned i = 0; i < 20; i++) {
-        (void)vga_ibm_io_read(v->vga, 0x3DA);
+        (void)vga_in8(v, 0x3DA);
         vga_out8(v, 0x3C0, (uint8_t)i); vga_out8(v, 0x3C0, attr[i]);
     }
     vga_out8(v, 0x3C6, 0xFF); vga_out8(v, 0x3C8, 0);
     for (unsigned i = 0; i < 16; i++)
         for (unsigned c = 0; c < 3; c++) vga_out8(v, 0x3C9, ega[i][c]);
-    (void)vga_ibm_io_read(v->vga, 0x3DA);
+    (void)vga_in8(v, 0x3DA);
     vga_out8(v, 0x3C0, 0x20);
 }
 
-static bool text_mode(const GenericVbe *v) { return !v->vbe_mode && vga_ibm_is_text_mode(v->vga); }
+static bool text_mode(const GenericVbe *v) {
+    return !v->vbe_mode && v->ops.text_mode(v->ops.opaque);
+}
 
 static void text_put(GenericVbe *v, unsigned row, unsigned col, uint8_t ch, int attr) {
     if (row >= 25 || col >= 80) return;
     uint32_t off = (row * 80 + col) * 2;
-    vga_ibm_mem_write(v->vga, off, ch);
-    if (attr >= 0) vga_ibm_mem_write(v->vga, off + 1, (uint8_t)attr);
+    v->ops.mem_write(v->ops.opaque, TEXT_OFF + off, ch);
+    if (attr >= 0) v->ops.mem_write(v->ops.opaque, TEXT_OFF + off + 1, (uint8_t)attr);
 }
 
 static void text_get(GenericVbe *v, unsigned row, unsigned col, uint8_t *ch, uint8_t *attr) {
     uint32_t off = (row * 80 + col) * 2;
-    *ch = vga_ibm_mem_read(v->vga, off);
-    *attr = vga_ibm_mem_read(v->vga, off + 1);
+    *ch = v->ops.mem_read(v->ops.opaque, TEXT_OFF + off);
+    *attr = v->ops.mem_read(v->ops.opaque, TEXT_OFF + off + 1);
 }
 
 /* Scroll the window (r0,c0)-(r1,c1) up (n > 0) or down (n < 0); 0 clears. */
@@ -297,7 +370,7 @@ static void set_legacy_mode(GenericVbe *v, uint8_t al) {
     if (mode == 0x11 || mode == 0x12) {
         vga_program(v, 0xE3, seq12, crtc12, gc12, attr12);
         if (!keep)                       /* all four planes: map mask 0Fh */
-            for (uint32_t i = 0; i < 0x10000; i++) vga_ibm_mem_write(v->vga, i, 0);
+            for (uint32_t i = 0; i < 0x10000; i++) v->ops.mem_write(v->ops.opaque, i, 0);
         mode = 0x12;
     } else {                             /* 03h, and text for anything else */
         vga_program(v, 0x67, seq3, crtc3, gc3, attr3);
@@ -450,16 +523,18 @@ static void vbe_call(GenericVbe *v) {
         if ((bl & 0x7F) == 0) {
             const uint8_t *in = (const uint8_t *)v->in;
             for (unsigned i = 0; i < n && i * 2 + 1 < v->in_n; i++) {
-                v->vga->dac[first + i][0] = in[i * 4 + 2] & 0x3F;
-                v->vga->dac[first + i][1] = in[i * 4 + 1] & 0x3F;
-                v->vga->dac[first + i][2] = in[i * 4 + 0] & 0x3F;
+                const uint8_t rgb[3] = { in[i * 4 + 2] & 0x3F, in[i * 4 + 1] & 0x3F,
+                                         in[i * 4 + 0] & 0x3F };
+                v->ops.dac_set(v->ops.opaque, first + i, rgb);
             }
         } else if (bl == 1) {
             uint8_t *b = out_bytes(v, n * 4);
             for (unsigned i = 0; i < n; i++) {
-                b[i * 4 + 2] = v->vga->dac[first + i][0];
-                b[i * 4 + 1] = v->vga->dac[first + i][1];
-                b[i * 4 + 0] = v->vga->dac[first + i][2];
+                uint8_t rgb[3];
+                v->ops.dac_get(v->ops.opaque, first + i, rgb);
+                b[i * 4 + 2] = rgb[0];
+                b[i * 4 + 1] = rgb[1];
+                b[i * 4 + 0] = rgb[2];
             }
         } else { v->res[0] = VBE_FAILED; break; }
         v->res[0] = VBE_OK;
@@ -538,31 +613,36 @@ static void bios_call(GenericVbe *v) {
         const uint8_t *in = (const uint8_t *)v->in;
         switch (al) {
         case 0x00:
-            (void)vga_ibm_io_read(v->vga, 0x3DA);
+            (void)vga_in8(v, 0x3DA);
             vga_out8(v, 0x3C0, bl & 0x1F); vga_out8(v, 0x3C0, bh);
             vga_out8(v, 0x3C0, 0x20);
             break;
         case 0x02:
             for (unsigned i = 0; i < 17 && i < v->in_n * 2u; i++) {
-                (void)vga_ibm_io_read(v->vga, 0x3DA);
+                (void)vga_in8(v, 0x3DA);
                 vga_out8(v, 0x3C0, (uint8_t)(i == 16 ? 0x11 : i)); vga_out8(v, 0x3C0, in[i]);
             }
             vga_out8(v, 0x3C0, 0x20);
             break;
         case 0x07:
-            v->res[1] = (uint16_t)(v->vga->attr[bl & 0x1F] << 8 | bl);
+            v->res[1] = (uint16_t)(v->ops.attr_get(v->ops.opaque, bl & 0x1F) << 8 | bl);
             break;
-        case 0x10:
-            v->vga->dac[bx & 0xFF][0] = (uint8_t)(dx >> 8) & 0x3F;
-            v->vga->dac[bx & 0xFF][1] = (uint8_t)(cx >> 8) & 0x3F;
-            v->vga->dac[bx & 0xFF][2] = (uint8_t)cx & 0x3F;
+        case 0x10: {
+            const uint8_t rgb[3] = { (uint8_t)(dx >> 8) & 0x3F, (uint8_t)(cx >> 8) & 0x3F,
+                                     (uint8_t)cx & 0x3F };
+            v->ops.dac_set(v->ops.opaque, bx & 0xFF, rgb);
             break;
+        }
         case 0x12:
-            for (unsigned i = 0; i < cx && bx + i < 256 && i * 3 + 2 < v->in_n * 2u; i++)
-                for (unsigned c = 0; c < 3; c++) v->vga->dac[bx + i][c] = in[i * 3 + c] & 0x3F;
+            for (unsigned i = 0; i < cx && bx + i < 256 && i * 3 + 2 < v->in_n * 2u; i++) {
+                const uint8_t rgb[3] = { in[i * 3] & 0x3F, in[i * 3 + 1] & 0x3F,
+                                         in[i * 3 + 2] & 0x3F };
+                v->ops.dac_set(v->ops.opaque, bx + i, rgb);
+            }
             break;
         case 0x15: {
-            const uint8_t *e = v->vga->dac[bx & 0xFF];
+            uint8_t e[3];
+            v->ops.dac_get(v->ops.opaque, bx & 0xFF, e);
             v->res[3] = (uint16_t)(e[0] << 8 | (dx & 0xFF));
             v->res[2] = (uint16_t)(e[1] << 8 | e[2]);
             break;
@@ -572,7 +652,7 @@ static void bios_call(GenericVbe *v) {
             if (bx + n > 256) n = 256 - bx;
             uint8_t *b = out_bytes(v, n * 3);
             for (unsigned i = 0; i < n; i++)
-                memcpy(b + i * 3, v->vga->dac[bx + i], 3);
+                v->ops.dac_get(v->ops.opaque, bx + i, b + i * 3);
             break;
         }
         default: break;
@@ -669,6 +749,14 @@ bool generic_vbe_scanout(const GenericVbe *v, uint32_t *out, unsigned *w, unsign
         return false;
     unsigned bypp = dispi_bytes_pp(bpp);
     uint64_t pitch = dispi_pitch(v);
+    uint32_t pal[256];
+    if (bpp == 8)
+        for (unsigned i = 0; i < 256; i++) {
+            uint8_t e[3];
+            v->ops.dac_get(v->ops.opaque, i, e);
+            pal[i] = 0xFF000000u | (uint32_t)(e[0] << 2 | e[0] >> 4) << 16 |
+                     (uint32_t)(e[1] << 2 | e[1] >> 4) << 8 | (uint32_t)(e[2] << 2 | e[2] >> 4);
+        }
     uint64_t base = (uint64_t)d[GENERIC_DISPI_Y_OFFSET] * pitch + (uint64_t)d[GENERIC_DISPI_X_OFFSET] * bypp;
     for (unsigned y = 0; y < yres; y++) {
         uint32_t *o = out + (size_t)y * xres;
@@ -680,11 +768,7 @@ bool generic_vbe_scanout(const GenericVbe *v, uint32_t *out, unsigned *w, unsign
         const uint8_t *p = v->vram + row;
         switch (bpp) {
         case 8:
-            for (unsigned x = 0; x < xres; x++) {
-                const uint8_t *e = v->vga->dac[p[x]];
-                o[x] = 0xFF000000u | (uint32_t)(e[0] << 2 | e[0] >> 4) << 16 |
-                       (uint32_t)(e[1] << 2 | e[1] >> 4) << 8 | (uint32_t)(e[2] << 2 | e[2] >> 4);
-            }
+            for (unsigned x = 0; x < xres; x++) o[x] = pal[p[x]];
             break;
         case 15: case 16:
             for (unsigned x = 0; x < xres; x++) {
@@ -710,11 +794,58 @@ bool generic_vbe_scanout(const GenericVbe *v, uint32_t *out, unsigned *w, unsign
     return true;
 }
 
+/* ── The standard VGA's core ─────────────────────────────────────────────── */
+
+static uint8_t ibm_io_read(void *o, uint16_t port) { return vga_ibm_io_read(o, port); }
+static void ibm_io_write(void *o, uint16_t port, uint8_t val) { vga_ibm_io_write(o, port, val); }
+
+/* Offsets from A0000h to the core's: from its current aperture. */
+static bool ibm_off(VgaIbm *vga, uint32_t off, uint32_t *at) {
+    uint32_t base, size;
+    vga_ibm_aperture(vga, &base, &size);
+    uint32_t a = 0xA0000 + off;
+    if (a < base || a - base >= size) return false;
+    *at = a - base;
+    return true;
+}
+
+static uint8_t ibm_mem_read(void *o, uint32_t off) {
+    uint32_t at;
+    return ibm_off(o, off, &at) ? vga_ibm_mem_read(o, at) : 0xFF;
+}
+
+static void ibm_mem_write(void *o, uint32_t off, uint8_t val) {
+    uint32_t at;
+    if (ibm_off(o, off, &at)) vga_ibm_mem_write(o, at, val);
+}
+
+static bool ibm_text_mode(void *o) { return vga_ibm_is_text_mode(o); }
+
+static void ibm_dac_get(void *o, unsigned i, uint8_t rgb[3]) {
+    memcpy(rgb, ((VgaIbm *)o)->dac[i & 0xFF], 3);
+}
+
+static void ibm_dac_set(void *o, unsigned i, const uint8_t rgb[3]) {
+    memcpy(((VgaIbm *)o)->dac[i & 0xFF], rgb, 3);
+}
+
+static uint8_t ibm_attr_get(void *o, unsigned i) { return ((VgaIbm *)o)->attr[i & 0x1F]; }
+
+void generic_vbe_ibm_ops(GenericVgaOps *ops, VgaIbm *vga) {
+    *ops = (GenericVgaOps){
+        .opaque = vga, .io_read = ibm_io_read, .io_write = ibm_io_write,
+        .mem_read = ibm_mem_read, .mem_write = ibm_mem_write, .text_mode = ibm_text_mode,
+        .dac_get = ibm_dac_get, .dac_set = ibm_dac_set, .attr_get = ibm_attr_get,
+    };
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
-void generic_vbe_init(GenericVbe *v, VgaIbm *vga, uint8_t *vram, uint32_t lfb_base) {
+void generic_vbe_init(GenericVbe *v, const GenericVgaOps *ops, uint8_t *vram,
+                      uint32_t lfb_base, const GenericVbeCard *card) {
     memset(v, 0, sizeof *v);
-    v->vga = vga;
+    v->ops = *ops;
+    if (card) v->card = *card;
     v->vram = vram;
     v->lfb_base = lfb_base;
     generic_vbe_reset(v);

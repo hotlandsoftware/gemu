@@ -10,6 +10,7 @@
     <part name="ram" type="generic-ram"/>
     <part name="vga" type="generic-vga"/>
     <part name="vbe" type="generic-vbe"/>
+    <part name="rage128" type="generic-rage128" optional="yes"/>
     <part name="efi" type="gemu-efi" optional="yes"/>
     <part name="com1" type="generic-com1"/>
     <part name="ide" type="generic-ide" optional="yes"/>

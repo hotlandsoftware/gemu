@@ -66,7 +66,7 @@ static uint16_t dispi_r(unsigned i) { out16(0x1CE, (uint16_t)i); return in16(0x1
 static void dispi_w(unsigned i, uint16_t v) { out16(0x1CE, (uint16_t)i); out16(0x1D0, v); }
 
 static void test_rom(void) {
-    generic_vbe_install_rom(ram);
+    generic_vbe_install_rom(&vbe, ram);
     const uint8_t *r = ram + 0xC0000;
     CHECK(r[0] == 0x55 && r[1] == 0xAA && r[2] == GENERIC_VBE_ROM_SIZE / 512);
     uint8_t sum = 0;
@@ -79,6 +79,28 @@ static void test_rom(void) {
     CHECK(get32(ram + 0x40) == 0);
     generic_vbe_install_vector(ram);
     CHECK(get32(ram + 0x40) == 0xC0000100u);
+}
+
+/* A card other than the standard VGA names itself in the ROM; an ATI card
+ * also gets the Rage 128 BIOS tables its drivers read. */
+static void test_rom_ati(void) {
+    static uint8_t ati_ram[0x100000];
+    static GenericVbe ati;
+    const GenericVbeCard card = { 0x1002, 0x5046, 0x1002, 0x0008, "Rage 128 PF" };
+    GenericVgaOps ops;
+    generic_vbe_ibm_ops(&ops, &vga);
+    generic_vbe_init(&ati, &ops, vram, LFB, &card);
+    generic_vbe_install_rom(&ati, ati_ram);
+    const uint8_t *r = ati_ram + 0xC0000;
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < GENERIC_VBE_ROM_SIZE; i++) sum += r[i];
+    CHECK(sum == 0);
+    const uint8_t *pcir = r + get16(r + 0x18);
+    CHECK(memcmp(pcir, "PCIR", 4) == 0 && get16(pcir + 4) == 0x1002 && get16(pcir + 6) == 0x5046);
+    CHECK(memcmp(r + 0x74, "761295520", 10) == 0 && get16(r + 0x48) == 0x80);
+    CHECK(strcmp((const char *)r + 0x1A0, "Rage 128 PF") == 0);
+    /* The standard card's ROM has neither. */
+    CHECK(memcmp(ram + 0xC0074, "761295520", 9) != 0);
 }
 
 static void test_info(void) {
@@ -239,8 +261,11 @@ static void test_dispi(void) {
 
 int main(void) {
     vga_ibm_reset(&vga);
-    generic_vbe_init(&vbe, &vga, vram, LFB);
+    GenericVgaOps ops;
+    generic_vbe_ibm_ops(&ops, &vga);
+    generic_vbe_init(&vbe, &ops, vram, LFB, NULL);
     test_rom();
+    test_rom_ati();
     test_info();
     test_mode_info();
     test_set_mode();
