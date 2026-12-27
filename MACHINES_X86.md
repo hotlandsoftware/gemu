@@ -12,6 +12,7 @@
 | Name | Full name | Status | Notes |
 |------|-----------|--------|-------|
 | `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`) or EGA (`-vga ega`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
+| `generic-8088` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8088 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; CGA, MDA, Hercules or EGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
 
 ## IBM 5150 hardware
 
@@ -195,6 +196,59 @@ ten times as long as the frame takes on the wire, and the 8K buffer holds
 four. A burst of more than that loses frames, as it did on a real XT; TCP
 recovers, slowly with some stacks (mTCP behind user-mode networking stalls
 on its retransmit timer after a loss, so big downloads crawl).
+
+## Generic PC
+
+`-M generic-8088` is an IBM-compatible PC of about 1982 that isn't any one
+model: the 5150's board (8088, PIT, PIC, DMA, PPI, keyboard, speaker,
+diskette adapter and slots) running GEMU's own BIOS, "GEMU Generic 8088
+BIOS" (firmware/x86-bios), so it needs no ROM at all.  640K by default
+(`-m` 32K-640K), the XT's model byte (FEh).
+
+```
+./bin/gemu -M generic-8088 -fda dos.img
+./bin/gemu -M generic-8088 -vga ega -hda dos.vhd -boot c
+```
+
+The BIOS's services run in GEMU (in the ROM, each is a 3-byte trap the
+8088 doesn't otherwise use), with the IBM entry points and tables where
+software looks for them (F000:E05B, the diskette and video parameters, the
+8x8 font at F000:FA6E, INT 1Fh and INT 43h fonts).  It keeps its state in
+the BIOS data area, as IBM's does:
+
+| Service | Status |
+|---------|--------|
+| POST | the chips, vectors and data area; option ROMs at C0000h-EFFFFh (55 AAh, length, checksum: an `isarom` card's); the banner and memory; Ctrl+Alt+Del's warm boot |
+| INT 08h/1Ah | the tick count and midnight flag, INT 1Ch; no real-time clock (functions 2-7 return CF) |
+| INT 09h/16h | the 83-key keyboard's characters, shift and lock states, Alt+keypad codes, Pause, Ctrl+Break, Shift+PrtSc; functions 00h-02h and 05h |
+| INT 10h | modes 0-7 on the CGA, MDA and Hercules (its text mode; its graphics are the program's), 0-7 and 0Dh-10h on the EGA from the IBM EGA's register values; cursor, pages, scrolling, characters and pixels in every mode, teletype, palettes; the EGA's functions 10h (palette), 11h (fonts, 43 lines with the 8x8 font), 12h BL=10h (its configuration) and 13h |
+| INT 13h | the images themselves, no controller: diskettes (geometry from the image's size, 160K-2.88M; read, write, verify, format, parameters, drive type - no change line, as an XT) and hard disks 80h-83h (geometry from the partition table, else 16 heads x 63 sectors as SeaBIOS translates; the extensions' LBA calls 41h-48h) |
+| INT 11h/12h/14h/15h | equipment, memory, the serial ports (8250s on `-device msmouse`'s adapter), no AT services (86h) |
+| INT 17h/05h | no printer: nothing printed |
+| INT 18h | no ROM BASIC: "No bootable device." |
+
+`-boot` takes QEMU's options: `[order=]DRIVES` (`a`, `b` the diskettes, `c`
+the first hard disk; default `ac`), `once=DRIVES` (the first boot only),
+`menu=on|off`, `strict=on|off` (off: the other drives after the listed
+ones), `reboot-timeout=MS` (after "No bootable device.", reboot; -1, the
+default, waits for Ctrl+Alt+Del) and `splash-time=MS`.  Without `-boot`,
+POST says "Press ESC for boot menu." and waits 2.5 seconds, like SeaBIOS
+with its menu on (`splash-time=` sets the wait); ESC lists the drives to
+boot from.  A `-boot` without `menu=on` boots straight away, as QEMU's does.
+The monitor's `boot_set DRIVES` (QEMU's) sets the order from the next reset
+on (`system_reset`, Ctrl+Alt+Del), over a `once=` not yet used; QEMU has no
+QMP command for it, so QMP clients send it with `human-monitor-command`.  An empty
+diskette drive is passed over.  A diskette's boot sector needs no
+signature (DOS 1.x's have none); a hard disk's must have 55 AAh.
+
+The display goes by the mode, as DOS's `MODE MONO` / `MODE CO80` expect:
+mode 7 (and the EGA's 0Fh) on the monochrome card, the others on the colour
+one; POST starts on the `-vga` card.  The EGA has no BIOS of its own here,
+so no EGA ROM is needed.
+
+Not here: ROM BASIC, a real-time clock, the printer, a CD-ROM (`-cdrom` is
+refused), the IBM Fixed Disk Adapter (the BIOS serves the hard disks
+itself).  Later: an Intel Inboard 386.
 
 ## Option ROMs
 

@@ -87,6 +87,8 @@ static const MonCmdDef mon_cmds[] = {
       "show PCI audio, DMA and host output state", NULL, 0 },
     { "autoreload",  NULL,           "[on | off]",
       "reload the cartridge (and symbols) whenever the file changes", NULL, 0 },
+    { "boot_set",    NULL,           "<bootdevicelist>",
+      "set the boot order from the next reset (as -boot order=)", NULL, 0 },
     { "break",       "b",            "<addr>",
       "set exec breakpoint", cmd_break, 0 },
     { "breakline",   NULL,           "[<line> | off]",

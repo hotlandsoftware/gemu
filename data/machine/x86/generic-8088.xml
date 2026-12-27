@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<!-- A generic IBM-compatible PC of about 1982, not any one model: the
+     5150's board (8088, 8259, 8253, 8237, 8255, keyboard, diskette adapter,
+     ISA slots) on GEMU's ROMless BIOS ("GEMU Generic 8088 BIOS",
+     firmware/x86-bios), which needs no ROM, boots by -boot like SeaBIOS and
+     serves -hda..-hdd itself.  Up to an Intel Inboard 386 later. -->
+<machine name="generic-8088" media="fda,fdb,hda,hdb" ram-min="32K" ram-max="640K" family="x86"
+        description="Generic IBM PC-compatible (1982)"
+        cpu="8088" vga="cga" ram="640K" status="imperfect">
+    <description description="Generic IBM PC-compatible computer not based on any particular model, with its own (romless) BIOS. Takes the MDA, CGA, EGA and Hercules cards, and the 5150's ISA cards."/>
+    <!-- The parts the machine builds (see gemu/dev/device.h) -->
+    <part name="board" type="ibm5150-board"/>
+    <part name="board/cpu" type="i8088"/>
+    <part name="board/switches" type="ibm5150-switches"/>
+    <part name="board/bios" type="gemu-pc-bios"/>
+    <part name="board/dma" type="i8237"/>
+    <part name="board/pic" type="i8259"/>
+    <part name="board/pit" type="i8253"/>
+    <part name="board/ppi" type="i8255-pc"/>
+    <part name="board/kbd" type="ibm5150-keyboard"/>
+    <part name="board/speaker" type="pc-speaker"/>
+    <part name="isa" type="isa" bus="yes"/>
+</machine>

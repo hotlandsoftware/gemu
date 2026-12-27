@@ -329,6 +329,9 @@ FAMILY_SRC = {
         'vga/x86/cga.c', 'vga/x86/cgafont8x8.c', 'vga/x86/mda.c', 'vga/x86/mdafont8x14.c', 'vga/x86/hercules.c',
         'vga/x86/ega.c',
         'hardware/device/network/dp8390.c', 'hardware/device/network/ne1000.c',
+        # the generic-8088's ROMless BIOS
+        'firmware/x86-bios/pcbios.c', 'firmware/x86-bios/pcbios_kbd.c',
+        'firmware/x86-bios/pcbios_video.c', 'firmware/x86-bios/pcbios_disk.c',
         'hardware/romdb.c',
         'src/x86_setup.c',
     ] + COMPAT_86BOX + COMPAT_86BOX_PORTS,
@@ -524,6 +527,13 @@ TESTS = [
              'hardware/device/serial/ins8250.c', 'hardware/device/serial/ins8250_dev.c',
              'hardware/device/controller/i8259_state.c', 'hardware/device/timer/i8253_state.c',
              'hardware/device/serial/ins8250_state.c'],
+         cflags='-Werror'),
+    dict(name='pcbios', family='x86', kind='device', src='tests/pcbios.c',
+         links=DEV_CORE_LINKS + [
+             'core/src/drive.c', 'core/src/vhd.c', 'cpu/x86/i8086.c',
+             'firmware/x86-bios/pcbios.c', 'firmware/x86-bios/pcbios_kbd.c',
+             'firmware/x86-bios/pcbios_video.c', 'firmware/x86-bios/pcbios_disk.c',
+             'vga/x86/cgafont8x8.c', 'vga/x86/mdafont8x14.c'],
          cflags='-Werror'),
     dict(name='i8259', family=None, kind='device', src='tests/i8259.c',
          links=['hardware/device/controller/i8259.c'], cflags='-Werror'),
@@ -1528,7 +1538,7 @@ def main():
                 'hardware/machine/rca', 'hardware/machine/x86', 'hardware/machine/x86/ibm5150', 'hardware/machine/z80',
                 'hardware/engine', 'hardware/engine/zc210', 'hardware/machine/engine',
                 'vga/ia64', 'vga/mos', 'vga/rca', 'vga/multi', 'vga/x86',
-                'firmware/ia64-efi',
+                'firmware/ia64-efi', 'firmware/x86-bios',
                 'cpu/chip8', 'cpu/ia64', 'cpu/mos', 'cpu/other', 'cpu/rca', 'cpu/x86', 'cpu/z80',
                 'src', 'compat/86box', 'compat/86box/include',
                 'third_party/86box/v6.0/src/include', build_dir]

@@ -63,6 +63,15 @@ static const GemuArgsDef def = {
         "                  known ROMs by SHA-256 (e.g. -rom roms/ibm5150)\n"
         "  -m SIZE         RAM size, K/M suffix (default 64K; the 19OCT81 BIOS\n"
         "                  uses up to 544K, and POST takes ~50 s to test that)\n"
+        "\nGeneric PC: -M generic-8088 runs on GEMU's own BIOS (no ROM; 640K by\n"
+        "                  default) and takes the 5150's cards and drives.\n"
+        "  -boot [order=]DRIVES[,once=DRIVES][,menu=on|off][,strict=on|off]\n"
+        "        [,reboot-timeout=MS][,splash-time=MS]\n"
+        "                  generic-8088's boot order: a, b the diskettes, c the\n"
+        "                  first hard disk (default ac).  Without -boot (or with\n"
+        "                  menu=on), ESC at \"Press ESC for boot menu.\" picks one.\n"
+        "                  Monitor: boot_set DRIVES for the next reset.  -hda..-hdd\n"
+        "                  are its hard disks (the BIOS serves them: no adapter).\n"
         "\nDiskettes: -fda/-fdb FILE or -drive file=FILE,if=floppy[,index=N]\n"
         "                  (160K/180K/320K/360K images; up to 4 drives).\n"
         "                  Without one, A: is an empty drive (insert a diskette\n"
@@ -138,8 +147,12 @@ static bool romdb_add_x86(const char *path, const char *region, uint32_t addr, v
     return true;
 }
 
-/* A card for the 5150's slots: a device whose data/device XML names the
- * 5150 and that has a core device type (the 86Box ports, ...). */
+/* The machine -M picked: its cards are the ones its device XMLs name. */
+static const char *g_alias = "ibm5150";
+
+/* A card for the 5150's slots (the generic-8088's are the same): a device
+ * whose data/device XML names the machine and that has a core device
+ * type (the 86Box ports, ...). */
 static bool isa_card(const char *name) {
     static const GemuDevDesc3 devs[] = {
 #include "generated/devices.inc"
@@ -147,8 +160,9 @@ static bool isa_card(const char *name) {
     for (size_t i = 0; i < sizeof devs / sizeof devs[0]; i++) {
         if (strcmp(devs[i].name, name))
             continue;
-        for (const char *p = devs[i].machines; (p = strstr(p, "ibm5150")); p += 7)
-            if ((p == devs[i].machines || p[-1] == ' ') && (p[7] == ',' || p[7] == 0))
+        size_t n = strlen(g_alias);
+        for (const char *p = devs[i].machines; (p = strstr(p, g_alias)); p += n)
+            if ((p == devs[i].machines || p[-1] == ' ') && (p[n] == ',' || p[n] == 0))
                 return gemu_device_type_find(name) != NULL;
     }
     return false;
@@ -205,10 +219,17 @@ int x86_setup(int argc, char *argv[]) {
         }
         alias = md->canonical;
     }
-    if (strcmp(alias, "ibm5150") != 0) {
-        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150 is)\n", alias);
+    bool generic = strcmp(alias, "generic-8088") == 0;
+    if (strcmp(alias, "ibm5150") != 0 && !generic) {
+        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150 and generic-8088 are)\n", alias);
         return 1;
     }
+    g_alias = alias;
+    if (generic) {
+        cfg.machine = X86_MACHINE_GENERIC8088;
+        cfg.ram_size = 640u << 10;
+    }
+    const char *boot_spec = NULL;
 
     if (args.cpu) {
         if (strcmp(args.cpu, "8086") == 0) cfg.cpu = X86_CPU_8086;
@@ -309,8 +330,8 @@ int x86_setup(int argc, char *argv[]) {
                 if (!strcmp(name, "none"))
                     continue;
                 if (!sound_card(name)) {
-                    fprintf(stderr, "gemu: unknown -soundhw '%s' for ibm5150 (use -M ibm5150 "
-                            "-soundhw ? to list)\n", name);
+                    fprintf(stderr, "gemu: unknown -soundhw '%s' for %s (use -M %s "
+                            "-soundhw ? to list)\n", name, alias, alias);
                     return 1;
                 }
                 if (cfg.n_isa_cards == X86_MAX_ISA_CARDS) {
@@ -319,6 +340,9 @@ int x86_setup(int argc, char *argv[]) {
                 }
                 cfg.isa_cards[cfg.n_isa_cards++] = name;
             }
+        } else if (strcmp(rem[i], "-boot") == 0) {
+            if (i + 1 >= nrem) { fprintf(stderr, "gemu: -boot requires an argument\n"); return 1; }
+            boot_spec = rem[++i];
         } else if (strcmp(rem[i], "-rom") == 0) {
             if (i + 1 >= nrem) { fprintf(stderr, "gemu: -rom requires an argument\n"); return 1; }
             rom_arg = rem[++i];
@@ -326,6 +350,16 @@ int x86_setup(int argc, char *argv[]) {
             fprintf(stderr, "gemu: unknown option '%s' (try -h)\n", rem[i]);
             return 1;
         }
+    }
+    if (boot_spec && !generic) {
+        fprintf(stderr, "gemu: -boot is for generic-8088; the %s's BIOS boots by its own rules\n", alias);
+        return 1;
+    }
+    cfg.boot = boot_spec;
+    if (generic && rom_arg) {
+        fprintf(stderr, "gemu: generic-8088 has its own BIOS and takes no -rom (an option ROM "
+                        "goes on a card: -device isarom,bios_fn=FILE,...)\n");
+        return 1;
     }
     if (rom_arg) {
         struct stat st;
@@ -339,7 +373,7 @@ int x86_setup(int argc, char *argv[]) {
             ctx.loaded++;
         }
     }
-    if (ctx.loaded == 0) {
+    if (ctx.loaded == 0 && !generic) {
         fprintf(stderr, "gemu: %s needs a BIOS ROM (-rom FILE, or -rom DIR to scan)\n", alias);
         romdb_print_needed(alias);
         return 1;

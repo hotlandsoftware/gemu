@@ -12,6 +12,7 @@
 #include "gemu/dev/stream.h"
 #include "audio/pc_speaker.h"
 #include "gemu/util.h"
+#include "pcbios.h"
 #include <stdio.h>
 #include <string.h>
 #include "gemu/run.h"
@@ -27,11 +28,11 @@ static uint8_t bus_read8(uint32_t addr, void *ud) {
     if (video_mem_read(s, addr, &v)) return v;
     if (s->has_basic && addr >= IBM5150_BASIC_BASE && addr < IBM5150_BASIC_BASE + IBM5150_BASIC_SIZE)
         return s->basic[addr - IBM5150_BASIC_BASE];
-    if (addr >= IBM5150_BIOS_BASE && addr < IBM5150_BIOS_BASE + IBM5150_BIOS_SIZE)
-        return s->bios[addr - IBM5150_BIOS_BASE];
+    if (addr >= s->rom_base && addr < s->rom_base + s->rom_size)
+        return s->rom[addr - s->rom_base];
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped)
         return s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
-    if (s->has_ega && addr >= IBM5150_EGA_ROM_BASE && addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
+    if (s->has_ega && !s->pcbios && addr >= IBM5150_EGA_ROM_BASE && addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
         return s->ega_rom[addr - IBM5150_EGA_ROM_BASE];
     /* a card's memory, or open bus (FFh) - the space only when a card
      * has mapped some (the boot reads unclaimed memory often); a card is
@@ -67,9 +68,9 @@ static void map_plain_memory(Ibm5150State *s) {
             r = w = s->cga->vram + (a - IBM5150_CGA_BASE);
         else if (s->has_basic && a >= IBM5150_BASIC_BASE && end <= IBM5150_BASIC_BASE + IBM5150_BASIC_SIZE)
             r = s->basic + (a - IBM5150_BASIC_BASE);
-        else if (a >= IBM5150_BIOS_BASE && end <= IBM5150_BIOS_BASE + IBM5150_BIOS_SIZE)
-            r = s->bios + (a - IBM5150_BIOS_BASE);
-        else if (s->has_ega && a >= IBM5150_EGA_ROM_BASE && end <= IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
+        else if (a >= s->rom_base && end <= s->rom_base + s->rom_size)
+            r = s->rom + (a - s->rom_base);
+        else if (s->has_ega && !s->pcbios && a >= IBM5150_EGA_ROM_BASE && end <= IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE)
             r = s->ega_rom + (a - IBM5150_EGA_ROM_BASE);
         s->cpu.read_page[p] = r;
         s->cpu.write_page[p] = w;
@@ -88,15 +89,16 @@ static bool ibm5150_mon_read(void *ud, uint64_t addr, uint8_t *val) {
         *val = s->basic[addr - IBM5150_BASIC_BASE];
         return true;
     }
-    if (addr >= IBM5150_BIOS_BASE && addr < IBM5150_BIOS_BASE + IBM5150_BIOS_SIZE) {
-        *val = s->bios[addr - IBM5150_BIOS_BASE];
+    if (addr >= s->rom_base && addr < s->rom_base + s->rom_size) {
+        *val = s->rom[addr - s->rom_base];
         return true;
     }
     if (s->has_hdc && addr >= IBM5150_HDC_ROM_BASE && addr < IBM5150_HDC_ROM_BASE + s->hdc_rom_mapped) {
         *val = s->hdc_rom[addr - IBM5150_HDC_ROM_BASE];
         return true;
     }
-    if (s->has_ega && addr >= IBM5150_EGA_ROM_BASE && addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE) {
+    if (s->has_ega && !s->pcbios && addr >= IBM5150_EGA_ROM_BASE &&
+        addr < IBM5150_EGA_ROM_BASE + IBM5150_EGA_ROM_SIZE) {
         *val = s->ega_rom[addr - IBM5150_EGA_ROM_BASE];
         return true;
     }
@@ -365,6 +367,16 @@ static GemuMonCmd ibm5150_cmd_mouse_button(GemuMonitor *mon, const char *args, v
     return GEMU_MON_NONE;
 }
 
+/* QEMU's boot_set LIST (generic-8088): the boot order from the next
+ * reset. */
+static GemuMonCmd ibm5150_cmd_boot_set(GemuMonitor *mon, const char *args, void *ud) {
+    Ibm5150State *s = ud;
+    char err[160];
+    if (!*args) gemu_monitor_printf(mon, "Parameter 'bootdevice' is missing\n");
+    else if (!pcbios_boot_set(s->pcbios, args, err, sizeof err)) gemu_monitor_printf(mon, "%s\n", err);
+    return GEMU_MON_NONE;
+}
+
 /* ── Interrupts and timers ───────────────────────────────────────────────── */
 
 static bool cpu_intr_pending(void *ud) {
@@ -379,6 +391,8 @@ static uint8_t cpu_intr_ack(void *ud) {
 
 static void on_unknown_opcode(X86Cpu *cpu, uint8_t opcode, void *ud) {
     Ibm5150State *s = ud;
+    /* the generic-8088's BIOS: its services are FE FF nn in its ROM */
+    if (s->pcbios && opcode == 0xFE && pcbios_trap(s->pcbios, cpu)) return;
     static bool seen[256];
     if (!seen[opcode]) {
         seen[opcode] = true;
@@ -643,6 +657,20 @@ static const GemuDeviceType board_type = {
     .describe = board_describe,
 };
 
+/* The generic-8088's BIOS: what it keeps besides the guest's memory. */
+static bool bios_init(GemuDevice *d) {
+    pcbios_state_register(machine_of(d)->pcbios, d);
+    return true;
+}
+static void bios_reset(GemuDevice *d, GemuResetKind kind) {
+    (void)kind;
+    pcbios_reset(machine_of(d)->pcbios);
+}
+static const GemuDeviceType bios_type = {
+    .name = "gemu-pc-bios", .desc = "GEMU Generic 8088 BIOS (ROMless)",
+    .size = sizeof(Ibm5150State *), .init = bios_init, .reset = bios_reset,
+};
+
 static const GemuDeviceType isa_type = {
     .name = "isa", .desc = "ISA expansion slots", .stateless = true,
 };
@@ -671,7 +699,7 @@ static GemuDevice *add_own(Ibm5150State *s, const GemuDeviceType *t, const char 
 /* The devices and spaces for this configuration, up to the point where the
  * adapters can be given their drives (then wire_board()). */
 static bool build_board(Ibm5150State *s) {
-    GemuMachine *m = s->machine = gemu_machine_new("ibm5150");
+    GemuMachine *m = s->machine = gemu_machine_new(s->pcbios ? "generic-8088" : "ibm5150");
     if (!m) return false;
     s->io = gemu_space_new(m, "io", 16, 8, GEMU_LITTLE_ENDIAN);
     s->bus = gemu_space_new(m, "program", 20, 8, GEMU_LITTLE_ENDIAN);
@@ -695,6 +723,7 @@ static bool build_board(Ibm5150State *s) {
         !(s->dev_kbd = add_own(s, &ibm5150_kbd_type, "kbd", board)) ||
         !(s->dev_speaker = ibm5150_add_dev(s, "pc-speaker", "speaker", board, NULL)))
         return false;
+    if (s->pcbios && !(s->dev_bios = add_own(s, &bios_type, "bios", board))) return false;
     gemu_device_set_clock(board, IBM5150_CPU_HZ);
     gemu_device_set_clock(s->dev_pit, IBM5150_PIT_HZ);
     GemuDevice *isa = add_own(s, &isa_type, "isa", NULL);
@@ -798,12 +827,26 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
 
     uint32_t ram = cfg->ram_size ? cfg->ram_size : IBM5150_RAM_MAX;
     if (ram > IBM5150_RAM_MAX) ram = IBM5150_RAM_MAX;
+    bool generic = cfg->machine == X86_MACHINE_GENERIC8088;
+    if (generic) {
+        /* GEMU's BIOS in place of IBM's ROMs */
+        if (cfg->machine_opts) {
+            fprintf(stderr, "gemu: generic-8088 takes no -M options (it has no DIP switches "
+                            "to set: its BIOS knows the machine)\n");
+            free(s);
+            return NULL;
+        }
+        if (!(s->pcbios = pcbios_new(cfg->boot))) { free(s); return NULL; }
+    }
     ibm5150_video_config(s, cfg);
     s->machine_opts = cfg->machine_opts;
     Ibm5150Switches sw;
     if (!ibm5150_parse_switches(cfg->machine_opts, &sw)) { free(s); return NULL; }
     s->ram_size = ibm5150_configure_switches(s, ram);
-    if (sw.ram_kb > 0) {
+    if (generic) {
+        /* the switches can't say more than 544K; the BIOS doesn't read them */
+        s->ram_size = ram & ~0x3FFu;
+    } else if (sw.ram_kb > 0) {
         /* switches claiming other than what's fitted: keep the RAM, set
          * the switches from ram-switch= (more than fitted fails POST) */
         uint32_t fitted = s->ram_size;
@@ -811,11 +854,11 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         s->ram_size = fitted;
     }
     s->ram = calloc(1, s->ram_size);
-    if (!s->ram) { free(s); return NULL; }
+    if (!s->ram) { pcbios_free(s->pcbios); free(s); return NULL; }
 
-    bool have_bios = false, ega_rom = false;
+    bool have_bios = generic, ega_rom = generic;
     const char *hdc_rom = NULL;
-    for (int i = 0; i < cfg->n_roms; i++) {
+    for (int i = 0; i < cfg->n_roms && !generic; i++) {
         const X86RomLoad *r = &cfg->roms[i];
         if (r->region && strcmp(r->region, "ega") == 0) {
             if (s->has_ega) {
@@ -879,7 +922,27 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     ibm5150_apply_switches(s, &sw, cfg->machine_opts != NULL);
     for (int u = 0; u < 4; u++)
         if (s->floppy[u]) gemu_drive_attach_monitor(s->floppy[u], s->monitor);
-    if (cfg->hdc == X86_HDC_NONE &&
+    if (generic) {
+        /* the BIOS's hard disks: -hda..-hdd, as 80h on */
+        int n = 0;
+        for (int u = 0; u < 4; u++) {
+            GemuDrive *d = gemu_drive_get(GEMU_DRIVE_IF_IDE, u / 2, u % 2);
+            if (!d) continue;
+            if (gemu_drive_media(d) == GEMU_DRIVE_MEDIA_CDROM) {
+                fprintf(stderr, "gemu: generic-8088: %s: its BIOS has no CD-ROM drive\n",
+                        gemu_drive_name(d));
+                ibm5150_destroy(s);
+                return NULL;
+            }
+            s->hard_disk[n++] = d;
+        }
+        if (cfg->hdc != X86_HDC_NONE) {
+            fprintf(stderr, "gemu: generic-8088: -device ibm-fixed-disk isn't needed: its BIOS "
+                            "serves -hda/-hdb itself\n");
+            ibm5150_destroy(s);
+            return NULL;
+        }
+    } else if (cfg->hdc == X86_HDC_NONE &&
         (gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, 0) || gemu_drive_get(GEMU_DRIVE_IF_IDE, 0, 1))) {
         fprintf(stderr, "gemu: the 5150 needs a hard disk adapter for -hda/-hdb: "
                         "add -device ibm-fixed-disk\n");
@@ -900,10 +963,43 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
         ibm5150_destroy(s);
         return NULL;
     }
+    if (generic) {
+        static const PcBiosVideo kind[] = {
+            [X86_VGA_CGA] = PCBIOS_VIDEO_CGA, [X86_VGA_MDA] = PCBIOS_VIDEO_MDA,
+            [X86_VGA_HERCULES] = PCBIOS_VIDEO_HERCULES, [X86_VGA_EGA] = PCBIOS_VIDEO_EGA,
+        };
+        PcBiosConfig pc = {
+            .name = "GEMU Generic 8088 BIOS", .model = 0xFE, .ram_kb = s->ram_size >> 10,
+            .video = kind[cfg->vga],
+            .video2 = cfg->has_vga2 ? kind[cfg->vga2] : PCBIOS_VIDEO_NONE,
+        };
+        if (s->ega) {
+            pc.ega_monitor = s->ega->monitor == EGA_MONITOR_ECD ? PCBIOS_EGA_ECD
+                           : s->ega->monitor == EGA_MONITOR_CD ? PCBIOS_EGA_CD : PCBIOS_EGA_MONO;
+            pc.ega_memory_kb = s->ega->plane_size * 4 / 1024;
+            pc.ega_switches = s->ega->switches;
+        }
+        for (int u = 0; u < 4; u++) {
+            pc.floppy[u] = s->floppy[u];
+            pc.hard_disk[u] = s->hard_disk[u];
+            if (s->hard_disk[u]) gemu_drive_attach_monitor(s->hard_disk[u], s->monitor);
+        }
+        if (s->has_com[0]) pc.com[0] = 0x3F8;
+        if (s->has_com[1]) pc.com[1] = 0x2F8;
+        pcbios_configure(s->pcbios, &pc, &s->cpu);
+        s->rom = pcbios_rom(s->pcbios);
+        s->rom_base = PCBIOS_ROM_BASE;
+        s->rom_size = PCBIOS_ROM_SIZE;
+    } else {
+        s->rom = s->bios;
+        s->rom_base = IBM5150_BIOS_BASE;
+        s->rom_size = IBM5150_BIOS_SIZE;
+    }
     map_plain_memory(s);
     for (int u = 0; u < 2; u++)
         if (s->hdc && s->hdc->drive[u]) gemu_drive_attach_monitor(s->hdc->drive[u], s->monitor);
     gemu_monitor_bind(s->monitor, "ioports", ibm5150_cmd_ioports, s);
+    if (s->pcbios) gemu_monitor_bind(s->monitor, "boot_set", ibm5150_cmd_boot_set, s);
     gemu_monitor_attach_machine(s->monitor, s->machine, NULL);
 
     if (gemu_display_wanted(cfg->display_type)) {
@@ -923,6 +1019,7 @@ void ibm5150_destroy(Ibm5150State *s) {
     if (s->display) gemu_display_destroy(s->display);
     if (s->monitor) gemu_monitor_destroy(s->monitor);
     gemu_machine_free(s->machine);
+    pcbios_free(s->pcbios);
     free(s->shown_px);
     free(s->ram);
     free(s);
@@ -932,14 +1029,25 @@ void ibm5150_destroy(Ibm5150State *s) {
 static void mon_reset(void *ud) { ibm5150_reset(ud); }
 static void mon_step(void *ud, uint32_t n) { run_steps(ud, n); }
 
+static void print_line(void *ud, const char *text) {
+    (void)ud;
+    printf("  %s\n", text);
+}
+
 void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
-    printf("gemu-x86: IBM PC 5150\n"
-           "  RAM   : %u KiB\n"
-           "  Video : %s\n"
-           "  BASIC : %s\n",
-           s->ram_size >> 10,
-           ibm5150_video_desc(s),
-           s->has_basic ? "Cassette BASIC present" : "(none loaded)");
+    if (s->pcbios)
+        printf("gemu-x86: Generic 8088 PC (GEMU Generic 8088 BIOS)\n"
+               "  RAM   : %u KiB\n"
+               "  Video : %s\n",
+               s->ram_size >> 10, ibm5150_video_desc(s));
+    else
+        printf("gemu-x86: IBM PC 5150\n"
+               "  RAM   : %u KiB\n"
+               "  Video : %s\n"
+               "  BASIC : %s\n",
+               s->ram_size >> 10,
+               ibm5150_video_desc(s),
+               s->has_basic ? "Cassette BASIC present" : "(none loaded)");
     for (int u = 0; u < 4; u++)
         if (s->floppy[u])
             printf("  %s: %s\n", gemu_drive_name(s->floppy[u]),
@@ -948,6 +1056,7 @@ void ibm5150_run(Ibm5150State *s, const X86Config *cfg) {
     if (s->has_mouse)
         printf("  Mouse : Microsoft serial mouse on COM%d (click the window to capture, "
                "Ctrl+Alt+G to release)\n", s->has_com[0] ? 1 : 2);
+    if (s->pcbios) pcbios_describe_disks(s->pcbios, print_line, NULL);
     if (s->has_hdc) {
         printf("  Fixed disk adapter: IBM, %s, IRQ %u, DMA 3\n",
                s->hdc_rom_mapped ? "ROM at C8000h" : "ROM disabled", s->hdc_irq);

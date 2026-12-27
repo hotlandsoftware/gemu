@@ -52,6 +52,14 @@ typedef struct Ibm5150State {
     uint8_t  bios[IBM5150_BIOS_SIZE];
     uint8_t  basic[IBM5150_BASIC_SIZE];
     bool     has_basic;
+    /* The system ROM as the bus maps it: the IBM BIOS's 8K at FE000h, or
+     * on the generic-8088 GEMU's ROMless BIOS's 64K at F0000h, which also
+     * serves the hard disks (no adapter) */
+    const uint8_t *rom;
+    uint32_t       rom_base, rom_size;
+    struct PcBios *pcbios;
+    GemuDevice    *dev_bios;
+    GemuDrive     *hard_disk[4];
 
     /* The machine as a core device tree (stage D2): board/{dma,pic,pit,ppi,
      * kbd}, isa/{fdc,hdc,com1,com2}; the chips' state lives in the devices,

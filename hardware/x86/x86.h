@@ -8,6 +8,7 @@
 typedef enum {
     X86_MACHINE_IBM5150,
     X86_MACHINE_IOPENER, /* data/machine/x86/iopener.xml - not implemented yet */
+    X86_MACHINE_GENERIC8088, /* an IBM-compatible PC on GEMU's ROMless BIOS */
 } X86MachineType;
 
 typedef enum {
@@ -63,6 +64,7 @@ typedef struct X86Config {
     const char     *isa_cards[X86_MAX_ISA_CARDS]; /* other -device TYPE[,opts]: ISA cards */
     int             n_isa_cards;
     const char     *machine_opts; /* -M ibm5150,OPTS: DIP switch settings */
+    const char     *boot;       /* generic-8088: -boot (QEMU's syntax) */
     uint32_t        ram_size; /* bytes */
     GemuDisplayType display_type;
     int             display_scale;
