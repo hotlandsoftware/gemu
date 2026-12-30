@@ -367,15 +367,19 @@ jobs:
   # macOS, on Apple Silicon and on Intel: SDL2, SDL2_ttf and OpenSSL are
   # built from source and linked in (tools/build-macos.sh, which runs
   # locally too), so the zips need nothing installed.
+  # Disabled: the macOS runners are never available. To re-enable, drop the
+  # `if: false`, add build-macos back to the release job's needs and restore
+  # the macOS download step and release files there.
   build-macos:
+    if: false
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
             runner: macos-15
-          #- arch: x86_64
-            #runner: macos-15-intel
+          - arch: x86_64
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -405,7 +409,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686, build-windows-i486-crtdll, build-macos]
+    needs: [build-linux, build-linux-musl, build-windows, build-windows-i686, build-windows-i486-crtdll]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -435,10 +439,10 @@ jobs:
           name: gemu-windows-i486-crtdll
           path: .
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: gemu-macos-arm64
-          path: .
+      #- uses: actions/download-artifact@v4
+      #  with:
+      #    name: gemu-macos-arm64
+      #    path: .
 
       #- uses: actions/download-artifact@v4
       #  with:
@@ -457,5 +461,3 @@ jobs:
             gemu-windows-x86_64.zip
             gemu-windows-i686.zip
             gemu-windows-i486-crtdll.zip
-            gemu-macos-arm64.zip
-            gemu-macos-x86_64.zip
