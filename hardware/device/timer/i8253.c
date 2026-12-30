@@ -1,21 +1,27 @@
 #include "timer/i8253.h"
 #include <string.h>
 
+static void clock_channel(I8253 *p, unsigned idx);
+
 static void set_out(I8253 *p, unsigned idx, bool level) {
     I8253Channel *c = &p->ch[idx];
     if (c->out == level) return;
     c->out = level;
     if (p->out_changed) p->out_changed(p->ud, idx, level);
+    if (idx == 0 && level)                     /* channels clocked by it */
+        for (unsigned i = 1; i < 3; i++)
+            if (p->external & (1u << i)) clock_channel(p, i);
 }
 
 void i8253_reset(I8253 *p) {
     void (*cb)(void *, unsigned, bool) = p->out_changed;
     void *ud = p->ud;
-    uint8_t independent = p->independent;
+    uint8_t independent = p->independent, external = p->external;
     memset(p, 0, sizeof *p);
     p->out_changed = cb;
     p->ud = ud;
     p->independent = independent;
+    p->external = external;
     for (int i = 0; i < 3; i++) {
         p->ch[i].rw_mode = 3;
         p->ch[i].gate = true;
@@ -254,9 +260,10 @@ static void skip(I8253 *p, unsigned mask, uint32_t n) {
 }
 
 void i8253_tick(I8253 *p, uint32_t ticks) {
-    unsigned rest = 7u & ~(unsigned)p->independent;
+    unsigned ext = p->external & 6u;           /* channel 0's edges clock these */
+    unsigned rest = 7u & ~(unsigned)p->independent & ~ext;
     for (unsigned i = 0; i < 3; i++) {
-        if (rest & (1u << i)) continue;
+        if ((rest | ext) & (1u << i)) continue;
         for (uint32_t n = ticks; n;) {   /* channel i on its own */
             uint32_t q = quiet(&p->ch[i]);
             if (q >= n) { skip(p, 1u << i, n); break; }

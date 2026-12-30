@@ -1,5 +1,6 @@
 /* The 5150's chips as core devices (stage D1): i8259, i8253, i8237,
- * i8255-pc, upd765, ibm-fixed-disk, ins8250.  Run: ninja check-pc_devices
+ * i8255-pc, upd765, ibm-fixed-disk, ins8250; and the PCjr's 8255
+ * (i8255-pcjr).  Run: ninja check-pc_devices
  *
  * They are wired into a small PC - ports in an "io" space, RAM in
  * "program", IRQs and the refresh/speaker lines connected - and driven
@@ -112,6 +113,13 @@ static void out(Pc *pc, uint16_t port, uint8_t v) { gemu_space_write8(pc->io, po
 static uint8_t in(Pc *pc, uint16_t port) { return gemu_space_read8(pc->io, port); }
 static bool line(GemuDevice *d, const char *name) { return gemu_line_get(gemu_line_find_out(d, name)); }
 
+/* What drives the PCjr 8255's inputs: the NMI latch, timer 2, the keyboard's data */
+static bool pins_init(GemuDevice *d) {
+    return gemu_line_out(d, "latch") && gemu_line_out(d, "t2") && gemu_line_out(d, "data");
+}
+static const GemuDeviceType pins_type = { .name = "test-pins", .stateless = true, .init = pins_init };
+static void pin(GemuDevice *d, const char *name, bool v) { gemu_line_set(gemu_line_find_out(d, name), v); }
+
 static const char *describe(GemuDevice *d) {
     static char buf[2048];
     gemu_device_describe(d, buf, sizeof buf);
@@ -171,7 +179,8 @@ int main(void) {
     CHECK(gemu_device_type_find("upd765") == &gemu_upd765_type);
     CHECK(gemu_device_type_find("ibm-fixed-disk") == &gemu_ibm_hdc_type);
     CHECK(gemu_device_type_find("ins8250") == &gemu_ins8250_type);
-    CHECK(gemu_device_type_count() == 7);
+    CHECK(gemu_device_type_find("i8255-pcjr") == &gemu_i8255_pcjr_type);
+    CHECK(gemu_device_type_count() == 8);
 
     Pc pc;
     build(&pc);
@@ -436,6 +445,36 @@ int main(void) {
     remove("pcdev-state.bin");
     for (int i = 0; i < 3; i++) remove(imgs[i]);
 
+    /* ── The PCjr's 8255: port C from what's fitted and its inputs; the
+     * board's gates on port B ── */
+    GemuMachine *jm = gemu_machine_new("ibmpcjr");
+    GemuDevice *jb = gemu_device_add(jm, &board_type, "board", NULL, NULL);
+    GemuDevice *jp = gemu_device_add_type(jm, "i8255-pcjr", "ppi", jb, "fdc=off");
+    GemuDevice *pins = gemu_device_add(jm, &pins_type, "pins", NULL, NULL);
+    CHECK(jp && pins && gemu_machine_init(jm));
+    CHECK(gemu_lines_connect(jm, "pins:latch", "board/ppi:pc0", 0) &&
+          gemu_lines_connect(jm, "pins:t2", "board/ppi:pc5", 0) &&
+          gemu_lines_connect(jm, "pins:data", "board/ppi:pc6", 0));
+    CHECK(gemu_machine_start(jm));
+    const GemuHandlers *jh = &gemu_i8255_pcjr_io;
+    jh->w8(jp, 3, 0x89);                            /* the BIOS's: A, B out, C in */
+    CHECK(jh->r8(jp, 2) == 0x06);                   /* no modem, no diskette adapter; the expansion */
+    pin(pins, "latch", true);
+    pin(pins, "data", true);
+    CHECK(jh->r8(jp, 2) == 0x47);
+    pin(pins, "t2", true);
+    CHECK(jh->r8(jp, 2) == 0x67);                   /* timer 2; not looped back: the motor on */
+    jh->w8(jp, 1, 0x08);                            /* PB3: cassette motor off */
+    CHECK(jh->r8(jp, 2) == 0x77);
+    jh->w8(jp, 1, 0x03);                            /* gate 2, the 8253 to the beeper */
+    CHECK(line(jp, "pb0") && line(jp, "beeper") && !line(jp, "sn76496"));
+    jh->w8(jp, 1, 0x72);                            /* beeper off, the SN76496 on the mux */
+    CHECK(!line(jp, "beeper") && line(jp, "sn76496") && !line(jp, "pb0"));
+    DESCRIBES(jp, "sound from the SN76496, beeper off");
+    jh->w8(jp, 0, 0x5A);
+    CHECK(jh->r8(jp, 0) == 0x5A);                   /* port A: a latch the BIOS reads back */
+    gemu_machine_free(jm);
+
     /* ── Option errors ── */
     GemuMachine *bad = gemu_machine_new("bad");
     CHECK(!gemu_device_add_type(bad, "ins8250", "com", NULL, "model=8251"));
@@ -443,6 +482,7 @@ int main(void) {
     CHECK(!gemu_device_add_type(bad, "ibm-fixed-disk", "hdc", NULL, "irq=7"));
     CHECK(!gemu_device_add_type(bad, "ibm-fixed-disk", "hdc", NULL, "interleave=17"));
     CHECK(!gemu_device_add_type(bad, "i8255-pc", "ppi", NULL, "sw1=256"));
+    CHECK(!gemu_device_add_type(bad, "i8255-pcjr", "ppi", NULL, "fdc=maybe"));
     gemu_machine_free(bad);
 
     gemu_machine_free(keep);

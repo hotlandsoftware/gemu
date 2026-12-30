@@ -24,6 +24,22 @@
  * inputs pc4 (cassette data) and pc5 (timer 2's output).  Ports:
  * gemu_i8255_io, four bytes, ud = the device.  The keyboard interface puts
  * a scan code in with gemu_i8255_set_kbd().
+ *
+ * The IBM PCjr's (type "i8255-pcjr"): the same chip, which its BIOS sets
+ * A and B out, C in (89h).  Port A is a latch only the BIOS reads back.
+ * Port B: PB0 timer 2's gate, PB1 its sound to the beeper, PB2 text mode,
+ * PB3 cassette motor off, PB4 the beeper off, PB5-6 the sound multiplexer
+ * (00 the 8253, 01 the cassette, 10 the I/O channel, 11 the SN76496).
+ * Port C: PC0 the keyboard's NMI latch, PC1 no modem, PC2 no diskette
+ * adapter, PC3 no 64K memory and display expansion, PC4 cassette data in
+ * (timer 2 wrapped back while the motor is off), PC5 timer 2's output, PC6
+ * the keyboard's data, PC7 the keyboard cable (low: attached).
+ *
+ * Options: fdc, expansion, modem - what is fitted.  Lines: outputs pb0-pb7,
+ * and what the board's gates make of port B: beeper (PB1 while the beeper
+ * is on or the multiplexer takes the 8253) and sn76496 (the multiplexer on
+ * the SN76496); inputs pc0 (the NMI latch), pc5 (timer 2's output), pc6
+ * (the keyboard's data).  Ports: gemu_i8255_pcjr_io, four bytes.
  */
 #include "controller/ppi8255.h"
 #include "gemu/dev/device.h"
@@ -47,3 +63,15 @@ I8255Pc *gemu_i8255(GemuDevice *d);
 void     gemu_i8255_set_kbd(GemuDevice *d, uint8_t scan);
 /* Port B's output latch. */
 static inline uint8_t i8255_pc_port_b(const I8255Pc *p) { return p->chip.out[1]; }
+
+typedef struct {
+    Ppi8255   chip;
+    bool      fdc, expansion, modem;           /* the options: what is fitted */
+    bool      kb_latch, kb_data, timer2_out;   /* PC0, PC6, PC5 */
+    GemuLine *pb[8];
+    GemuLine *beeper, *sn76496;
+} I8255Pcjr;
+
+extern const GemuDeviceType gemu_i8255_pcjr_type;
+extern const GemuHandlers   gemu_i8255_pcjr_io;
+I8255Pcjr *gemu_i8255_pcjr(GemuDevice *d);

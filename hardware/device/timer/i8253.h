@@ -38,6 +38,10 @@ typedef struct {
      * see, set by the machine: i8253_tick() clocks them on their own, ahead
      * of the rest, instead of all three a clock at a time. */
     uint8_t independent;
+    /* Channels (bit n: channel n, never 0) clocked by channel 0's output
+     * instead of the PIT clock: one count on each of its rising edges (the
+     * PCjr's channel 1 while port A0h bit 5 is set).  Set by the machine. */
+    uint8_t external;
 } I8253;
 
 void    i8253_reset(I8253 *p);

@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!-- IBM PCjr (4860): an 8088 with no DMA, video from system RAM through
+     the Video Gate Array, a serial keyboard on NMI, a TI SN76496, a 64K ROM
+     with Cassette BASIC in it, one diskette drive run without DMA.
+     machine_ibmpcjr.c and ibmpcjr/. -->
+<machine name="ibmpcjr" media="fda" ram-min="64K" ram-max="128K" family="x86"
+        description="IBM PCjr (1984)" cpu="8088" ram="128K" status="imperfect">
+    <description description="IBM PCjr 4860: 64K or 128K (with the memory and display expansion), the Video Gate Array's modes (40/80-column text, 160x200 and 320x200 in 16 colours, 640x200 in 4), the SN76496 three-voice sound, and its one diskette drive. Cartridges, the cassette, the light pen and the joysticks are not emulated."/>
+    <!-- The system ROM, F0000h-FFFFFh: BIOS and Cassette BASIC (also
+         byte-identical to the PCjr BIOS Transcription's build) -->
+    <rom name="bios.rom" region="bios" addr="0x0000"
+         sha256="863df0975a305110a7da4591b704e8f5dc7302f03c63603aa2dcd03e84c36ff9"/>
+    <!-- The Video Gate Array's character generator (its first 2K, 8x8);
+         without it, GEMU's CGA font -->
+    <rom name="cga.chr" region="chargen" addr="0x0000"
+         sha256="63f35477e635dae8a9b0e88433f2925d546134bdd8acfc3a9a31b03da9a59cdb"/>
+    <!-- The parts the machine builds (see gemu/dev/device.h) -->
+    <part name="board" type="pcjr-board"/>
+    <part name="board/cpu" type="i8088"/>
+    <part name="board/pic" type="i8259"/>
+    <part name="board/pit" type="i8253"/>
+    <part name="board/ppi" type="i8255-pcjr"/>
+    <part name="board/kbd" type="pcjr-keyboard"/>
+    <part name="board/speaker" type="pc-speaker"/>
+    <part name="board/sound" type="sn76496"/>
+    <part name="board/video" type="pcjr-video"/>
+    <part name="board/fdcctl" type="pcjr-diskette-control"/>
+    <part name="board/fdc" type="upd765" optional="yes"/>
+    <part name="board/com" type="ins8250"/>
+</machine>

@@ -113,6 +113,7 @@
  *         iret
  */
 #include "../hardware/machine/x86/machine_ibm5150.c"
+#include "xt_keys.h"
 #include "test_env.h"
 #include "gemu/sha256.h"
 
@@ -263,7 +264,7 @@ static void scenario(bool verbose) {
     ibm5150_kb_queue(s, 0x9E);
     uint8_t code;
     bool shift;
-    CHECK(ibm5150_ascii_to_scan('B', &code, &shift) && code == 0x30 && shift);
+    CHECK(xt_ascii_to_scan('B', &code, &shift) && code == 0x30 && shift);
     ibm5150_kb_queue(s, 0x2A); ibm5150_kb_queue(s, code); ibm5150_kb_queue(s, code | 0x80); ibm5150_kb_queue(s, 0xAA);
     frames(s, 10);
     static const uint8_t keys[] = { 0xAA, 0x1E, 0x9E, 0x2A, 0x30, 0xB0, 0xAA };

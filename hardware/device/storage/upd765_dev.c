@@ -2,6 +2,7 @@
 #include "storage/upd765_dev.h"
 #include "controller/i8237_dev.h"
 #include "gemu/dev/line.h"
+#include "gemu/dev/option.h"
 #include "gemu/dev/state.h"
 #include <stdio.h>
 
@@ -44,6 +45,12 @@ static bool io_peek(void *ud, uint64_t off, uint8_t *v) {
 }
 const GemuHandlers gemu_upd765_io = { .r8 = io_r8, .w8 = io_w8, .peek8 = io_peek };
 
+static const GemuOptionDef fdc_opts[] = {
+    { "pio", "honour SPECIFY's non-DMA bit: the CPU moves the data (the PCjr)",
+      GEMU_OPT_BOOL, "off", 0, 0, NULL },
+    { NULL, NULL, 0, NULL, 0, 0, NULL },
+};
+
 static bool fdc_init(GemuDevice *d) {
     Fdc *p = d->priv;
     Upd765 *c = &p->chip;
@@ -72,6 +79,17 @@ static bool fdc_init(GemuDevice *d) {
         snprintf(n, sizeof n, "media%d", u);
         gemu_drive_add_state(d, n, &c->drive[u]);
     }
+    /* Only with pio: the PC's saved states have none of this. */
+    if ((c->pio = gemu_opt_bool(d, "pio")))
+        return GEMU_STATE_VAR(d, "nd", c->nd) && GEMU_STATE_VAR(d, "xop", c->xop) &&
+               GEMU_STATE_VAR(d, "xready", c->xready) && GEMU_STATE_VAR(d, "xwait", c->xwait) &&
+               GEMU_STATE_VAR(d, "xpos", c->xpos) && GEMU_STATE_VAR(d, "xlen", c->xlen) &&
+               GEMU_STATE_ARRAY(d, "xbuf", c->xbuf) && GEMU_STATE_VAR(d, "xC", c->xC) &&
+               GEMU_STATE_VAR(d, "xH", c->xH) && GEMU_STATE_VAR(d, "xR", c->xR) &&
+               GEMU_STATE_VAR(d, "xN", c->xN) && GEMU_STATE_VAR(d, "xeot", c->xeot) &&
+               GEMU_STATE_VAR(d, "xhead", c->xhead) && GEMU_STATE_VAR(d, "xds", c->xds) &&
+               GEMU_STATE_VAR(d, "xmt", c->xmt) && GEMU_STATE_VAR(d, "xst0", c->xst0) &&
+               GEMU_STATE_VAR(d, "xsc", c->xsc);
     return true;
 }
 
@@ -92,7 +110,10 @@ static void fdc_describe(GemuDevice *d, char *buf, size_t len) {
                      (c->dor & 8) ? "on" : "off",
                      (c->dor & 0x10) ? 'A' : '-', (c->dor & 0x20) ? 'B' : '-',
                      (c->dor & 0x40) ? 'C' : '-', (c->dor & 0x80) ? 'D' : '-',
-                     c->busy ? "executing" : c->res_pos < c->res_len ? "result phase"
+                     c->xop ? (c->xop == 1 ? "execution phase: reading (non-DMA)"
+                               : c->xop == 2 ? "execution phase: writing (non-DMA)"
+                               : "execution phase: formatting (non-DMA)")
+                     : c->busy ? "executing" : c->res_pos < c->res_len ? "result phase"
                          : c->cmd_len ? "command phase" : "idle",
                      c->irq ? "high" : "low", c->busy ? " (busy)" : "",
                      c->pcn[0], c->pcn[1], c->pcn[2], c->pcn[3], c->n_int,
@@ -104,5 +125,5 @@ static void fdc_describe(GemuDevice *d, char *buf, size_t len) {
 
 const GemuDeviceType gemu_upd765_type = {
     .name = "upd765", .desc = "NEC uPD765 floppy disk controller (PC diskette adapter)",
-    .size = sizeof(Fdc), .init = fdc_init, .reset = fdc_reset, .describe = fdc_describe,
+    .size = sizeof(Fdc), .options = fdc_opts, .init = fdc_init, .reset = fdc_reset, .describe = fdc_describe,
 };

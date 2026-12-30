@@ -36,7 +36,7 @@ static int pending(const Ins8250 *u) {
 }
 
 static void update_irq(Ins8250 *u) {
-    if (u->set_irq) u->set_irq(u->ud, pending(u) >= 0 && (u->mcr & MCR_OUT2));
+    if (u->set_irq) u->set_irq(u->ud, pending(u) >= 0 && (u->irq_ungated || (u->mcr & MCR_OUT2)));
 }
 
 /* The modem inputs: from the outputs in loopback, otherwise what the device
@@ -157,11 +157,25 @@ void ins8250_write(Ins8250 *u, unsigned reg, uint8_t val) {
         if ((old ^ u->mcr) & (MCR_DTR | MCR_RTS | MCR_LOOP)) lines_changed(u);
         break;
     }
+    case 5: {
+        /* The factory test: the status bits are set as written, and raise
+         * their interrupts (diagnostics such as the PCjr's POST force each
+         * of the chip's interrupts so).  Bit 7 is always 0 on the 8250. */
+        uint8_t old = u->lsr;
+        u->lsr = val & 0x7F;
+        if ((u->lsr & LSR_THRE) && !(old & LSR_THRE)) u->thre_int = true;
+        else if (!(u->lsr & LSR_THRE)) u->thre_int = false;
+        break;
+    }
+    case 6:
+        /* the delta bits likewise; bits 4-7 follow the inputs */
+        u->msr = (uint8_t)((u->msr & 0xF0) | (val & 0x0F));
+        break;
     case 7:
         u->scr = val;
         return;
     default:
-        return;     /* LSR, MSR (factory test) */
+        return;
     }
     update_irq(u);
 }

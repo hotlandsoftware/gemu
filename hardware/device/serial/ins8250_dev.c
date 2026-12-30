@@ -40,6 +40,8 @@ static const char *const models[] = { "8250", "16450", NULL };
 static const GemuOptionDef uart_opts[] = {
     { "model", "the chip", GEMU_OPT_CHOICE, "8250", 0, 0, models },
     { "clock", "the rate it is ticked at, Hz (0: per character)", GEMU_OPT_INT, "0", 0, 1000000000, NULL },
+    { "out2", "the interrupt gated by OUT2, as on IBM's adapter (off: wired straight)",
+      GEMU_OPT_BOOL, "on", 0, 0, NULL },
     { NULL, NULL, 0, NULL, 0, 0, NULL },
 };
 
@@ -50,6 +52,7 @@ static bool uart_init(GemuDevice *d) {
         return false;
     u->model = gemu_opt_choice(d, "model") ? INS8250_16450 : INS8250_8250;
     u->clock_hz = (uint32_t)gemu_opt_int(d, "clock");
+    u->irq_ungated = !gemu_opt_bool(d, "out2");
     u->set_irq = set_irq;
     u->ud = p;
     return ins8250_state_add(d, "", u);

@@ -49,6 +49,7 @@ after `FDIV` costs about 200 clocks.
 |------|-----------|--------|-------|
 | `ibm5150` | IBM 5150 (1981) | imperfect | boots the 19OCT81 BIOS from diskette or into Cassette BASIC; CGA, MDA (`-vga mda`), Hercules (`-vga hercules`), EGA (`-vga ega`) or VGA (`-vga std`), or a colour and a monochrome card on two monitors (`-device`), keyboard, speaker, floppy drives, IBM Fixed Disk Adapter (`-device ibm-fixed-disk`), serial ports and the Microsoft Mouse (`-device msmouse`), the 8087 (`-device 8087`), the AdLib, the Sound Blaster 1.0-2.0 and the Game Blaster (`-device adlib|sb|sb2.0|cms`, or `-soundhw`), the NE1000 network card (`-device ne1000`, `-nic`), option ROM boards (`-device isarom`); `savevm`/`loadvm`. No cassette, printer yet |
 | `generic-8086` | Generic IBM PC-compatible (1982) | imperfect | the 5150's board on GEMU's own BIOS ("GEMU Generic 8086 BIOS", no ROM needed): 640K by default, boots by `-boot` like SeaBIOS with a boot menu, serves `-hda`..`-hdd` without an adapter card; an 8087; CGA, MDA, Hercules, EGA or VGA, or two monitors; the 5150's cards. No ROM BASIC, real-time clock, printer or CD-ROM |
+| `ibmpcjr` | IBM PCjr (1984) | imperfect | boots DOS 3.30 from diskette or Cassette BASIC 1.20; 64K or 128K, the Video Gate Array (every PCjr mode, 16 colours, 32K graphics), the infrared keyboard as if on its cable, the SN76496 and the beeper, one diskette drive on the non-DMA controller, the serial port; `savevm`/`loadvm`. No cartridges, cassette, joysticks, light pen, internal modem or sidecars |
 
 ## IBM 5150 hardware
 
@@ -302,6 +303,35 @@ palette, as QEMU does.
 Not here: ROM BASIC, a real-time clock, the printer, a CD-ROM (`-cdrom` is
 refused), the IBM Fixed Disk Adapter (the BIOS serves the hard disks
 itself).  Later: an Intel Inboard 386.
+
+## IBM PCjr
+
+`-M ibmpcjr` is the 4860 PCjr: an 8088 at 4.77 MHz on the 64K ROM (BIOS
+and Cassette BASIC 1.20, `bios.rom`) and, if it's there, the character
+ROM (`cga.chr`, its first 2K; else GEMU's 8x8 font).  `-rom roms/ibmpcjr`
+or `-rom roms/ibmpcjr.zip`.  The BIOS that the PCjr BIOS transcription's
+sources build is byte-for-byte this `bios.rom`, so it is found the same way.
+
+```
+./bin/gemu -M ibmpcjr -rom roms/ibmpcjr -fda dos330.img
+./bin/gemu -M ibmpcjr -rom roms/ibmpcjr -m 64K -nodefaults   # Cassette BASIC
+```
+
+| Part | Status |
+|------|--------|
+| Memory | 64K on the board (repeating at 10000h), 128K (the default) with the 64K memory and display expansion; the video RAM is the system RAM, shown through the page register (3DFh) and the B8000h window, 32K from an even page. No sidecars, no video-contention wait states |
+| Video Gate Array | the 6845's timing and every PCjr mode: 40/80-column text, 160x200x16, 320x200x4/x16, 640x200x2/x4, the palette and its mask, border, blink, the status port's display-enable, vsync and video-dot bits; IRQ5 at vsync |
+| Keyboard | the 62-key keyboard's serial stream into the NMI (each bit 440 us, start bit and parity), timer 1 clocked by timer 0's output as the BIOS decodes it; Fn is `sendkey fn`. As if on its cable: no infrared link, and a key waits while the NMI is masked rather than being lost |
+| Sound | the SN76496 (port C0h, three tones and noise) and the 8253's beeper, through the audio mux (port 61h bits 5-6) |
+| Diskette | one drive on the uPD765 without DMA (the BIOS moves each byte itself, polling the main status register) and the controller's watchdog timer (IRQ6). Seek times are not the drive's |
+| Serial | the 8250 at 2F8h on IRQ3 (not gated by OUT2, as on the PCjr), clocked at 1.8432 MHz rather than the PCjr's 1.7895 MHz |
+
+POST runs every test with no error letter.  The game port reads as empty;
+the printers, COM1/the modem slot, E2h and 2F0h-2F7h (written by
+COMMAND.COM) read FFh quietly.  Not here: cartridges, the cassette, the
+light pen, joysticks, the internal modem, the parallel-port and other
+sidecars, the 8087 (it has no socket) and any card (`-vga`, `-device` cards
+and `-hda` are refused).
 
 ## Option ROMs
 

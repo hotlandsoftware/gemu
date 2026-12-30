@@ -2,7 +2,7 @@
 /* The IBM 5150's board, shared by its files: machine_ibm5150.c (the board:
  * CPU, bus, ports, chips, scheduling, lifecycle) and the parts here -
  * ibm5150_kbd.c (the keyboard: XT scan codes, its reset and timing,
- * sendkey), ibm5150_switches.c (SW1/SW2), ibm5150_video.c (the CGA, MDA
+ * sendkey through xt_keys.c), ibm5150_switches.c (SW1/SW2), ibm5150_video.c (the CGA, MDA
  * and Hercules cards and their monitors) and ibm5150_hdc.c (the fixed disk
  * adapter).  What the CPU's bus does on every access stays inline here. */
 #include "ibm5150.h"
@@ -126,7 +126,6 @@ void ibm5150_kb_service(Ibm5150State *s);
 void ibm5150_kb_port_b_changed(Ibm5150State *s, uint8_t old, uint8_t val);
 void ibm5150_kb_scan(Ibm5150State *s);
 void ibm5150_kb_queue(Ibm5150State *s, uint8_t code);
-bool ibm5150_ascii_to_scan(char ch, uint8_t *code, bool *shift);
 GemuMonCmd ibm5150_cmd_sendkey(GemuMonitor *mon, const char *args, void *ud);
 
 /* ── DIP switches (ibm5150_switches.c) ── */

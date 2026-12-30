@@ -12,7 +12,14 @@
  * format track, read ID - with data moved by DMA (channel 2 on the PC) and
  * completion signalled on the interrupt line (IRQ6).  Disk images come from
  * the block layer; geometry is inferred from the image size (160K, 180K,
- * 320K, 360K, 720K, 1.2M, 1.44M). */
+ * 320K, 360K, 720K, 1.2M, 1.44M).
+ *
+ * With pio set (the PCjr), SPECIFY's ND bit is honoured: read, write and
+ * format then have a real execution phase, the CPU moving each byte through
+ * the data register (status EXM, RQM once a byte is due, about every 32 us
+ * as at 250 kbit/s) and the command ending at EOT with EN, there being no
+ * terminal count.  An overrun (a byte not taken in time) is not modelled:
+ * the controller waits. */
 
 typedef struct {
     /* Machine wiring */
@@ -37,6 +44,17 @@ typedef struct {
     /* Interrupt status for sense interrupt status (reset/seek/recalibrate) */
     uint8_t  int_st0[4], int_pcn[4];
     int      n_int;
+
+    /* Non-DMA mode (saved only when pio is set: see above) */
+    bool     pio;                            /* ND may be used (wiring) */
+    bool     nd;                             /* SPECIFY's ND bit */
+    uint8_t  xop;                            /* execution phase: 0 none, 1 read, 2 write, 3 format */
+    bool     xready;                         /* RQM: a byte is due */
+    uint32_t xwait;                          /* CPU clocks until it is */
+    uint16_t xpos, xlen;                     /* in xbuf: the sector, or format's 4-byte ID */
+    uint8_t  xbuf[512];
+    /* C H R N EOT, the head, the drive, MT, ST0, the sectors format has left */
+    uint8_t  xC, xH, xR, xN, xeot, xhead, xds, xmt, xst0, xsc;
 } Upd765;
 
 void    upd765_reset(Upd765 *f);

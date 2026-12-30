@@ -4,6 +4,7 @@
 /* Main status register */
 #define MSR_RQM  0x80   /* data register ready */
 #define MSR_DIO  0x40   /* 1 = controller -> CPU (result phase) */
+#define MSR_EXM  0x20   /* execution phase (non-DMA mode) */
 #define MSR_CB   0x10   /* command in progress */
 
 /* ST0 */
@@ -24,6 +25,11 @@
 #define DELAY_RESET  2000
 #define DELAY_SEEK   4000
 #define DELAY_RW     8000
+/* Non-DMA mode: to the first byte (head load, finding the sector), between
+ * bytes (32 us at 250 kbit/s, MFM), and from the last to the result. */
+#define DELAY_PIO_FIRST 2000
+#define DELAY_PIO_BYTE   153
+#define DELAY_PIO_END    100
 
 typedef struct { uint64_t size; int cyls, heads, spt; } Geometry;
 
@@ -73,6 +79,8 @@ void upd765_reset(Upd765 *f) {
     f->busy = 0;
     f->irq_after = false;
     f->n_int = 0;
+    f->xop = 0;
+    f->xready = false;
     set_irq(f, false);
 }
 
@@ -98,6 +106,138 @@ static int command_length(uint8_t op) {
     case 0x0D: return 6;                          /* format track */
     case 0x0F: return 3;                          /* seek */
     default:   return 1;                          /* invalid */
+    }
+}
+
+/* ---- Non-DMA execution phase ---- */
+
+static void pio_end(Upd765 *f, uint8_t st1, uint8_t st2) {
+    uint8_t st0 = (uint8_t)((f->xst0 & ~0x04) | (f->xhead << 2));
+    if (st1 | st2) st0 |= ST0_ABNORMAL;
+    uint8_t r[7] = { st0, st1, st2, f->xC, f->xH, f->xR, f->xN };
+    f->xop = 0;
+    f->xready = false;
+    result(f, r, 7, DELAY_PIO_END, true);
+}
+
+/* Ready the sector xC/xR on xhead for transfer (reading it in for a read);
+ * false (and the command ended) if it isn't on the disk. */
+static bool pio_sector(Upd765 *f) {
+    GemuDrive *d = f->drive[f->xds];
+    Geometry g;
+    if (!d || !gemu_drive_inserted(d) || !geometry(d, &g)) { pio_end(f, ST1_MA, 0); return false; }
+    if (f->xC != f->pcn[f->xds] || f->xhead >= g.heads || f->xR < 1 || f->xR > g.spt ||
+        f->pcn[f->xds] >= g.cyls || f->xN != 2) {
+        pio_end(f, ST1_ND, 0);
+        return false;
+    }
+    if (f->xop == 1) {
+        uint64_t off = (((uint64_t)f->pcn[f->xds] * g.heads + f->xhead) * g.spt + (f->xR - 1)) * 512;
+        if (!gemu_drive_read(d, off, f->xbuf, 512)) { pio_end(f, ST1_ND, 0); return false; }
+    }
+    f->xpos = 0;
+    f->xlen = 512;
+    f->xready = false;
+    f->xwait = DELAY_PIO_BYTE;
+    return true;
+}
+
+static uint64_t pio_offset(Upd765 *f, const Geometry *g, uint8_t R) {
+    return (((uint64_t)f->pcn[f->xds] * g->heads + f->xhead) * g->spt + (R - 1)) * 512;
+}
+
+/* The sector's last byte has gone: write it out, then on to the next. */
+static void pio_sector_done(Upd765 *f) {
+    GemuDrive *d = f->drive[f->xds];
+    Geometry g;
+    if (!d || !geometry(d, &g)) { pio_end(f, ST1_MA, 0); return; }
+    if (f->xop == 2 && !gemu_drive_write(d, pio_offset(f, &g, f->xR), f->xbuf, 512)) {
+        pio_end(f, ST1_NW, 0);
+        return;
+    }
+    if (f->xR != f->xeot) {
+        f->xR++;
+    } else if (f->xmt && f->xhead == 0 && g.heads > 1) {
+        f->xR = 1;
+        f->xhead = 1;
+        f->xH ^= 1;
+    } else {
+        /* EOT done with no terminal count to stop it: EN, the result naming
+         * the last sector moved (the PCjr's BIOS counts the sectors from it:
+         * the same cylinder, R - start + 1) */
+        pio_end(f, ST1_EN, 0);
+        return;
+    }
+    pio_sector(f);
+}
+
+/* Format: an ID (C H R N) has come in; write the sector it names. */
+static void pio_format_id(Upd765 *f) {
+    GemuDrive *d = f->drive[f->xds];
+    Geometry g;
+    f->xC = f->xbuf[0]; f->xH = f->xbuf[1]; f->xR = f->xbuf[2];
+    if (d && geometry(d, &g) && f->xR >= 1 && f->xR <= g.spt && f->xhead < g.heads &&
+        f->pcn[f->xds] < g.cyls) {
+        uint8_t sector[512];
+        memset(sector, f->cmd[5], sizeof sector);
+        gemu_drive_write(d, pio_offset(f, &g, f->xR), sector, sizeof sector);
+    }
+    if (--f->xsc == 0) { pio_end(f, 0, 0); return; }
+    f->xpos = 0;
+    f->xlen = 4;
+    f->xready = false;
+    f->xwait = DELAY_PIO_BYTE * 64;      /* the rest of the sector going round */
+}
+
+static bool pio_start(Upd765 *f, uint8_t op) {
+    if (!f->pio || !f->nd) return false;
+    uint8_t *c = f->cmd;
+    f->xop = op;
+    f->xds = c[1] & 3;
+    f->xhead = (c[1] >> 2) & 1;
+    f->xst0 = (uint8_t)(c[1] & 7);
+    GemuDrive *d = f->drive[f->xds];
+    if (op == 3) {
+        f->xN = c[2];
+        f->xsc = c[3];
+        f->xC = f->pcn[f->xds]; f->xH = (uint8_t)f->xhead; f->xR = 0;
+    } else {
+        f->xmt = (c[0] & 0x80) != 0;
+        f->xC = c[2]; f->xH = c[3]; f->xR = c[4]; f->xN = c[5]; f->xeot = c[6];
+    }
+    Geometry g;
+    if (!d || !gemu_drive_inserted(d) || !geometry(d, &g)) { pio_end(f, ST1_MA, 0); return true; }
+    /* refused before the execution phase starts (the status never shows EXM) */
+    if (op != 1 && gemu_drive_readonly(d)) { pio_end(f, ST1_NW, 0); return true; }
+    if (op == 3) {
+        if (f->xsc == 0) { pio_end(f, 0, 0); return true; }
+        f->xpos = 0;
+        f->xlen = 4;
+        f->xready = false;
+    } else if (!pio_sector(f)) {
+        return true;
+    }
+    f->xwait = DELAY_PIO_FIRST;
+    return true;
+}
+
+static uint8_t pio_read_data(Upd765 *f) {
+    if (f->xop != 1 || !f->xready) return 0xFF;
+    uint8_t v = f->xbuf[f->xpos++];
+    f->xready = false;
+    f->xwait = DELAY_PIO_BYTE;
+    if (f->xpos >= f->xlen) pio_sector_done(f);
+    return v;
+}
+
+static void pio_write_data(Upd765 *f, uint8_t v) {
+    if (f->xop < 2 || !f->xready) return;
+    f->xbuf[f->xpos++] = v;
+    f->xready = false;
+    f->xwait = DELAY_PIO_BYTE;
+    if (f->xpos >= f->xlen) {
+        if (f->xop == 2) pio_sector_done(f);
+        else pio_format_id(f);
     }
 }
 
@@ -192,7 +332,8 @@ static void execute(Upd765 *f) {
     uint8_t *c = f->cmd;
     int ds = c[1] & 3;
     switch (c[0] & 0x1F) {
-    case 0x03:                                     /* specify: timing only */
+    case 0x03:                                     /* specify: timing, and ND */
+        f->nd = (c[2] & 1) != 0;
         f->cmd_len = 0;
         return;
     case 0x04: {                                   /* sense drive status -> ST3 */
@@ -248,9 +389,9 @@ static void execute(Upd765 *f) {
         result(f, r, 7, DELAY_RW, true);
         return;
     }
-    case 0x05: case 0x09: do_rw(f, true);  return;  /* write (deleted) data */
-    case 0x06: case 0x0C: do_rw(f, false); return;  /* read (deleted) data */
-    case 0x0D: do_format(f); return;
+    case 0x05: case 0x09: if (!pio_start(f, 2)) do_rw(f, true);  return;  /* write (deleted) data */
+    case 0x06: case 0x0C: if (!pio_start(f, 1)) do_rw(f, false); return;  /* read (deleted) data */
+    case 0x0D: if (!pio_start(f, 3)) do_format(f); return;
     default: {                                     /* invalid / unsupported */
         uint8_t r = ST0_INVALID;
         result(f, &r, 1, 0, false);
@@ -262,6 +403,9 @@ static void execute(Upd765 *f) {
 uint8_t upd765_read(Upd765 *f, uint16_t port) {
     switch (port & 7) {
     case 4: {                                      /* main status register */
+        if (f->xop)
+            return (uint8_t)(MSR_EXM | MSR_CB |
+                             (f->xready ? MSR_RQM | (f->xop == 1 ? MSR_DIO : 0) : 0));
         if (f->busy) return MSR_CB;
         if (f->res_pos < f->res_len) return MSR_RQM | MSR_DIO | MSR_CB;
         uint8_t msr = MSR_RQM;
@@ -269,6 +413,7 @@ uint8_t upd765_read(Upd765 *f, uint16_t port) {
         return msr;
     }
     case 5: {                                      /* data: result bytes */
+        if (f->xop) return pio_read_data(f);
         if (f->busy || f->res_pos >= f->res_len) return 0xFF;
         /* Reading the result of a read/write/format clears its interrupt. */
         if (f->res_pos == 0 && f->res_len == 7) set_irq(f, false);
@@ -301,6 +446,7 @@ void upd765_write(Upd765 *f, uint16_t port, uint8_t val) {
         return;
     }
     case 5:                                        /* data: command bytes */
+        if (f->xop) { pio_write_data(f, val); return; }
         if (f->busy || f->res_pos < f->res_len) return;
         if (f->cmd_len == 0) f->cmd_need = command_length(val);
         f->cmd[f->cmd_len++] = val;
@@ -315,6 +461,10 @@ void upd765_write(Upd765 *f, uint16_t port, uint8_t val) {
 }
 
 void upd765_tick(Upd765 *f, uint32_t cpu_clocks) {
+    if (f->xop && !f->xready) {
+        if (cpu_clocks < f->xwait) f->xwait -= cpu_clocks;
+        else { f->xwait = 0; f->xready = true; }
+    }
     if (!f->busy) return;
     if (cpu_clocks < f->busy) { f->busy -= cpu_clocks; return; }
     f->busy = 0;

@@ -17,9 +17,10 @@
 #include <string.h>
 #include "gemu/run.h"
 
+static bool catch_up(Ibm5150State *s);   /* the chips, up to this instruction */
+
 /* ── CPU <-> memory/IO bus ───────────────────────────────────────────────── */
 
-static bool catch_up(Ibm5150State *s);   /* the chips, up to this instruction */
 
 static uint8_t bus_read8(uint32_t addr, void *ud) {
     Ibm5150State *s = ud;
@@ -38,8 +39,8 @@ static uint8_t bus_read8(uint32_t addr, void *ud) {
      * has mapped some (the boot reads unclaimed memory often); a card is
      * caught up first, as for a port */
     if (!gemu_space_mappings(s->isa_mem)) return 0xFF;
-    if (s->behind) catch_up(s);
-    s->quiet = 0;
+    if (s->run.behind) catch_up(s);
+    x86_run_touched(&s->run);
     return gemu_space_read8(s->isa_mem, addr);
 }
 static void bus_write8(uint32_t addr, uint8_t val, void *ud) {
@@ -48,9 +49,9 @@ static void bus_write8(uint32_t addr, uint8_t val, void *ud) {
     if (video_mem_write(s, addr, val)) return;
     /* the board's ROMs ignore writes, matching real hardware; a card may not */
     if (gemu_space_mappings(s->isa_mem)) {
-        if (s->behind) catch_up(s);
+        if (s->run.behind) catch_up(s);
         gemu_space_write8(s->isa_mem, addr, val);
-        s->quiet = 0;
+        x86_run_touched(&s->run);
     }
 }
 
@@ -272,20 +273,20 @@ static bool io_build(Ibm5150State *s) {
 }
 
 /* A port access sees the chips as they are after the instructions before
- * this one, and may change what they'll do next (catch_up()). */
+ * this one, and may change what they'll do next (x86_run.h). */
 static uint8_t io_read8(uint16_t port, void *ud) {
     Ibm5150State *s = ud;
-    if (s->behind) catch_up(s);
+    if (s->run.behind) catch_up(s);
     uint8_t v = gemu_space_read8(s->io, port);
-    s->quiet = 0;
+    x86_run_touched(&s->run);
     return v;
 }
 
 static void io_write8(uint16_t port, uint8_t val, void *ud) {
     Ibm5150State *s = ud;
-    if (s->behind) catch_up(s);
+    if (s->run.behind) catch_up(s);
     gemu_space_write8(s->io, port, val);
-    s->quiet = 0;
+    x86_run_touched(&s->run);
 }
 
 /* The range that gets port p's reads (or writes): the first that has it. */
@@ -433,23 +434,14 @@ static bool advance(Ibm5150State *s, unsigned clocks) {
     return video_tick(s, clocks);
 }
 
-/* ── Catching the chips up ─────────────────────────────────────────────────── *
- *
- * advance() after every instruction costs more than most instructions.  But
- * what the chips do between the CPU's port accesses only shows when one
- * changes an output - an IRQ, the speaker, a keyboard byte, a frame - so the
- * CPU runs on ahead, counting the clocks the chips are behind, until the
- * first instruction after which one of them might act (quiet_clocks()), and
- * they're given them all at once.  A port access catches them up first, and
- * has them looked at again after its instruction (it may have changed what
- * they'll do).  Each chip comes out exactly where advance() after every
- * instruction leaves it, at the same instruction.
+/* ── Catching the chips up (x86_run.h) ───────────────────────────────────── *
  *
  * The PIT's channel 1 isn't waited for: it only asks DMA channel 0 for DRAM
  * refresh cycles, whose counters nothing sees but a port read. */
 
 /* The CPU clocks after which a chip might do something (0: at once). */
-static uint32_t quiet_clocks(Ibm5150State *s) {
+static uint32_t quiet_clocks(void *ud) {
+    Ibm5150State *s = ud;
     uint64_t q = UINT32_MAX;
 #define AT_MOST(v) do { uint64_t v_ = (v); if (v_ < q) q = v_; } while (0)
     uint32_t pit = i8253_quiet(s->pit, 0x5);   /* channels 0 and 2 */
@@ -471,71 +463,19 @@ static uint32_t quiet_clocks(Ibm5150State *s) {
     return (uint32_t)q;
 }
 
-/* Give the chips the clocks they're behind; true when a frame began. */
-static bool catch_up(Ibm5150State *s) {
-    uint32_t c = s->behind;
-    s->behind = 0;
-    bool frame = c && advance(s, c);
-    s->quiet = quiet_clocks(s);
-    return frame;
-}
+static bool advance_cb(void *ud, unsigned clocks) { return advance(ud, clocks); }
 
-/* ── The 8088 on the scheduler ────────────────────────────────────────────── *
- *
- * The CPU is the machine's executor: the scheduler gives it a budget of
- * CPU clocks, it runs instructions and clocks the board's chips as they
- * would be after each one (catch_up()), as the machine always has.  A run also ends at the
- * instruction where the display adapter starts a frame (the front end then
- * shows it), at an exec breakpoint, or when a monitor "step N" has run its
- * N instructions - each by stopping the machine, which leaves its time
- * exactly where the CPU got. */
+/* Give the chips the clocks they're behind; true when a frame began. */
+static bool catch_up(Ibm5150State *s) { return x86_run_catch_up(&s->run, advance_cb, quiet_clocks); }
 
 static uint64_t cpu_run(void *ud, uint64_t budget) {
-    Ibm5150State *s = ud;
     (void)budget;                      /* gemu_executor_budget() can shrink mid-run */
-    s->run_done = 0;
-    s->quiet = quiet_clocks(s);   /* (behind is 0 between runs) */
-    while (s->run_done < gemu_executor_budget(s->cpu_exec)) {
-        if (s->steps_left) {           /* stepping: no breakpoints, frames don't stop it */
-            unsigned c = x86_step(&s->cpu);
-            s->run_done += c;
-            advance(s, c);
-            if (--s->steps_left == 0) gemu_machine_stop(s->machine);
-            continue;
-        }
-        if (s->check_bp && !s->cpu.halted &&
-            gemu_monitor_check_exec(s->monitor, x86_linear(s->cpu.cs, s->cpu.ip))) {
-            gemu_machine_stop(s->machine);
-            break;
-        }
-        unsigned c = x86_step(&s->cpu);
-        s->run_done += c;
-        s->behind += c;
-        if (s->behind >= s->quiet && catch_up(s)) gemu_machine_stop(s->machine);   /* a new frame */
-    }
-    if (s->behind) catch_up(s);   /* (nothing falls due: quiet wasn't reached) */
-    return s->run_done;
+    return x86_run_cpu(ud, advance_cb, quiet_clocks);
 }
-
-static uint64_t cpu_elapsed(void *ud) { return ((Ibm5150State *)ud)->run_done; }
-
-static const GemuExecutorOps cpu_ops = { cpu_run, cpu_elapsed };
+static const GemuExecutorOps cpu_ops = { cpu_run, x86_run_elapsed };
 
 /* Run to the next frame (or breakpoint). */
-static void run_frame(Ibm5150State *s) {
-    s->check_bp = gemu_monitor_has_exec_breakpoints(s->monitor);
-    gemu_machine_run_until(s->machine, gemu_machine_time(s->machine) + GEMU_SEC(1));
-    gemu_mixer_run(s->machine);
-}
-
-/* Exactly n instructions. */
-static void run_steps(Ibm5150State *s, uint64_t n) {
-    s->steps_left = n;
-    while (s->steps_left) {   /* mixing as it goes, as frames would (wavcapture) */
-        gemu_machine_run_until(s->machine, gemu_machine_time(s->machine) + GEMU_MSEC(20));
-        gemu_mixer_run(s->machine);
-    }
-}
+static void run_frame(Ibm5150State *s) { x86_run_frame(&s->run); }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
@@ -584,27 +524,11 @@ static void attach_floppies(Ibm5150State *s, int want) {
 static bool cpu_init(GemuDevice *d) {
     Ibm5150State *s = machine_of(d);
     X86Cpu *c = &s->cpu;
-    if (!(s->cpu_exec = gemu_executor_new(d, IBM5150_CPU_HZ, &cpu_ops, s))) return false;
-    GEMU_STATE_VAR(d, "ax", c->ax.x);
-    GEMU_STATE_VAR(d, "bx", c->bx.x);
-    GEMU_STATE_VAR(d, "cx", c->cx.x);
-    GEMU_STATE_VAR(d, "dx", c->dx.x);
-    GEMU_STATE_VAR(d, "sp", c->sp);
-    GEMU_STATE_VAR(d, "bp", c->bp);
-    GEMU_STATE_VAR(d, "si", c->si);
-    GEMU_STATE_VAR(d, "di", c->di);
-    GEMU_STATE_VAR(d, "cs", c->cs);
-    GEMU_STATE_VAR(d, "ds", c->ds);
-    GEMU_STATE_VAR(d, "es", c->es);
-    GEMU_STATE_VAR(d, "ss", c->ss);
-    GEMU_STATE_VAR(d, "ip", c->ip);
-    GEMU_STATE_VAR(d, "flags", c->flags);
-    GEMU_STATE_VAR(d, "halted", c->halted);
-    GEMU_STATE_VAR(d, "irq_pending", c->irq_pending);
-    GEMU_STATE_VAR(d, "irq_vector", c->irq_vector);
-    GEMU_STATE_VAR(d, "int_inhibit", c->int_inhibit);
-    GEMU_STATE_VAR(d, "insn_count", c->insn_count);
-    return true;
+    X86Run *r = &s->run;
+    r->cpu = c;
+    r->machine = s->machine;
+    r->ud = s;
+    return x86_run_init(r, d, IBM5150_CPU_HZ, &cpu_ops);
 }
 static void cpu_reset(GemuDevice *d, GemuResetKind kind) {
     (void)kind;
@@ -802,7 +726,7 @@ static bool build_board(Ibm5150State *s) {
     s->dma = gemu_i8237(s->dev_dma);
     s->pic = gemu_i8259(s->dev_pic);
     s->pit = gemu_i8253(s->dev_pit);
-    s->pit->independent = 0x2;   /* channel 1: DRAM refresh requests only (see catch_up()) */
+    s->pit->independent = 0x2;   /* channel 1: DRAM refresh requests only (see quiet_clocks()) */
     s->ppi = gemu_i8255(s->dev_ppi);
     if (s->has_fdc) {
         s->fdc = gemu_upd765(s->dev_fdc);
@@ -971,7 +895,7 @@ Ibm5150State *ibm5150_create(const X86Config *cfg) {
     }
 
 
-    s->monitor = gemu_monitor_create();
+    s->monitor = s->run.monitor = gemu_monitor_create();
     gemu_monitor_set_memory(s->monitor, &(GemuMonMemory){
         .read = ibm5150_mon_read, .write = ibm5150_mon_write, .ud = s,
         .addr_bits = 20, .big_endian = false });
@@ -1096,7 +1020,7 @@ void ibm5150_destroy(Ibm5150State *s) {
 
 /* The monitor's commands (gemu/run.h). */
 static void mon_reset(void *ud) { ibm5150_reset(ud); }
-static void mon_step(void *ud, uint32_t n) { run_steps(ud, n); }
+static void mon_step(void *ud, uint32_t n) { x86_run_steps(&((Ibm5150State *)ud)->run, n); }
 
 static void print_line(void *ud, const char *text) {
     (void)ud;

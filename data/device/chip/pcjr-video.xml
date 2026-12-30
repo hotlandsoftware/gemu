@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<!-- A part machines build in, not a -device option (no <machine>). -->
+<device name="pcjr-video" description="IBM PCjr Video Gate Array" status="working">
+    <type symbol="gemu_pcjr_video_type" source="vga/x86/pcjr_video.c"/>
+</device>

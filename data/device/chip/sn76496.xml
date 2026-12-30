@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<!-- A chip machines build in, not a -device option (no <machine>). -->
+<device name="sn76496" description="TI SN76496 sound generator" status="working">
+    <type symbol="gemu_sn76496_type" source="hardware/device/audio/sn76489.c"/>
+</device>

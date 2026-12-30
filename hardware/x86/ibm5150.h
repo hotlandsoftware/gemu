@@ -1,5 +1,6 @@
 #pragma once
 #include "x86.h"
+#include "x86_run.h"
 #include "i8087.h"
 #include "controller/i8237.h"
 #include "controller/i8259.h"
@@ -45,8 +46,6 @@ typedef struct Ibm5150State {
     X86Cpu cpu;
     uint64_t cycles;       /* CPU clocks since power-on */
     unsigned pit_phase;    /* CPU clocks not yet turned into PIT clocks */
-    uint32_t behind;       /* CPU clocks the board's chips haven't been given yet */
-    uint32_t quiet;        /* how far behind they can fall before one might act */
 
     uint8_t *ram;       /* ram_size bytes, conventional memory */
     uint32_t ram_size;
@@ -70,10 +69,7 @@ typedef struct Ibm5150State {
     GemuSpace   *bus;       /* the memory bus as DMA sees it */
     GemuSpace   *isa_mem;   /* the cards' memory: what the board doesn't decode */
     GemuDevice  *dev_cpu, *dev_dma, *dev_pic, *dev_pit, *dev_ppi, *dev_kbd, *dev_speaker;
-    GemuExecutor *cpu_exec; /* the 8088 on the scheduler (stage D3) */
-    uint64_t     run_done;  /* CPU clocks in the executor's current run */
-    uint64_t     steps_left;/* monitor "step N": instructions still to run */
-    bool         check_bp;  /* this run checks exec breakpoints */
+    X86Run       run;       /* the 8088 on the scheduler, the chips caught up lazily */
     GemuDevice  *dev_fdc, *dev_hdc, *dev_com[2];
     GemuLine    *kb_irq;    /* the keyboard's IRQ 1 */
     I8237     *dma;

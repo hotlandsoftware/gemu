@@ -35,6 +35,9 @@ typedef struct Ins8250 {
     uint32_t clock_hz;                          /* what ins8250_tick() counts; 0: characters */
     void (*set_irq)(void *ud, bool level);
     void *ud;
+    /* The interrupt straight out, not through OUT2 (IBM's adapter card
+     * gates it with OUT2; the PCjr's built-in port doesn't) */
+    bool irq_ungated;
     /* The device on the port: NULL members for none */
     void (*dev_tx)(void *dev, uint8_t b);       /* a byte the PC sent */
     void (*dev_lines)(void *dev, bool dtr, bool rts);   /* the MCR outputs changed */

@@ -9,6 +9,7 @@ typedef enum {
     X86_MACHINE_IBM5150,
     X86_MACHINE_IOPENER, /* data/machine/x86/iopener.xml - not implemented yet */
     X86_MACHINE_GENERIC8086, /* an IBM-compatible PC on GEMU's ROMless BIOS */
+    X86_MACHINE_IBMPCJR, /* the IBM PCjr: machine_ibmpcjr.c */
 } X86MachineType;
 
 typedef enum {

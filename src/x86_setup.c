@@ -1,6 +1,7 @@
 #include "family_setup.h"
 #include "gemu/dev/option.h"
 #include "ibm5150.h"
+#include "ibmpcjr.h"
 #include "romdb.h"
 #include "gemu/args.h"
 #include "gemu/monitor.h"
@@ -73,6 +74,12 @@ static const GemuArgsDef def = {
         "                  menu=on), ESC at \"Press ESC for boot menu.\" picks one.\n"
         "                  Monitor: boot_set DRIVES for the next reset.  -hda..-hdd\n"
         "                  are its hard disks (the BIOS serves them: no adapter).\n"
+        "\nIBM PCjr: -M ibmpcjr -rom roms/ibmpcjr (its 64K ROM, BIOS and Cassette\n"
+        "                  BASIC; the character ROM, cga.chr, if there).  -m 64K or\n"
+        "                  128K (default: with the memory and display expansion,\n"
+        "                  which 80-column text and the 32K graphics modes need).\n"
+        "                  One diskette drive (-fda); its own video, keyboard and\n"
+        "                  SN76496 sound: no -vga, no cards, no 8087 socket.\n"
         "\nDiskettes: -fda/-fdb FILE or -drive file=FILE,if=floppy[,index=N]\n"
         "                  (160K/180K/320K/360K images; up to 4 drives).\n"
         "                  Without one, A: is an empty drive (insert a diskette\n"
@@ -229,8 +236,10 @@ int x86_setup(int argc, char *argv[]) {
         alias = md->canonical;
     }
     bool generic = strcmp(alias, "generic-8086") == 0;
-    if (strcmp(alias, "ibm5150") != 0 && !generic) {
-        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150 and generic-8086 are)\n", alias);
+    bool pcjr = strcmp(alias, "ibmpcjr") == 0;
+    if (strcmp(alias, "ibm5150") != 0 && !generic && !pcjr) {
+        fprintf(stderr, "gemu: '%s' is not implemented yet (only ibm5150, ibmpcjr and "
+                        "generic-8086 are)\n", alias);
         return 1;
     }
     g_alias = alias;
@@ -238,6 +247,14 @@ int x86_setup(int argc, char *argv[]) {
         cfg.machine = X86_MACHINE_GENERIC8086;
         cfg.ram_size = 640u << 10;
         cfg.fpu = gemu_drive_defaults();   /* its 8087: -nodefaults leaves it out */
+    }
+    if (pcjr) {
+        cfg.machine = X86_MACHINE_IBMPCJR;
+        cfg.ram_size = PCJR_RAM_MAX;
+        if (args.vga) {
+            fprintf(stderr, "gemu: the PCjr has its own video (the Video Gate Array): no -vga\n");
+            return 1;
+        }
     }
     const char *boot_spec = NULL;
 
@@ -380,6 +397,14 @@ int x86_setup(int argc, char *argv[]) {
         return 1;
     }
     cfg.boot = boot_spec;
+    if (pcjr && (cfg.hdc != X86_HDC_NONE || cfg.fpu || cfg.mouse_com || cfg.has_vga2 ||
+                 cfg.n_isa_cards)) {
+        fprintf(stderr, "gemu: the PCjr has no expansion slots for -device %s (and no 8087 "
+                        "socket)\n",
+                cfg.hdc != X86_HDC_NONE ? "ibm-fixed-disk" : cfg.fpu ? "8087"
+                : cfg.mouse_com ? "msmouse" : cfg.has_vga2 ? "(a display card)" : cfg.isa_cards[0]);
+        return 1;
+    }
     if (generic && rom_arg) {
         fprintf(stderr, "gemu: generic-8086 has its own BIOS and takes no -rom (an option ROM "
                         "goes on a card: -device isarom,bios_fn=FILE,...)\n");
@@ -455,6 +480,10 @@ int x86_setup(int argc, char *argv[]) {
         }
     }
 
+    if (pcjr && cfg.n_isa_cards) {
+        fprintf(stderr, "gemu: the PCjr has no slot for a network card\n");
+        return 1;
+    }
     cfg.display_type = args.display_type;
     cfg.display_scale = args.display_scale;
     cfg.no_shutdown = args.no_shutdown;
@@ -465,6 +494,20 @@ int x86_setup(int argc, char *argv[]) {
         return 1;
     }
 
+    if (pcjr) {
+        PcjrState *j = pcjr_create(&cfg);
+        if (!j || !gemu_drive_check_unclaimed(alias)) {
+            pcjr_destroy(j);
+            gemu_net_shutdown();
+            if (sdl_up) SDL_Quit();
+            return 1;
+        }
+        pcjr_run(j, &cfg);
+        pcjr_destroy(j);
+        gemu_net_shutdown();
+        if (sdl_up) SDL_Quit();
+        return 0;
+    }
     Ibm5150State *s = ibm5150_create(&cfg);
     if (!s || !gemu_drive_check_unclaimed(alias)) {
         ibm5150_destroy(s);
